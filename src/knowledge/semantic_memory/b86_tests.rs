@@ -155,7 +155,11 @@ async fn b86_authoritative_idle_refresh_cancels_inflight_and_preserves_other_cha
         .await
         .unwrap()
         .unwrap();
-    let current = turn(CharacterId::Crazy, selection, 2, 2);
+    let current = TimelineTurn {
+        context_head: 2,
+        context_epoch: 2,
+        ..old
+    };
     assert!(retriever.needs_authoritative_refresh(CharacterId::Crazy, current));
     retriever
         .refresh_authoritative(CharacterId::Crazy, current, &[])

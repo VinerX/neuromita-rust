@@ -18,14 +18,32 @@ use crate::{
     identity::CharacterId,
     identity::EventId,
     memory::{CharacterMemories, MemoryKind, MemoryState},
-    timeline::domain::{MemoryId, MemoryRecord, ProjectedMessage},
+    timeline::domain::{ActorKey, ContextOwner, MemoryId, MemoryRecord, ProjectedMessage},
     timeline::selection::TimelineTurn,
     timeline::{KnowledgeDispatchLease, KnowledgeDispatchSource},
 };
 
+/// These are still legacy template projections, optionally tied to the
+/// concrete owner of an authoritative turn. An owner fence does not turn a
+/// template corpus into an exact-actor corpus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct CacheOwner {
+    template: CharacterId,
+    bound_to: Option<ActorKey>,
+}
+
+impl CacheOwner {
+    fn new(template: CharacterId, turn: Option<TimelineTurn>) -> Self {
+        Self {
+            template,
+            bound_to: turn.map(|turn| turn.owner),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct CacheKey {
-    character: CharacterId,
+    owner: CacheOwner,
     space: EmbeddingSpace,
     id: CachedSourceId,
     content: String,
@@ -72,11 +90,16 @@ impl EmbeddingCache {
             cache_write_epoch: 0,
         }
     }
-    fn purge_character(&mut self, character: CharacterId, keep: Option<&HashSet<CacheKey>>) {
+    fn purge_character(
+        &mut self,
+        character: CharacterId,
+        keep: Option<(CacheOwner, &HashSet<CacheKey>)>,
+    ) {
         self.entries.retain(|key, _| {
-            key.character != character
-                || keep.is_some_and(|allowed| {
-                    matches!(key.id, CachedSourceId::History(_)) || allowed.contains(key)
+            key.owner.template != character
+                || keep.is_some_and(|(owner, allowed)| {
+                    key.owner == owner
+                        && (matches!(key.id, CachedSourceId::History(_)) || allowed.contains(key))
                 })
         });
         self.order.retain(|key| self.entries.contains_key(key));
@@ -88,6 +111,10 @@ impl EmbeddingCache {
         turn: Option<TimelineTurn>,
         keys: &[CacheKey],
     ) -> Result<RetrievalBarrier, EmbeddingError> {
+        let owner = CacheOwner::new(character, turn);
+        if keys.iter().any(|key| key.owner != owner) {
+            return Err(EmbeddingError::StaleKnowledge);
+        }
         if let Some(turn) = turn {
             if turn.character != character {
                 return Err(EmbeddingError::StaleKnowledge);
@@ -102,7 +129,8 @@ impl EmbeddingCache {
             if let Some(previous) = previous {
                 let newer_selection =
                     turn.selection.generation > previous.turn.selection.generation;
-                let same_selection = turn.selection == previous.turn.selection;
+                let same_selection =
+                    turn.selection == previous.turn.selection && turn.owner == previous.turn.owner;
                 if !newer_selection
                     && (!same_selection
                         || turn.context_head < previous.turn.context_head
@@ -123,7 +151,7 @@ impl EmbeddingCache {
                 .entries
                 .keys()
                 .filter(|key| {
-                    key.character == character && matches!(key.id, CachedSourceId::Memory(_))
+                    key.owner.template == character && matches!(key.id, CachedSourceId::Memory(_))
                 })
                 .all(|key| active.contains(key));
             if !identical {
@@ -132,9 +160,10 @@ impl EmbeddingCache {
                 });
                 let purge_all = previous.is_some_and(|previous| {
                     previous.turn.selection != turn.selection
+                        || previous.turn.owner != turn.owner
                         || previous.turn.context_epoch != turn.context_epoch
                 });
-                self.purge_character(character, (!purge_all).then_some(&active));
+                self.purge_character(character, (!purge_all).then_some((owner, &active)));
                 self.revision = self.revision.wrapping_add(1);
                 if !projection_only {
                     *self.revisions.entry(character).or_default() += 1;
@@ -204,6 +233,7 @@ impl EmbeddingCache {
 fn same_context(left: TimelineTurn, right: TimelineTurn) -> bool {
     left.selection == right.selection
         && left.character == right.character
+        && left.owner == right.owner
         && left.context_head == right.context_head
         && left.context_epoch == right.context_epoch
 }
@@ -415,6 +445,12 @@ impl SemanticMemoryRetriever {
                 .iter()
                 .take(policy.limit)
                 .map(|hit| {
+                    let ContextOwner::Template(template) = hit.key.owner else {
+                        return Err(EmbeddingError::StaleKnowledge);
+                    };
+                    if turn.is_some_and(|turn| turn.character != template) {
+                        return Err(EmbeddingError::StaleKnowledge);
+                    }
                     let id = uuid::Uuid::parse_str(&hit.key.id)
                         .map_err(|_| EmbeddingError::StaleKnowledge)?;
                     match hit.key.source {
@@ -448,7 +484,7 @@ impl SemanticMemoryRetriever {
             .unwrap_or_else(|poison| poison.into_inner());
         let mut entries_by_character = BTreeMap::new();
         for key in cache.entries.keys() {
-            *entries_by_character.entry(key.character).or_insert(0) += 1;
+            *entries_by_character.entry(key.owner.template).or_insert(0) += 1;
         }
         EmbeddingCachePreview {
             space: self.provider.space().clone(),
@@ -494,7 +530,10 @@ impl SemanticMemoryRetriever {
             Some(snapshot) => {
                 !snapshot.memory_projection_known || !same_context(snapshot.turn, turn)
             }
-            None => cache.entries.keys().any(|key| key.character == character),
+            None => cache
+                .entries
+                .keys()
+                .any(|key| key.owner.template == character),
         }
     }
 
@@ -515,7 +554,7 @@ impl SemanticMemoryRetriever {
                     && record.state == MemoryState::Active
             })
             .map(|record| CacheKey {
-                character,
+                owner: CacheOwner::new(character, Some(turn)),
                 space: space.clone(),
                 id: CachedSourceId::Memory(record.id),
                 content: record.content.clone(),
@@ -771,7 +810,7 @@ impl SemanticMemoryRetriever {
         let keys = sources
             .iter()
             .map(|(id, content)| CacheKey {
-                character,
+                owner: CacheOwner::new(character, turn),
                 space: space.clone(),
                 id: id.clone(),
                 content: (*content).to_string(),
@@ -1172,13 +1211,13 @@ mod b84_tests {
         pinned.trigger = Some(EventId(uuid::Uuid::new_v4()));
         let space = EmbeddingSpace::new("test", "context", "v1", 2).unwrap();
         let memory = CacheKey {
-            character,
+            owner: CacheOwner::new(character, Some(turn)),
             space: space.clone(),
             id: CachedSourceId::Memory(MemoryId(uuid::Uuid::new_v4())),
             content: "canonical memory".into(),
         };
         let history = CacheKey {
-            character,
+            owner: CacheOwner::new(character, Some(turn)),
             space: space.clone(),
             id: CachedSourceId::History(EventId(uuid::Uuid::new_v4())),
             content: "canonical history".into(),
@@ -1223,6 +1262,121 @@ mod b84_tests {
         assert!(fresh.unchanged(character, reading));
         assert!(fresh.entries.contains_key(&history));
         assert!(fresh.snapshots[&character].memory_projection_known);
+    }
+    #[test]
+    fn embeddings_never_alias_unbound_another_instance_or_another_session() {
+        use crate::timeline::{
+            domain::{BranchId, SessionId},
+            selection::TimelineSelection,
+        };
+
+        let character = CharacterId::Kind;
+        let turn = TimelineTurn::fixture(
+            TimelineSelection {
+                branch_id: BranchId::new(),
+                generation: 1,
+            },
+            character,
+            4,
+            0,
+            None,
+        );
+        let same_session_other_actor = TimelineTurn {
+            owner: ActorKey::new(turn.owner.session, crate::identity::ActorId::new()),
+            ..turn
+        };
+        let other_session_same_actor = TimelineTurn {
+            owner: ActorKey::new(SessionId::new(), turn.owner.actor),
+            ..turn
+        };
+        let space = EmbeddingSpace::new("test", "actor-fence", "v1", 2).unwrap();
+        let key = |bound_turn| CacheKey {
+            owner: CacheOwner::new(character, bound_turn),
+            space: space.clone(),
+            id: CachedSourceId::History(EventId(uuid::Uuid::nil())),
+            content: "same document".into(),
+        };
+        let mut cache = EmbeddingCache::new();
+        cache.insert(
+            key(None),
+            Embedding::new(vec![1.0, 0.0], &space).unwrap(),
+            8,
+        );
+        let admitted = cache.track_history(character, Some(turn)).unwrap();
+        assert!(!cache.entries.contains_key(&key(None)));
+        cache.insert(
+            key(Some(turn)),
+            Embedding::new(vec![1.0, 0.0], &space).unwrap(),
+            8,
+        );
+        for foreign in [same_session_other_actor, other_session_same_actor] {
+            assert_ne!(key(Some(turn)), key(Some(foreign)));
+            assert!(!cache.entries.contains_key(&key(Some(foreign))));
+            assert!(matches!(
+                cache.track_history(character, Some(foreign)),
+                Err(EmbeddingError::StaleKnowledge)
+            ));
+        }
+        assert!(cache.unchanged(character, admitted));
+        let next = TimelineTurn {
+            selection: TimelineSelection {
+                branch_id: BranchId::new(),
+                generation: 2,
+            },
+            ..other_session_same_actor
+        };
+        let next_admitted = cache.track_history(character, Some(next)).unwrap();
+        assert!(!cache.entries.contains_key(&key(Some(turn))));
+        assert!(!cache.unchanged(character, admitted));
+        assert!(cache.unchanged(character, next_admitted));
+        assert!(matches!(
+            cache.track(character, Some(next), &[key(None)]),
+            Err(EmbeddingError::StaleKnowledge)
+        ));
+    }
+    #[tokio::test]
+    async fn legacy_reranker_rejects_exact_actor_evidence_before_provider() {
+        use super::super::{reranking::RerankFuture, retrieval_fusion::FusedHit};
+        use crate::timeline::domain::SessionId;
+
+        struct NoDispatch;
+        impl RerankProvider for NoDispatch {
+            fn score<'a>(&'a self, _: &'a str, _: &'a [String]) -> RerankFuture<'a> {
+                panic!("unexpected provider dispatch")
+            }
+        }
+        let provider = Arc::new(CountedEmbeddingProvider {
+            space: EmbeddingSpace::new("test", "owner-isolation", "v1", 2).unwrap(),
+            calls: AtomicUsize::new(0),
+        });
+        let retriever = SemanticMemoryRetriever::new(provider, 8)
+            .unwrap()
+            .with_reranker(
+                Arc::new(NoDispatch),
+                RerankPolicy {
+                    alpha: 0.5,
+                    limit: 1,
+                },
+            )
+            .unwrap();
+        let mut hits = [FusedHit {
+            key: RetrievalKey {
+                owner: ContextOwner::Actor(ActorKey::new(
+                    SessionId::new(),
+                    crate::identity::ActorId::new(),
+                )),
+                source: RetrievalSource::History,
+                id: uuid::Uuid::new_v4().to_string(),
+            },
+            content: "exact history never enters the legacy rerank port".into(),
+            score: 1.0,
+            evidence: vec![],
+            metadata: BTreeMap::new(),
+        }];
+        assert!(matches!(
+            retriever.rerank_fused("query", &mut hits, None).await,
+            Err(EmbeddingError::StaleKnowledge)
+        ));
     }
     use crate::timeline::domain::{MemoryId, MemoryPriority};
     use std::sync::atomic::{AtomicUsize, Ordering};

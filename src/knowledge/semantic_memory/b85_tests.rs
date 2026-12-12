@@ -96,7 +96,11 @@ async fn b85_inflight_old_embedding_cannot_repopulate_purged_cache() {
         generation: 1,
     };
     let old = stamp(CharacterId::Crazy, selected, 1, 0);
-    let next = stamp(CharacterId::Crazy, selected, 2, 2);
+    let next = TimelineTurn {
+        context_head: 2,
+        context_epoch: 2,
+        ..old
+    };
     let task = {
         let retriever = retriever.clone();
         tokio::spawn(async move {
@@ -145,7 +149,10 @@ async fn b85_memory_edit_evicts_old_content_without_affecting_other_character() 
         generation: 1,
     };
     let first = stamp(CharacterId::Crazy, selection, 1, 0);
-    let edited = stamp(CharacterId::Crazy, selection, 2, 0);
+    let edited = TimelineTurn {
+        context_head: 2,
+        ..first
+    };
     let kind = stamp(CharacterId::Kind, selection, 1, 0);
     read(
         &retriever,
@@ -180,13 +187,14 @@ async fn b85_memory_edit_evicts_old_content_without_affecting_other_character() 
             cache
                 .entries
                 .keys()
-                .any(|key| key.character == CharacterId::Crazy && key.content == "private edited")
+                .any(|key| key.owner.template == CharacterId::Crazy
+                    && key.content == "private edited")
         );
         assert!(
             cache
                 .entries
                 .keys()
-                .any(|key| key.character == CharacterId::Kind && key.content == "private kind")
+                .any(|key| key.owner.template == CharacterId::Kind && key.content == "private kind")
         );
         assert!(
             !cache
