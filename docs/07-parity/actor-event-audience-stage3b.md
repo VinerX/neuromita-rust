@@ -25,8 +25,14 @@ path, nor are past template witnesses attributed to an instance.
 - Native archive v2 still reads messages with the old shape. New exact events
   and their actor IDs round-trip in v2 with roster validation against receipts;
   an older binary with strict unknown-field checks cannot read the new exact
-  events. The existing refusal of v1 and explicit Python import behavior are
-  unchanged. Do not opt old clients into exact writes before their reader exists.
+  events. The old native importer rejects that unknown field during archive
+  decoding, before writing assets or Timeline facts. Existing v1 refusal and
+  explicit Python import behavior are unchanged. Do not share a database with
+  exact facts with a pre-3B binary: the SQLite schema number is unchanged here
+  and an old reader can fail when it reaches the first new fact. Before
+  enabling a public writer, choose explicit archive and database
+  format/capability negotiation; never downgrade by silently mapping an
+  instance's witnesses to its template.
 
 Next: connect request admission, actor-aware effective knowledge and projections
 (stage 3C), then retrieval caches keyed to the actor (3D), and finally the

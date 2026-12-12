@@ -308,6 +308,47 @@ fn actor_events_sqlite_differentiate_instances_and_sessions_after_reopen() {
 }
 
 #[test]
+fn actor_events_legacy_v2_messages_are_still_readable() {
+    let dir = TestDir::new();
+    let assets = TimelineAssetStore::new(dir.0.join("assets"), 1024 * 1024).unwrap();
+    let mut repo = TimelineStore::new();
+    let (session, branch, primary, copy) = session(&mut repo);
+    let mut legacy = EventDraft::new(EventKind::PlayerMessage);
+    legacy.actor = Some("player".into());
+    legacy.observers.insert(CharacterId::Kind);
+    legacy
+        .payload
+        .insert("content".into(), json!("ordinary v2 message"));
+    let event = legacy.id;
+    repo.append(branch, 0, "legacy-message", json!({}), vec![legacy])
+        .unwrap();
+
+    let archive = export_memory(&repo, session, &assets).unwrap();
+    let document = std::str::from_utf8(&archive).unwrap();
+    assert!(document.contains("\"version\":2"));
+    assert!(!document.contains("\"actor_audience\""));
+    let mut imported = TimelineStore::new();
+    import_memory(&mut imported, &archive, &assets).unwrap();
+    assert!(
+        imported
+            .knows(branch, CharacterId::Kind, event, None)
+            .unwrap()
+    );
+    assert!(
+        imported
+            .read_actor_events(branch, primary, 0, None, 1)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        imported
+            .read_actor_events(branch, copy, 0, None, 1)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn actor_events_archive_v2_preserves_exact_route_and_ids() {
     let dir = TestDir::new();
     let assets = TimelineAssetStore::new(dir.0.join("assets"), 1024 * 1024).unwrap();
@@ -319,6 +360,11 @@ fn actor_events_archive_v2_preserves_exact_route_and_ids() {
     // restores the roster before reading the exact branch recipient.
     let archive = export_memory(&repo, session, &assets).unwrap();
     let mut forged = serde_json::from_slice::<serde_json::Value>(&archive).unwrap();
+    assert_eq!(forged["version"], 2);
+    assert_eq!(
+        forged["branches"][0]["events"][0]["draft"]["actor_audience"]["seen_by"],
+        json!([copy.actor]),
+    );
     forged["actors"]
         .as_array_mut()
         .unwrap()
