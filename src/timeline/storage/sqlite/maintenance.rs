@@ -8,7 +8,7 @@ use crate::timeline::domain::TimelineError;
 const MAX_PREVIEW_EVENTS: usize = 100_000;
 const MAX_PREVIEW_INDEX_ROWS: usize = 500_000;
 const MAX_PREVIEW_SCHEMA_OBJECTS: usize = 10_000;
-const TABLES: [(&str, &str); 4] = [
+const TABLES: &[(&str, &str)] = &[
     (
         "timeline_fact_keys",
         "SELECT branch_id,sequence,event_id,quote(external_id),kind_json FROM timeline_fact_keys ORDER BY branch_id,sequence",
@@ -24,6 +24,14 @@ const TABLES: [(&str, &str); 4] = [
     (
         "timeline_resets",
         "SELECT branch_id,sequence,character_id FROM timeline_resets ORDER BY branch_id,sequence,character_id",
+    ),
+    (
+        "timeline_knowledge_forgets",
+        "SELECT branch_id,sequence,character_id,event_id FROM timeline_knowledge_forgets ORDER BY branch_id,sequence,character_id,event_id",
+    ),
+    (
+        "timeline_knowledge_epochs",
+        "SELECT branch_id,sequence,character_id FROM timeline_knowledge_epochs ORDER BY branch_id,sequence,character_id",
     ),
 ];
 
@@ -116,13 +124,24 @@ impl SqliteTimelineRepository {
 
 pub(super) fn rebuild_in_transaction(connection: &Connection) -> Result<(), TimelineError> {
     let store = load(connection)?;
-    connection.exec(
-        "DELETE FROM timeline_fact_keys;
-         DELETE FROM timeline_observers;
-         DELETE FROM timeline_acquisitions;
-         DELETE FROM timeline_resets;",
-    )?;
+    clear_derived_indexes(connection, None)?;
     populate_indexes(connection, &store)
+}
+
+/// Share the preview inventory with both rebuild and branch rewrite so every
+/// materialized table is cleared before replaying its immutable source facts.
+pub(super) fn clear_derived_indexes(
+    connection: &Connection,
+    branch: Option<&str>,
+) -> Result<(), TimelineError> {
+    for &(table, _) in TABLES {
+        if let Some(branch) = branch {
+            connection.write(&format!("DELETE FROM {table} WHERE branch_id=?"), &[branch])?;
+        } else {
+            connection.exec(&format!("DELETE FROM {table}"))?;
+        }
+    }
+    Ok(())
 }
 
 fn populate_indexes(
@@ -223,7 +242,7 @@ fn preview_in_transaction(connection: &Connection) -> Result<DerivedIndexPreview
     }
     fingerprint_rows.push(("schema_objects", true, schema_objects));
     let mut drift = Vec::new();
-    for (table, sql) in TABLES {
+    for &(table, sql) in TABLES {
         let exists = !connection
             .query(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
@@ -436,5 +455,191 @@ mod tests {
                 .is_err()
         );
         assert!(!missing.exists());
+    }
+
+    fn seed_knowledge(repo: &mut SqliteTimelineRepository) -> (BranchId, crate::identity::EventId) {
+        let branch = BranchId::new();
+        repo.create_session(SessionId::new(), branch).unwrap();
+        let observer = CharacterId::Crazy;
+        let mut observation = EventDraft::new(EventKind::UnityEvent);
+        observation.observers.insert(observer);
+        let id = observation.id;
+        repo.append(branch, 0, "observed", json!({}), vec![observation])
+            .unwrap();
+        for (head, key, kind) in [
+            (1, "forget", EventKind::CharacterKnowledgeForgotten),
+            (2, "reveal", EventKind::CharacterKnowledgeRevealed),
+        ] {
+            let mut control = EventDraft::new(kind);
+            control.observers.insert(observer);
+            control
+                .payload
+                .insert("event_ids".into(), json!([id.0.to_string()]));
+            repo.append(branch, head, key, json!({}), vec![control])
+                .unwrap();
+        }
+        (branch, id)
+    }
+
+    fn assert_knowledge(
+        repo: &SqliteTimelineRepository,
+        branch: BranchId,
+        id: crate::identity::EventId,
+    ) {
+        for (position, knows, epoch) in [(1, true, 0), (2, false, 2), (3, true, 3)] {
+            assert_eq!(
+                repo.knows(branch, CharacterId::Crazy, id, Some(position)),
+                Ok(knows)
+            );
+            assert_eq!(
+                repo.context_epoch_at(branch, CharacterId::Crazy, Some(position)),
+                Ok(epoch)
+            );
+            assert_eq!(
+                repo.knows(branch, CharacterId::Kind, id, Some(position)),
+                Ok(false)
+            );
+        }
+    }
+
+    fn canonical_rows(conn: &Connection) -> [Vec<Vec<String>>; 2] {
+        [
+            conn.query("SELECT branch_id,sequence,fact_json FROM timeline_events ORDER BY branch_id,sequence", &[]).unwrap(),
+            conn.query("SELECT branch_id,operation_key,receipt_json FROM timeline_receipts ORDER BY branch_id,operation_key", &[]).unwrap(),
+        ]
+    }
+
+    #[test]
+    fn preview_and_repair_independently_cover_knowledge_forgets_and_epochs() {
+        for (table, lost_sequence, expected_rows) in [
+            ("timeline_knowledge_forgets", 2, 1),
+            ("timeline_knowledge_epochs", 3, 2),
+        ] {
+            let db = TempDb::new();
+            let (branch, id) = seed_knowledge(&mut SqliteTimelineRepository::open(&db.0).unwrap());
+            let conn = Connection::open(&db.0).unwrap();
+            let canonical = canonical_rows(&conn);
+            let clean = SqliteTimelineRepository::inspect_derived_indexes(&db.0).unwrap();
+            assert!(!clean.requires_repair());
+            conn.write(
+                &format!("DELETE FROM {table} WHERE sequence=?"),
+                &[&lost_sequence.to_string()],
+            )
+            .unwrap();
+            let damaged = SqliteTimelineRepository::inspect_derived_indexes(&db.0).unwrap();
+            assert!(damaged.requires_repair(), "{table} lost a row");
+            let drift = damaged.drift.iter().find(|row| row.table == table).unwrap();
+            assert_eq!(
+                (
+                    drift.expected_rows,
+                    drift.actual_rows,
+                    drift.missing_rows,
+                    drift.unexpected_rows
+                ),
+                (expected_rows, expected_rows - 1, 1, 0)
+            );
+            assert_ne!(damaged.confirmation, clean.confirmation);
+            assert_eq!(
+                SqliteTimelineRepository::rebuild_derived_indexes_confirmed(
+                    &db.0,
+                    &clean.confirmation
+                ),
+                Err(TimelineError::ConcurrentWrite)
+            );
+            assert_eq!(
+                SqliteTimelineRepository::rebuild_derived_indexes_confirmed(
+                    &db.0,
+                    &damaged.confirmation
+                )
+                .unwrap(),
+                clean
+            );
+            assert_eq!(canonical_rows(&conn), canonical);
+            let reopened = SqliteTimelineRepository::open(&db.0).unwrap();
+            assert_knowledge(&reopened, branch, id);
+            assert_eq!(
+                SqliteTimelineRepository::inspect_derived_indexes(&db.0).unwrap(),
+                clean
+            );
+        }
+    }
+
+    #[test]
+    fn repair_with_intact_knowledge_indexes_preserves_facts_and_receipts_on_reopen() {
+        let db = TempDb::new();
+        let (branch, id) = seed_knowledge(&mut SqliteTimelineRepository::open(&db.0).unwrap());
+        let conn = Connection::open(&db.0).unwrap();
+        let canonical = canonical_rows(&conn);
+        let clean = SqliteTimelineRepository::inspect_derived_indexes(&db.0).unwrap();
+        conn.exec("DELETE FROM timeline_observers WHERE sequence=1")
+            .unwrap();
+        let damaged = SqliteTimelineRepository::inspect_derived_indexes(&db.0).unwrap();
+        assert!(damaged.requires_repair());
+        let observations = damaged
+            .drift
+            .iter()
+            .find(|row| row.table == "timeline_observers")
+            .unwrap();
+        assert_eq!(observations.missing_rows, 1);
+        assert_eq!(
+            SqliteTimelineRepository::rebuild_derived_indexes_confirmed(
+                &db.0,
+                &damaged.confirmation
+            )
+            .unwrap(),
+            clean
+        );
+        assert_eq!(canonical_rows(&conn), canonical);
+        let reopened = SqliteTimelineRepository::open(&db.0).unwrap();
+        assert_knowledge(&reopened, branch, id);
+        assert_eq!(
+            SqliteTimelineRepository::inspect_derived_indexes(&db.0).unwrap(),
+            clean
+        );
+    }
+
+    #[test]
+    fn failed_repair_rolls_back_knowledge_indexes_and_does_not_change_canonical_rows() {
+        let db = TempDb::new();
+        let (_branch, _id) = seed_knowledge(&mut SqliteTimelineRepository::open(&db.0).unwrap());
+        let conn = Connection::open(&db.0).unwrap();
+        let canonical = canonical_rows(&conn);
+        conn.exec("DELETE FROM timeline_observers WHERE sequence=1")
+            .unwrap();
+        conn.exec("CREATE TRIGGER timeline_test_repair_fail BEFORE INSERT ON timeline_observers WHEN NEW.sequence=3 BEGIN SELECT RAISE(ABORT, 'injected derived observer failure'); END").unwrap();
+        let damaged = SqliteTimelineRepository::inspect_derived_indexes(&db.0).unwrap();
+        let result = SqliteTimelineRepository::rebuild_derived_indexes_confirmed(
+            &db.0,
+            &damaged.confirmation,
+        );
+        assert!(
+            matches!(result, Err(TimelineError::Storage(message)) if message.contains("injected derived observer failure"))
+        );
+        assert_eq!(canonical_rows(&conn), canonical);
+        assert_eq!(
+            SqliteTimelineRepository::inspect_derived_indexes(&db.0).unwrap(),
+            damaged
+        );
+    }
+
+    #[test]
+    fn branch_rewrite_refreshes_knowledge_indexes_without_touching_other_branches() {
+        let db = TempDb::new();
+        let mut repo = SqliteTimelineRepository::open(&db.0).unwrap();
+        let (branch, id) = seed_knowledge(&mut repo);
+        let (other, other_id) = seed_knowledge(&mut repo);
+        let conn = Connection::open(&db.0).unwrap();
+        let canonical = canonical_rows(&conn);
+        repo.with_write(|conn, store| super::super::save_branch(conn, store, branch))
+            .unwrap();
+        assert_eq!(canonical_rows(&conn), canonical);
+        let reopened = SqliteTimelineRepository::open(&db.0).unwrap();
+        assert_knowledge(&reopened, branch, id);
+        assert_knowledge(&reopened, other, other_id);
+        assert!(
+            !SqliteTimelineRepository::inspect_derived_indexes(&db.0)
+                .unwrap()
+                .requires_repair()
+        );
     }
 }

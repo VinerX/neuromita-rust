@@ -1243,16 +1243,7 @@ fn save_branch(
         .map(|id| id.0.to_string())
         .unwrap_or_default();
     connection.write("INSERT INTO timeline_branches(branch_id,session_id,parent_id,fork_sequence,head_sequence,checkpoint_id) VALUES (?, ?, nullif(?,''), ?, ?, nullif(?,'')) ON CONFLICT(branch_id) DO UPDATE SET head_sequence=excluded.head_sequence", &[&branch_id, &session_id, &parent, &fork, &head, &checkpoint])?;
-    for table in [
-        "timeline_fact_keys",
-        "timeline_acquisitions",
-        "timeline_resets",
-    ] {
-        connection.write(
-            &format!("DELETE FROM {table} WHERE branch_id=?"),
-            &[&branch_id],
-        )?;
-    }
+    maintenance::clear_derived_indexes(connection, Some(&branch_id))?;
     connection.write(
         "DELETE FROM timeline_events WHERE branch_id=?",
         &[&branch_id],
