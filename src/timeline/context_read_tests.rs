@@ -1,14 +1,16 @@
 use super::*;
 use domain::{BranchInfo, CharacterOwner, KnownEvent, TimelineError, TimelineFact};
 use serde_json::Value;
+use std::cell::RefCell;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
 
 struct Counted {
-    inner: TimelineStore,
+    inner: RefCell<TimelineStore>,
     reads: Arc<AtomicUsize>,
+    append_after_head: RefCell<Option<(BranchId, EventDraft)>>,
 }
 
 impl TimelineRepository for Counted {
@@ -17,37 +19,50 @@ impl TimelineRepository for Counted {
         session: SessionId,
         root: BranchId,
     ) -> Result<BranchInfo, TimelineError> {
-        TimelineStore::create_session(&mut self.inner, session, root)
+        TimelineStore::create_session(self.inner.get_mut(), session, root)
     }
     fn owners(&self, session: SessionId) -> Result<Vec<CharacterOwner>, TimelineError> {
-        Ok(TimelineStore::owners(&self.inner, session).to_vec())
+        Ok(TimelineStore::owners(&self.inner.borrow(), session).to_vec())
     }
     fn bind_owner(&mut self, owner: CharacterOwner) -> Result<(), TimelineError> {
-        TimelineStore::bind_owner(&mut self.inner, owner)
+        TimelineStore::bind_owner(self.inner.get_mut(), owner)
     }
     fn ensure_primary_owner(
         &mut self,
         session: SessionId,
         template: CharacterId,
     ) -> Result<CharacterOwner, TimelineError> {
-        TimelineStore::ensure_primary_owner(&mut self.inner, session, template)
+        TimelineStore::ensure_primary_owner(self.inner.get_mut(), session, template)
     }
     fn branch(&self, id: BranchId) -> Result<BranchInfo, TimelineError> {
-        TimelineStore::branch(&self.inner, id)
+        let observed = TimelineStore::branch(&self.inner.borrow(), id)?;
+        if let Some((branch, draft)) = self.append_after_head.borrow_mut().take() {
+            assert_eq!(branch, id);
+            self.inner.borrow_mut().append(
+                branch,
+                observed.head_sequence,
+                "concurrent-reset",
+                json!({}),
+                vec![draft],
+            )?;
+        }
+        Ok(observed)
     }
     fn world(&self, id: BranchId) -> Result<Vec<TimelineFact>, TimelineError> {
         self.reads.fetch_add(1, Ordering::Relaxed);
-        TimelineStore::world(&self.inner, id)
+        TimelineStore::world(&self.inner.borrow(), id)
     }
     fn regenerate_admission_branches(
         &self,
         session: SessionId,
         character: CharacterId,
     ) -> Result<Vec<BranchId>, TimelineError> {
-        self.inner.regenerate_admission_branches(session, character)
+        self.inner
+            .borrow()
+            .regenerate_admission_branches(session, character)
     }
     fn event(&self, branch: BranchId, id: EventId) -> Result<TimelineFact, TimelineError> {
-        TimelineStore::event(&self.inner, branch, id)
+        TimelineStore::event(&self.inner.borrow(), branch, id)
     }
     fn append(
         &mut self,
@@ -57,7 +72,14 @@ impl TimelineRepository for Counted {
         command: Value,
         drafts: Vec<EventDraft>,
     ) -> Result<Vec<TimelineFact>, TimelineError> {
-        TimelineStore::append(&mut self.inner, branch, expected_head, key, command, drafts)
+        TimelineStore::append(
+            self.inner.get_mut(),
+            branch,
+            expected_head,
+            key,
+            command,
+            drafts,
+        )
     }
     fn append_guarded(
         &mut self,
@@ -68,7 +90,9 @@ impl TimelineRepository for Counted {
         drafts: Vec<EventDraft>,
         guard: AppendGuard,
     ) -> Result<Vec<TimelineFact>, TimelineError> {
-        self.inner.append_guarded(branch, expected_head, key, command, drafts, guard)
+        self.inner
+            .get_mut()
+            .append_guarded(branch, expected_head, key, command, drafts, guard)
     }
     fn context_epoch_at(
         &self,
@@ -76,7 +100,7 @@ impl TimelineRepository for Counted {
         character: CharacterId,
         through: Option<u64>,
     ) -> Result<u64, TimelineError> {
-        TimelineStore::context_epoch_at(&self.inner, branch, character, through)
+        TimelineStore::context_epoch_at(&self.inner.borrow(), branch, character, through)
     }
     fn fork(
         &mut self,
@@ -84,7 +108,7 @@ impl TimelineRepository for Counted {
         checkpoint: EventId,
         child: BranchId,
     ) -> Result<BranchInfo, TimelineError> {
-        TimelineStore::fork(&mut self.inner, parent, checkpoint, child)
+        TimelineStore::fork(self.inner.get_mut(), parent, checkpoint, child)
     }
     fn fork_at_player_input(
         &mut self,
@@ -93,7 +117,7 @@ impl TimelineRepository for Counted {
         character: CharacterId,
         child: BranchId,
     ) -> Result<BranchInfo, TimelineError> {
-        TimelineStore::fork_at_player_input(&mut self.inner, parent, input, character, child)
+        TimelineStore::fork_at_player_input(self.inner.get_mut(), parent, input, character, child)
     }
     fn fork_at_regenerate_input(
         &mut self,
@@ -104,7 +128,7 @@ impl TimelineRepository for Counted {
         receipt: &RegenerateAdmissionReceipt,
     ) -> Result<BranchInfo, TimelineError> {
         TimelineStore::fork_at_regenerate_input(
-            &mut self.inner,
+            self.inner.get_mut(),
             parent,
             input,
             character,
@@ -118,7 +142,7 @@ impl TimelineRepository for Counted {
         character: CharacterId,
         through: Option<u64>,
     ) -> Result<Vec<KnownEvent>, TimelineError> {
-        TimelineStore::view(&self.inner, branch, character, through)
+        TimelineStore::view(&self.inner.borrow(), branch, character, through)
     }
     fn knows(
         &self,
@@ -127,7 +151,7 @@ impl TimelineRepository for Counted {
         event: EventId,
         through: Option<u64>,
     ) -> Result<bool, TimelineError> {
-        TimelineStore::knows(&self.inner, branch, character, event, through)
+        TimelineStore::knows(&self.inner.borrow(), branch, character, event, through)
     }
 }
 
@@ -178,7 +202,8 @@ fn context_uses_one_prefix_read_for_history_state_and_memory() {
         .unwrap();
     let reads = Arc::new(AtomicUsize::new(0));
     timeline.store = Box::new(Counted {
-        inner,
+        inner: RefCell::new(inner),
+        append_after_head: RefCell::new(None),
         reads: Arc::clone(&reads),
     });
     let capture = timeline
@@ -200,4 +225,59 @@ fn persistent_timeline_never_falls_back_to_transient_storage() {
         database: "unused.sqlite3".into(),
     });
     assert!(matches!(result, Err(TimelineError::Storage(_))));
+}
+
+#[test]
+fn actor_context_cannot_read_past_its_first_observed_branch_head() {
+    fn capture_during_reset(
+        through: Option<u64>,
+    ) -> (
+        Result<selection::ActorContextSnapshot, TimelineError>,
+        usize,
+    ) {
+        let session = SessionId::new();
+        let branch = BranchId::new();
+        let mut inner = TimelineStore::new();
+        inner.create_session(session, branch).unwrap();
+        let owner = inner
+            .ensure_primary_owner(session, CharacterId::Crazy)
+            .unwrap()
+            .key();
+        let mut workspace = selection::SessionWorkspace::default();
+        workspace.select(&inner, branch, None).unwrap();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let store = Counted {
+            inner: RefCell::new(inner),
+            reads: Arc::clone(&reads),
+            append_after_head: RefCell::new(Some((
+                branch,
+                EventDraft::actor_context_reset(owner.actor),
+            ))),
+        };
+
+        let result = workspace.capture_actor_context(&store, owner, through, None);
+        let prefix_reads = reads.load(Ordering::Relaxed);
+        assert_eq!(store.branch(branch).unwrap().head_sequence, 1);
+        assert_eq!(
+            store.actor_context_epoch_at(branch, owner, None).unwrap(),
+            1
+        );
+        (result, prefix_reads)
+    }
+
+    let (beyond_initial_head, reads) = capture_during_reset(Some(1));
+    assert_eq!(
+        beyond_initial_head,
+        Err(TimelineError::Invalid("read position exceeds branch head"))
+    );
+    assert_eq!(reads, 0);
+
+    for through in [None, Some(0)] {
+        let (snapshot, reads) = capture_during_reset(through);
+        let version = snapshot.unwrap().read_version();
+        assert_eq!(version.anchor.through, 0);
+        assert_eq!(version.branch_head, 0);
+        assert_eq!(version.knowledge_epoch, 0);
+        assert_eq!(reads, 1);
+    }
 }

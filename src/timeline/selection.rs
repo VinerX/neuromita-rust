@@ -245,6 +245,9 @@ impl SessionWorkspace {
         let branch = selection.branch_id;
         let branch_head = store.branch(branch)?.head_sequence;
         let through = through.unwrap_or(branch_head);
+        if through > branch_head {
+            return Err(TimelineError::Invalid("read position exceeds branch head"));
+        }
         let mut messages = Vec::new();
         let mut epoch = 0;
         for fact in store.read_actor_events(branch, owner, 0, Some(through), i64::MAX as usize)? {
