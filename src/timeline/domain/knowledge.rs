@@ -25,7 +25,7 @@ pub(crate) fn knowledge_change(
     fact: &TimelineFact,
     observer: CharacterId,
 ) -> Option<KnowledgeChange> {
-    if fact.draft.kind == EventKind::GameStateCaptured {
+    if fact.draft.kind == EventKind::GameStateCaptured || fact.draft.actor_audience.is_some() {
         return None;
     }
     if !fact.draft.observers.contains(&observer) {

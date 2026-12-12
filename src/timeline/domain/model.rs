@@ -123,7 +123,7 @@ impl CharacterOwner {
 }
 
 /// Who authored or is addressed by a timeline event.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub enum EventActor {
     Player,
@@ -207,6 +207,17 @@ pub struct CausalLink {
     pub event_id: EventId,
 }
 
+/// Exact conversation routing. Only `seen_by` grants direct observation.
+/// IDs are resolved in the event's owning session, never through a template.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActorEventAudience {
+    pub speaker: EventActor,
+    pub targets: BTreeSet<EventActor>,
+    pub participants: BTreeSet<EventActor>,
+    pub seen_by: BTreeSet<ActorId>,
+}
+
 /// Domain interface for an immutable occurrence, independent of its storage representation.
 /// The Timeline decides effective knowledge using actual witnesses and reset history.
 pub trait Event {
@@ -224,6 +235,9 @@ pub struct EventDraft {
     pub payload: Map<String, Value>,
     pub actor: Option<String>,
     pub observers: BTreeSet<CharacterId>,
+    /// Present only on exact events; template facts keep their existing JSON shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_audience: Option<ActorEventAudience>,
     pub links: Vec<CausalLink>,
     pub external_message_id: Option<String>,
     pub occurred_at_unix_ms: u64,
@@ -238,6 +252,7 @@ impl EventDraft {
             payload: Map::new(),
             actor: None,
             observers: BTreeSet::new(),
+            actor_audience: None,
             links: Vec::new(),
             external_message_id: None,
             occurred_at_unix_ms: SystemTime::now()
@@ -246,6 +261,70 @@ impl EventDraft {
                 .unwrap_or(0),
             schema_version: 1,
         }
+    }
+
+    pub(crate) fn validate_exact_audience(
+        &self,
+        owns: &mut impl FnMut(ActorId) -> Result<bool, TimelineError>,
+    ) -> Result<(), TimelineError> {
+        let Some(audience) = &self.actor_audience else {
+            return Ok(());
+        };
+        let speaker_matches_kind = match audience.speaker {
+            EventActor::Player => self.kind == EventKind::PlayerMessage,
+            EventActor::Character(actor) => {
+                self.kind == EventKind::CharacterMessage && audience.seen_by.contains(&actor)
+            }
+            EventActor::System => false,
+        };
+        let id = self
+            .external_message_id
+            .as_deref()
+            .filter(|id| !id.is_empty() && id.trim() == *id && id.len() <= 256);
+        let content = self
+            .payload
+            .get("content")
+            .filter(|value| value.as_str().is_some_and(|text| !text.trim().is_empty()));
+        let message = self.payload.get("message").and_then(Value::as_object);
+        if !speaker_matches_kind
+            || self.actor.is_some()
+            || !self.observers.is_empty()
+            || !self.links.is_empty()
+            || audience.seen_by.is_empty()
+            || id.is_none()
+            || self.payload.get("message_id").and_then(Value::as_str) != id
+            || content.is_none()
+            || self.payload.len() != 3
+            || !message.is_some_and(|fields| fields.len() == 1 && fields.get("content") == content)
+        {
+            return Err(TimelineError::Invalid("invalid exact conversation event"));
+        }
+
+        let mut actors = audience.seen_by.clone();
+        for role in std::iter::once(&audience.speaker)
+            .chain(&audience.targets)
+            .chain(&audience.participants)
+        {
+            match role {
+                EventActor::Player => {}
+                EventActor::Character(id) => {
+                    actors.insert(*id);
+                }
+                EventActor::System => {
+                    return Err(TimelineError::Invalid(
+                        "system cannot be a conversation participant",
+                    ));
+                }
+            }
+        }
+        for actor in actors {
+            if !owns(actor)? {
+                return Err(TimelineError::Invalid(
+                    "conversation actor is not in this session",
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn same_intent(&self, other: &Self) -> bool {

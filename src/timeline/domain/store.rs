@@ -411,7 +411,10 @@ impl TimelineStore {
     /// Replay imported receipts through the same domain append validator used
     /// by live writes. Fork markers are canonical synthetic facts, not user
     /// append operations; their shape is checked by the archive boundary.
-    pub(crate) fn validate_archive_receipts(branches: &[Branch]) -> Result<(), TimelineError> {
+    pub(crate) fn validate_archive_receipts(
+        branches: &[Branch],
+        owners: &[CharacterOwner],
+    ) -> Result<(), TimelineError> {
         let world = Self::load_persisted(branches.to_vec())?;
         for branch in branches {
             let prefix = if let Some(parent) = branch.info.parent {
@@ -431,6 +434,9 @@ impl TimelineStore {
                     .events
                     .first()
                     .ok_or(TimelineError::Invalid("missing fork marker"))?;
+                if marker.draft.actor_audience.is_some() {
+                    return Err(TimelineError::Invalid("fork marker cannot have an exact audience"));
+                }
                 index.extend(std::slice::from_ref(marker))?;
                 replay.push(marker.clone());
                 head += 1;
@@ -447,7 +453,11 @@ impl TimelineStore {
                 let mut state = branch.info;
                 state.head_sequence = head;
                 super::validate_regenerate_transition(branch.info.id, &replay, &receipt.drafts)?;
-                let expected = Self::validate_batch(state, head, &receipt.drafts, &index)?;
+                let expected = Self::validate_batch(state, head, &receipt.drafts, &index, |actor| {
+                    Ok(owners.iter().any(|owner| {
+                        owner.session() == state.session_id && owner.actor() == actor
+                    }))
+                })?;
                 if expected != receipt.result {
                     return Err(TimelineError::Invalid(
                         "imported receipt violates canonical append",
@@ -758,7 +768,10 @@ impl TimelineStore {
             .indexes
             .get(&branch_id)
             .expect("branch index initialized");
-        let result = Self::validate_batch(branch.info, expected_head, &drafts, index)?;
+        let owners = self.owners(branch.info.session_id);
+        let result = Self::validate_batch(branch.info, expected_head, &drafts, index, |actor| {
+            Ok(owners.iter().any(|owner| owner.actor() == actor))
+        })?;
         let sequence = expected_head + result.len() as u64;
         let branch = self
             .branches
@@ -784,6 +797,7 @@ impl TimelineStore {
         expected_head: u64,
         drafts: &[EventDraft],
         base: &dyn WorldLookup,
+        mut owns: impl FnMut(ActorId) -> Result<bool, TimelineError>,
     ) -> Result<Vec<TimelineFact>, TimelineError> {
         if branch.head_sequence != expected_head {
             return Err(TimelineError::ConcurrentWrite);
@@ -792,6 +806,7 @@ impl TimelineStore {
         let mut result = Vec::with_capacity(drafts.len());
         let mut sequence = expected_head;
         for draft in drafts {
+            draft.validate_exact_audience(&mut owns)?;
             Self::validate(&pending, draft)?;
             pending.validate_effect(draft)?;
             sequence = sequence
@@ -986,6 +1001,10 @@ impl TimelineStore {
                 return Err(TimelineError::Conflict);
             }
         }
+        // Exact messages have already passed the typed author/recipient checks.
+        if draft.actor_audience.is_some() {
+            return Ok(());
+        }
         if matches!(
             draft.kind,
             EventKind::PlayerMessage
@@ -1044,7 +1063,7 @@ impl TimelineStore {
                 if !unique.insert(id) {
                     return Err(TimelineError::Invalid("duplicate knowledge target"));
                 }
-                if index.kind(id)?.is_none() {
+                if index.template_target_kind(id)?.is_none() {
                     return Err(TimelineError::NotFound);
                 }
                 if draft.kind == EventKind::CharacterKnowledgeForgotten
@@ -1092,7 +1111,7 @@ impl TimelineStore {
                 )?)?]
             };
             for id in ids {
-                let target = index.kind(id)?.ok_or(TimelineError::NotFound)?;
+                let target = index.template_target_kind(id)?.ok_or(TimelineError::NotFound)?;
                 if !matches!(
                     target,
                     EventKind::PlayerMessage
@@ -1149,7 +1168,7 @@ impl TimelineStore {
             if !relations.insert((link.relation, link.event_id)) {
                 return Err(TimelineError::Invalid("duplicate causal link"));
             }
-            let target = index.kind(link.event_id)?.ok_or(TimelineError::NotFound)?;
+            let target = index.template_target_kind(link.event_id)?.ok_or(TimelineError::NotFound)?;
             match link.relation {
                 CausalRelation::ReplyTo | CausalRelation::ReactTo => {
                     let actor_knows = match draft.actor.as_deref().and_then(CharacterId::parse) {

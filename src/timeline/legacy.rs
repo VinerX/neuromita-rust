@@ -12,6 +12,9 @@ use super::{
 
 pub(super) fn legacy_event(fact: &TimelineFact, observer: CharacterId) -> Option<TimelineEvent> {
     let draft = &fact.draft;
+    if draft.actor_audience.is_some() {
+        return None;
+    }
     let text: Arc<str> = super::conversation::spoken_text(draft.payload.get("content")?)?.into();
     let content = match draft.kind {
         EventKind::PlayerMessage => EventContent::PlayerMessage { text },

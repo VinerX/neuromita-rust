@@ -18,6 +18,7 @@ use crate::{
 pub(crate) trait WorldLookup {
     fn memories(&self, character: CharacterId) -> Result<CharacterMemories, TimelineError>;
     fn kind(&self, event: EventId) -> Result<Option<EventKind>, TimelineError>;
+    fn template_target_kind(&self, event: EventId) -> Result<Option<EventKind>, TimelineError>;
     fn has_external(&self, external: &str) -> Result<bool, TimelineError>;
     fn knows(&self, character: CharacterId, event: EventId) -> Result<bool, TimelineError>;
 }
@@ -26,6 +27,7 @@ pub(crate) trait WorldLookup {
 pub(super) struct WorldIndex {
     memories: HashMap<CharacterId, CharacterMemories>,
     kinds: HashMap<EventId, EventKind>,
+    actor_scoped: HashSet<EventId>,
     external_ids: HashSet<String>,
     known: HashMap<CharacterId, HashSet<EventId>>,
 }
@@ -41,6 +43,7 @@ pub(super) struct AppendIndex<'a> {
     memories: HashMap<CharacterId, CharacterMemories>,
     base: &'a dyn WorldLookup,
     kinds: HashMap<EventId, EventKind>,
+    actor_scoped: HashSet<EventId>,
     external_ids: HashSet<String>,
     knowledge: HashMap<CharacterId, KnowledgeChange>,
 }
@@ -65,6 +68,9 @@ impl WorldIndex {
                 .map_err(TimelineError::Invalid)?;
         }
         self.kinds.insert(fact.draft.id, fact.draft.kind);
+        if fact.draft.actor_audience.is_some() {
+            self.actor_scoped.insert(fact.draft.id);
+        }
         if let Some(external) = &fact.draft.external_message_id {
             self.external_ids.insert(external.clone());
         }
@@ -101,6 +107,13 @@ impl WorldLookup for WorldIndex {
         Ok(self.kinds.get(&event).copied())
     }
 
+    fn template_target_kind(&self, event: EventId) -> Result<Option<EventKind>, TimelineError> {
+        if self.actor_scoped.contains(&event) {
+            return Ok(None);
+        }
+        self.kind(event)
+    }
+
     fn has_external(&self, external: &str) -> Result<bool, TimelineError> {
         Ok(self.external_ids.contains(external))
     }
@@ -126,6 +139,7 @@ impl<'a> AppendIndex<'a> {
             memories: HashMap::new(),
             base,
             kinds: HashMap::new(),
+            actor_scoped: HashSet::new(),
             external_ids: HashSet::new(),
             knowledge: HashMap::new(),
         }
@@ -238,6 +252,17 @@ impl<'a> AppendIndex<'a> {
         }
     }
 
+    pub(super) fn template_target_kind(
+        &self,
+        event: EventId,
+    ) -> Result<Option<EventKind>, TimelineError> {
+        if let Some(kind) = self.kinds.get(&event) {
+            Ok((!self.actor_scoped.contains(&event)).then_some(*kind))
+        } else {
+            self.base.template_target_kind(event)
+        }
+    }
+
     pub(super) fn has_external(&self, external: &str) -> Result<bool, TimelineError> {
         if self.external_ids.contains(external) {
             Ok(true)
@@ -264,6 +289,9 @@ impl<'a> AppendIndex<'a> {
 
     pub(super) fn record(&mut self, fact: &TimelineFact) {
         self.kinds.insert(fact.draft.id, fact.draft.kind);
+        if fact.draft.actor_audience.is_some() {
+            self.actor_scoped.insert(fact.draft.id);
+        }
         if let Some(external) = &fact.draft.external_message_id {
             self.external_ids.insert(external.clone());
         }

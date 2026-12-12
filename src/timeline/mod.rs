@@ -13,6 +13,8 @@ use crate::{
 
 pub use crate::identity::EventId;
 #[cfg(test)]
+mod actor_events_tests;
+#[cfg(test)]
 mod context_read_tests;
 mod context_summary;
 pub mod conversation;

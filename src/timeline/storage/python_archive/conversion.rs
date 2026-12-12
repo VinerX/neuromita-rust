@@ -250,7 +250,7 @@ impl BoundPythonArchive<'_> {
                     .unwrap_or_default(),
             });
         }
-        TimelineStore::validate_archive_receipts(&branches)
+        TimelineStore::validate_archive_receipts(&branches, &[])
             .map_err(|_| PythonArchiveError::Invalid("native receipt replay rejected"))?;
         let provenance = self.provenance();
         TimelineStore::load_persisted_with_provenance(
@@ -571,6 +571,7 @@ fn native_draft(
         payload,
         actor,
         observers: witnessed,
+        actor_audience: None,
         links,
         external_message_id,
         occurred_at_unix_ms,

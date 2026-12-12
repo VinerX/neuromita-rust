@@ -4,7 +4,7 @@ use uuid::Uuid;
 use crate::identity::{CharacterId, EventId};
 
 use super::{
-    AppendGuard, BranchId, BranchInfo, CharacterOwner, EventDraft, KnownEvent, RequestEvidence,
+    ActorKey, AppendGuard, BranchId, BranchInfo, CharacterOwner, EventDraft, KnownEvent, RequestEvidence,
     SessionId, TimelineError, TimelineFact, TimelineStore,
 };
 
@@ -244,6 +244,44 @@ pub trait TimelineRepository {
             .take(limit)
             .collect())
     }
+    /// Direct observation of exact events only. This is not a full subjective
+    /// context and intentionally does not inherit legacy template witnesses.
+    fn read_actor_events(
+        &self,
+        branch: BranchId,
+        observer: ActorKey,
+        after: u64,
+        through: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<TimelineFact>, TimelineError> {
+        if limit == 0 {
+            return Err(TimelineError::Invalid("read limit must be positive"));
+        }
+        let info = self.branch(branch)?;
+        if info.session_id != observer.session
+            || !self.owners(observer.session)?.iter().any(|owner| owner.key() == observer)
+        {
+            return Err(TimelineError::NotFound);
+        }
+        let through = through.unwrap_or(info.head_sequence);
+        if through > info.head_sequence {
+            return Err(TimelineError::Invalid("read position exceeds branch head"));
+        }
+        Ok(self
+            .world(branch)?
+            .into_iter()
+            .filter(|fact| {
+                fact.session_id == observer.session
+                    && fact.sequence > after
+                    && fact.sequence <= through
+                    && fact.draft.actor_audience.as_ref().is_some_and(|audience| {
+                        audience.seen_by.contains(&observer.actor)
+                    })
+            })
+            .take(limit)
+            .collect())
+    }
+
     fn append(
         &mut self,
         branch: BranchId,

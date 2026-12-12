@@ -55,6 +55,7 @@ impl SemanticEvent {
             payload: self.payload,
             actor: self.actor,
             observers: self.observers,
+            actor_audience: None,
             links: Vec::new(),
             external_message_id: None,
             occurred_at_unix_ms: self.occurred_at_unix_ms,

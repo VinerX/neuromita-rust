@@ -20,7 +20,9 @@ pub fn character_view(facts: &[TimelineFact], character: CharacterId) -> Vec<Kno
                 known.remove(&id);
             }
             for id in change.revealed {
-                if let Some(original) = occurred.get(&id) {
+                if let Some(original) = occurred.get(&id)
+                    && original.draft.actor_audience.is_none()
+                {
                     known.insert(
                         id,
                         KnownEvent {

@@ -511,7 +511,7 @@ fn validate_envelope(
             }
         }
     }
-    TimelineStore::validate_archive_receipts(&ordered)?;
+    TimelineStore::validate_archive_receipts(&ordered, &owners)?;
     if let Some(provenance) = &envelope.provenance {
         TimelineStore::load_persisted_with_provenance(
             ordered.clone(),

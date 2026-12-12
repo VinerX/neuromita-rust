@@ -58,6 +58,9 @@ fn projected_text(content: &Value) -> String {
 
 fn record(fact: &TimelineFact, learned_at: u64, observer: Option<CharacterId>) -> Option<ProjectedMessage> {
     let draft = &fact.draft;
+    if draft.actor_audience.is_some() {
+        return None;
+    }
     let role = match draft.kind {
         EventKind::PlayerMessage | EventKind::CharacterObservation => MessageRole::User,
         EventKind::CharacterMessage => {

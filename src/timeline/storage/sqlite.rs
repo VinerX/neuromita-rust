@@ -1162,6 +1162,25 @@ impl WorldLookup for IndexedWorld<'_> {
         }
         Ok(None)
     }
+    fn template_target_kind(&self, event: EventId) -> Result<Option<EventKind>, TimelineError> {
+        for (branch, cutoff) in &self.lineage {
+            let rows = self.connection.query(
+                "SELECT k.kind_json, coalesce(json_type(e.fact_json,'$.draft.actor_audience'),'') \
+                 FROM timeline_fact_keys k JOIN timeline_events e \
+                 ON k.branch_id=e.branch_id AND k.sequence=e.sequence \
+                 WHERE k.branch_id=? AND k.event_id=? AND k.sequence<=? LIMIT 1",
+                &[&branch.0.to_string(), &event.0.to_string(), &cutoff.to_string()],
+            )?;
+            if let Some(row) = rows.first() {
+                if !row[1].is_empty() && row[1] != "null" {
+                    return Ok(None);
+                }
+                return Ok(Some(decode(&row[0])?));
+            }
+        }
+        Ok(None)
+    }
+
     fn has_external(&self, external: &str) -> Result<bool, TimelineError> {
         for (branch, cutoff) in &self.lineage {
             if !self.connection.query("SELECT 1 FROM timeline_fact_keys WHERE branch_id=? AND external_id=? AND sequence<=? LIMIT 1",
@@ -1288,6 +1307,23 @@ fn read_page(
     limit: usize,
     observer: Option<CharacterId>,
 ) -> Result<Vec<TimelineFact>, TimelineError> {
+    read_page_for(conn, branch, after, through, limit, observer.map(DirectObserver::Template))
+}
+
+#[derive(Clone, Copy)]
+enum DirectObserver {
+    Template(CharacterId),
+    Actor(ActorId),
+}
+
+fn read_page_for(
+    conn: &Connection,
+    branch: BranchId,
+    after: u64,
+    through: Option<u64>,
+    limit: usize,
+    observer: Option<DirectObserver>,
+) -> Result<Vec<TimelineFact>, TimelineError> {
     if limit == 0 {
         return Err(TimelineError::Invalid("read limit must be positive"));
     }
@@ -1330,16 +1366,19 @@ fn read_page(
         let lower = fork.max(after).to_string();
         let ceiling = ceiling.to_string();
         let limit = remaining.to_string();
-        let rows = if let Some(observer) = observer {
-            conn.query(
+        let rows = match observer {
+            Some(DirectObserver::Template(observer)) => conn.query(
                 "SELECT e.fact_json FROM timeline_events e WHERE e.branch_id=? AND e.sequence>? AND e.sequence<=? AND EXISTS(SELECT 1 FROM timeline_observers o WHERE o.branch_id=e.branch_id AND o.sequence=e.sequence AND o.character_id=?) ORDER BY e.sequence LIMIT ?",
                 &[&id, &lower, &ceiling, &observer.to_string(), &limit],
-            )?
-        } else {
-            conn.query(
+            )?,
+            Some(DirectObserver::Actor(observer)) => conn.query(
+                "SELECT e.fact_json FROM timeline_events e WHERE e.branch_id=? AND e.sequence>? AND e.sequence<=? AND EXISTS(SELECT 1 FROM json_each(e.fact_json,'$.draft.actor_audience.seen_by') w WHERE w.value=?) ORDER BY e.sequence LIMIT ?",
+                &[&id, &lower, &ceiling, &observer.to_string(), &limit],
+            )?,
+            None => conn.query(
                 "SELECT fact_json FROM timeline_events WHERE branch_id=? AND sequence>? AND sequence<=? ORDER BY sequence LIMIT ?",
                 &[&id, &lower, &ceiling, &limit],
-            )?
+            )?,
         };
         for row in rows {
             results.push(decode(&row[0])?);
@@ -1453,7 +1492,10 @@ impl SqliteTimelineRepository {
                 )?;
             }
             let world = IndexedWorld::new(&connection, branch)?;
-            let facts = TimelineStore::validate_batch(info, expected_head, &drafts, &world)?;
+            let facts = TimelineStore::validate_batch(info, expected_head, &drafts, &world, |actor| {
+                Ok(read_actor(&connection, actor)?
+                    .is_some_and(|owner| owner.session() == info.session_id))
+            })?;
             let receipt = Receipt::new(command, drafts, facts.clone());
             save_indexed_append(&connection, branch, expected_head, key, &receipt)?;
             advance_revision(&connection, current_revision)?;
@@ -1678,6 +1720,35 @@ impl TimelineRepository for SqliteTimelineRepository {
         conn.exec("ROLLBACK")?;
         result
     }
+    fn read_actor_events(
+        &self,
+        branch: BranchId,
+        observer: ActorKey,
+        after: u64,
+        through: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<TimelineFact>, TimelineError> {
+        if limit == 0 {
+            return Err(TimelineError::Invalid("read limit must be positive"));
+        }
+        self.read_snapshot(|connection| {
+            let info = branch_info(connection, branch)?;
+            if info.session_id != observer.session
+                || !read_actor(connection, observer.actor)?.is_some_and(|owner| owner.key() == observer)
+            {
+                return Err(TimelineError::NotFound);
+            }
+            read_page_for(
+                connection,
+                branch,
+                after,
+                through,
+                limit,
+                Some(DirectObserver::Actor(observer.actor)),
+            )
+        })
+    }
+
     fn append(
         &mut self,
         branch: BranchId,

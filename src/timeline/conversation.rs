@@ -9,8 +9,8 @@ use crate::{
 };
 
 use super::domain::{
-    AppendGuard, BranchId, CausalLink, Event, EventDraft, EventKind, TimelineError, TimelineFact,
-    TimelineRepository,
+    ActorEventAudience, AppendGuard, BranchId, CausalLink, Event, EventActor, EventDraft,
+    EventKind, TimelineError, TimelineFact, TimelineRepository,
 };
 
 /// A speaker's stable identity, independent of how each listener renders its role.
@@ -174,19 +174,6 @@ impl ConversationMessage {
     }
 
     pub(crate) fn into_draft(self) -> Result<EventDraft, TimelineError> {
-        if self.message_id.is_empty()
-            || self.message_id.trim() != self.message_id
-            || self.message_id.len() > 256
-        {
-            return Err(TimelineError::Invalid(
-                "invalid conversation message identity",
-            ));
-        }
-        if self.content.is_null() {
-            return Err(TimelineError::Invalid(
-                "conversation message requires content",
-            ));
-        }
         let kind = self.kind();
         let mut witnesses = self.audience.seen_by;
         if let ConversationSpeaker::Character(character) = self.speaker {
@@ -201,20 +188,27 @@ impl ConversationMessage {
         draft.id = self.id;
         draft.actor = Some(self.speaker.identity());
         draft.observers = witnesses;
-        draft.external_message_id = Some(self.message_id.clone());
         draft.links = self.links;
         draft.occurred_at_unix_ms = self.occurred_at_unix_ms;
-        draft
-            .payload
-            .insert("message_id".into(), json!(self.message_id));
-        draft.payload.insert("content".into(), self.content.clone());
-        draft.payload.insert("message".into(), json!({
-            "content": self.content,
-            "targets": self.audience.targets.into_iter().map(ConversationSpeaker::identity).collect::<Vec<_>>(),
-            "participants": self.audience.participants.into_iter().map(ConversationSpeaker::identity).collect::<Vec<_>>(),
-        }));
+        set_message_content(&mut draft, self.message_id, self.content)?;
+        let message = draft.payload.get_mut("message").expect("message payload");
+        message["targets"] = json!(
+            self.audience
+                .targets
+                .into_iter()
+                .map(ConversationSpeaker::identity)
+                .collect::<Vec<_>>()
+        );
+        message["participants"] = json!(
+            self.audience
+                .participants
+                .into_iter()
+                .map(ConversationSpeaker::identity)
+                .collect::<Vec<_>>()
+        );
         if let Some(provenance) = self.visual_provenance {
-            draft.payload.get_mut("message").expect("message payload")["provenance"] = json!(provenance);
+            draft.payload.get_mut("message").expect("message payload")["provenance"] =
+                json!(provenance);
         }
         if let Some(request_id) = self.request_id {
             draft
@@ -233,6 +227,95 @@ impl ConversationMessage {
     }
 }
 
+/// An exact utterance. This is an in-process publication input, not a wire
+/// request or generation admission. Legacy template-owned calls stay distinct.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActorConversationMessage {
+    pub id: EventId,
+    pub message_id: String,
+    pub audience: ActorEventAudience,
+    pub text: String,
+    pub occurred_at_unix_ms: u64,
+}
+
+impl ActorConversationMessage {
+    pub fn new(
+        message_id: impl Into<String>,
+        text: impl Into<String>,
+        audience: ActorEventAudience,
+    ) -> Self {
+        let draft = EventDraft::new(EventKind::PlayerMessage);
+        Self {
+            id: draft.id,
+            message_id: message_id.into(),
+            audience,
+            text: text.into(),
+            occurred_at_unix_ms: draft.occurred_at_unix_ms,
+        }
+    }
+
+    fn into_draft(mut self) -> Result<EventDraft, TimelineError> {
+        let kind = match self.audience.speaker {
+            EventActor::Player => EventKind::PlayerMessage,
+            EventActor::Character(actor) => {
+                self.audience.seen_by.insert(actor);
+                EventKind::CharacterMessage
+            }
+            EventActor::System => {
+                return Err(TimelineError::Invalid(
+                    "system cannot author an exact message",
+                ));
+            }
+        };
+        let mut draft = EventDraft::new(kind);
+        draft.id = self.id;
+        draft.occurred_at_unix_ms = self.occurred_at_unix_ms;
+        set_message_content(&mut draft, self.message_id, json!(self.text))?;
+        draft.actor_audience = Some(self.audience);
+        Ok(draft)
+    }
+}
+
+fn set_message_content(
+    draft: &mut EventDraft,
+    message_id: String,
+    content: Value,
+) -> Result<(), TimelineError> {
+    if message_id.is_empty() || message_id.trim() != message_id || message_id.len() > 256 {
+        return Err(TimelineError::Invalid(
+            "invalid conversation message identity",
+        ));
+    }
+    if content.is_null() {
+        return Err(TimelineError::Invalid(
+            "conversation message requires content",
+        ));
+    }
+    draft.external_message_id = Some(message_id.clone());
+    draft.payload.insert("message_id".into(), json!(message_id));
+    draft.payload.insert("content".into(), content.clone());
+    draft
+        .payload
+        .insert("message".into(), json!({ "content": content }));
+    Ok(())
+}
+
+pub fn append_actor_conversation_message(
+    repository: &mut dyn TimelineRepository,
+    branch: BranchId,
+    expected_head: u64,
+    guard: AppendGuard,
+    message: ActorConversationMessage,
+) -> Result<TimelineFact, TimelineError> {
+    append_message_draft(
+        repository,
+        branch,
+        expected_head,
+        guard,
+        message.into_draft()?,
+    )
+}
+
 /// Commit a single canonical message. Replayed identities cannot change the
 /// original audience, payload, author, source time or causal links.
 pub fn append_conversation_message(
@@ -242,8 +325,23 @@ pub fn append_conversation_message(
     guard: AppendGuard,
     message: ConversationMessage,
 ) -> Result<TimelineFact, TimelineError> {
-    let timestamp = message.occurred_at_unix_ms;
-    let draft = message.into_draft()?;
+    append_message_draft(
+        repository,
+        branch,
+        expected_head,
+        guard,
+        message.into_draft()?,
+    )
+}
+
+fn append_message_draft(
+    repository: &mut dyn TimelineRepository,
+    branch: BranchId,
+    expected_head: u64,
+    guard: AppendGuard,
+    draft: EventDraft,
+) -> Result<TimelineFact, TimelineError> {
+    let timestamp = draft.occurred_at_unix_ms;
     let key = format!(
         "conversation-message:{}",
         draft.external_message_id.as_deref().unwrap()

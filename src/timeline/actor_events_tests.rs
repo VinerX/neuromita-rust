@@ -1,0 +1,352 @@
+use std::path::PathBuf;
+
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::{
+    identity::{ActorId, CharacterId},
+    timeline::{
+        conversation::{ActorConversationMessage, append_actor_conversation_message},
+        domain::{
+            ActorEventAudience, ActorKey, AppendGuard, BranchId, CausalLink, CausalRelation,
+            CharacterOwner, EventActor, EventDraft, EventKind, SessionId, TimelineError,
+            TimelineRepository, TimelineStore,
+        },
+        storage::{
+            archive::{export_memory, import_memory},
+            assets::TimelineAssetStore,
+        },
+    },
+};
+
+struct TestDir(PathBuf);
+impl TestDir {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("nm-actor-event-{}", Uuid::new_v4()));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn session(repo: &mut dyn TimelineRepository) -> (SessionId, BranchId, ActorKey, ActorKey) {
+    let session = SessionId::new();
+    let branch = BranchId::new();
+    repo.create_session(session, branch).unwrap();
+    for template in CharacterId::ALL {
+        repo.ensure_primary_owner(session, template).unwrap();
+    }
+    let primary = repo
+        .ensure_primary_owner(session, CharacterId::Kind)
+        .unwrap()
+        .key();
+    let copy = ActorKey::new(session, ActorId::new());
+    repo.bind_owner(CharacterOwner::instance(copy, CharacterId::Kind))
+        .unwrap();
+    (session, branch, primary, copy)
+}
+
+fn guard(generation: u64) -> AppendGuard {
+    AppendGuard {
+        selection_generation: generation,
+        context: None,
+        accepted_reply_revision: None,
+    }
+}
+
+fn message(from: ActorKey, to: ActorKey) -> ActorConversationMessage {
+    ActorConversationMessage::new(
+        "one-exact-message",
+        "sender witnesses; the addressed copy does not",
+        ActorEventAudience {
+            speaker: EventActor::Character(from.actor),
+            targets: [EventActor::Character(to.actor)].into(),
+            participants: [EventActor::Player, EventActor::Character(to.actor)].into(),
+            seen_by: Default::default(),
+        },
+    )
+}
+
+fn exact_laws(
+    repo: &mut dyn TimelineRepository,
+    branch: BranchId,
+    primary: ActorKey,
+    copy: ActorKey,
+    foreign: ActorKey,
+    generation: u64,
+) {
+    let sent = message(copy, primary);
+    let fact = append_actor_conversation_message(repo, branch, 0, guard(generation), sent.clone())
+        .unwrap();
+    assert_eq!(fact.draft.id, sent.id);
+    assert_eq!(fact.draft.kind, EventKind::CharacterMessage);
+    assert!(fact.draft.actor.is_none());
+    assert!(fact.draft.observers.is_empty());
+    let committed = fact.draft.actor_audience.as_ref().unwrap();
+    assert_eq!(committed.speaker, sent.audience.speaker);
+    assert_eq!(committed.targets, sent.audience.targets);
+    assert_eq!(committed.participants, sent.audience.participants);
+    assert_eq!(committed.seen_by, [copy.actor].into());
+    assert_eq!(
+        repo.read_actor_events(branch, copy, 0, None, 1).unwrap(),
+        [fact.clone()],
+    );
+    assert!(
+        repo.read_actor_events(branch, copy, 1, None, 1)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        repo.read_actor_events(branch, copy, 0, Some(0), 1)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        repo.read_actor_events(branch, primary, 0, None, 1)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        repo.read_actor_events(branch, foreign, 0, None, 1),
+        Err(TimelineError::NotFound),
+    );
+    assert_eq!(
+        repo.read_actor_events(
+            branch,
+            ActorKey::new(copy.session, foreign.actor),
+            0,
+            None,
+            1
+        ),
+        Err(TimelineError::NotFound),
+    );
+    assert!(
+        repo.read(branch, 0, None, 2, Some(CharacterId::Kind))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        repo.view(branch, CharacterId::Kind, None)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !repo
+            .knows(branch, CharacterId::Kind, sent.id, None)
+            .unwrap()
+    );
+
+    // Retry returns one canonical occurrence. Changing witnesses is a conflict,
+    // not a second copy or retroactive audience expansion.
+    assert_eq!(
+        append_actor_conversation_message(repo, branch, 0, guard(generation), sent.clone())
+            .unwrap(),
+        fact,
+    );
+    let mut rewritten = sent.clone();
+    rewritten.audience.seen_by.insert(primary.actor);
+    assert!(matches!(
+        append_actor_conversation_message(repo, branch, 0, guard(generation), rewritten),
+        Err(TimelineError::Conflict)
+    ));
+    for role in ["speaker", "target", "participant", "witness"] {
+        let mut bad = message(copy, primary);
+        bad.message_id = format!("foreign-{role}");
+        let foreign_speaker = EventActor::Character(foreign.actor);
+        match role {
+            "speaker" => bad.audience.speaker = foreign_speaker,
+            "target" => {
+                bad.audience.targets.insert(foreign_speaker);
+            }
+            "participant" => {
+                bad.audience.participants.insert(foreign_speaker);
+            }
+            "witness" => {
+                bad.audience.seen_by.insert(foreign.actor);
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            matches!(
+                append_actor_conversation_message(repo, branch, 1, guard(generation), bad),
+                Err(TimelineError::Invalid(
+                    "conversation actor is not in this session"
+                ))
+            ),
+            "{role}"
+        );
+    }
+
+    let mut mixed = fact.draft.clone();
+    mixed.id = crate::timeline::EventId::new();
+    mixed.observers.insert(CharacterId::Kind);
+    assert!(matches!(
+        repo.append(branch, 1, "invalid-mixed", json!({}), vec![mixed]),
+        Err(TimelineError::Invalid("invalid exact conversation event"))
+    ));
+
+    let mut reveal = EventDraft::new(EventKind::CharacterKnowledgeRevealed);
+    reveal.observers.insert(CharacterId::Kind);
+    reveal
+        .payload
+        .insert("event_ids".into(), json!([sent.id.0.to_string()]));
+    assert!(matches!(
+        repo.append(branch, 1, "invalid-reveal", json!({}), vec![reveal]),
+        Err(TimelineError::NotFound)
+    ));
+
+    let mut link = EventDraft::new(EventKind::SessionNote);
+    link.observers.insert(CharacterId::Kind);
+    link.links.push(CausalLink {
+        relation: CausalRelation::CausedBy,
+        event_id: sent.id,
+    });
+    assert!(matches!(
+        repo.append(branch, 1, "invalid-link", json!({}), vec![link]),
+        Err(TimelineError::NotFound)
+    ));
+
+    let mut legacy = EventDraft::new(EventKind::PlayerMessage);
+    legacy.actor = Some("player".into());
+    legacy.observers.insert(CharacterId::Kind);
+    let encoded = serde_json::to_value(&legacy).unwrap();
+    assert!(encoded.get("actor_audience").is_none());
+    assert_eq!(
+        serde_json::from_value::<EventDraft>(encoded).unwrap(),
+        legacy
+    );
+    repo.append(branch, 1, "legacy-message", json!({}), vec![legacy.clone()])
+        .unwrap();
+    assert!(
+        repo.knows(branch, CharacterId::Kind, legacy.id, None)
+            .unwrap()
+    );
+    assert_eq!(
+        repo.read_actor_events(branch, copy, 0, None, 10)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        repo.read_actor_events(branch, primary, 0, None, 10)
+            .unwrap()
+            .is_empty()
+    );
+
+    let mut checkpoint = EventDraft::new(EventKind::Checkpoint);
+    checkpoint.payload.insert("snapshot".into(), json!({}));
+    let checkpoint_id = checkpoint.id;
+    repo.append(branch, 2, "checkpoint", json!({}), vec![checkpoint])
+        .unwrap();
+    let child = BranchId::new();
+    repo.fork(branch, checkpoint_id, child).unwrap();
+    let late = ActorConversationMessage::new(
+        "after-fork",
+        "only the explicit witness knows this",
+        ActorEventAudience {
+            speaker: EventActor::Player,
+            targets: [EventActor::Character(primary.actor)].into(),
+            participants: [EventActor::Character(primary.actor)].into(),
+            seen_by: [copy.actor].into(),
+        },
+    );
+    append_actor_conversation_message(repo, branch, 3, guard(generation), late).unwrap();
+    assert_eq!(
+        repo.read_actor_events(branch, copy, 0, None, 10)
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        repo.read_actor_events(child, copy, 0, None, 10).unwrap(),
+        [fact]
+    );
+}
+
+#[test]
+fn actor_events_in_memory_differentiate_instances_and_sessions() {
+    let mut repo = TimelineStore::new();
+    let (_, branch, primary, copy) = session(&mut repo);
+    let (_, _, foreign, _) = session(&mut repo);
+    exact_laws(&mut repo, branch, primary, copy, foreign, 0);
+}
+
+#[cfg(feature = "sqlite-system")]
+#[test]
+fn actor_events_sqlite_differentiate_instances_and_sessions_after_reopen() {
+    use crate::timeline::{
+        selection::TimelineSelectionRepository, storage::SqliteTimelineRepository,
+    };
+
+    let dir = TestDir::new();
+    let db = dir.0.join("timeline.sqlite");
+    let mut repo = SqliteTimelineRepository::open(&db).unwrap();
+    let (_, branch, primary, copy) = session(&mut repo);
+    let (_, _, foreign, _) = session(&mut repo);
+    let generation = repo.select_branch(branch, None).unwrap().generation;
+    exact_laws(&mut repo, branch, primary, copy, foreign, generation);
+    drop(repo);
+
+    let reopened = SqliteTimelineRepository::open(&db).unwrap();
+    assert_eq!(
+        reopened
+            .read_actor_events(branch, copy, 0, None, 10)
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        reopened
+            .read_actor_events(branch, primary, 0, None, 10)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn actor_events_archive_v2_preserves_exact_route_and_ids() {
+    let dir = TestDir::new();
+    let assets = TimelineAssetStore::new(dir.0.join("assets"), 1024 * 1024).unwrap();
+    let mut repo = TimelineStore::new();
+    let (session, branch, primary, copy) = session(&mut repo);
+    let sent = message(copy, primary);
+    let fact = append_actor_conversation_message(&mut repo, branch, 0, guard(0), sent).unwrap();
+    // Verify the ordinary native archive path replays the typed append and
+    // restores the roster before reading the exact branch recipient.
+    let archive = export_memory(&repo, session, &assets).unwrap();
+    let mut forged = serde_json::from_slice::<serde_json::Value>(&archive).unwrap();
+    forged["actors"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|actor| actor["actor_id"] != json!(copy.actor));
+    assert!(matches!(
+        import_memory(
+            &mut TimelineStore::new(),
+            &serde_json::to_vec(&forged).unwrap(),
+            &assets
+        ),
+        Err(
+            crate::timeline::storage::archive::SessionArchiveError::Timeline(
+                TimelineError::Invalid("conversation actor is not in this session")
+            )
+        )
+    ));
+    let mut reopened = TimelineStore::new();
+    import_memory(&mut reopened, &archive, &assets).unwrap();
+    assert_eq!(
+        reopened
+            .read_actor_events(branch, copy, 0, None, 10)
+            .unwrap(),
+        [fact]
+    );
+    assert!(
+        reopened
+            .read_actor_events(branch, primary, 0, None, 10)
+            .unwrap()
+            .is_empty()
+    );
+}
