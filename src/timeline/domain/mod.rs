@@ -20,6 +20,7 @@ pub(crate) use replies::{accepted_reply_count, accepted_reply_request};
 mod store;
 mod world;
 
+pub use crate::identity::ActorId;
 pub use crate::memory::{
     CharacterMemories, MemoryChange, MemoryCommand, MemoryId, MemoryPriority, MemoryRecord,
 };
@@ -27,14 +28,13 @@ pub(crate) use content::canonical_message_content;
 pub use content::{
     TimelineAssetRef, TimelineContentError, TimelineMessagePart, parse_message_content,
 };
-pub use messages::{CharacterMessageProjection, MessageRole, ProjectedMessage, character_messages};
 pub(crate) use messages::launcher_messages;
-pub use crate::identity::ActorId;
+pub use messages::{CharacterMessageProjection, MessageRole, ProjectedMessage, character_messages};
 pub use model::{
     ActorContextFence, ActorEventAudience, ActorKey, ActorRole, AppendContextGuard, AppendGuard,
-    AppliedEffect, BranchId, BranchInfo, CausalLink,
-    CausalRelation, CharacterBehavior, CharacterStateDelta, CharacterWorkingState, CharacterOwner,
-    Event, EventActor, EventDraft, EventKind, KnownEvent, SessionId, TimelineError, TimelineFact,
+    AppliedEffect, BranchId, BranchInfo, CausalLink, CausalRelation, CharacterBehavior,
+    CharacterOwner, CharacterStateDelta, CharacterWorkingState, ContextOwner, Event, EventActor,
+    EventDraft, EventKind, KnownEvent, SessionId, TimelineError, TimelineFact,
 };
 pub use projection::{character_view, knows, present_characters};
 pub use provenance::{ExternalEventProvenance, ExternalSessionSource, SessionProvenance};

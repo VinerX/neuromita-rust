@@ -1,6 +1,9 @@
 use super::{
     ContextAnchor, SessionTimeline, TimelineSelection,
-    domain::{CharacterMemories, CharacterWorkingState, TimelineError, TimelineFact},
+    domain::{
+        ActorKey, CharacterMemories, CharacterWorkingState, ContextOwner, TimelineError,
+        TimelineFact,
+    },
 };
 use crate::{
     character::CharacterState,
@@ -15,7 +18,7 @@ const CONTEXT_RULES_VERSION: u32 = 1;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContextReadVersion {
     pub anchor: ContextAnchor,
-    pub character: CharacterId,
+    pub owner: ContextOwner,
     pub branch_head: u64,
     pub knowledge_epoch: u64,
     pub selection: TimelineSelection,
@@ -24,6 +27,26 @@ pub struct ContextReadVersion {
 }
 
 impl ContextReadVersion {
+    pub(super) fn for_actor(
+        anchor: ContextAnchor,
+        owner: ActorKey,
+        branch_head: u64,
+        knowledge_epoch: u64,
+        selection: TimelineSelection,
+    ) -> Self {
+        Self {
+            anchor,
+            owner: ContextOwner::Actor(owner),
+            branch_head,
+            knowledge_epoch,
+            selection,
+            // Exact snapshots read a checked prefix without the template
+            // summary index or its storage revision.
+            storage_revision: None,
+            rules: CONTEXT_RULES_VERSION,
+        }
+    }
+
     pub(super) fn new(
         anchor: ContextAnchor,
         character: CharacterId,
@@ -34,7 +57,7 @@ impl ContextReadVersion {
     ) -> Self {
         Self {
             anchor,
-            character,
+            owner: ContextOwner::Template(character),
             branch_head,
             knowledge_epoch,
             selection,
@@ -74,7 +97,8 @@ impl ContextSummary {
         use crate::character::projection;
         let (game, game_token) = SessionTimeline::game_from_facts(character, at, facts)
             .map_err(TimelineError::Storage)?;
-        let (state, accepted_state_changes) = projection::character_state_projection(facts, character, replies)?;
+        let (state, accepted_state_changes) =
+            projection::character_state_projection(facts, character, replies)?;
         Ok(Self {
             state,
             accepted_state_changes: std::sync::Arc::new(accepted_state_changes),
@@ -97,7 +121,7 @@ pub(super) type IndexedContext = (
 /// messages are always read from the canonical repository.
 #[derive(Default)]
 pub(super) struct ContextSummaryCache {
-    by_character: std::collections::HashMap<CharacterId, (ContextReadVersion, ContextSummary)>,
+    by_owner: std::collections::HashMap<ContextOwner, (ContextReadVersion, ContextSummary)>,
 }
 
 impl ContextSummaryCache {
@@ -106,14 +130,14 @@ impl ContextSummaryCache {
         version: ContextReadVersion,
         project: impl FnOnce() -> Result<ContextSummary, TimelineError>,
     ) -> Result<ContextSummary, TimelineError> {
-        if let Some((cached_version, summary)) = self.by_character.get(&version.character)
+        if let Some((cached_version, summary)) = self.by_owner.get(&version.owner)
             && *cached_version == version
         {
             return Ok(summary.clone());
         }
         let summary = project()?;
-        self.by_character
-            .insert(version.character, (version, summary.clone()));
+        self.by_owner
+            .insert(version.owner, (version, summary.clone()));
         Ok(summary)
     }
 }

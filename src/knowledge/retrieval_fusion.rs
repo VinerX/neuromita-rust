@@ -2,12 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use thiserror::Error;
 
-use crate::identity::CharacterId;
+use crate::{identity::CharacterId, timeline::domain::ContextOwner};
 
 /// A source-owned identity; equal opaque IDs from different sources never alias.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RetrievalKey {
-    pub character: CharacterId,
+    pub owner: ContextOwner,
     pub source: RetrievalSource,
     pub id: String,
 }
@@ -99,6 +99,14 @@ pub fn fuse(
     buckets: &[RetrievalBucket],
     config: FusionConfig,
 ) -> Result<Vec<FusedHit>, FusionError> {
+    fuse_for_owner(ContextOwner::Template(character), buckets, config)
+}
+
+pub(crate) fn fuse_for_owner(
+    owner: ContextOwner,
+    buckets: &[RetrievalBucket],
+    config: FusionConfig,
+) -> Result<Vec<FusedHit>, FusionError> {
     if config.limit == 0 || config.limit > MAX_HITS {
         return Err(FusionError::Configuration("limit must be within 1..=1024"));
     }
@@ -134,8 +142,8 @@ pub fn fuse(
         let mut seen = BTreeSet::new();
         let mut sources = BTreeSet::new();
         for (rank, hit) in bucket.hits.iter().enumerate() {
-            if hit.key.character != character {
-                return Err(FusionError::Evidence("cross-character retrieval hit"));
+            if hit.key.owner != owner {
+                return Err(FusionError::Evidence("cross-owner retrieval hit"));
             }
             if hit.key.id.trim().is_empty() || hit.content.trim().is_empty() {
                 return Err(FusionError::Evidence("empty source identity or content"));
@@ -258,4 +266,58 @@ pub fn fuse(
         ranked.truncate(config.limit);
     }
     Ok(ranked)
+}
+
+#[cfg(test)]
+mod owner_tests {
+    use super::*;
+    use crate::{
+        identity::ActorId,
+        timeline::domain::{ActorKey, SessionId},
+    };
+
+    #[test]
+    fn exact_fusion_rejects_other_instance_session_and_template_even_for_same_hit() {
+        let session = SessionId::new();
+        let same_id = ActorId::new();
+        let owner = ContextOwner::Actor(ActorKey::new(session, same_id));
+        let config = FusionConfig {
+            mode: FusionMode::Union,
+            limit: 1,
+            minimum_graph: 0,
+        };
+        let bucket = |owner| RetrievalBucket {
+            method: RetrievalMethod::Keyword,
+            hits: vec![RetrievalHit {
+                key: RetrievalKey {
+                    owner,
+                    source: RetrievalSource::History,
+                    id: "same-event".into(),
+                },
+                content: "same content".into(),
+                raw_score: None,
+                metadata: BTreeMap::new(),
+            }],
+        };
+        assert_eq!(
+            fuse_for_owner(owner, &[bucket(owner)], config)
+                .unwrap()
+                .len(),
+            1
+        );
+        for foreign in [
+            ContextOwner::Actor(ActorKey::new(session, ActorId::new())),
+            ContextOwner::Actor(ActorKey::new(SessionId::new(), same_id)),
+            ContextOwner::Template(CharacterId::Kind),
+        ] {
+            assert_eq!(
+                fuse_for_owner(owner, &[bucket(foreign)], config),
+                Err(FusionError::Evidence("cross-owner retrieval hit")),
+            );
+        }
+        assert_eq!(
+            fuse(CharacterId::Kind, &[bucket(owner)], config),
+            Err(FusionError::Evidence("cross-owner retrieval hit")),
+        );
+    }
 }

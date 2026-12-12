@@ -246,7 +246,10 @@ fn retrieval_uses_existing_fusion_and_rejects_stale_index_in_core_api() {
         result.hits[0].key.source,
         neuromita::knowledge::retrieval_fusion::RetrievalSource::Document
     );
-    assert_eq!(result.hits[0].key.character, CharacterId::Kind);
+    assert_eq!(
+        result.hits[0].key.owner,
+        neuromita::timeline::domain::ContextOwner::Template(CharacterId::Kind)
+    );
     assert!(matches!(
         document_index::search_verified(&f.documents, CharacterId::Crazy, &f.index, "garden", 1),
         Err(DocumentError::WrongScope)

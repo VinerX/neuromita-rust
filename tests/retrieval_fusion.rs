@@ -11,7 +11,7 @@ use neuromita::{
 fn hit(source: RetrievalSource, id: &str, content: &str) -> RetrievalHit {
     RetrievalHit {
         key: RetrievalKey {
-            character: CharacterId::Crazy,
+            owner: neuromita::timeline::domain::ContextOwner::Template(CharacterId::Crazy),
             source,
             id: id.into(),
         },
@@ -139,7 +139,7 @@ fn mixed_source_bucket_cannot_hide_duplicate_source_method() {
 #[test]
 fn source_scoped_duplicate_methods_still_fail_on_foreign_character() {
     let mut foreign = hit(RetrievalSource::History, "other", "private");
-    foreign.key.character = CharacterId::Kind;
+    foreign.key.owner = neuromita::timeline::domain::ContextOwner::Template(CharacterId::Kind);
     let buckets = [
         bucket(
             RetrievalMethod::Keyword,
@@ -153,7 +153,7 @@ fn source_scoped_duplicate_methods_still_fail_on_foreign_character() {
             &buckets,
             config(FusionMode::Rrf { k: 60 }, 2)
         ),
-        Err(FusionError::Evidence("cross-character retrieval hit"))
+        Err(FusionError::Evidence("cross-owner retrieval hit"))
     ));
 }
 
@@ -325,7 +325,7 @@ fn available_graph_quota_keeps_existing_graph_hit_only() {
 #[test]
 fn rejects_cross_character_duplicates_invalid_scores_and_conflicting_snapshots() {
     let mut bad = hit(RetrievalSource::Memory, "1", "one");
-    bad.key.character = CharacterId::Kind;
+    bad.key.owner = neuromita::timeline::domain::ContextOwner::Template(CharacterId::Kind);
     assert!(matches!(
         fuse(
             CharacterId::Crazy,

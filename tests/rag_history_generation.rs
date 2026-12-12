@@ -542,7 +542,8 @@ async fn generation_renderer_rejects_forged_content_and_cross_character_source_i
         Err(HistoryEvidenceError::InvalidEvidence)
     );
     changed.hits[0].content = "My book is in the library".into();
-    changed.hits[0].key.character = CharacterId::Kind;
+    changed.hits[0].key.owner =
+        neuromita::timeline::domain::ContextOwner::Template(CharacterId::Kind);
     assert_eq!(
         render_history_evidence(CharacterId::Crazy, &context.view, &changed, 4, 1200),
         Err(HistoryEvidenceError::InvalidEvidence)

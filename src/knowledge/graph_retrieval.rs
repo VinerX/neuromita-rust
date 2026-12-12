@@ -75,7 +75,7 @@ pub async fn retrieve_memory_with_graph(
             .ok_or(GraphRetrievalError::InvalidMemoryResult)?;
         vector_hits.push(RetrievalHit {
             key: RetrievalKey {
-                character,
+                owner: crate::timeline::domain::ContextOwner::Template(character),
                 source: RetrievalSource::Memory,
                 id: record.id.0.to_string(),
             },
@@ -111,7 +111,7 @@ pub async fn retrieve_memory_with_graph(
             );
             RetrievalHit {
                 key: RetrievalKey {
-                    character,
+                    owner: crate::timeline::domain::ContextOwner::Template(character),
                     source: RetrievalSource::Graph,
                     id,
                 },

@@ -9,7 +9,9 @@ use super::scoped_fts::{ScopedFtsError, rank as rank_scoped_fts};
 use crate::{
     identity::CharacterId,
     timeline::{
-        domain::{MessageRole, ProjectedMessage},
+        ContextReadVersion,
+        domain::{MessageRole, ProjectedMessage, canonical_message_content},
+        selection::ActorContextSnapshot,
         view::MitaView,
     },
 };
@@ -20,7 +22,7 @@ use super::{
     memory_context::tokens,
     retrieval_fusion::{
         FusedHit, FusionConfig, FusionError, FusionMode, RetrievalBucket, RetrievalHit,
-        RetrievalKey, RetrievalMethod, RetrievalSource, fuse,
+        RetrievalKey, RetrievalMethod, RetrievalSource, fuse, fuse_for_owner,
     },
     semantic_memory::{RetrievalCost, SemanticMemoryRetriever},
 };
@@ -96,6 +98,10 @@ pub(crate) fn validate(
     if view.character() != character {
         return Err(HistorySearchError::WrongCharacter);
     }
+    validate_search(query, config)
+}
+
+fn validate_search(query: &str, config: HistorySearchConfig) -> Result<(), HistorySearchError> {
     if !(1..=32).contains(&config.limit) || !(1..=4000).contains(&config.max_content_chars) {
         return Err(HistorySearchError::Configuration("invalid result budget"));
     }
@@ -160,7 +166,7 @@ pub(crate) fn hit(
     );
     RetrievalHit {
         key: RetrievalKey {
-            character,
+            owner: crate::timeline::domain::ContextOwner::Template(character),
             source: RetrievalSource::History,
             id: message.event_id.0.to_string(),
         },
@@ -232,6 +238,89 @@ pub fn search_history(
     config: HistorySearchConfig,
 ) -> Result<HistorySearchResult, HistorySearchError> {
     search_history_with_window(character, view, query, config, None)
+}
+
+/// Result of local keyword retrieval from a captured exact actor prefix.
+/// The version also identifies empty results, so they cannot alias per-template.
+#[derive(Debug)]
+pub struct ActorHistorySearchResult {
+    pub read_version: ContextReadVersion,
+    pub status: HistorySearchStatus,
+    pub hits: Vec<FusedHit>,
+}
+
+/// Only witnessed exact text from the checked snapshot is available. There is
+/// no template fallback, provider dispatch, embedding, or persistent index.
+/// This is not wired into model generation or the wire API.
+pub fn search_actor_history(
+    snapshot: &ActorContextSnapshot,
+    query: &str,
+    config: HistorySearchConfig,
+) -> Result<ActorHistorySearchResult, HistorySearchError> {
+    validate_search(query, config)?;
+    let read_version = snapshot.read_version();
+    let terms = tokens(query);
+    let mut ranked = Vec::new();
+    let mut corpus_empty = true;
+    for fact in snapshot.messages() {
+        let Some(text) = canonical_message_content(&fact.draft).and_then(|value| value.as_str())
+        else {
+            continue;
+        };
+        let content: String = text.chars().take(config.max_content_chars).collect();
+        if content.trim().is_empty() {
+            continue;
+        }
+        corpus_empty = false;
+        let overlap = tokens(&content).intersection(&terms).count();
+        if overlap != 0 {
+            ranked.push((overlap, fact.sequence, fact.draft.id, content));
+        }
+    }
+    ranked.sort_by(|left, right| {
+        right
+            .0
+            .cmp(&left.0)
+            .then_with(|| right.1.cmp(&left.1))
+            .then_with(|| left.2.cmp(&right.2))
+    });
+    let hits = fuse_for_owner(
+        read_version.owner,
+        &[RetrievalBucket {
+            method: RetrievalMethod::Keyword,
+            hits: ranked
+                .into_iter()
+                .take(1024)
+                .map(|(overlap, sequence, id, content)| RetrievalHit {
+                    key: RetrievalKey {
+                        owner: read_version.owner,
+                        source: RetrievalSource::History,
+                        id: id.0.to_string(),
+                    },
+                    content,
+                    raw_score: Some(overlap as f64),
+                    metadata: BTreeMap::from([("sequence".into(), sequence.to_string())]),
+                })
+                .collect(),
+        }],
+        FusionConfig {
+            mode: FusionMode::Union,
+            limit: config.limit,
+            minimum_graph: 0,
+        },
+    )?;
+    let status = if corpus_empty {
+        HistorySearchStatus::EmptyCorpus
+    } else if hits.is_empty() {
+        HistorySearchStatus::NoMatches
+    } else {
+        HistorySearchStatus::Selected
+    };
+    Ok(ActorHistorySearchResult {
+        read_version,
+        status,
+        hits,
+    })
 }
 
 pub fn search_archived_history(

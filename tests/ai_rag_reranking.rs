@@ -23,7 +23,7 @@ impl RerankProvider for FixedScores {
 fn hit(id: &str, score: f64) -> FusedHit {
     FusedHit {
         key: RetrievalKey {
-            character: CharacterId::Crazy,
+            owner: neuromita::timeline::domain::ContextOwner::Template(CharacterId::Crazy),
             source: RetrievalSource::Memory,
             id: id.to_string(),
         },
@@ -38,7 +38,7 @@ fn hit(id: &str, score: f64) -> FusedHit {
 async fn reranker_can_promote_a_different_source_without_losing_method_provenance() {
     let make = |source, content: &str| RetrievalHit {
         key: RetrievalKey {
-            character: CharacterId::Crazy,
+            owner: neuromita::timeline::domain::ContextOwner::Template(CharacterId::Crazy),
             source,
             id: "same-id".into(),
         },
@@ -129,7 +129,10 @@ async fn reranker_reorders_only_the_selected_prefix_without_losing_evidence() {
             .collect::<Vec<_>>(),
         vec!["second", "first", "tail"]
     );
-    assert_eq!(hits[0].key.character, CharacterId::Crazy);
+    assert_eq!(
+        hits[0].key.owner,
+        neuromita::timeline::domain::ContextOwner::Template(CharacterId::Crazy)
+    );
     assert_eq!(hits[2].score, 0.7);
 }
 

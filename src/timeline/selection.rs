@@ -5,6 +5,7 @@ use crate::identity::{CharacterId, EventId};
 #[cfg(test)]
 use super::domain::SessionId;
 use super::{
+    ContextAnchor, ContextReadVersion,
     conversation::{ActorConversationMessage, append_actor_conversation_message},
     domain::{
         ActorContextFence, ActorKey, AppendContextGuard, AppendGuard, BranchId, EventDraft,
@@ -92,8 +93,23 @@ impl ActorContextAdmission {
 /// resolved through the primary instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActorContextSnapshot {
-    pub admission: ActorContextAdmission,
-    pub messages: Vec<TimelineFact>,
+    admission: ActorContextAdmission,
+    messages: Vec<TimelineFact>,
+    read_version: ContextReadVersion,
+}
+
+impl ActorContextSnapshot {
+    pub fn admission(&self) -> ActorContextAdmission {
+        self.admission
+    }
+
+    pub fn messages(&self) -> &[TimelineFact] {
+        &self.messages
+    }
+
+    pub fn read_version(&self) -> ContextReadVersion {
+        self.read_version
+    }
 }
 
 /// Durable compare-and-set selection independent of the chosen storage engine.
@@ -227,7 +243,8 @@ impl SessionWorkspace {
     ) -> Result<ActorContextSnapshot, TimelineError> {
         let selection = self.selected.ok_or(TimelineError::NotFound)?;
         let branch = selection.branch_id;
-        let through = through.unwrap_or(store.branch(branch)?.head_sequence);
+        let branch_head = store.branch(branch)?.head_sequence;
+        let through = through.unwrap_or(branch_head);
         let mut messages = Vec::new();
         let mut epoch = 0;
         for fact in store.read_actor_events(branch, owner, 0, Some(through), i64::MAX as usize)? {
@@ -255,6 +272,16 @@ impl SessionWorkspace {
                 },
             },
             messages,
+            read_version: ContextReadVersion::for_actor(
+                ContextAnchor {
+                    branch_id: branch.0,
+                    through,
+                },
+                owner,
+                branch_head,
+                epoch,
+                selection,
+            ),
         })
     }
 

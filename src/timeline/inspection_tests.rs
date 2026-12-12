@@ -70,7 +70,10 @@ fn inspection_contract(timeline: &mut SessionTimeline) -> ContextAnchor {
         .unwrap();
     assert_eq!(fork.history.at, fork_at);
     assert_eq!(fork.read_version.anchor, fork_at);
-    assert_eq!(fork.read_version.character, CharacterId::Crazy);
+    assert_eq!(
+        fork.read_version.owner,
+        super::domain::ContextOwner::Template(CharacterId::Crazy)
+    );
     assert_eq!(fork.read_version.branch_head, 5);
     assert_eq!(fork.state.accepted_replies, 1);
     assert_eq!(

@@ -119,7 +119,10 @@ fn history_source_has_real_provenance_and_distinct_zero_result_states() {
     let hit = &matches.hits[0];
     assert_eq!(hit.key.id, first.0.to_string());
     assert_eq!(hit.key.source, RetrievalSource::History);
-    assert_eq!(hit.key.character, CharacterId::Crazy);
+    assert_eq!(
+        hit.key.owner,
+        neuromita::timeline::domain::ContextOwner::Template(CharacterId::Crazy)
+    );
     assert_eq!(hit.metadata["role"], "user");
     assert_eq!(hit.metadata["branch_id"], branch.0.to_string());
     assert_eq!(hit.metadata["through"], "2");

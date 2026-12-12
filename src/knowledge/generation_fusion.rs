@@ -127,7 +127,7 @@ pub(crate) fn select_lexical_generation(
             .into_iter()
             .map(|record| RetrievalHit {
                 key: RetrievalKey {
-                    character,
+                    owner: crate::timeline::domain::ContextOwner::Template(character),
                     source: RetrievalSource::Memory,
                     id: record.id.0.to_string(),
                 },
@@ -148,7 +148,7 @@ pub(crate) fn select_lexical_generation(
                     let record = scoped[index];
                     RetrievalHit {
                         key: RetrievalKey {
-                            character,
+                            owner: crate::timeline::domain::ContextOwner::Template(character),
                             source: RetrievalSource::Memory,
                             id: record.id.0.to_string(),
                         },
@@ -165,7 +165,7 @@ pub(crate) fn select_lexical_generation(
         .hits
         .iter()
         .map(|hit| {
-            if hit.key.character != character
+            if hit.key.owner != crate::timeline::domain::ContextOwner::Template(character)
                 || hit.key.source != RetrievalSource::History
                 || hit.evidence.len() != 1
                 || hit.evidence[0].method != history_method
@@ -261,7 +261,7 @@ pub(crate) async fn select_semantic_generation(
         .into_iter()
         .map(|record| RetrievalHit {
             key: RetrievalKey {
-                character,
+                owner: crate::timeline::domain::ContextOwner::Template(character),
                 source: RetrievalSource::Memory,
                 id: record.id.0.to_string(),
             },
@@ -286,7 +286,7 @@ pub(crate) async fn select_semantic_generation(
         })
         .map(|(record, score)| RetrievalHit {
             key: RetrievalKey {
-                character,
+                owner: crate::timeline::domain::ContextOwner::Template(character),
                 source: RetrievalSource::Memory,
                 id: record.id.0.to_string(),
             },
@@ -390,7 +390,7 @@ fn render_generation_selection(
     let mut chosen_memory = Vec::new();
     let mut chosen_history = Vec::new();
     for hit in selected {
-        if hit.key.character != character {
+        if hit.key.owner != crate::timeline::domain::ContextOwner::Template(character) {
             return Err(GenerationFusionError::InvalidEvidence);
         }
         match hit.key.source {

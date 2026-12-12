@@ -56,6 +56,14 @@ impl ActorKey {
     }
 }
 
+/// Namespaces legacy template projections and exact actor projections without
+/// inferring one from the other, even for the primary actor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ContextOwner {
+    Template(CharacterId),
+    Actor(ActorKey),
+}
+
 /// Why one instance exists in a session.
 ///
 /// The primary instance is the one that template-addressed APIs, settings and

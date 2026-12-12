@@ -1003,7 +1003,7 @@ impl SemanticMemoryRetriever {
             .filter(|(_, score)| filter.minimum_cosine.is_none_or(|min| *score >= min))
             .map(|(memory, score)| RetrievalHit {
                 key: RetrievalKey {
-                    character,
+                    owner: crate::timeline::domain::ContextOwner::Template(character),
                     source: RetrievalSource::Memory,
                     id: memory.id.0.to_string(),
                 },
@@ -1028,7 +1028,7 @@ impl SemanticMemoryRetriever {
                 })
                 .map(|memory| RetrievalHit {
                     key: RetrievalKey {
-                        character,
+                        owner: crate::timeline::domain::ContextOwner::Template(character),
                         source: RetrievalSource::Memory,
                         id: memory.id.0.to_string(),
                     },

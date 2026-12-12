@@ -470,16 +470,16 @@ fn actor_context_laws(
     );
     let before_primary = ask(primary, None, Some(first.draft.id)).unwrap();
     let before_copy = ask(copy, None, Some(second.draft.id)).unwrap();
-    assert_eq!(before_primary.messages, [first.clone()]);
-    assert_eq!(before_copy.messages, [second.clone()]);
-    assert_eq!(before_copy.admission.owner(), copy);
-    assert_eq!(before_copy.admission.through(), second.sequence);
+    assert_eq!(before_primary.messages(), [first.clone()]);
+    assert_eq!(before_copy.messages(), [second.clone()]);
+    assert_eq!(before_copy.admission().owner(), copy);
+    assert_eq!(before_copy.admission().through(), second.sequence);
 
     // The identical template cannot author a different instance's accepted text.
     assert!(matches!(
         workspace.accept_actor_message(
             repo,
-            before_copy.admission,
+            before_copy.admission(),
             reply_as(primary, "wrong-sender")
         ),
         Err(TimelineError::Invalid(
@@ -514,7 +514,11 @@ fn actor_context_laws(
         .unwrap();
     let legacy_epoch = repo.context_epoch(branch, CharacterId::Kind).unwrap();
     let accepted = workspace
-        .accept_actor_message(repo, before_copy.admission, reply_as(copy, "copy-accepted"))
+        .accept_actor_message(
+            repo,
+            before_copy.admission(),
+            reply_as(copy, "copy-accepted"),
+        )
         .unwrap();
     assert!(accepted.witnessed_by_actor(copy));
 
@@ -543,14 +547,14 @@ fn actor_context_laws(
         reset.sequence
     );
     assert_eq!(
-        workspace.accept_actor_message(repo, before_copy.admission, reply_as(copy, "stale")),
+        workspace.accept_actor_message(repo, before_copy.admission(), reply_as(copy, "stale")),
         Err(TimelineError::ConcurrentWrite)
     );
     // The primary's captured context remains valid after its duplicate is reset.
     let primary_reply = workspace
         .accept_actor_message(
             repo,
-            before_primary.admission,
+            before_primary.admission(),
             reply_as(primary, "primary-accepted"),
         )
         .unwrap();
@@ -563,13 +567,13 @@ fn actor_context_laws(
     let now = workspace
         .capture_actor_context(repo, copy, None, None)
         .unwrap();
-    assert_eq!(now.admission.epoch(), reset.sequence);
-    assert!(now.messages.is_empty());
+    assert_eq!(now.admission().epoch(), reset.sequence);
+    assert!(now.messages().is_empty());
     assert_eq!(
         workspace
             .capture_actor_context(repo, copy, Some(second.sequence), Some(second.draft.id))
             .unwrap()
-            .messages,
+            .messages(),
         [second.clone()],
     );
     assert!(
@@ -583,7 +587,7 @@ fn actor_context_laws(
         workspace
             .capture_actor_context(repo, copy, None, Some(next.draft.id))
             .unwrap()
-            .messages,
+            .messages(),
         [next],
     );
 }
@@ -606,7 +610,7 @@ fn actor_context_memory_isolates_instance_reset_and_guard() {
         .unwrap();
     workspace.select(&repo, branch, Some(different)).unwrap();
     assert_eq!(
-        workspace.accept_actor_message(&mut repo, still_pending.admission, reply_as(copy, "aba")),
+        workspace.accept_actor_message(&mut repo, still_pending.admission(), reply_as(copy, "aba")),
         Err(TimelineError::ConcurrentWrite)
     );
 }
@@ -640,7 +644,7 @@ fn actor_context_sqlite_isolates_instance_reset_and_durable_aba() {
     assert_eq!(
         stale_workspace.accept_actor_message(
             &mut repo,
-            pending.admission,
+            pending.admission(),
             reply_as(copy, "durable-aba")
         ),
         Err(TimelineError::ConcurrentWrite)
@@ -670,13 +674,98 @@ fn actor_context_archive_v2_retains_reset_epoch_and_original_facts() {
     let current = workspace
         .capture_actor_context(&imported, copy, None, Some(recent.draft.id))
         .unwrap();
-    assert_eq!(current.admission.epoch(), reset.sequence);
-    assert_eq!(current.messages, [recent]);
+    assert_eq!(current.admission().epoch(), reset.sequence);
+    assert_eq!(current.messages(), [recent]);
     assert_eq!(
         workspace
             .capture_actor_context(&imported, copy, Some(old.sequence), Some(old.draft.id),)
             .unwrap()
-            .messages,
+            .messages(),
         [old],
     );
+}
+
+#[test]
+fn actor_history_uses_exact_owner_across_instances_sessions_and_reset() {
+    use crate::knowledge::history_retrieval::{
+        HistorySearchConfig, HistorySearchStatus, search_actor_history,
+    };
+    use crate::timeline::{domain::ContextOwner, selection::SessionWorkspace};
+
+    let mut repo = TimelineStore::default();
+    let (_, branch, primary, copy) = session(&mut repo);
+    let (_, foreign_branch, foreign_primary, foreign_copy) = session(&mut repo);
+    let mut workspace = SessionWorkspace::default();
+    let selected = workspace.select(&repo, branch, None).unwrap();
+    let mut foreign_workspace = SessionWorkspace::default();
+    let foreign_selected = foreign_workspace
+        .select(&repo, foreign_branch, None)
+        .unwrap();
+    let fact = append_actor_conversation_message(
+        &mut repo,
+        branch,
+        0,
+        guard(selected.generation),
+        message(copy, primary),
+    )
+    .unwrap();
+    let foreign_fact = append_actor_conversation_message(
+        &mut repo,
+        foreign_branch,
+        0,
+        guard(foreign_selected.generation),
+        message(foreign_copy, foreign_primary),
+    )
+    .unwrap();
+    assert!(matches!(
+        workspace.capture_actor_context(&repo, foreign_copy, None, None),
+        Err(TimelineError::NotFound)
+    ));
+    let exact = workspace
+        .capture_actor_context(&repo, copy, None, None)
+        .unwrap();
+    let other = workspace
+        .capture_actor_context(&repo, primary, None, None)
+        .unwrap();
+    let foreign = foreign_workspace
+        .capture_actor_context(&repo, foreign_copy, None, None)
+        .unwrap();
+    let search =
+        |view| search_actor_history(view, "witnesses", HistorySearchConfig::default()).unwrap();
+    let found = search(&exact);
+    let not_witnessed = search(&other);
+    let other_session = search(&foreign);
+    assert_eq!(found.status, HistorySearchStatus::Selected);
+    assert_eq!(found.hits.len(), 1);
+    assert_eq!(found.hits[0].key.id, fact.draft.id.0.to_string());
+    assert_eq!(found.hits[0].key.owner, ContextOwner::Actor(copy));
+    assert_eq!(not_witnessed.status, HistorySearchStatus::EmptyCorpus);
+    assert_eq!(
+        not_witnessed.read_version.owner,
+        ContextOwner::Actor(primary)
+    );
+    assert_eq!(
+        other_session.hits[0].key.id,
+        foreign_fact.draft.id.0.to_string()
+    );
+    assert_eq!(
+        other_session.hits[0].key.owner,
+        ContextOwner::Actor(foreign_copy)
+    );
+    assert_ne!(found.read_version, not_witnessed.read_version);
+    assert_ne!(found.read_version, other_session.read_version);
+
+    let reset = workspace
+        .reset_actor_context(&mut repo, selected, copy, crate::identity::EventId::new())
+        .unwrap();
+    let latest = workspace
+        .capture_actor_context(&repo, copy, None, None)
+        .unwrap();
+    let forgotten = search(&latest);
+    assert_eq!(forgotten.status, HistorySearchStatus::EmptyCorpus);
+    assert_eq!(forgotten.read_version.knowledge_epoch, reset.sequence);
+    assert_ne!(found.read_version, forgotten.read_version);
+    // A historical result describes its captured cutoff; it isn't authorized for
+    // dispatch merely because the owner key still matches.
+    assert_eq!(search(&exact).hits[0].key, found.hits[0].key);
 }

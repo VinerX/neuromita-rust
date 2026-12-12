@@ -999,7 +999,7 @@ pub fn search_verified(
                 score,
                 RetrievalHit {
                     key: RetrievalKey {
-                        character,
+                        owner: crate::timeline::domain::ContextOwner::Template(character),
                         source: RetrievalSource::Document,
                         id: format!("{}#{chunk_index}", document.path),
                     },
