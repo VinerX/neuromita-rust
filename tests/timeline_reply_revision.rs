@@ -47,7 +47,7 @@ fn guarded_reply(
         vec![accepted_message(character, target)],
         AppendGuard {
             selection_generation,
-            context: Some((character, 0, Some(target))),
+            context: Some(AppendGuard::template_context(character, 0, Some(target))),
             accepted_reply_revision: Some((character, expected_revision)),
         },
     )?;

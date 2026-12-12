@@ -4,7 +4,8 @@ use uuid::Uuid;
 use crate::identity::{CharacterId, EventId};
 
 use super::{
-    ActorKey, AppendGuard, BranchId, BranchInfo, CharacterOwner, EventDraft, KnownEvent, RequestEvidence,
+    ActorKey, AppendContextGuard, AppendGuard, BranchId, BranchInfo, CharacterOwner, EventDraft,
+    EventKind, KnownEvent, RequestEvidence,
     SessionId, TimelineError, TimelineFact, TimelineStore,
 };
 
@@ -271,15 +272,27 @@ pub trait TimelineRepository {
             .world(branch)?
             .into_iter()
             .filter(|fact| {
-                fact.session_id == observer.session
-                    && fact.sequence > after
+                fact.sequence > after
                     && fact.sequence <= through
-                    && fact.draft.actor_audience.as_ref().is_some_and(|audience| {
-                        audience.seen_by.contains(&observer.actor)
-                    })
+                    && fact.witnessed_by_actor(observer)
             })
             .take(limit)
             .collect())
+    }
+
+    /// Exact resets do not share the template knowledge clock.
+    fn actor_context_epoch_at(
+        &self,
+        branch: BranchId,
+        actor: ActorKey,
+        through: Option<u64>,
+    ) -> Result<u64, TimelineError> {
+        Ok(self
+            .read_actor_events(branch, actor, 0, through, i64::MAX as usize)?
+            .into_iter()
+            .rev()
+            .find(|fact| fact.draft.kind == EventKind::CharacterContextReset)
+            .map_or(0, |fact| fact.sequence))
     }
 
     fn append(
@@ -423,15 +436,35 @@ impl TimelineRepository for TimelineStore {
         drafts: Vec<EventDraft>,
         guard: AppendGuard,
     ) -> Result<Vec<TimelineFact>, TimelineError> {
-        if let Some((character, epoch, trigger)) = guard.context {
-            if TimelineStore::context_epoch(self, branch, character)? != epoch {
-                return Err(TimelineError::ConcurrentWrite);
+        guard.validate_scope(&drafts)?;
+        match guard.context {
+            Some(AppendContextGuard::Template(character, epoch, trigger)) => {
+                if TimelineStore::context_epoch(self, branch, character)? != epoch {
+                    return Err(TimelineError::ConcurrentWrite);
+                }
+                if let Some(event) = trigger
+                    && !TimelineStore::knows(self, branch, character, event, None)?
+                {
+                    return Err(TimelineError::ConcurrentWrite);
+                }
             }
-            if let Some(event) = trigger
-                && !TimelineStore::knows(self, branch, character, event, None)?
-            {
-                return Err(TimelineError::ConcurrentWrite);
+            Some(AppendContextGuard::Actor(fence)) => {
+                let info = TimelineStore::branch(self, branch)?;
+                if fence.branch != info.id
+                    || !TimelineStore::owners(self, info.session_id)
+                        .iter().any(|owner| owner.key() == fence.owner)
+                {
+                    return Err(TimelineError::ConcurrentWrite);
+                }
+                let epoch = self.actor_context_epoch_at(branch, fence.owner, None)?;
+                let trigger = match fence.trigger.map(|id| self.event(branch, id)).transpose() {
+                    Ok(trigger) => trigger,
+                    Err(TimelineError::NotFound) => return Err(TimelineError::ConcurrentWrite),
+                    Err(error) => return Err(error),
+                };
+                fence.verify(info, epoch, trigger.as_ref())?;
             }
+            None => {}
         }
         if let Some((character, expected_revision)) = guard.accepted_reply_revision {
             let facts = TimelineStore::world(self, branch)?;

@@ -78,7 +78,7 @@ impl SessionTimeline {
             drafts,
             AppendGuard {
                 selection_generation: selection.generation,
-                context: Some((character, context_epoch, None)),
+                context: Some(AppendGuard::template_context(character, context_epoch, None)),
                 accepted_reply_revision: None,
             },
         )?;

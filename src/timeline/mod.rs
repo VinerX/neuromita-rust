@@ -2835,7 +2835,7 @@ impl SessionTimeline {
             drafts,
             AppendGuard {
                 selection_generation: selected.generation,
-                context: Some((turn.character, turn.context_epoch, turn.trigger)),
+                context: Some(AppendGuard::template_context(turn.character, turn.context_epoch, turn.trigger)),
                 accepted_reply_revision: Some((character, expected_revision)),
             },
         )?;
@@ -2928,7 +2928,9 @@ impl SessionTimeline {
         }
         let guard = AppendGuard {
             selection_generation: current.generation,
-            context: turn.map(|turn| (turn.character, turn.context_epoch, turn.trigger)),
+            context: turn.map(|turn| AppendGuard::template_context(
+                turn.character, turn.context_epoch, turn.trigger,
+            )),
             accepted_reply_revision,
         };
         let head = self.anchor().through;

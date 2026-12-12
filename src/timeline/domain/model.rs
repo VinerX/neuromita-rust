@@ -263,6 +263,17 @@ impl EventDraft {
         }
     }
 
+    pub fn actor_context_reset(actor: ActorId) -> Self {
+        let mut draft = Self::new(EventKind::CharacterContextReset);
+        draft.actor_audience = Some(ActorEventAudience {
+            speaker: EventActor::System,
+            targets: [EventActor::Character(actor)].into(),
+            participants: BTreeSet::new(),
+            seen_by: [actor].into(),
+        });
+        draft
+    }
+
     pub(crate) fn validate_exact_audience(
         &self,
         owns: &mut impl FnMut(ActorId) -> Result<bool, TimelineError>,
@@ -270,6 +281,36 @@ impl EventDraft {
         let Some(audience) = &self.actor_audience else {
             return Ok(());
         };
+        if self.actor.is_some() || !self.observers.is_empty() || !self.links.is_empty() {
+            return Err(TimelineError::Invalid("invalid exact conversation event"));
+        }
+
+        if self.kind == EventKind::CharacterContextReset {
+            let actor = audience
+                .seen_by
+                .first()
+                .filter(|_| audience.seen_by.len() == 1)
+                .copied()
+                .ok_or(TimelineError::Invalid(
+                    "exact context reset must have one actor",
+                ))?;
+            if audience.speaker != EventActor::System
+                || audience.targets != [EventActor::Character(actor)].into()
+                || !audience.participants.is_empty()
+                || !self.payload.is_empty()
+                || self.external_message_id.is_some()
+            {
+                return Err(TimelineError::Invalid("invalid exact context reset"));
+            }
+            return if owns(actor)? {
+                Ok(())
+            } else {
+                Err(TimelineError::Invalid(
+                    "context actor is not in this session",
+                ))
+            };
+        }
+
         let speaker_matches_kind = match audience.speaker {
             EventActor::Player => self.kind == EventKind::PlayerMessage,
             EventActor::Character(actor) => {
@@ -287,9 +328,6 @@ impl EventDraft {
             .filter(|value| value.as_str().is_some_and(|text| !text.trim().is_empty()));
         let message = self.payload.get("message").and_then(Value::as_object);
         if !speaker_matches_kind
-            || self.actor.is_some()
-            || !self.observers.is_empty()
-            || !self.links.is_empty()
             || audience.seen_by.is_empty()
             || id.is_none()
             || self.payload.get("message_id").and_then(Value::as_str) != id
@@ -365,6 +403,17 @@ pub struct TimelineFact {
     pub draft: EventDraft,
 }
 
+impl TimelineFact {
+    pub(crate) fn witnessed_by_actor(&self, actor: ActorKey) -> bool {
+        self.session_id == actor.session
+            && self
+                .draft
+                .actor_audience
+                .as_ref()
+                .is_some_and(|audience| audience.seen_by.contains(&actor.actor))
+    }
+}
+
 impl Event for TimelineFact {
     fn event_id(&self) -> EventId {
         self.draft.event_id()
@@ -397,14 +446,100 @@ pub struct BranchInfo {
     pub checkpoint: Option<EventId>,
 }
 
+/// Context scopes never fall back to one another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppendContextGuard {
+    Template(CharacterId, u64, Option<EventId>),
+    Actor(ActorContextFence),
+}
+
+/// Immutable exact projection pinned for a pending text turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActorContextFence {
+    pub(crate) branch: BranchId,
+    pub(crate) owner: ActorKey,
+    pub(crate) through: u64,
+    pub(crate) epoch: u64,
+    pub(crate) trigger: Option<EventId>,
+}
+
+impl ActorContextFence {
+    pub(crate) fn verify(
+        self,
+        branch: BranchInfo,
+        current_epoch: u64,
+        trigger: Option<&TimelineFact>,
+    ) -> Result<(), TimelineError> {
+        if self.branch != branch.id
+            || self.owner.session != branch.session_id
+            || self.through > branch.head_sequence
+            || self.epoch != current_epoch
+            || self.epoch > self.through
+        {
+            return Err(TimelineError::ConcurrentWrite);
+        }
+        if let Some(expected) = self.trigger
+            && !trigger.is_some_and(|fact| {
+                fact.draft.id == expected
+                    && fact.draft.kind.is_message()
+                    && fact.sequence > self.epoch
+                    && fact.sequence <= self.through
+                    && fact.witnessed_by_actor(self.owner)
+            })
+        {
+            return Err(TimelineError::ConcurrentWrite);
+        }
+        Ok(())
+    }
+}
+
 /// Preconditions for accepting an event into the currently selected timeline.
 /// A durable repository checks these in the same transaction as the append.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AppendGuard {
     pub selection_generation: u64,
-    pub context: Option<(CharacterId, u64, Option<EventId>)>,
+    pub context: Option<AppendContextGuard>,
     /// Expected revision of canonical accepted replies, checked with the append.
     pub accepted_reply_revision: Option<(CharacterId, u64)>,
+}
+
+impl AppendGuard {
+    pub const fn template_context(
+        character: CharacterId,
+        epoch: u64,
+        trigger: Option<EventId>,
+    ) -> AppendContextGuard {
+        AppendContextGuard::Template(character, epoch, trigger)
+    }
+
+    /// Keep a typed turn from authoring a different actor's fact or creating a
+    /// legacy effect. A trusted context-free publication is a distinct path.
+    pub(crate) fn validate_scope(self, drafts: &[EventDraft]) -> Result<(), TimelineError> {
+        match self.context {
+            Some(AppendContextGuard::Actor(fence)) => {
+                if self.accepted_reply_revision.is_some()
+                    || !matches!(drafts, [draft] if draft.kind == EventKind::CharacterMessage
+                    && draft.actor_audience.as_ref().is_some_and(|audience| {
+                        audience.speaker == EventActor::Character(fence.owner.actor)
+                    }))
+                {
+                    return Err(TimelineError::Invalid(
+                        "append does not belong to exact turn owner",
+                    ));
+                }
+            }
+            Some(AppendContextGuard::Template(..)) | None => {
+                if (self.context.is_some() || self.accepted_reply_revision.is_some())
+                    && drafts.iter().any(|draft| draft.actor_audience.is_some())
+                {
+                    return Err(TimelineError::Invalid(
+                        "template guard cannot authorize exact event",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Error, PartialEq, Eq)]

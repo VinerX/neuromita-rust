@@ -69,7 +69,7 @@ impl SessionTimeline {
             vec![draft],
             AppendGuard {
                 selection_generation: admission.selection.generation,
-                context: Some((observation.character, admission.context_epoch, None)),
+                context: Some(AppendGuard::template_context(observation.character, admission.context_epoch, None)),
                 accepted_reply_revision: None,
             },
         )?;

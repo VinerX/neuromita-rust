@@ -396,3 +396,287 @@ fn actor_events_archive_v2_preserves_exact_route_and_ids() {
             .is_empty()
     );
 }
+
+fn incoming_for(
+    repo: &mut dyn TimelineRepository,
+    selection: crate::timeline::selection::TimelineSelection,
+    actor: ActorKey,
+    message_id: &str,
+) -> crate::timeline::domain::TimelineFact {
+    let branch = selection.branch_id;
+    let head = repo.branch(branch).unwrap().head_sequence;
+    append_actor_conversation_message(
+        repo,
+        branch,
+        head,
+        guard(selection.generation),
+        ActorConversationMessage::new(
+            message_id,
+            message_id,
+            ActorEventAudience {
+                speaker: EventActor::Player,
+                targets: [EventActor::Character(actor.actor)].into(),
+                participants: [EventActor::Character(actor.actor)].into(),
+                seen_by: [actor.actor].into(),
+            },
+        ),
+    )
+    .unwrap()
+}
+
+fn reply_as(actor: ActorKey, message_id: &str) -> ActorConversationMessage {
+    let mut reply = message(actor, actor);
+    reply.message_id = message_id.into();
+    reply
+}
+
+fn actor_context_laws(
+    repo: &mut dyn TimelineRepository,
+    selection: crate::timeline::selection::TimelineSelection,
+    primary: ActorKey,
+    copy: ActorKey,
+    foreign: ActorKey,
+) {
+    use crate::timeline::selection::SessionWorkspace;
+
+    let workspace = SessionWorkspace::from_selection(selection);
+    let branch = selection.branch_id;
+    let mut legacy = EventDraft::new(EventKind::PlayerMessage);
+    legacy.actor = Some("player".into());
+    legacy.observers.insert(CharacterId::Kind);
+    legacy
+        .payload
+        .insert("content".into(), json!("template view only"));
+    let legacy_id = legacy.id;
+    repo.append(branch, 0, "legacy-speech", json!({}), vec![legacy])
+        .unwrap();
+    let first = incoming_for(repo, selection, primary, "player-to-primary");
+    let second = incoming_for(repo, selection, copy, "player-to-copy");
+
+    let ask =
+        |actor, through, trigger| workspace.capture_actor_context(repo, actor, through, trigger);
+    assert_eq!(ask(foreign, None, None), Err(TimelineError::NotFound));
+    assert_eq!(
+        ask(primary, None, Some(second.draft.id)),
+        Err(TimelineError::NotFound)
+    );
+    assert_eq!(
+        ask(copy, Some(first.sequence), Some(second.draft.id)),
+        Err(TimelineError::NotFound)
+    );
+    assert_eq!(
+        ask(copy, None, Some(legacy_id)),
+        Err(TimelineError::NotFound)
+    );
+    let before_primary = ask(primary, None, Some(first.draft.id)).unwrap();
+    let before_copy = ask(copy, None, Some(second.draft.id)).unwrap();
+    assert_eq!(before_primary.messages, [first.clone()]);
+    assert_eq!(before_copy.messages, [second.clone()]);
+    assert_eq!(before_copy.admission.owner(), copy);
+    assert_eq!(before_copy.admission.through(), second.sequence);
+
+    // The identical template cannot author a different instance's accepted text.
+    assert!(matches!(
+        workspace.accept_actor_message(
+            repo,
+            before_copy.admission,
+            reply_as(primary, "wrong-sender")
+        ),
+        Err(TimelineError::Invalid(
+            "append does not belong to exact turn owner"
+        ))
+    ));
+    let legacy_guard = AppendGuard {
+        selection_generation: selection.generation,
+        context: Some(AppendGuard::template_context(
+            CharacterId::Kind,
+            0,
+            Some(legacy_id),
+        )),
+        accepted_reply_revision: None,
+    };
+    assert!(matches!(
+        append_actor_conversation_message(
+            repo,
+            branch,
+            3,
+            legacy_guard,
+            reply_as(copy, "wrong-scope")
+        ),
+        Err(TimelineError::Invalid(
+            "template guard cannot authorize exact event"
+        ))
+    ));
+
+    let mut legacy_reset = EventDraft::new(EventKind::CharacterContextReset);
+    legacy_reset.observers.insert(CharacterId::Kind);
+    repo.append(branch, 3, "legacy-reset", json!({}), vec![legacy_reset])
+        .unwrap();
+    let legacy_epoch = repo.context_epoch(branch, CharacterId::Kind).unwrap();
+    let accepted = workspace
+        .accept_actor_message(repo, before_copy.admission, reply_as(copy, "copy-accepted"))
+        .unwrap();
+    assert!(accepted.witnessed_by_actor(copy));
+
+    assert_eq!(
+        workspace.reset_actor_context(repo, selection, foreign, crate::timeline::EventId::new()),
+        Err(TimelineError::NotFound)
+    );
+    let reset = workspace
+        .reset_actor_context(repo, selection, copy, crate::timeline::EventId::new())
+        .unwrap();
+    assert_eq!(
+        repo.context_epoch(branch, CharacterId::Kind).unwrap(),
+        legacy_epoch
+    );
+    assert_eq!(
+        repo.actor_context_epoch_at(branch, primary, None).unwrap(),
+        0
+    );
+    assert_eq!(
+        repo.actor_context_epoch_at(branch, copy, Some(accepted.sequence))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        repo.actor_context_epoch_at(branch, copy, None).unwrap(),
+        reset.sequence
+    );
+    assert_eq!(
+        workspace.accept_actor_message(repo, before_copy.admission, reply_as(copy, "stale")),
+        Err(TimelineError::ConcurrentWrite)
+    );
+    // The primary's captured context remains valid after its duplicate is reset.
+    let primary_reply = workspace
+        .accept_actor_message(
+            repo,
+            before_primary.admission,
+            reply_as(primary, "primary-accepted"),
+        )
+        .unwrap();
+    assert!(primary_reply.witnessed_by_actor(primary));
+
+    assert_eq!(
+        workspace.capture_actor_context(repo, copy, None, Some(second.draft.id)),
+        Err(TimelineError::NotFound)
+    );
+    let now = workspace
+        .capture_actor_context(repo, copy, None, None)
+        .unwrap();
+    assert_eq!(now.admission.epoch(), reset.sequence);
+    assert!(now.messages.is_empty());
+    assert_eq!(
+        workspace
+            .capture_actor_context(repo, copy, Some(second.sequence), Some(second.draft.id))
+            .unwrap()
+            .messages,
+        [second.clone()],
+    );
+    assert!(
+        repo.read_actor_events(branch, copy, 0, None, 10)
+            .unwrap()
+            .contains(&second)
+    );
+
+    let next = incoming_for(repo, selection, copy, "post-reset");
+    assert_eq!(
+        workspace
+            .capture_actor_context(repo, copy, None, Some(next.draft.id))
+            .unwrap()
+            .messages,
+        [next],
+    );
+}
+
+#[test]
+fn actor_context_memory_isolates_instance_reset_and_guard() {
+    use crate::timeline::selection::SessionWorkspace;
+
+    let mut repo = TimelineStore::new();
+    let (_, branch, primary, copy) = session(&mut repo);
+    let (_, foreign_branch, foreign, _) = session(&mut repo);
+    let mut workspace = SessionWorkspace::default();
+    let selection = workspace.select(&repo, branch, None).unwrap();
+    actor_context_laws(&mut repo, selection, primary, copy, foreign);
+    let still_pending = workspace
+        .capture_actor_context(&repo, copy, None, None)
+        .unwrap();
+    let different = workspace
+        .select(&repo, foreign_branch, Some(selection))
+        .unwrap();
+    workspace.select(&repo, branch, Some(different)).unwrap();
+    assert_eq!(
+        workspace.accept_actor_message(&mut repo, still_pending.admission, reply_as(copy, "aba")),
+        Err(TimelineError::ConcurrentWrite)
+    );
+}
+
+#[cfg(feature = "sqlite-system")]
+#[test]
+fn actor_context_sqlite_isolates_instance_reset_and_durable_aba() {
+    use crate::timeline::{
+        selection::{SessionWorkspace, TimelineSelectionRepository},
+        storage::SqliteTimelineRepository,
+    };
+
+    let dir = TestDir::new();
+    let db = dir.0.join("actor-context.sqlite");
+    let mut repo = SqliteTimelineRepository::open(&db).unwrap();
+    let (_, branch, primary, copy) = session(&mut repo);
+    let (_, foreign_branch, foreign, _) = session(&mut repo);
+    let selection = repo.select_branch(branch, None).unwrap();
+    actor_context_laws(&mut repo, selection, primary, copy, foreign);
+
+    let stale_workspace = SessionWorkspace::from_selection(selection);
+    let pending = stale_workspace
+        .capture_actor_context(&repo, copy, None, None)
+        .unwrap();
+    // A different connection switches away and back. The originating workspace
+    // has not seen the change, so the guard inside SQLite must reject the write.
+    let mut peer = SqliteTimelineRepository::open(&db).unwrap();
+    let other = peer.select_branch(foreign_branch, Some(selection)).unwrap();
+    peer.select_branch(branch, Some(other)).unwrap();
+    let before = repo.branch(branch).unwrap().head_sequence;
+    assert_eq!(
+        stale_workspace.accept_actor_message(
+            &mut repo,
+            pending.admission,
+            reply_as(copy, "durable-aba")
+        ),
+        Err(TimelineError::ConcurrentWrite)
+    );
+    assert_eq!(repo.branch(branch).unwrap().head_sequence, before);
+}
+
+#[test]
+fn actor_context_archive_v2_retains_reset_epoch_and_original_facts() {
+    use crate::timeline::selection::SessionWorkspace;
+
+    let dir = TestDir::new();
+    let assets = TimelineAssetStore::new(dir.0.join("assets"), 1024 * 1024).unwrap();
+    let mut repo = TimelineStore::new();
+    let (session, branch, _, copy) = session(&mut repo);
+    let mut workspace = SessionWorkspace::default();
+    let selection = workspace.select(&repo, branch, None).unwrap();
+    let old = incoming_for(&mut repo, selection, copy, "old-observation");
+    let reset = workspace
+        .reset_actor_context(&mut repo, selection, copy, crate::timeline::EventId::new())
+        .unwrap();
+    let recent = incoming_for(&mut repo, selection, copy, "recent-observation");
+    let archive = export_memory(&repo, session, &assets).unwrap();
+
+    let mut imported = TimelineStore::new();
+    import_memory(&mut imported, &archive, &assets).unwrap();
+    let current = workspace
+        .capture_actor_context(&imported, copy, None, Some(recent.draft.id))
+        .unwrap();
+    assert_eq!(current.admission.epoch(), reset.sequence);
+    assert_eq!(current.messages, [recent]);
+    assert_eq!(
+        workspace
+            .capture_actor_context(&imported, copy, Some(old.sequence), Some(old.draft.id),)
+            .unwrap()
+            .messages,
+        [old],
+    );
+}

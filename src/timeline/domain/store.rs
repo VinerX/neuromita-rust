@@ -1001,7 +1001,7 @@ impl TimelineStore {
                 return Err(TimelineError::Conflict);
             }
         }
-        // Exact messages have already passed the typed author/recipient checks.
+        // Exact events have already passed their typed author/audience checks.
         if draft.actor_audience.is_some() {
             return Ok(());
         }

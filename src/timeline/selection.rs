@@ -1,6 +1,16 @@
+use serde_json::json;
+
 use crate::identity::{CharacterId, EventId};
 
-use super::domain::{ActorKey, BranchId, SessionId, TimelineError, TimelineRepository};
+#[cfg(test)]
+use super::domain::SessionId;
+use super::{
+    conversation::{ActorConversationMessage, append_actor_conversation_message},
+    domain::{
+        ActorContextFence, ActorKey, AppendContextGuard, AppendGuard, BranchId, EventDraft,
+        EventKind, TimelineError, TimelineFact, TimelineRepository,
+    },
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TimelineSelection {
@@ -46,6 +56,44 @@ impl TimelineTurn {
             trigger,
         }
     }
+}
+
+/// The checked provenance of an exact context read. A legacy TimelineTurn
+/// does not carry this capability and cannot be substituted for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActorContextAdmission {
+    selection: TimelineSelection,
+    fence: ActorContextFence,
+}
+
+impl ActorContextAdmission {
+    pub fn owner(self) -> ActorKey {
+        self.fence.owner
+    }
+
+    pub fn through(self) -> u64 {
+        self.fence.through
+    }
+
+    pub fn epoch(self) -> u64 {
+        self.fence.epoch
+    }
+
+    pub(crate) fn append_guard(self) -> AppendGuard {
+        AppendGuard {
+            selection_generation: self.selection.generation,
+            context: Some(AppendContextGuard::Actor(self.fence)),
+            accepted_reply_revision: None,
+        }
+    }
+}
+
+/// Exact dialogue prefix only. Missing template memories or state are not
+/// resolved through the primary instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActorContextSnapshot {
+    pub admission: ActorContextAdmission,
+    pub messages: Vec<TimelineFact>,
 }
 
 /// Durable compare-and-set selection independent of the chosen storage engine.
@@ -165,6 +213,102 @@ impl SessionWorkspace {
             .ok_or_else(|| {
                 TimelineError::Storage("session has no primary actor for the turn".into())
             })
+    }
+
+    /// Capture the exact observed messages at a stable branch cutoff. An
+    /// instance reset advances its own knowledge epoch and folds away only that
+    /// instance's earlier direct observations.
+    pub fn capture_actor_context(
+        &self,
+        store: &dyn TimelineRepository,
+        owner: ActorKey,
+        through: Option<u64>,
+        trigger: Option<EventId>,
+    ) -> Result<ActorContextSnapshot, TimelineError> {
+        let selection = self.selected.ok_or(TimelineError::NotFound)?;
+        let branch = selection.branch_id;
+        let through = through.unwrap_or(store.branch(branch)?.head_sequence);
+        let mut messages = Vec::new();
+        let mut epoch = 0;
+        for fact in store.read_actor_events(branch, owner, 0, Some(through), i64::MAX as usize)? {
+            if fact.draft.kind == EventKind::CharacterContextReset {
+                messages.clear();
+                epoch = fact.sequence;
+            } else if fact.draft.kind.is_message() {
+                messages.push(fact);
+            }
+        }
+        if let Some(trigger) = trigger
+            && !messages.iter().any(|fact| fact.draft.id == trigger)
+        {
+            return Err(TimelineError::NotFound);
+        }
+        Ok(ActorContextSnapshot {
+            admission: ActorContextAdmission {
+                selection,
+                fence: ActorContextFence {
+                    branch,
+                    owner,
+                    through,
+                    epoch,
+                    trigger,
+                },
+            },
+            messages,
+        })
+    }
+
+    /// The repository repeats the exact context check atomically at commit.
+    /// This first slice publishes only one text message, not generated effects.
+    pub fn accept_actor_message(
+        &self,
+        store: &mut dyn TimelineRepository,
+        admission: ActorContextAdmission,
+        message: ActorConversationMessage,
+    ) -> Result<TimelineFact, TimelineError> {
+        if self.selected != Some(admission.selection) {
+            return Err(TimelineError::ConcurrentWrite);
+        }
+        let branch = admission.selection.branch_id;
+        let head = store.branch(branch)?.head_sequence;
+        append_actor_conversation_message(store, branch, head, admission.append_guard(), message)
+    }
+
+    /// Record the reset rather than deleting facts or importing template state.
+    /// This helper is not connected to the public wire commands.
+    pub fn reset_actor_context(
+        &self,
+        store: &mut dyn TimelineRepository,
+        expected: TimelineSelection,
+        owner: ActorKey,
+        operation: EventId,
+    ) -> Result<TimelineFact, TimelineError> {
+        if self.selected != Some(expected) {
+            return Err(TimelineError::ConcurrentWrite);
+        }
+        let branch = expected.branch_id;
+        let info = store.branch(branch)?;
+        if info.session_id != owner.session {
+            return Err(TimelineError::NotFound);
+        }
+        let mut draft = EventDraft::actor_context_reset(owner.actor);
+        draft.id = operation;
+        let result = store.append_guarded(
+            branch,
+            info.head_sequence,
+            &format!("actor-context-reset:{}", operation.0),
+            json!({}),
+            vec![draft],
+            AppendGuard {
+                selection_generation: expected.generation,
+                context: None,
+                accepted_reply_revision: None,
+            },
+        )?;
+        result
+            .into_iter()
+            .next()
+            .ok_or(TimelineError::Invalid("actor reset must commit one fact"))
     }
 
     pub fn assert_current(

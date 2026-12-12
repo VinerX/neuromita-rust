@@ -330,7 +330,7 @@ async fn application_reconciles_accepted_reply_after_restart_without_request_reg
             vec![draft],
             AppendGuard {
                 selection_generation: selection.generation,
-                context: Some((CharacterId::Crazy, 0, Some(target))),
+                context: Some(AppendGuard::template_context(CharacterId::Crazy, 0, Some(target))),
                 accepted_reply_revision: Some((CharacterId::Crazy, 0)),
             },
         )

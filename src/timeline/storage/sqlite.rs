@@ -5,7 +5,8 @@ use uuid::Uuid;
 
 use crate::identity::{CharacterId, EventId};
 use crate::timeline::domain::{
-    ActorId, ActorKey, ActorRole, AppendGuard, Branch, BranchId, BranchInfo, CharacterOwner,
+    ActorId, ActorKey, ActorRole, AppendContextGuard, AppendGuard, Branch, BranchId, BranchInfo,
+    CharacterOwner,
     EventDraft, EventKind, KnownEvent, Receipt, SessionId, SessionProvenance, TimelineError,
     TimelineFact, TimelineRepository, TimelineStore, WorldLookup,
 };
@@ -940,6 +941,28 @@ impl<'a> IndexedWorld<'a> {
         Err(TimelineError::NotFound)
     }
 
+    fn actor_context_epoch(&self, actor: ActorId) -> Result<u64, TimelineError> {
+        let kind = encode(&EventKind::CharacterContextReset)?;
+        for (branch, cutoff) in &self.lineage {
+            let rows = self.connection.query(
+                "SELECT coalesce(MAX(k.sequence),0) \
+                 FROM timeline_fact_keys k JOIN timeline_events e \
+                 ON k.branch_id=e.branch_id AND k.sequence=e.sequence \
+                 WHERE k.branch_id=? AND k.kind_json=? AND k.sequence<=? \
+                 AND EXISTS(SELECT 1 FROM json_each(e.fact_json,'$.draft.actor_audience.seen_by') w \
+                            WHERE w.value=?)",
+                &[&branch.0.to_string(), &kind, &cutoff.to_string(), &actor.to_string()],
+            )?;
+            let value = rows.first().and_then(|row| row.first())
+                .ok_or_else(|| storage("actor context epoch aggregate missing"))?;
+            let epoch = parse_u64(value)?;
+            if epoch > 0 {
+                return Ok(epoch);
+            }
+        }
+        Ok(0)
+    }
+
     fn view(&self, character: CharacterId) -> Result<Vec<KnownEvent>, TimelineError> {
         let reset = self
             .max_position("timeline_resets", character, None)?
@@ -1412,16 +1435,36 @@ impl SqliteTimelineRepository {
                 {
                     return Err(TimelineError::ConcurrentWrite);
                 }
-                if let Some((character, epoch, trigger)) = guard.context {
-                    let world = IndexedWorld::new(&connection, branch)?;
-                    if world.latest_reset(character)? != epoch {
-                        return Err(TimelineError::ConcurrentWrite);
+                guard.validate_scope(&drafts)?;
+                match guard.context {
+                    Some(AppendContextGuard::Template(character, epoch, trigger)) => {
+                        let world = IndexedWorld::new(&connection, branch)?;
+                        if world.latest_reset(character)? != epoch {
+                            return Err(TimelineError::ConcurrentWrite);
+                        }
+                        if let Some(event) = trigger
+                            && !world.knows(character, event)?
+                        {
+                            return Err(TimelineError::ConcurrentWrite);
+                        }
                     }
-                    if let Some(event) = trigger
-                        && !world.knows(character, event)?
-                    {
-                        return Err(TimelineError::ConcurrentWrite);
+                    Some(AppendContextGuard::Actor(fence)) => {
+                        if fence.branch != info.id
+                            || !read_actor(&connection, fence.owner.actor)?
+                                .is_some_and(|owner| owner.key() == fence.owner && owner.session() == info.session_id)
+                        {
+                            return Err(TimelineError::ConcurrentWrite);
+                        }
+                        let world = IndexedWorld::new(&connection, branch)?;
+                        let epoch = world.actor_context_epoch(fence.owner.actor)?;
+                        let trigger = match fence.trigger.map(|id| world.fact(id)).transpose() {
+                            Ok(trigger) => trigger,
+                            Err(TimelineError::NotFound) => return Err(TimelineError::ConcurrentWrite),
+                            Err(error) => return Err(error),
+                        };
+                        fence.verify(info, epoch, trigger.as_ref())?;
                     }
+                    None => {}
                 }
             }
             if let Some(guard) = guard
@@ -1746,6 +1789,22 @@ impl TimelineRepository for SqliteTimelineRepository {
                 limit,
                 Some(DirectObserver::Actor(observer.actor)),
             )
+        })
+    }
+
+    fn actor_context_epoch_at(
+        &self,
+        branch: BranchId,
+        actor: ActorKey,
+        through: Option<u64>,
+    ) -> Result<u64, TimelineError> {
+        self.read_snapshot(|connection| {
+            if branch_info(connection, branch)?.session_id != actor.session
+                || !read_actor(connection, actor.actor)?.is_some_and(|owner| owner.key() == actor)
+            {
+                return Err(TimelineError::NotFound);
+            }
+            IndexedWorld::through(connection, branch, through)?.actor_context_epoch(actor.actor)
         })
     }
 
@@ -2999,7 +3058,7 @@ mod tests {
             .unwrap();
         let guard = AppendGuard {
             selection_generation: selected.generation,
-            context: Some((CharacterId::Crazy, 0, Some(source_id))),
+            context: Some(AppendGuard::template_context(CharacterId::Crazy, 0, Some(source_id))),
             accepted_reply_revision: None,
         };
         let reply = || {
@@ -3031,7 +3090,7 @@ mod tests {
         );
         assert_eq!(repo.branch(branch).unwrap().head_sequence, 2);
         let still_unknown = AppendGuard {
-            context: Some((CharacterId::Crazy, 2, Some(source_id))),
+            context: Some(AppendGuard::template_context(CharacterId::Crazy, 2, Some(source_id))),
             ..guard
         };
         assert_eq!(

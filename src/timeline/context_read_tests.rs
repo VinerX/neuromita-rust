@@ -68,23 +68,7 @@ impl TimelineRepository for Counted {
         drafts: Vec<EventDraft>,
         guard: AppendGuard,
     ) -> Result<Vec<TimelineFact>, TimelineError> {
-        if let Some((character, epoch, trigger)) = guard.context {
-            if TimelineStore::context_epoch(&self.inner, branch, character)? != epoch {
-                return Err(TimelineError::ConcurrentWrite);
-            }
-            if let Some(event) = trigger
-                && !TimelineStore::knows(&self.inner, branch, character, event, None)?
-            {
-                return Err(TimelineError::ConcurrentWrite);
-            }
-        }
-        if let Some((character, expected_revision)) = guard.accepted_reply_revision {
-            let facts = TimelineStore::world(&self.inner, branch)?;
-            if domain::accepted_reply_count(&facts, character)? != expected_revision {
-                return Err(TimelineError::ConcurrentWrite);
-            }
-        }
-        TimelineStore::append(&mut self.inner, branch, expected_head, key, command, drafts)
+        self.inner.append_guarded(branch, expected_head, key, command, drafts, guard)
     }
     fn context_epoch_at(
         &self,
@@ -152,7 +136,7 @@ fn context_uses_one_prefix_read_for_history_state_and_memory() {
     let mut timeline = SessionTimeline::new();
     let branch = timeline.branch;
     let mut inner = TimelineStore::new();
-    inner.create_session(SessionId::new(), branch).unwrap();
+    inner.create_session(timeline.session(), branch).unwrap();
     let mut observed = EventDraft::new(EventKind::CharacterObservation);
     observed.actor = Some("Crazy".into());
     observed.observers.insert(CharacterId::Crazy);
