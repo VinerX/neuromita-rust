@@ -133,6 +133,7 @@ pub struct SpeechCaptureConfig {
     pub segment: SegmentConfig,
     pub radio_mode: bool,
     pub(crate) one_shot_hold: bool,
+    pub(crate) game_owned: bool,
 }
 
 impl SpeechCaptureConfig {
@@ -142,10 +143,17 @@ impl SpeechCaptureConfig {
         self
     }
 
+    pub(crate) fn with_game_voice_activity(self) -> Self {
+        let mut config = self.with_voice_activity();
+        config.game_owned = true;
+        config
+    }
+
     pub(crate) fn with_one_shot_hold(mut self) -> Self {
         self.segment.mode = SpeechMode::PushToTalk;
         self.radio_mode = false;
         self.one_shot_hold = true;
+        self.game_owned = true;
         self
     }
 
@@ -215,6 +223,7 @@ impl SpeechCaptureConfig {
             segment,
             radio_mode: preferences.input_mode == "radio",
             one_shot_hold: false,
+            game_owned: false,
         })
     }
 }
@@ -475,7 +484,7 @@ impl SpeechSessionController {
         self.reap().await;
         let mut restart = self.active.as_ref()?.restart.clone();
         self.stop().await;
-        if restart.config.one_shot_hold {
+        if restart.config.game_owned {
             return None;
         }
         restart.epoch = self.epoch;
@@ -680,6 +689,19 @@ mod tests {
             fixture_handler(), CancellationToken::new(), fixture_config().with_one_shot_hold(), Some(hold),
             |_| Ok(Box::new(FixtureCapture(receive))),
         ).await.unwrap();
+        assert!(owner.suspend().await.is_none());
+        assert_eq!(owner.snapshot().phase, SpeechSessionPhase::Stopped);
+    }
+
+    #[tokio::test]
+    async fn game_voice_activity_is_restarted_only_by_the_game_owner() {
+        let mut owner = SpeechSessionController::default();
+        let (_send, receive) = mpsc::channel(1);
+        owner.start_with(
+            fixture_handler(), CancellationToken::new(), fixture_config().with_game_voice_activity(), None,
+            |_| Ok(Box::new(FixtureCapture(receive))),
+        ).await.unwrap();
+        assert_eq!(owner.snapshot().phase, SpeechSessionPhase::Listening);
         assert!(owner.suspend().await.is_none());
         assert_eq!(owner.snapshot().phase, SpeechSessionPhase::Stopped);
     }

@@ -8,6 +8,7 @@ enum CaptureTrigger {
     Configured,
     VoiceActivity,
     GameHold,
+    GameVoiceActivity,
 }
 
 /// Shared application speech capture administration for GUI, MCP and Unity clients.
@@ -56,10 +57,10 @@ impl SharedSpeechCapture {
         .map(|_| ())
     }
 
-    pub(crate) async fn start_game_hold(
+    pub(crate) async fn start_game_capture(
         &self,
         destination: Arc<dyn crate::audio::session::SpeechConversation>,
-        hold: uuid::Uuid,
+        hold: Option<uuid::Uuid>,
         stop: CancellationToken,
     ) -> Result<SpeechSessionStamp, String> {
         use crate::audio::controller::SpeechSessionPhase;
@@ -74,9 +75,13 @@ impl SharedSpeechCapture {
             destination,
             Default::default(),
             Default::default(),
-            CaptureTrigger::GameHold,
+            if hold.is_some() {
+                CaptureTrigger::GameHold
+            } else {
+                CaptureTrigger::GameVoiceActivity
+            },
             Some(expected),
-            Some(hold),
+            hold,
             stop,
         )
         .await
@@ -145,6 +150,12 @@ impl SharedSpeechCapture {
                     return Err("manual game capture requires push-to-talk or radio mode".into());
                 }
                 config.with_one_shot_hold()
+            }
+            CaptureTrigger::GameVoiceActivity => {
+                if preferences.input_mode != "continuous" {
+                    return Err("continuous game capture requires VAD mode".into());
+                }
+                config.with_game_voice_activity()
             }
             CaptureTrigger::VoiceActivity => config.with_voice_activity(),
             CaptureTrigger::Configured => config,

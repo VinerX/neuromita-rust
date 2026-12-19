@@ -1,4 +1,4 @@
-//! Unity manual speech capture over the application-owned ASR controller.
+//! Unity speech capture over the application-owned ASR controller.
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,6 +20,9 @@ use crate::{
     settings::{AsrPreferences, SettingsOwner},
     voice::AudioArtifact,
 };
+
+mod continuous;
+pub(super) use continuous::supervise_continuous;
 
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_TRANSCRIPT_BYTES: usize = 65_536;
@@ -254,7 +257,7 @@ impl ManualCapture {
             return;
         }
         let stamp = match services
-            .start_game_hold(buffer.clone(), key.id, stop.clone())
+            .start_game_capture(buffer.clone(), Some(key.id), stop.clone())
             .await
         {
             Ok(stamp) => stamp,

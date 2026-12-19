@@ -83,6 +83,7 @@ fn unity_id(id: Uuid) -> String {
 #[derive(Default)]
 pub(super) struct Connection {
     speech: super::unity_speech::ManualCapture,
+    speaking: Option<tokio::sync::watch::Sender<bool>>,
 }
 
 impl Connection {
@@ -139,7 +140,13 @@ impl Connection {
                     "session_id": unity_id(session), "client_role": client_role, "owns_player_input": true,
                 })).await?;
                 let snapshot = api.settings.snapshot_all().map_err(io::Error::other)?;
-                send(tx, settings_frame(&snapshot)).await
+                send(tx, settings_frame(&snapshot)).await?;
+                if self.speaking.is_none() {
+                    self.speaking = Some(super::unity_speech::supervise_continuous(
+                        api.speech_capture.clone(), tx.clone(), lease.stop.clone(), unity_id(session),
+                    ));
+                }
+                Ok(())
             }
             Command::GetSettings {} => {
                 let snapshot = api.settings.snapshot_all().map_err(io::Error::other)?;
@@ -192,7 +199,10 @@ impl Connection {
                 Ok(())
             }
             Command::SpeechState { active, character } => {
-                tracing::trace!(active, %character, "Unity speech state");
+                if let Some(speaking) = &self.speaking {
+                    speaking.send_replace(active);
+                    tracing::trace!(active, %character, "Unity speech state");
+                }
                 Ok(())
             }
         }
@@ -437,7 +447,7 @@ pub(super) fn settings_frame(snapshot: &SettingsSnapshot) -> Value {
             "MITA_CAMERA_CONTINUOUS": false,
             "MITA_CAMERA_FRAMES_TO_SEND": camera.frames_to_send,
             "MITA_CAMERA_USE_FILE_TRANSFER": false,
-            "MIC_ACTIVE": super::unity_speech::manual_enabled(asr),
+            "MIC_ACTIVE": asr.enabled,
             "MIC_INSTANT_SENT": asr.instant_send,
             "MIC_MUTE_WHILE_SPEAKING": asr.pause_while_speaking,
             "ASR_INPUT_MODE": match asr.input_mode.as_str() {
