@@ -690,7 +690,7 @@ impl State {
             ControlEdit::Minigame { .. } => stamp.surface == StandardSurface::Minigames,
             ControlEdit::IgnoreRequests { .. } => stamp.surface == StandardSurface::GameMod,
             ControlEdit::GameLink { .. } | ControlEdit::Asr { .. } => false,
-            ControlEdit::Screen { .. } => stamp.surface == StandardSurface::Screen,
+            ControlEdit::Screen { .. } | ControlEdit::ScreenOnSend { .. } => stamp.surface == StandardSurface::Screen,
             ControlEdit::Webcam { .. } => stamp.surface == StandardSurface::Webcam,
             ControlEdit::GameVoice { .. } => matches!(stamp.surface, StandardSurface::GameMod | StandardSurface::Chat),
             ControlEdit::GameCamera { .. } => stamp.surface == StandardSurface::GameCamera,

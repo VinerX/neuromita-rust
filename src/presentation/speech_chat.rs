@@ -19,7 +19,7 @@ use crate::{
     request::{RequestHandle, RequestId, RequestOutcome, RequestSource, RequestState, TimelineFence},
 };
 
-use super::{conversation::AttachmentSource, ChatPresenter, ChatRoster, ChatScope, ChatSelection, ChatSelectionPresenter, SettingsPresenter, group_dialogue::GroupDialogue};
+use super::{conversation::{AttachmentSource, PreparedAttachment}, ChatPresenter, ChatRoster, ChatScope, ChatSelection, ChatSelectionPresenter, SettingsPresenter, group_dialogue::GroupDialogue};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpeechDraftSnapshot {
@@ -257,12 +257,26 @@ impl SpeechChatPresenter {
     }
 
     pub async fn send(&self, expected: ChatSelection, text: String) -> Result<(), String> {
-        self.selection.run_fenced(expected, || {
+        let capture = self.selection.run_fenced(expected, || {
             let scope = self.selection.scope();
+            if !text.trim().is_empty() && let Some(revision) = self.conversation.screen_on_send_revision()? {
+                if self.stop.is_cancelled() { return Err("Application is stopping".into()); }
+                self.conversation.require_configured_preset()?;
+                let fence = self.conversation.current_fence()?;
+                let draft_revision = self.state.lock().expect("speech draft mutex poisoned").revision;
+                return Ok(Some((scope, fence, draft_revision, revision)));
+            }
             self.admit_text(scope, text.clone())?;
             let mut state = self.state.lock().expect("speech draft mutex poisoned");
             self.clear_sent_draft(&mut state, scope, &text);
-            Ok(())
+            Ok(None)
+        }).await?;
+        let Some((scope, fence, draft_revision, revision)) = capture else { return Ok(()); };
+        let preview = self.conversation.prepare_screen_on_send(expected.character, fence, revision, &self.stop).await?;
+        let prepared = self.prepare_submission(scope, &text, AttachmentSource::Capture(preview), fence).await?;
+        self.selection.run_fenced(expected, || {
+            self.conversation.check_screen_on_send(revision)?;
+            self.commit_submission(scope, prepared, draft_revision, &text).map(|_| ())
         }).await
     }
 
@@ -310,29 +324,39 @@ impl SpeechChatPresenter {
             let revision = self.state.lock().expect("speech draft mutex poisoned").revision;
             Ok((scope, fence, revision))
         }).await?;
-        let prepared = tokio::select! {
+        let prepared = self.prepare_submission(scope, &text, source, fence).await?;
+        self.selection.run_fenced(expected, || self.commit_submission(scope, prepared, revision, &text)).await
+    }
+
+    async fn prepare_submission(
+        &self, scope: ChatScope, text: &str, source: AttachmentSource, fence: TimelineFence,
+    ) -> Result<PreparedAttachment, String> {
+        tokio::select! {
             biased;
-            _ = self.stop.cancelled() => return Err("Application is stopping".into()),
-            result = self.conversation.prepare_attachment_async(scope.roster, text.clone(), source, fence) => result?,
-        };
-        self.selection.run_fenced(expected, || {
-            if self.stop.is_cancelled() || self.selection.scope() != scope {
-                return Err("Attachment submission is no longer current".into());
+            _ = self.stop.cancelled() => Err("Application is stopping".into()),
+            result = self.conversation.prepare_attachment_async(scope.roster, text.to_owned(), source, fence) => result,
+        }
+    }
+
+    fn commit_submission(
+        &self, scope: ChatScope, prepared: PreparedAttachment, revision: u64, text: &str,
+    ) -> Result<crate::identity::EventId, String> {
+        if self.stop.is_cancelled() || self.selection.scope() != scope {
+            return Err("Attachment submission is no longer current".into());
+        }
+        self.conversation.require_configured_preset()?;
+        let event = if scope.roster.is_group() {
+            self.start_group(scope, || self.conversation.commit_attachment(prepared))?
+        } else {
+            let (event, reply) = self.conversation.submit_single_attachment(scope.selection.character, prepared)?;
+            if let Some(reply) = reply {
+                self.play_admitted_reply(scope.selection, &reply);
             }
-            self.conversation.require_configured_preset()?;
-            let event = if scope.roster.is_group() {
-                self.start_group(scope, || self.conversation.commit_attachment(prepared))?
-            } else {
-                let (event, reply) = self.conversation.submit_single_attachment(expected.character, prepared)?;
-                if let Some(reply) = reply {
-                    self.play_admitted_reply(scope.selection, &reply);
-                }
-                event
-            };
-            let mut state = self.state.lock().expect("speech draft mutex poisoned");
-            if state.revision == revision { self.clear_sent_draft(&mut state, scope, &text); }
-            Ok(event)
-        }).await
+            event
+        };
+        let mut state = self.state.lock().expect("speech draft mutex poisoned");
+        if state.revision == revision { self.clear_sent_draft(&mut state, scope, text); }
+        Ok(event)
     }
 
     /// Only locally submitted chat requests own a desktop playback job.

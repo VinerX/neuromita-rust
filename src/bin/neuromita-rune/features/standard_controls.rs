@@ -15,6 +15,7 @@ pub enum ControlEdit {
     IgnoreRequests { observed: bool },
     GameLink { observed: bool },
     Screen { observed: bool },
+    ScreenOnSend { observed: bool },
     Webcam { observed: bool },
     Asr { observed: bool },
     GameVoice { observed: bool },
@@ -56,11 +57,23 @@ impl ControlEdit {
                 next.enabled = !observed;
                 StandardSettingsEdit::GameLink(next)
             }
-            Self::Screen { observed } | Self::Webcam { observed } => {
+            Self::Screen { observed } => {
                 let mut next = current.capture.clone();
-                let field = if matches!(self, Self::Webcam { .. }) { &mut next.webcam_allowed } else { &mut next.screen_allowed };
-                if *field != observed { return None; }
-                *field = !observed;
+                if next.screen_allowed != observed { return None; }
+                next.screen_allowed = !observed;
+                if !next.screen_allowed { next.screen_on_send = false; }
+                StandardSettingsEdit::Capture(next)
+            }
+            Self::ScreenOnSend { observed } => {
+                let mut next = current.capture.clone();
+                if !next.screen_allowed || next.screen_on_send != observed { return None; }
+                next.screen_on_send = !observed;
+                StandardSettingsEdit::Capture(next)
+            }
+            Self::Webcam { observed } => {
+                let mut next = current.capture.clone();
+                if next.webcam_allowed != observed { return None; }
+                next.webcam_allowed = !observed;
                 StandardSettingsEdit::Capture(next)
             }
             Self::Asr { observed } => return (current.speech.asr.enabled == observed).then_some(Candidate::AsrEnabled(!observed)),

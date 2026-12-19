@@ -235,6 +235,9 @@ pub fn images(s:&State,v:&AppSettings,layer:&mut Vec<El>)->El{
     let allow_game_camera = camera_policy.enabled && camera_policy.on_demand;
     let screen = col().gap(8.0)
         .child(control_toggle(s,"images-screen-allowed",local(s,"Разрешить снимки экрана","Allow screenshots"),None,v.capture.screen_allowed,true,StandardSurface::Screen,ControlEdit::Screen{observed:v.capture.screen_allowed}))
+        .child(control_toggle(s, "images-screen-on-send", local(s, "Прикладывать снимок экрана к сообщению", "Attach a screenshot when sending"),
+            Some(local(s, "При отправке текста из песочницы свежий снимок передаётся выбранной модели.", "When you send text from Sandbox, a fresh screenshot is sent to the selected model.")),
+            v.capture.screen_on_send, v.capture.screen_allowed, StandardSurface::Screen, ControlEdit::ScreenOnSend { observed: v.capture.screen_on_send }))
         .child(number(s,Number::ScreenQuality,local(s,"Качество JPEG (%)","JPEG quality (%)")))
         .child(number(s,Number::ScreenWidth,local(s,"Макс. ширина кадра","Maximum frame width")))
         .child(number(s,Number::ScreenHeight,local(s,"Макс. высота кадра","Maximum frame height")));

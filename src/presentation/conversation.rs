@@ -587,6 +587,30 @@ impl ConversationPresenter {
         kind.check(&settings.value).map_err(|error| error.to_string())
     }
 
+    pub(crate) fn screen_on_send_revision(&self) -> Result<Option<u64>, String> {
+        let settings = self.settings.snapshot::<crate::settings::CaptureSettings>().map_err(|error| error.to_string())?;
+        Ok((settings.value.screen_allowed && settings.value.screen_on_send).then_some(settings.revision))
+    }
+
+    pub(crate) fn check_screen_on_send(&self, revision: u64) -> Result<(), String> {
+        if self.screen_on_send_revision()? == Some(revision) {
+            Ok(())
+        } else {
+            Err("Screen capture settings changed before sending".into())
+        }
+    }
+
+    pub(crate) async fn prepare_screen_on_send(
+        &self, character: CharacterId, fence: TimelineFence, revision: u64, cancelled: &CancellationToken,
+    ) -> Result<CapturePreview, String> {
+        self.check_screen_on_send(revision)?;
+        self.check_attachment_fence(fence)?;
+        let preview = self.prepare_capture(character, VideoSource::Screen, 1, cancelled).await?;
+        if preview.fence != fence { return Err("Timeline selection changed before sending".into()); }
+        self.check_screen_on_send(revision)?;
+        Ok(preview)
+    }
+
     pub async fn prepare_selected_camera(
         &self, character: CharacterId, cancelled: &CancellationToken,
     ) -> Result<CapturePreview, String> {

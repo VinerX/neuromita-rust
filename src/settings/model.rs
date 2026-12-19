@@ -71,6 +71,8 @@ pub struct CaptureSettings {
     pub screen_allowed: bool,
     #[serde(default = "allow_existing_capability")]
     pub webcam_allowed: bool,
+    #[serde(default)]
+    pub screen_on_send: bool,
     // Legacy values are readable without retaining any automatic behavior.
     #[serde(default, rename = "enabled", skip_serializing, deserialize_with = "discard_retired_capture_flag")]
     retired_enabled: (),
@@ -564,6 +566,7 @@ impl AppSettings {
             capture: CaptureSettings {
                 screen_allowed: true,
                 webcam_allowed: true,
+                screen_on_send: false,
                 retired_enabled: (),
                 retired_auto_attach: (),
                 interval_ms: 1000,
@@ -693,11 +696,13 @@ mod structured_display_tests {
         let capture=serialized["capture"].as_object_mut().unwrap();
         capture.insert("enabled".into(), serde_json::json!(true));
         capture.insert("auto_attach_screen".into(), serde_json::json!(true));
+        capture.remove("screen_on_send");
         capture.get_mut("game_camera").unwrap()["continuous"] = serde_json::json!(true);
         let compat: AppSettings = serde_json::from_value(serialized.clone()).unwrap();
         let rewritten = serde_json::to_value(&compat).unwrap();
         assert!(rewritten["capture"].get("enabled").is_none());
         assert!(rewritten["capture"].get("auto_attach_screen").is_none());
+        assert!(!compat.capture.screen_on_send);
         assert!(rewritten["capture"]["game_camera"].get("continuous").is_none());
         let capture=serialized["capture"].as_object_mut().unwrap();
         capture.remove("screen_size"); capture.remove("camera"); capture.remove("game_camera");
@@ -706,6 +711,7 @@ mod structured_display_tests {
         restored.capture.camera.device_id=Some("@device_pnp_second".into());
         restored.capture.camera.interval_ms=5500;
         restored.capture.camera.size=CaptureSize{width:320,height:240};
+        restored.capture.screen_on_send = true;
         restored.capture.game_camera.enabled=true;
         restored.capture.game_camera.frames_to_send=2;
         restored.capture.validate().unwrap();
