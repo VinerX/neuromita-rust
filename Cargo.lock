@@ -1192,6 +1192,7 @@ dependencies = [
  "cozy-chess",
  "cpal",
  "earshot",
+ "find-msvc-tools",
  "http-body-util",
  "hyper",
  "hyper-util",

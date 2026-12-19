@@ -117,6 +117,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             guide_page: 0,
         },
     };
+    #[cfg(all(target_os = "windows", target_env = "msvc"))]
+    rune::set_app_icon_resource(1);
+    #[cfg(not(all(target_os = "windows", target_env = "msvc")))]
+    rune::set_app_icon(include_bytes!("../../../assets/launcher_ui/NM_Logo.png").to_vec())
+        .map_err(std::io::Error::other)?;
     let mut spec = AppSpec::new("NeuroMita", (1560.0, 920.0), State::fixture, view);
     spec.fonts = &[
         include_bytes!("../../../vendor-rune/rune/assets/Inter-Regular.ttf"),

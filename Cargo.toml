@@ -72,6 +72,7 @@ rune-core = { git = "https://github.com/anomalyco/rune", rev = "235496cf56d034f3
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "235496cf56d034f35b70ad5f64c49f50462deba6", optional = true, features = ["markdown"] }
 
 [build-dependencies]
+find-msvc-tools = "0.1.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

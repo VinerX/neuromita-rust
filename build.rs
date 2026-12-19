@@ -21,6 +21,11 @@ fn main() {
 
     let root = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let output = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        embed_windows_icon(&root, &output);
+    }
     println!("cargo:rerun-if-changed=localization");
     let source_roots: Vec<String> = serde_json::from_str(
         &std::fs::read_to_string(root.join("localization/sources.json")).unwrap(),
@@ -76,6 +81,29 @@ fn main() {
         &output.join("bundled-worker-metadata.rs"),
         "BUNDLED_WORKER_METADATA",
     );
+}
+
+fn embed_windows_icon(root: &std::path::Path, output: &std::path::Path) {
+    let icon = root.join("assets/launcher_ui/NM_Logo.ico");
+    println!("cargo:rerun-if-changed={}", icon.display());
+    let source = output.join("neuromita-icon.rc");
+    let resource = output.join("neuromita-icon.res");
+    let icon_path = icon.to_str().expect("Unicode Windows icon path").replace('\\', "/");
+    std::fs::write(&source, format!("1 ICON \"{icon_path}\"\n"))
+        .expect("write Windows icon resource script");
+
+    let target = std::env::var("TARGET").expect("Cargo target");
+    let mut compiler = find_msvc_tools::find(&target, "rc.exe")
+        .expect("Windows SDK resource compiler (rc.exe)");
+    let status = compiler
+        .arg("/nologo")
+        .arg("/fo")
+        .arg(&resource)
+        .arg(&source)
+        .status()
+        .expect("run Windows resource compiler");
+    assert!(status.success(), "compile NeuroMita icon resource: {status}");
+    println!("cargo:rustc-link-arg-bin=neuromita={}", resource.display());
 }
 
 fn bundle_files(root: &std::path::Path, output: &std::path::Path, constant: &str) {
