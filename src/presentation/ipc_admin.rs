@@ -388,6 +388,7 @@ pub(crate) enum SettingsField {
     VoiceName,
     MemoryDedupEnabled,
     MemoryDedupThreshold,
+    HistoryGeneration,
     SectionVisibility,
 }
 
@@ -1580,6 +1581,11 @@ impl PresenterProbe {
                     SettingsField::MemoryDedupThreshold => p.set_memory_dedup_threshold(
                         serde_json::from_value(value).map_err(|e| e.to_string())?,
                     ),
+                    SettingsField::HistoryGeneration => {
+                        let settings = serde_json::from_value(value).map_err(|e| e.to_string())?;
+                        let revision = p.snapshot().map_err(|e| e.to_string())?.revision;
+                        p.save_standard(revision, super::StandardSettingsEdit::History(settings)).await
+                    }
                     SettingsField::SectionVisibility => {
                         #[derive(Deserialize)]
                         #[serde(deny_unknown_fields)]

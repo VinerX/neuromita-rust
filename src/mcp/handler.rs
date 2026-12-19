@@ -511,7 +511,7 @@ impl ServerHandler for NeuroMita {
                 &["character","event_id","version"],json!({"character":{"type":"string"},"event_id":{"type":"string","format":"uuid"},"version":{"type":"object"}})),
             admin_write_tool("presenter_settings_write",
                 "Set a supported GUI settings property using its SettingsPresenter.",
-                &["field","value"],json!({"field":{"type":"string","enum":["language","font_size","hide_private","structured_display","voice_volume","voice_in_launcher","voice_in_game","voice_name","memory_dedup_enabled","memory_dedup_threshold","section_visibility"]},"value":{}})),
+                &["field","value"],json!({"field":{"type":"string","enum":["language","font_size","hide_private","structured_display","voice_volume","voice_in_launcher","voice_in_game","voice_name","memory_dedup_enabled","memory_dedup_threshold","history_generation","section_visibility"]},"value":{}})),
             admin_write_tool("presenter_character_profile_save",
                 "Compare-and-set a complete CharacterSettings profile (prompt and operation preset assignments).",
                 &["character","expected_revision","profile"],json!({"character":{"type":"string"},"expected_revision":{"type":"integer","minimum":0},"profile":{"type":"object"}})),
