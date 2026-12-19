@@ -251,6 +251,8 @@ impl Connection {
             return send(tx, route.rejected(reason)).await;
         }
         let id = RequestId(task.req_id);
+        let delivery_scope = scope.clone();
+        let character = task.character;
         let handle = if durable {
             let recovery = recover_player_task(api, &task, &wire, &route);
             match recovery {
@@ -288,6 +290,20 @@ impl Connection {
                     _ = stop.cancelled(), if !durable => break,
                     result = observer.next() => match result {
                         Ok(Some(snapshot)) => {
+                            if let Some(scope) = &delivery_scope {
+                                let valid = api.timeline.lock().map_err(|_| "timeline poisoned".to_owned()).and_then(|timeline| {
+                                    timeline.assert_game_scope(character, Some(scope))
+                                        .and_then(|_| timeline.assert_gameplay_ready())
+                                        .map_err(|error| error.to_string())
+                                });
+                                if let Err(reason) = valid {
+                                    handle.cancel();
+                                    if !stop.is_cancelled() {
+                                        sessions.push(session, route.rejected(reason)).await;
+                                    }
+                                    break;
+                                }
+                            }
                             let frame = route.update(&snapshot);
                             if durable && snapshot.is_resolved() {
                                 if let Err(error) = finish_player_task(&api.timeline, id, &frame) {
@@ -751,20 +767,8 @@ impl TaskRoute {
             if let Some(segments) = result.get_mut("segments").and_then(Value::as_array_mut) {
                 for segment in segments {
                     if let Some(fields) = segment.as_object_mut() {
+                        // Unity executes the validated segment on the actor bound by the stamp.
                         fields.remove("target");
-                        fields.remove("commands");
-                        fields.remove("start_game");
-                        fields.remove("end_game");
-                        fields.remove("intents");
-                        fields.remove("interactions");
-                        fields.remove("animations");
-                        fields.remove("idle_animations");
-                        fields.remove("movement_modes");
-                        fields.remove("visual_effects");
-                        fields.remove("clothes");
-                        fields.remove("music");
-                        fields.remove("face_params");
-                        fields.remove("allow_sleep");
                     }
                 }
             }
@@ -839,4 +843,69 @@ fn accepted(response: &AcceptedResponse) -> Value {
         "response_protocol_version": crate::generation::RESPONSE_PROTOCOL_VERSION, "response": response.text.as_ref(),
         "segments": response.segments.as_ref(), "message_id": unity_id(response.event_id.0),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{character_state::CharacterState, request::TurnIntent, timeline::ContextAnchor};
+
+    #[test]
+    fn exact_gameplay_keeps_validated_actions_without_redirecting_speech() {
+        let session = Uuid::new_v4();
+        let request = RequestId::new();
+        let event = EventId::new();
+        let branch = Uuid::new_v4();
+        let segment: crate::turn::ResponseSegment = serde_json::from_value(json!({
+            "text": "Of course.",
+            "target": "Cappie",
+            "intents": [{"type": "actor.set_scale", "payload": {"scale": 1.15}}],
+            "animations": ["wave"],
+            "allow_sleep": true
+        })).unwrap();
+        let reply = AcceptedResponse {
+            text: Arc::from("Of course."),
+            segments: vec![segment].into(),
+            effects: Vec::new().into(),
+            state_after: CharacterState::default(),
+            event_id: event,
+            context: ContextAnchor { branch_id: branch, through: 1 },
+            audio: None,
+            game_invite: None,
+        };
+        let snapshot = RequestSnapshot {
+            metadata: crate::request::RequestMetadata {
+                id: request,
+                character_id: CharacterId::Kind,
+                source: RequestSource::Game(session),
+                intent: TurnIntent::Reply(event),
+            },
+            streamed_json: None,
+            streamed_text: None,
+            tool_activity: None,
+            revision: 1,
+            state: RequestState::Finished(RequestOutcome::Success(reply)),
+            dataset: Default::default(),
+            cancel_reason: None,
+            durable_resolution: None,
+        };
+        let mut route = TaskRoute::new(&unity_id(request.0), "Kind", "answer");
+        let sandbox = route.update(&snapshot);
+        route.data["hardcore_actor_memory"] = json!({
+            "session_id": unity_id(session),
+            "branch_id": unity_id(branch),
+            "actor_instance_id": "kind_actor",
+            "character_id": "Kind",
+            "epoch": 2
+        });
+        let hardcore = route.update(&snapshot);
+        let before = &sandbox["body"]["result"]["segments"][0];
+        let after = &hardcore["body"]["result"]["segments"][0];
+        assert_eq!(before["target"], "Cappie");
+        let mut expected = before.as_object().unwrap().clone();
+        expected.remove("target");
+        assert_eq!(after, &Value::Object(expected));
+        assert_eq!(hardcore["body"]["data"]["hardcore_actor_memory"], route.data["hardcore_actor_memory"]);
+        assert_eq!(hardcore["status"], "SUCCESS");
+    }
 }
