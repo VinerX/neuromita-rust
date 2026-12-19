@@ -122,6 +122,59 @@ fn knowledge_model(
 
 }
 
+fn knowledge_policy(s: &State, selection: &neuromita::settings::NativeKnowledgeSelection) -> El {
+    use neuromita::retrieval_contract::FusionMode;
+    let stamp = s.standard_stamp(StandardSurface::Rag);
+    let enabled = s.standard_editable() && !s.hub.busy();
+    let modes = [
+        (FusionMode::VectorOnly, "vector", "Векторный", "Vector"),
+        (FusionMode::Union, "union", "Объединение", "Union"),
+        (FusionMode::Intersect { min_methods: 2, require_vector: true }, "intersect", "Пересечение", "Intersection"),
+        (FusionMode::TwoStage, "two-stage", "Два этапа", "Two-stage"),
+        (FusionMode::Rrf { k: 60 }, "rrf", "RRF", "RRF"),
+    ];
+    let mut body = col().w_full().gap(8.0)
+        .child(sk::ink(local(s, "Стратегия объединения результатов", "Result fusion strategy")))
+        .child(row().w_full().gap(6.0).children(modes.into_iter().map(|(fusion, key, ru, en)| {
+            let selected = std::mem::discriminant(&selection.fusion) == std::mem::discriminant(&fusion);
+            let expected = selection.clone();
+            let next = neuromita::settings::NativeKnowledgeSelection { fusion, ..selection.clone() };
+            sk::button_enabled(&format!("rag-fusion-{key}"), local(s, ru, en), None, selected, enabled && !selected, std::convert::identity)
+                .on_press(move |s: &mut State| s.configure_knowledge_at(stamp, &expected, next.clone())).build()
+        })))
+        .child(number(s, Number::RagCache, local(s, "Размер кеша эмбеддингов", "Embedding cache entries")));
+    match selection.fusion {
+        FusionMode::Rrf { .. } => {
+            body = body.child(number(s, Number::RagRrfK, local(s, "Константа ранжирования RRF", "RRF rank constant")));
+        }
+        FusionMode::Intersect { min_methods, require_vector } => {
+            let expected = selection.clone();
+            let next = neuromita::settings::NativeKnowledgeSelection {
+                fusion: FusionMode::Intersect { min_methods, require_vector: !require_vector },
+                ..selection.clone()
+            };
+            let title = local(s, "Требовать совпадение в векторном поиске", "Require a vector match");
+            body = body
+                .child(number(s, Number::RagMinMethods, local(s, "Минимум совпавших методов", "Minimum matching methods")))
+                .child(row().w_full().items_center().gap(10.0)
+                    .child(sk::ink(title.clone()).grow(1.0).wrap())
+                    .child(sk::switch_control("rag-require-vector", title, require_vector, enabled,
+                        move |s| s.configure_knowledge_at(stamp, &expected, next.clone()))));
+        }
+        _ => {}
+    }
+    if selection.reranker.is_some() {
+        let expected = selection.clone();
+        let next = neuromita::settings::NativeKnowledgeSelection { reranker: None, ..selection.clone() };
+        body = body
+            .child(number(s, Number::RagRerankWeight, local(s, "Вес reranker (0–1)", "Reranker weight (0–1)")))
+            .child(number(s, Number::RagRerankLimit, local(s, "Кандидатов для reranker", "Reranker candidates")))
+            .child(button(s, "rag-disable-reranker", local(s, "Отключить reranker", "Disable reranker"), enabled,
+                move |s| s.configure_knowledge_at(stamp, &expected, next.clone())));
+    }
+    body
+}
+
 pub fn models(s:&State,v:&AppSettings,layer:&mut Vec<El>)->El{
     let history=v.history_generation;let stamp=s.standard_stamp(StandardSurface::Rag);let modes=[(HistoryGenerationMode::Off,"Off"),(HistoryGenerationMode::Keyword,"Keyword"),(HistoryGenerationMode::Fts,"FTS"),(HistoryGenerationMode::Vector,"Vector"),(HistoryGenerationMode::Fusion,"Fusion")];
     let rag=col().gap(8.0).child(sk::ink(local(s,"Режим поиска по истории","History retrieval mode"))).child(row().gap(6.0).children(modes.into_iter().map(|(mode,title)|{let available=s.standard_editable()&&super::super::features::knowledge::KnowledgeFeature::mode_available(mode,history.mode,v.native_knowledge.0.is_some());sk::button_enabled(&format!("models-rag-{title}"),title.into(),None,mode==history.mode,available, std::convert::identity).on_press(move|s:&mut State|if available{s.knowledge_mode_at(stamp,history.mode,mode);}).build()})))
@@ -130,6 +183,9 @@ pub fn models(s:&State,v:&AppSettings,layer:&mut Vec<El>)->El{
         .child(number(s,Number::Window,local(s,"Активные сообщения","Active messages")))
         .child(knowledge_model(s, v, neuromita::ai_runtime::AiService::Embedding, layer))
         .child(knowledge_model(s, v, neuromita::ai_runtime::AiService::Reranker, layer))
+        .child(v.native_knowledge.0.as_ref().map(|selection| knowledge_policy(s, selection)).unwrap_or_else(rune::el))
+        .child(if s.hub.busy() { note(s, "Применение модели или параметров…", "Applying model or settings…") }
+            else if let Some(error) = &s.hub.error { sk::hint(error.clone()) } else { rune::el() })
         .child(button(s,"models-open-hub","AI Hub".into(),true,|s|s.navigate(Page::AiHub)));
     col().w_full().gap(12.0)
         .child(section(s,"models-request",local(s,"Поведение запросов","Request behavior"),local(s,"Поведение запросов и работа инструментов. Параметры генерации — в API-пресете.","Request behavior and tools. Generation parameters belong to API presets."),'\u{f085}',true,tools(s,v)))

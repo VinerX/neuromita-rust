@@ -23,6 +23,10 @@ impl HubWorkerAction {
                 settings.select_indexed_knowledge_model(&native, service, model).await?;
                 Ok(WorkerBrowserUpdate::KnowledgeSelected)
             }
+            Self::ConfigureKnowledge { expected, selection } => {
+                settings.apply_native_knowledge(&native, Some(expected), Some(selection)).await?;
+                Ok(WorkerBrowserUpdate::KnowledgeSelected)
+            }
         }
     }
 }

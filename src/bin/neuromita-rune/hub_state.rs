@@ -832,6 +832,19 @@ impl State {
             self.hub.toggle_voice_conversion(&receipt.reference.package_id);
         }
     }
+    pub(super) fn hub_configure_knowledge(
+        &mut self,
+        expected: neuromita::settings::NativeKnowledgeSelection,
+        selection: neuromita::settings::NativeKnowledgeSelection,
+    ) -> bool {
+        let ticket = uuid::Uuid::new_v4();
+        self.hub_submit(
+            Pending::KnowledgeSelection,
+            ticket,
+            Command::HubWorkerAt(ticket, HubWorkerAction::ConfigureKnowledge { expected, selection }),
+        )
+    }
+
     pub fn hub_select(&mut self, receipt: Receipt) {
         if !receipt.selectable {
             return;

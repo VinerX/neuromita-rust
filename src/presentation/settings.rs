@@ -609,7 +609,7 @@ impl SettingsPresenter {
             .await
     }
 
-    async fn apply_native_knowledge(
+    pub async fn apply_native_knowledge(
         &self,
         native: &super::NativeHubApi,
         expected: Option<crate::settings::NativeKnowledgeSelection>,

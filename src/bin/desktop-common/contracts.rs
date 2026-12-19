@@ -428,6 +428,10 @@ pub enum WorkerBrowserCommand {
 pub enum HubWorkerAction {
     Browse(WorkerBrowserCommand),
     SelectKnowledge(neuromita::ai_runtime::AiService, neuromita::settings::InstalledWorkerReference),
+    ConfigureKnowledge {
+        expected: neuromita::settings::NativeKnowledgeSelection,
+        selection: neuromita::settings::NativeKnowledgeSelection,
+    },
 }
 
 pub enum WorkerBrowserUpdate {

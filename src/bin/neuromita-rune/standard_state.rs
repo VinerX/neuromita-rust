@@ -1,6 +1,10 @@
 //! Drafts and operation states for the smaller native settings pages.
 use super::{settings_state::Edit, state::{Connection,State}, components::scoped_combobox::ScopedComboboxState};
-use neuromita::ai_runtime::AiService;
+use neuromita::{
+    ai_runtime::AiService,
+    retrieval_contract::FusionMode,
+    settings::NativeKnowledgeSelection,
+};
 use neuromita::{presentation::StandardSettingsEdit as Section, settings::{AppSettings,HistoryGenerationMode,McpSettings}};
 use rune::TextEdit;
 use neuromita::reminders::TimeZoneId;
@@ -11,13 +15,21 @@ pub(super) enum Number {
     ChatFont, BubbleWidth, ToolDepth, Dedup, Results, Content, Window,
     ScreenQuality, ScreenWidth, ScreenHeight,
     WebcamQuality, WebcamWidth, WebcamHeight,
+    RagCache, RagRrfK, RagMinMethods, RagRerankWeight, RagRerankLimit,
 }
+
+enum NumericChange {
+    Standard(Section),
+    Knowledge(NativeKnowledgeSelection),
+}
+
 impl Number {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 18] = [
         Self::ChatFont, Self::BubbleWidth, Self::ToolDepth, Self::Dedup,
         Self::Results, Self::Content, Self::Window,
         Self::ScreenQuality, Self::ScreenWidth, Self::ScreenHeight,
         Self::WebcamQuality, Self::WebcamWidth, Self::WebcamHeight,
+        Self::RagCache, Self::RagRrfK, Self::RagMinMethods, Self::RagRerankWeight, Self::RagRerankLimit,
     ];
     pub fn key(self) -> &'static str {
         match self {
@@ -27,6 +39,9 @@ impl Number {
             Self::ScreenQuality => "screen-quality", Self::ScreenWidth => "screen-width",
             Self::ScreenHeight => "screen-height", Self::WebcamQuality => "webcam-quality",
             Self::WebcamWidth => "webcam-width", Self::WebcamHeight => "webcam-height",
+            Self::RagCache => "rag-cache", Self::RagRrfK => "rag-rrf-k",
+            Self::RagMinMethods => "rag-min-methods", Self::RagRerankWeight => "rag-reranker-weight",
+            Self::RagRerankLimit => "rag-reranker-limit",
         }
     }
     pub fn surface(self) -> StandardSurface {
@@ -34,7 +49,8 @@ impl Number {
             Self::ChatFont | Self::BubbleWidth => StandardSurface::Chat,
             Self::ToolDepth => StandardSurface::Request,
             Self::Dedup => StandardSurface::Memory,
-            Self::Results | Self::Content | Self::Window => StandardSurface::Rag,
+            Self::Results | Self::Content | Self::Window | Self::RagCache | Self::RagRrfK
+                | Self::RagMinMethods | Self::RagRerankWeight | Self::RagRerankLimit => StandardSurface::Rag,
             Self::ScreenQuality | Self::ScreenWidth | Self::ScreenHeight => StandardSurface::Screen,
             Self::WebcamQuality | Self::WebcamWidth | Self::WebcamHeight => StandardSurface::Webcam,
         }
@@ -46,6 +62,11 @@ impl Number {
             Self::Results => (1, 8, 1), Self::Content => (64, 1200, 16), Self::Window => (1, 64, 1),
             Self::ScreenQuality | Self::WebcamQuality => (1, 100, 5),
             Self::ScreenWidth | Self::ScreenHeight | Self::WebcamWidth | Self::WebcamHeight => (2, 4096, 16),
+            Self::RagCache => (1, 32768, 128),
+            Self::RagRrfK => (1, u32::MAX, 1),
+            Self::RagMinMethods => (1, 4, 1),
+            Self::RagRerankWeight => (0, 1000, 50),
+            Self::RagRerankLimit => (1, 32, 1),
         }
     }
     fn value(self, v: &AppSettings) -> u32 {
@@ -63,17 +84,57 @@ impl Number {
             Self::WebcamQuality => v.capture.camera.jpeg_quality.into(),
             Self::WebcamWidth => v.capture.camera.size.width.into(),
             Self::WebcamHeight => v.capture.camera.size.height.into(),
+            _ => self.knowledge_value(v.native_knowledge.0.as_ref()).unwrap_or_default(),
         }
     }
-    fn display(self,n:u32)->String {if matches!(self,Self::Dedup) {format!("{}.{:03}",n/1000,n%1000)}else{n.to_string()}}
+    fn is_knowledge(self) -> bool {
+        matches!(self, Self::RagCache | Self::RagRrfK | Self::RagMinMethods | Self::RagRerankWeight | Self::RagRerankLimit)
+    }
+    fn knowledge_value(self, settings: Option<&NativeKnowledgeSelection>) -> Option<u32> {
+        let settings = settings?;
+        match self {
+            Self::RagCache => u32::try_from(settings.cache_entries).ok(),
+            Self::RagRrfK => match settings.fusion {
+                FusionMode::Rrf { k } => Some(u32::try_from(k).unwrap_or(u32::MAX)),
+                _ => None,
+            },
+            Self::RagMinMethods => match settings.fusion {
+                FusionMode::Intersect { min_methods, .. } => u32::try_from(min_methods).ok(),
+                _ => None,
+            },
+            Self::RagRerankWeight => settings.reranker.as_ref().map(|rank| u32::from(rank.weight_per_mille)),
+            Self::RagRerankLimit => settings.reranker.as_ref().and_then(|rank| u32::try_from(rank.limit).ok()),
+            _ => None,
+        }
+    }
+    fn knowledge_edit(self, mut settings: NativeKnowledgeSelection, n: u32) -> Option<NativeKnowledgeSelection> {
+        self.knowledge_value(Some(&settings))?;
+        match self {
+            Self::RagCache => settings.cache_entries = n as usize,
+            Self::RagRrfK => settings.fusion = FusionMode::Rrf { k: n as usize },
+            Self::RagMinMethods => {
+                let FusionMode::Intersect { require_vector, .. } = settings.fusion else { return None; };
+                settings.fusion = FusionMode::Intersect { min_methods: n as usize, require_vector };
+            }
+            Self::RagRerankWeight => settings.reranker.as_mut()?.weight_per_mille = n as u16,
+            Self::RagRerankLimit => settings.reranker.as_mut()?.limit = n as usize,
+            _ => return None,
+        }
+        Some(settings)
+    }
+    fn display(self,n:u32)->String {if matches!(self,Self::Dedup | Self::RagRerankWeight) {format!("{}.{:03}",n/1000,n%1000)}else{n.to_string()}}
     fn parse(self,text:&str)->Option<u32> {
         let t=text.trim();
-        if !matches!(self,Self::Dedup) {return t.parse().ok();}
+        if !matches!(self,Self::Dedup | Self::RagRerankWeight) {return t.parse().ok();}
         let (whole,frac)=t.split_once('.').unwrap_or((t,""));
         if whole.is_empty()||!whole.bytes().all(|b|b.is_ascii_digit())||frac.len()>3||!frac.bytes().all(|b|b.is_ascii_digit()) {return None;}
         super::numeric_policy::parse_decimal(t,3,false,false)
     }
-    fn edit(self,v:&AppSettings,n:u32)->Section {match self {
+    fn edit(self, v: &AppSettings, n: u32) -> Option<NumericChange> {
+        if self.is_knowledge() {
+            return self.knowledge_edit(v.native_knowledge.0.clone()?, n).map(NumericChange::Knowledge);
+        }
+        Some(NumericChange::Standard(match self {
         Self::ChatFont=>Section::InterfaceFontSize(n as u16),
         Self::BubbleWidth=>{let mut p=v.interface.chat_presentation;p.max_bubble_width=n as u16;Section::ChatPresentation(p)},
         Self::ToolDepth=>{let mut p=v.tools.clone();p.max_depth=n as u8;Section::Tools(p)},
@@ -101,7 +162,8 @@ impl Number {
             }
             Section::Capture(next)
         }
-    }}
+    }))
+    }
 }
 
 use super::features::{mcp::{McpFeature, Field}, web::{WebFeature, ToolToggle}, knowledge::KnowledgeFeature, reminders::{ReminderFeature, PolicyEdit}};
@@ -301,6 +363,7 @@ impl State {
                 Number::ToolDepth=>v.tools.enabled,
                 Number::Dedup=>v.memory.model_add_dedup_enabled,
                 Number::Results|Number::Content|Number::Window=>v.history_generation.mode!=HistoryGenerationMode::Off,
+                f if f.is_knowledge() => !self.hub.busy() && f.knowledge_value(v.native_knowledge.0.as_ref()).is_some(),
                 _=>true,
             }
         })
@@ -318,9 +381,35 @@ impl State {
         let Some(edit)=self.numeric_ui.get_mut(f)else{return;};let (min,max,inc)=f.bounds();let old=f.value(v);
         let n=if step==0{f.parse(&edit.text).filter(|n|(min..=max).contains(n))}else{Some((i64::from(old)+i64::from(step)*i64::from(inc)).clamp(i64::from(min),i64::from(max)) as u32)};
         let Some(n)=n else{self.error=Some(format!("{}: {}–{}",f.key(),f.display(min),f.display(max)));return;};
-        let action=f.edit(v,n);self.save_standard(action);
-        self.numeric_ui.submit(f,n,self.settings_ui.pending.is_some());
+        match f.edit(v, n) {
+            Some(NumericChange::Standard(action)) => {
+                self.save_standard(action);
+                self.numeric_ui.submit(f, n, self.settings_ui.pending.is_some());
+            }
+            Some(NumericChange::Knowledge(selection)) => {
+                let expected = v.native_knowledge.0.clone().expect("selected knowledge model");
+                self.hub_configure_knowledge(expected, selection);
+                // The selected worker policy is published by Core after it commits.
+                self.numeric_ui.submit(f, n, false);
+            }
+            None => {}
+        }
     }
+    pub(super) fn configure_knowledge_at(
+        &mut self,
+        stamp: StandardStamp,
+        expected: &NativeKnowledgeSelection,
+        selection: NativeKnowledgeSelection,
+    ) {
+        if self.standard_surface(stamp, StandardSurface::Rag)
+            && !self.hub.busy()
+            && self.settings.as_ref().is_some_and(|snapshot| snapshot.values.native_knowledge.0.as_ref() == Some(expected))
+            && expected != &selection
+        {
+            self.hub_configure_knowledge(expected.clone(), selection);
+        }
+    }
+
     pub(super) fn knowledge_picker_enabled(&self, stamp: StandardStamp, service: AiService) -> bool {
         self.standard_surface(stamp, StandardSurface::Rag) && !self.hub.busy()
             && !super::settings_kit::worker_choices_loading(self)
@@ -659,18 +748,41 @@ mod tests {
     #[test]
     fn capture_numeric_settings_update_only_the_selected_source() {
         let baseline = AppSettings::initial_profile();
-        let Section::Capture(screen) = Number::ScreenQuality.edit(&baseline, 35) else { panic!("capture settings") };
+        let Some(NumericChange::Standard(Section::Capture(screen))) = Number::ScreenQuality.edit(&baseline, 35) else { panic!("capture settings") };
         assert_eq!(screen.jpeg_quality, 35);
         assert_eq!(screen.camera, baseline.capture.camera);
         screen.validate().unwrap();
 
-        let Section::Capture(webcam) = Number::WebcamWidth.edit(&baseline, 960) else { panic!("capture settings") };
+        let Some(NumericChange::Standard(Section::Capture(webcam))) = Number::WebcamWidth.edit(&baseline, 960) else { panic!("capture settings") };
         assert_eq!(webcam.camera.size.width, 960);
         assert_eq!(webcam.screen_size, baseline.capture.screen_size);
         assert_eq!(webcam.jpeg_quality, baseline.capture.jpeg_quality);
         webcam.validate().unwrap();
         assert_eq!(Number::ScreenQuality.bounds(), (1, 100, 5));
         assert_eq!(Number::WebcamHeight.bounds(), (2, 4096, 16));
+    }
+
+    #[test]
+    fn native_knowledge_numbers_preserve_model_and_unrelated_policy() {
+        use neuromita::settings::{InstalledWorkerReference, NativeRerankerSelection};
+        let model = InstalledWorkerReference { package_id: "semantic".into(), model_id: "fixture".into() };
+        let selection = NativeKnowledgeSelection {
+            embedding: model.clone(), cache_entries: 1024,
+            fusion: FusionMode::Intersect { min_methods: 2, require_vector: true },
+            reranker: Some(NativeRerankerSelection { model, weight_per_mille: 500, limit: 8 }),
+        };
+        let mut baseline = AppSettings::initial_profile();
+        baseline.native_knowledge.0 = Some(selection.clone());
+        let Some(NumericChange::Knowledge(next)) = Number::RagMinMethods.edit(&baseline, 3) else { panic!("native policy") };
+        assert_eq!(next.fusion, FusionMode::Intersect { min_methods: 3, require_vector: true });
+        assert_eq!(next.embedding, selection.embedding);
+        assert_eq!(next.reranker, selection.reranker);
+        assert_eq!(next.cache_entries, selection.cache_entries);
+        assert!(Number::RagRrfK.edit(&baseline, 60).is_none());
+        let Some(NumericChange::Knowledge(next)) = Number::RagRerankWeight.edit(&baseline, 750) else { panic!("reranking policy") };
+        assert_eq!(next.reranker.as_ref().unwrap().weight_per_mille, 750);
+        assert_eq!(next.fusion, selection.fusion);
+        assert_eq!(Number::RagRerankWeight.parse("0.750"), Some(750));
     }
 
     #[test]
