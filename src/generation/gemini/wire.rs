@@ -636,7 +636,10 @@ pub(super) fn stream_event(
     StreamParser::default().event(data)
 }
 
-pub(super) fn decode(bytes: &[u8]) -> Result<StructuredResponse, GenerationError> {
+pub(super) fn decode(
+    bytes: &[u8],
+    allow_silent_gameplay: bool,
+) -> Result<StructuredResponse, GenerationError> {
     let raw: Value = serde_json::from_slice(bytes)
         .map_err(|_| GenerationError::Response("invalid Gemini JSON".into()))?;
     let response: GenerateResponse = serde_json::from_value(raw.clone())
@@ -683,7 +686,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<StructuredResponse, GenerationError
             "candidate has no answer text".into(),
         ));
     }
-    StructuredResponse::parse(&text)
+    StructuredResponse::parse_for(&text, allow_silent_gameplay)
 }
 
 type ResponseObservation = crate::generation::http::ResponseMetadata;
@@ -742,7 +745,7 @@ mod tests {
     fn native_function_calls_fail_closed_in_stream_and_nonstream_codecs() {
         let item = json!({"candidates":[{"finishReason":"STOP","content":{"parts":[{"functionCall":{"name":"unknown","args":{}}},{"text":"{\"segments\":[{\"text\":\"hello\"}]}"}]}}]});
         assert!(stream_event(&item.to_string()).is_err());
-        assert!(decode(item.to_string().as_bytes()).is_err());
+        assert!(decode(item.to_string().as_bytes(), false).is_err());
     }
 
     #[test]
@@ -1180,7 +1183,7 @@ mod tests {
             Some("{\"segments\":[{\"text\":\"answer\"}]}")
         );
         assert_eq!(
-            decode(&serde_json::to_vec(&body).unwrap())
+            decode(&serde_json::to_vec(&body).unwrap(), false)
                 .unwrap()
                 .full_text()
                 .as_ref(),
@@ -1193,13 +1196,38 @@ mod tests {
         let body = json!({"candidates":[{"content":{"parts":[{"text":
             r#"{"segments":[{"text":"hello","commands":["move"]}]}"#
         }]},"finishReason":"STOP"}]});
-        let response = decode(&serde_json::to_vec(&body).unwrap()).unwrap();
+        let response = decode(&serde_json::to_vec(&body).unwrap(), false).unwrap();
         assert_eq!(response.segments[0].commands, ["move"]);
         assert!(response.ensure_supported_effects().is_err());
         let malformed = json!({"candidates":[{"content":{"parts":[{"text":
             r#"{"segments":[{"text":"hello","unexpected_effect":true}]}"#
         }]},"finishReason":"STOP"}]});
-        assert!(decode(&serde_json::to_vec(&malformed).unwrap()).is_err());
+        assert!(decode(&serde_json::to_vec(&malformed).unwrap(), false).is_err());
+    }
+
+    #[test]
+    fn exact_gameplay_can_decode_an_action_without_speech() {
+        let reply = |segment: Value| {
+            let text = json!({"segments": [segment]}).to_string();
+            serde_json::to_vec(&json!({"candidates":[{"content":{"parts":[{"text": text}]},
+                "finishReason":"STOP"}]})).unwrap()
+        };
+        let action = reply(json!({"text": "", "intents": [
+            {"type": "actor.set_scale", "payload": {"scale": 1.15}}
+        ]}));
+        assert!(matches!(decode(&action, false), Err(GenerationError::EmptySpoken)));
+        let response = decode(&action, true).unwrap();
+        assert_eq!(response.full_text().as_ref(), "");
+        assert_eq!(response.segments[0].intents[0].kind, "actor.set_scale");
+
+        let emotion = reply(json!({"text": "", "emotions": ["happy"]}));
+        assert!(decode(&emotion, true).is_ok());
+
+        let no_action = reply(json!({"text": "", "idle_animations": [" "]}));
+        assert!(matches!(decode(&no_action, true), Err(GenerationError::EmptySpoken)));
+
+        let malformed = reply(json!({"text": "", "intents": [{"type": " "}]}));
+        assert!(matches!(decode(&malformed, true), Err(GenerationError::Response(_))));
     }
 
     #[test]
@@ -1211,9 +1239,9 @@ mod tests {
             json!({"candidates":[]}),
             json!({"candidates":[{"finishReason":"STOP"}]}),
         ] {
-            assert!(decode(&serde_json::to_vec(&body).unwrap()).is_err());
+            assert!(decode(&serde_json::to_vec(&body).unwrap(), false).is_err());
         }
-        assert!(decode(b"not json").is_err());
+        assert!(decode(b"not json", false).is_err());
     }
 
     #[test]

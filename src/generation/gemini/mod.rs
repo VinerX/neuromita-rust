@@ -32,6 +32,7 @@ impl GeminiProvider {
         template: GeminiTemplate,
         observer: &mut dyn GenerationObserver,
     ) -> Result<super::StructuredResponse, GenerationError> {
+        let allow_silent_gameplay = context.allows_silent_gameplay();
         let encoded = wire::encode_observed(
             context.context,
             &template,
@@ -89,7 +90,7 @@ impl GeminiProvider {
                 } else if let Some(call) = streamed.native_call {
                     wire::native_structured(call)
                 } else {
-                    super::StructuredResponse::parse(&streamed.text)
+                    super::StructuredResponse::parse_for(&streamed.text, allow_silent_gameplay)
                 }
             } else {
                 let bytes = super::http::send_json(
@@ -103,7 +104,7 @@ impl GeminiProvider {
                     wire::observation_metadata,
                 )
                 .await?;
-                wire::decode(&bytes)
+                wire::decode(&bytes, allow_silent_gameplay)
             };
             match result {
                 Ok(response) => Ok(response),

@@ -278,6 +278,7 @@ impl OpenAiProvider {
         template: OpenAiTemplate,
         observer: &mut dyn GenerationObserver,
     ) -> Result<StructuredResponse, GenerationError> {
+        let allow_silent_gameplay = input.allows_silent_gameplay();
         let conversation = LlmConversation::from_context_with_window(
             &input.context,
             &input.prepared_knowledge,
@@ -399,7 +400,7 @@ impl OpenAiProvider {
                     (OpenAiProtocol::Responses, None)
                         if result.finish_reason.as_deref() == Some("completed") =>
                     {
-                        StructuredResponse::parse(&result.text)
+                        StructuredResponse::parse_for(&result.text, allow_silent_gameplay)
                     }
                     (_, Some(call))
                         if result.finish_reason.as_deref() == Some("tool_calls")
@@ -408,7 +409,7 @@ impl OpenAiProvider {
                         native_structured(call)
                     }
                     (_, None) if result.finish_reason.as_deref() == Some("stop") => {
-                        StructuredResponse::parse(&result.text)
+                        StructuredResponse::parse_for(&result.text, allow_silent_gameplay)
                     }
                     _ => Err(GenerationError::Response(
                         "provider did not finish stream successfully".into(),
@@ -419,7 +420,7 @@ impl OpenAiProvider {
                     observe(bytes, config.protocol)
                 })
                 .await?;
-                decode(&bytes, config.protocol)
+                decode(&bytes, config.protocol, allow_silent_gameplay)
             };
             if let Err(error) = &result
                 && !matches!(error, GenerationError::EmptySpoken)
@@ -911,7 +912,11 @@ fn observe(bytes: &[u8], protocol: OpenAiProtocol) -> ResponseMetadata {
     }
 }
 
-fn decode(bytes: &[u8], protocol: OpenAiProtocol) -> Result<StructuredResponse, GenerationError> {
+fn decode(
+    bytes: &[u8],
+    protocol: OpenAiProtocol,
+    allow_silent_gameplay: bool,
+) -> Result<StructuredResponse, GenerationError> {
     let body: Value = serde_json::from_slice(bytes)
         .map_err(|_| GenerationError::Response("provider returned invalid JSON".into()))?;
     let metadata = observe(bytes, protocol);
@@ -956,7 +961,7 @@ fn decode(bytes: &[u8], protocol: OpenAiProtocol) -> Result<StructuredResponse, 
         .answer_text
         .filter(|text| !text.trim().is_empty())
         .ok_or_else(|| GenerationError::Response("provider has no answer text".into()))?;
-    StructuredResponse::parse(&text)
+    StructuredResponse::parse_for(&text, allow_silent_gameplay)
 }
 
 #[cfg(test)]
@@ -1080,7 +1085,8 @@ mod tests {
             assert!(
                 decode(
                     &serde_json::to_vec(&body).unwrap(),
-                    OpenAiProtocol::Compatible
+                    OpenAiProtocol::Compatible,
+                    false,
                 )
                 .is_err()
             );
@@ -1093,7 +1099,8 @@ mod tests {
             assert!(
                 decode(
                     &serde_json::to_vec(&body).unwrap(),
-                    OpenAiProtocol::Responses
+                    OpenAiProtocol::Responses,
+                    false,
                 )
                 .is_err()
             );

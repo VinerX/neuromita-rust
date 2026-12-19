@@ -11,7 +11,7 @@ use super::{
     GenerationPreset, ModelMemoryAddPolicy, ProviderKind, ProviderTemplate, StructuredResponse,
     ToolSettings,
 };
-use crate::prompts::PostDslProgram;
+use crate::{game_context::GameExecutor, prompts::PostDslProgram};
 use crate::{character::CharacterContext, knowledge::history_window::HistoryWindow};
 
 pub use crate::generation_contract::GenerationError;
@@ -150,6 +150,14 @@ impl std::ops::Deref for GenerationInput {
     }
 }
 
+impl GenerationInput {
+    pub(crate) fn allows_silent_gameplay(&self) -> bool {
+        self.context.runtime_context.as_ref().is_some_and(|runtime| {
+            runtime.executor == GameExecutor::Unity && runtime.hardcore_scope.is_some()
+        })
+    }
+}
+
 impl ProposedResponse {
     pub fn from_structured(structured: StructuredResponse) -> Result<Self, GenerationError> {
         Self::from_structured_with_memory_policy(structured, ModelMemoryAddPolicy::Ordinary)
@@ -161,17 +169,16 @@ impl ProposedResponse {
         structured: StructuredResponse,
         policy: ModelMemoryAddPolicy,
     ) -> Result<Self, GenerationError> {
-        Self::from_structured_for(structured, policy, crate::game_context::GameExecutor::Native)
+        Self::from_structured_for(structured, policy, GameExecutor::Native, false)
     }
 
     fn from_structured_for(
         mut structured: StructuredResponse,
         policy: ModelMemoryAddPolicy,
-        executor: crate::game_context::GameExecutor,
+        executor: GameExecutor,
+        allow_silent_gameplay: bool,
     ) -> Result<Self, GenerationError> {
-        use crate::game_context::GameExecutor;
-
-        structured.validate()?;
+        structured.validate_for(allow_silent_gameplay)?;
         structured.normalize_segment_hints()?;
         structured.ensure_supported_effects_for(executor)?;
         let text = structured.full_text();
@@ -430,9 +437,13 @@ impl ResponseGenerator {
             .context
             .runtime_context
             .as_ref()
-            .map_or(crate::game_context::GameExecutor::Native, |runtime| runtime.executor);
-        match ProposedResponse::from_structured_for(structured, model_memory_policy, executor)
-        {
+            .map_or(GameExecutor::Native, |runtime| runtime.executor);
+        match ProposedResponse::from_structured_for(
+            structured,
+            model_memory_policy,
+            executor,
+            input.allows_silent_gameplay(),
+        ) {
             Ok(response) => Ok(response.with_character_variables(variables)),
             Err(error) => {
                 observer.failed(&error);

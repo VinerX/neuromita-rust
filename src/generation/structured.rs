@@ -65,6 +65,10 @@ impl StructuredResponse {
     }
 
     pub fn parse(raw: &str) -> Result<Self, GenerationError> {
+        Self::parse_for(raw, false)
+    }
+
+    pub(crate) fn parse_for(raw: &str, allow_silent_gameplay: bool) -> Result<Self, GenerationError> {
         let raw = raw.trim();
         let body = raw.split_once('\n').and_then(|(header, rest)| {
             let tag = header.trim_end().strip_prefix("```")?;
@@ -87,12 +91,24 @@ impl StructuredResponse {
                 "invalid structured response v3");
             GenerationError::Response(format!("invalid structured response v3: {error}"))
         })?;
-        result.validate()?;
+        result.validate_for(allow_silent_gameplay)?;
         Ok(result)
     }
 
     pub fn validate(&self) -> Result<(), GenerationError> {
-        if self.segments.is_empty() || self.full_text().trim().is_empty() {
+        self.validate_for(false)
+    }
+
+    pub(crate) fn validate_for(&self, allow_silent_gameplay: bool) -> Result<(), GenerationError> {
+        let has_spoken_text = !self.full_text().trim().is_empty();
+        let has_gameplay_action = allow_silent_gameplay && self.segments.iter().any(|segment| {
+            segment.intents.iter().any(|intent| intent.kind != "hint.show")
+                || segment.emotions.iter()
+                    .chain(&segment.animations)
+                    .chain(&segment.idle_animations)
+                    .any(|value| !value.trim().is_empty())
+        });
+        if !has_spoken_text && !has_gameplay_action {
             return Err(GenerationError::EmptySpoken);
         }
         if self.segments.iter().any(|segment| {

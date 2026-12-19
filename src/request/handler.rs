@@ -457,10 +457,11 @@ impl MessageHandler {
             record.finish_cancelled();
             return;
         }
+        let voice_options = voice_options.filter(|_| !text.trim().is_empty());
         let voice_attempted = voice_options.is_some();
         let voice_result = match voice_options {
             None => {
-                tracing::debug!("voice synthesis skipped: disabled for request source");
+                tracing::debug!("voice synthesis skipped");
                 Ok(None)
             }
             Some(options) => {
