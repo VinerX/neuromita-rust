@@ -167,9 +167,16 @@ pub(super) struct MessageMenuRead {
     pub copy_text: String,
     pub can_edit: bool,
     pub can_hide: bool,
+    pub diagnostic_request: Option<neuromita::request::RequestId>,
 }
 
-pub(super) enum MessageMenuIntent { Close, Copy(String), Edit, Hide }
+pub(super) enum MessageMenuIntent {
+    Close,
+    Copy(String),
+    Edit,
+    Hide,
+    Diagnostics(neuromita::request::RequestId, super::sandbox_diagnostics::Section),
+}
 
 pub(super) struct MessageEditRead<'a> {
     pub binding: MessageDialogBinding,

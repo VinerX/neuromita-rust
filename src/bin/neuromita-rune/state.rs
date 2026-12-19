@@ -468,7 +468,7 @@ impl State {
         }
     }
     pub(super) fn queue_thumbnail(&mut self) {
-        if self.mount().page() != Some(Page::Sandbox) || !self.sandbox_live() || !self.sandbox_ui.thumbnail_retry.can_send() { return; }
+        if self.mount().page() != Some(Page::Sandbox) || !self.sandbox_connected() || !self.sandbox_ui.thumbnail_retry.can_send() { return; }
         let Some(snapshot) = self.chat.conversation().snapshot() else { return; };
         let fence = neuromita::request::TimelineFence { at:snapshot.at, selection:snapshot.selection };
         let origin = self.origin().expect("live sandbox");
@@ -484,7 +484,7 @@ impl State {
     }
 
     pub(super) fn poll_thumbnail_retry(&mut self, now: f64, tx: &mut rune::Tx) {
-        let active = self.mount().page() == Some(Page::Sandbox) && self.sandbox_live()
+        let active = self.mount().page() == Some(Page::Sandbox) && self.sandbox_connected()
             && (!self.sandbox_ui.thumbnail_retry.waiting() || self.sandbox_ui.messages.thumbnails.next().is_some());
         if self.sandbox_ui.thumbnail_retry.due(active, now) { self.queue_thumbnail(); }
         self.sandbox_ui.thumbnail_retry.sync_wake(now, tx);

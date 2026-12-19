@@ -57,6 +57,35 @@ fn frame(rt: &mut Runtime<State>) {
 }
 
 #[test]
+fn sandbox_read_only_request_context_follows_the_visible_assistant_reply() {
+    let (mut state, mut commands) = State::fixture_with_command_channel();
+    state.connection = Connection::Connected("fixture".into());
+    state.settings = Some(crate::desktop::settings_state::fixture());
+    state.selection = Some(ChatSelection { character: CharacterId::Crazy, revision: 1 });
+    state.navigate(Page::Sandbox);
+    let origin = state.origin().unwrap();
+
+    let mut previous = message(1, MessageRole::Assistant);
+    previous.request_id = Some(RequestId(uuid::Uuid::from_u128(10)));
+    let expected = RequestId(uuid::Uuid::from_u128(20));
+    let mut reply = message(2, MessageRole::Assistant);
+    reply.kind = EventKind::CharacterMessage;
+    reply.speaker = Some(CharacterId::Kind.to_string());
+    reply.request_id = Some(expected);
+    let mut next = snapshot(1, 3, vec![], vec![previous, reply, message(3, MessageRole::User)]);
+    next.read_only = true;
+    assert!(state.observe_conversation(origin, next).is_some());
+    assert!(!state.sandbox_live());
+    while commands.try_recv().is_ok() {}
+
+    state.sandbox_diagnostics();
+
+    assert!(matches!(commands.try_recv().unwrap(), Command::DiagnosticView(actual_origin, _, Some(id))
+        if actual_origin == origin && id == expected));
+    assert!(state.sandbox_ui.diagnostics.open);
+}
+
+#[test]
 fn sandbox_empty_preset_catalog_blocks_send_until_available_and_offers_settings() {
     let (mut state, mut commands) = State::fixture_with_command_channel();
     state.connection = Connection::Connected("fixture".into());

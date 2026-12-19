@@ -178,6 +178,14 @@ pub(super) fn menu_overlay(s: &State, layer: &mut Vec<El>) {
         .item(MenuItem::new(local(s,"Копировать всё","Copy all")).key("sandbox-message-copy").on_select_tx(move |s:&mut State,tx| {
             if let Some(text)=s.message_menu_intent(binding,MessageMenuIntent::Copy(read.copy_text.clone())) {tx.copy(text);}
         }));
+    if let Some(request) = read.diagnostic_request {
+        use crate::desktop::sandbox_diagnostics::Section;
+        menu = menu
+            .item(MenuItem::new(local(s,"Контекст запроса","Request context")).key("sandbox-message-context")
+                .on_select(move |s:&mut State| {s.message_menu_intent(binding,MessageMenuIntent::Diagnostics(request, Section::Prompt));}))
+            .item(MenuItem::new(local(s,"Контекст ответа","Response context")).key("sandbox-message-response")
+                .on_select(move |s:&mut State| {s.message_menu_intent(binding,MessageMenuIntent::Diagnostics(request, Section::Response));}));
+    }
     if read.can_edit {
         menu=menu.item(MenuItem::new(local(s,"Редактировать","Edit")).key("sandbox-message-edit").on_select(move |s:&mut State| {s.message_menu_intent(binding,MessageMenuIntent::Edit);}));
     }

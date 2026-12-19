@@ -228,7 +228,7 @@ impl State {
     pub(in crate::desktop) fn sandbox_stream_region(&self) -> &rune::RetainedRegion { &self.sandbox_ui.stream_region }
 
     pub fn sandbox_open_image(&mut self, id: EventId, part: usize) {
-        if !self.sandbox_live() || self.mount().page() != Some(Page::Sandbox) { return; }
+        if !self.sandbox_connected() || self.mount().page() != Some(Page::Sandbox) { return; }
         let Some(snapshot) = self.chat().conversation().snapshot() else { return; };
         let Some(asset) = self.chat().conversation().history().message(snapshot,id).and_then(|message|super::features::chat::media::image_reference(message,part)) else { return; };
         let fence = TimelineFence { at:snapshot.at, selection:snapshot.selection };
@@ -253,7 +253,7 @@ impl State {
     }
 
     pub fn sandbox_thumbnail_visibility(&mut self, origin: Option<ChatOrigin>, selection: neuromita::timeline::selection::TimelineSelection, key: super::features::chat::media::ThumbnailKey, visible: bool) {
-        if self.mount().page() != Some(Page::Sandbox) || !self.sandbox_live() || self.origin() != origin { return; }
+        if self.mount().page() != Some(Page::Sandbox) || !self.sandbox_connected() || self.origin() != origin { return; }
         let Some(snapshot) = self.chat().conversation().snapshot() else { return; };
         if snapshot.selection != selection || (visible && !key.matches(self.chat().conversation().history().message(snapshot,key.event))) { return; }
         self.sandbox_ui.messages.thumbnails.visibility(key,visible);
@@ -286,13 +286,26 @@ impl State {
     }
 
     pub fn sandbox_diagnostics(&mut self) {
-        if !self.sandbox_live() { return; }
-        let origin = self.origin().expect("live sandbox");
+        let request = self.chat().conversation().snapshot().and_then(|snapshot| {
+            snapshot.messages.iter().rev()
+                .filter(|message| message.role == MessageRole::Assistant)
+                .find_map(|message| message.request_id)
+        });
+        self.open_request_diagnostics(request, super::sandbox_diagnostics::Section::Prompt);
+    }
+
+    pub(super) fn open_request_diagnostics(
+        &mut self,
+        request: Option<neuromita::request::RequestId>,
+        section: super::sandbox_diagnostics::Section,
+    ) {
+        if !self.sandbox_connected() { return; }
+        let origin = self.origin().expect("connected sandbox");
         let ticket = Uuid::new_v4();
-        if self.dispatch(Command::DiagnosticView(origin, ticket)) {
+        if self.dispatch(Command::DiagnosticView(origin, ticket, request)) {
             self.sandbox_ui.set_inspector_tab(InspectorTab::Debug);
             self.sandbox_ui.set_inspector_open(false);
-            self.sandbox_ui.diagnostics.begin(ticket);
+            self.sandbox_ui.diagnostics.begin_at(ticket, section);
         }
     }
 

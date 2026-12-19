@@ -2156,7 +2156,7 @@ fn rune_reactivity_capture_roster_and_diagnostic_receipts_preserve_scope() {
     publish(&mut rt,Update::RosterReceipt(ticket,origin,Err("shared roster fault".into())));settle(&mut rt);
     assert!(rt.stats.rebuilds>before);assert!(rt.state.sandbox_live());assert_eq!(rt.state.error.as_deref(),Some("shared roster fault"));
     rt.update(|s,_|s.sandbox_diagnostics());settle(&mut rt);
-    let ticket=std::iter::from_fn(||rx.try_recv().ok()).find_map(|c|match c{Command::DiagnosticView(o,t)=>{assert_eq!(o,origin);Some(t)},_=>None}).unwrap();
+    let ticket=std::iter::from_fn(||rx.try_recv().ok()).find_map(|c|match c{Command::DiagnosticView(o,t,_)=>{assert_eq!(o,origin);Some(t)},_=>None}).unwrap();
     let before=rt.stats.rebuilds;
     publish(&mut rt,Update::DiagnosticView(origin,uuid::Uuid::new_v4(),None));
     assert_eq!(rt.stats.rebuilds,before);assert!(!rt.state.sandbox_ui.diagnostics.ready());
@@ -2166,7 +2166,7 @@ fn rune_reactivity_capture_roster_and_diagnostic_receipts_preserve_scope() {
     publish(&mut rt,Update::DiagnosticView(origin,ticket,None));
     assert_eq!(rt.stats.rebuilds,before);
     rt.update(|s,_| {s.sandbox_diagnostics();s.navigate(Page::Home);});settle(&mut rt);
-    let ticket=std::iter::from_fn(||rx.try_recv().ok()).find_map(|c|match c{Command::DiagnosticView(_,t)=>Some(t),_=>None}).unwrap();
+    let ticket=std::iter::from_fn(||rx.try_recv().ok()).find_map(|c|match c{Command::DiagnosticView(_,t,_)=>Some(t),_=>None}).unwrap();
     let before=rt.stats.rebuilds;
     publish(&mut rt,Update::DiagnosticView(origin,ticket,None));
     assert_eq!(rt.stats.rebuilds,before);assert!(!rt.state.sandbox_ui.diagnostics.open);

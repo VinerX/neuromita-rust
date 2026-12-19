@@ -225,7 +225,7 @@ pub enum Command {
     Confirm(ChatOrigin),
     Abort(ChatOrigin),
     Diagnostics(ChatOrigin),
-    DiagnosticView(ChatOrigin, uuid::Uuid),
+    DiagnosticView(ChatOrigin, uuid::Uuid, Option<RequestId>),
     NewPreset,
     UpdatePreset(PresetId, neuromita::generation::PresetConnectionEdit),
     DeletePreset(PresetId),

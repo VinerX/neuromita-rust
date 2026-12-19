@@ -568,7 +568,7 @@ impl State {
     }
     pub(super) fn chat_visibility_at(&mut self, binding: Option<ChatVisibilityBinding>, action: super::features::standard_controls::ControlEdit) {
         use super::features::standard_controls::ControlEdit;
-        if !matches!(action, ControlEdit::ChatSystem { .. } | ControlEdit::ChatTimestamps { .. }) { return; }
+        if !matches!(action, ControlEdit::ChatSystem { .. } | ControlEdit::ChatTimestamps { .. } | ControlEdit::Structured { .. }) { return; }
         match binding {
             Some(ChatVisibilityBinding::Settings(stamp)) => self.standard_control_at(stamp, action),
             Some(ChatVisibilityBinding::Sandbox(binding)) if self.inspector_current(binding, super::sandbox_state::InspectorTab::Debug) && self.standard_editable() => self.apply_standard_control(action),

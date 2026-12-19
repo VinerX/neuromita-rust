@@ -45,7 +45,7 @@ pub(super) fn tile(s:&State,snapshot:&ConversationSnapshot,key:ThumbnailKey,seri
     let title=if failed{local(s,"Ошибка загрузки; открыть изображение","Load failed; open image")}else{local(s,"Открыть изображение","Open image")};
     let visible_key=key.clone();
     rune_kit::headless::Button::new(control.key(format!("sandbox-attachment-{}-{part}",id.0)).help(&title))
-        .label(title).disabled(!s.sandbox_live())
+        .label(title).disabled(!s.sandbox_connected())
         .on_press(move |s:&mut State,tx:&mut rune::Tx|if !s.message_image_open(scope,&key,publication){tx.live_only();})
         .build().on_visible(move |s:&mut State,visible,_|s.message_tile_visibility(scope,visible_key.clone(),publication,visible))
 }

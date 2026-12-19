@@ -738,7 +738,7 @@ async fn observe(
                 Some(Command::ReadMessageImage(origin, fence, event, part, ticket)) => conversation.read_message_image(origin, fence, event, part, ticket, publish).await,
                 Some(Command::Confirm(origin)) => conversation.confirm(origin, publish),
                 Some(Command::Abort(origin)) => conversation.abort(origin, publish),
-                Some(Command::DiagnosticView(origin, ticket)) => conversation.diagnostic_view(origin, ticket, publish),
+                Some(Command::DiagnosticView(origin, ticket, request)) => conversation.diagnostic_view(origin, ticket, request, publish),
                 Some(Command::Diagnostics(origin)) => conversation.diagnostics(origin, publish),
                 Some(Command::Select(origin, new_character)) => conversation.select(origin, new_character, publish).await,
                 #[cfg(feature = "rune-ui")]

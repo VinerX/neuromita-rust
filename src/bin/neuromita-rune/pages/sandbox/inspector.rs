@@ -392,18 +392,25 @@ fn debug(s: &State) -> El {
     let selection = s.selection.map(|v|v.revision.to_string()).unwrap_or_else(||"—".into());
     let anchor = s.chat().conversation().snapshot().map(|v|v.at.through.to_string()).unwrap_or_else(||"—".into());
     let revision = s.settings.as_ref().map(|v|v.revision.to_string()).unwrap_or_else(||"—".into());
-    let mut diagnostics = vec![
+    let diagnostics = [
         action(s,"sandbox-debug-request", local(s,"Посмотреть последний запрос","View last request"),
-            Some(''), s.sandbox_live(), InspectorIntent::Diagnostics),
+            Some(''), s.sandbox_connected(), InspectorIntent::Diagnostics),
         action(s,"sandbox-debug-api", local(s,"Открыть API-настройки","Open API settings"),
             Some(''), true, InspectorIntent::OpenApi),
     ];
-    diagnostics.extend(s.settings.as_ref().map(|v|
-        super::super::settings::chat_visibility(s, &v.values, "sandbox-debug-system", false)));
+    let display = s.settings.as_ref().map(|v| {
+        use super::super::settings::{chat_visibility, structured_display};
+        strip(local(s,"Отображение сообщений","Message display"), '\u{f06e}', "sandbox-debug-display",
+            col().w_full().gap(6.0)
+                .child(chat_visibility(s, &v.values, "sandbox-debug-timestamps", true))
+                .child(chat_visibility(s, &v.values, "sandbox-debug-system", false))
+                .child(structured_display(s, &v.values, "sandbox-debug-structured")))
+    });
     col().w_full().gap(16.0)
         .child(strip(local(s,"Контекст сессии","Session context"),'\u{f0ae}',"sandbox-debug-session",col().w_full().gap(6.0)
             .child(field(s,"Персонаж","Character",character)).child(field(s,"Промпты","Prompts",prompt_name(s))).child(field(s,"Модель","Model",model_name(s)))
             .child(field(s,"Ревизия выбора","Selection revision",selection)).child(field(s,"Позиция Timeline","Timeline position",anchor)).child(field(s,"Ревизия настроек","Settings revision",revision))))
+        .children(display)
         .children(action_group("sandbox-debug-actions", vec![
             strip(local(s,"Диагностика","Diagnostics"), '', "sandbox-debug-diagnostics",
                 col().w_full().gap(6.0).children(diagnostics)),

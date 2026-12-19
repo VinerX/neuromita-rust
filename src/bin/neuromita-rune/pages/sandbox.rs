@@ -36,6 +36,7 @@ pub(super) fn character_avatar(s:&State, id:CharacterId, size:f32)->El {
 
 fn header_bar(s: &State, layer: &mut Vec<El>) -> El {
     let model = inspector::model_name(s);
+    let stamp = s.chat_surface_stamp();
     row().key("sandbox-header").w_full().h(42.0).gap(12.0).items_center()
         .child(row().grow(1.0).min_w(0.0).items_center().gap(8.0)
             .child(sk::glyph('\u{f0c3}',19.0,SETTINGS_HERO_ICON))
@@ -45,6 +46,8 @@ fn header_bar(s: &State, layer: &mut Vec<El>) -> El {
             .child(col().key("sandbox-active-model").grow(1.0).min_w(0.0).gap(2.0).items_end()
                 .child(label(local(s,"Модель","Model"),10.0,450.0,SUBTLE))
                 .child(label(&model,12.0,550.0,MUTED).max_w(320.0).w_full().truncate().help(model).align(rune::Align::End)))
+            .child(icon_button("sandbox-request-context", local(s,"Контекст последнего запроса","Last request context"), '\u{f121}', 36.0, s.sandbox_connected(), false)
+                .on_press(move |s: &mut State| if s.chat_surface_current(stamp) { s.sandbox_diagnostics(); }).build())
             .child(inspector::trigger(s)))
 }
 

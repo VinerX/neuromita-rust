@@ -77,10 +77,11 @@ impl ChatPresenter {
     }
 
     pub fn latest_diagnostic_view(&self, character: CharacterId) -> Option<crate::request::DiagnosticView> {
-        self.snapshot().requests.iter().rev()
-            .find(|row| row.metadata.character_id == character)
-            .and_then(|row| self.trace(row.metadata.id))
-            .map(|trace| trace.view())
+        self.api.registry
+            .diagnostics_access(crate::request::DiagnosticScope::character(character))
+            .latest()
+            .ok()
+            .map(|record| record.trace.view())
     }
 
     pub fn reply(

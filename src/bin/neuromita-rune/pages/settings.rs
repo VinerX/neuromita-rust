@@ -109,17 +109,17 @@ fn tabs(s: &State, nav: &SettingsNavigation) -> El {
             .child(el().w_full().h(1.0).fill(c(SETTINGS_BUTTON_BORDER)))
     })
 }
-fn structured_display(s: &State, v: &AppSettings) -> El {
+pub(super) fn structured_display(s: &State, v: &AppSettings, key_prefix: &str) -> El {
     use neuromita::settings::StructuredDisplayMode as Mode;
-    let enabled=s.standard_editable();
-    let stamp=s.standard_stamp(StandardSurface::Chat);
-    let observed=v.interface.structured_display;
+    let binding = s.chat_visibility_binding();
+    let enabled = s.standard_editable() && binding.is_some();
+    let observed = v.interface.structured_display;
     let ru=s.locale.as_str()=="ru";
     col().w_full().gap(6.0)
         .child(sk::ink(if ru {"Структурированный вывод"} else {"Structured output"}))
         .child(row().w_full().gap(6.0).children([(Mode::Off,"off","Выключен","Off"),(Mode::Brief,"brief","Кратко","Brief"),(Mode::Json,"json","JSON","JSON")].into_iter().map(|(mode,key,rus,eng)|
-            sk::button_enabled(&format!("settings-structured-{key}"),if ru {rus.into()}else{eng.into()},None,v.interface.structured_display==mode,enabled, |visual| visual
-                .grow(1.0).min_w(0.0)).on_press(move |s:&mut State|s.standard_control_at(stamp,ControlEdit::Structured{observed,desired:mode})).build())))
+            sk::button_enabled(&format!("{prefix}-{key}", prefix = key_prefix),if ru {rus.into()}else{eng.into()},None,v.interface.structured_display==mode,enabled, |visual| visual
+                .grow(1.0).min_w(0.0)).on_press(move |s:&mut State|s.chat_visibility_at(binding,ControlEdit::Structured{observed,desired:mode})).build())))
 }
 
 pub(super) fn chat_visibility(s: &State, v: &AppSettings, key: &str, timestamps: bool) -> El {
@@ -233,7 +233,7 @@ fn general(s: &State, v: &AppSettings) -> El {
                 .child(super::standard::number(s,super::super::standard_state::Number::BubbleWidth,if s.locale.as_str()=="ru" {"Макс. ширина пузыря (0 = без ограничения)".into()} else {"Max bubble width (0 = unlimited)".into()}))
                 .child(chat_visibility(s,v,"settings-chat-timestamps",true))
                 .child(chat_visibility(s,v,"settings-chat-system",false))
-                .child(structured_display(s,v)),
+                .child(structured_display(s,v,"settings-structured")),
         ))
         .child(sk::collapsible(
             s,

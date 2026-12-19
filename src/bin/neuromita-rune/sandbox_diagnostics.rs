@@ -6,7 +6,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Section {
+pub(super) enum Section {
     #[default]
     Prompt,
     Request,
@@ -33,8 +33,12 @@ pub(super) struct DiagnosticsUi {
 struct DiagnosticBinding { surface: ChatSurfaceStamp, session: Uuid, revision: u64 }
 
 impl DiagnosticsUi {
+    #[cfg(test)]
     pub fn begin(&mut self, ticket: Uuid) {
-        *self = Self { open: true, session: Some(ticket), format: true, ..Default::default() };
+        self.begin_at(ticket, Section::Prompt);
+    }
+    pub fn begin_at(&mut self, ticket: Uuid, section: Section) {
+        *self = Self { open: true, session: Some(ticket), section, format: true, ..Default::default() };
     }
     pub fn observe(&mut self, ticket: Uuid, view: Option<Arc<DiagnosticView>>) -> bool {
         if !self.open || self.ready || self.session != Some(ticket) { return false; }
@@ -141,11 +145,15 @@ fn tab(s:&State, ui:&DiagnosticsUi, binding:DiagnosticBinding, section:Section, 
         .on_press(move|s:&mut State|if let Some(ui)=DiagnosticsUi::at(s,binding) { ui.select_section(section); }).build()
 }
 fn summary(s:&State,v:&DiagnosticView,binding:DiagnosticBinding)->El {
-    let actual=v.usage.actual.as_ref().and_then(|v|v.total_tokens).map(|n|n.to_string()).unwrap_or_else(||"—".into());
-    let estimated=if v.usage.estimated.method.is_empty(){"—".into()}else{format!("~{}",v.usage.estimated.total_tokens)};
+    let exact = v.usage.actual.as_ref();
+    let estimate = &v.usage.estimated;
+    let input = exact.and_then(|usage| usage.input_tokens).map(|count| count.to_string())
+        .unwrap_or_else(|| if estimate.method.is_empty() { "—".into() } else { format!("~{}", estimate.input_tokens) });
+    let output = exact.and_then(|usage| usage.output_tokens).map(|count| count.to_string())
+        .unwrap_or_else(|| if estimate.method.is_empty() { "—".into() } else { format!("~{}", estimate.output_tokens) });
     row().w_full().items_center().gap(12.0)
         .child(label(format!("{} · {} ms",if v.complete{local(s,"Завершён","Complete")}else{local(s,"В процессе","In progress")},v.timing.elapsed_ms),12.0,600.0,TEXT))
-        .child(label(format!("{}: {actual} · {}: {estimated}",local(s,"Токены","Tokens"),local(s,"Оценка","Estimate")),12.0,500.0,MUTED).grow(1.0).truncate())
+        .child(label(format!("{}: {input} · {}: {output}",local(s,"Входные токены","Input tokens"),local(s,"Выходные токены","Output tokens")),12.0,500.0,MUTED).grow(1.0).truncate())
         .child(sk::button("diagnostic-copy-all",local(s,"JSON целиком","Copy all JSON"),None,false, std::convert::identity).on_press(move|s:&mut State,tx: &mut rune::Tx|if let Some(v)=DiagnosticsUi::at(s,binding).and_then(|ui|ui.view.as_deref()){tx.copy(json(v));}).build())
 }
 fn viewer(s:&State,ui:&DiagnosticsUi,v:&DiagnosticView,binding:DiagnosticBinding)->El {
@@ -187,8 +195,8 @@ fn viewer(s:&State,ui:&DiagnosticsUi,v:&DiagnosticView,binding:DiagnosticBinding
 pub(super) fn overlay(s:&State,layer:&mut Vec<El>) {
     let ui=&s.sandbox_ui.diagnostics;
     let Some(binding)=ui.binding(s) else {return;};
-    let body=if let Some(v)=&ui.view{viewer(s,ui,v,binding)}else{sk::hint(if ui.ready(){local(s,"Нет сохранённой трассы запроса.","No retained request trace.")}else{local(s,"Чтение диагностики…","Reading diagnostics…")})};
-    Dialog::new("sandbox-diagnostics",local(s,"Диагностика последнего запроса","Last request diagnostics")).open(true).fit().width(920.0)
+    let body=if let Some(v)=&ui.view{viewer(s,ui,v,binding)}else{sk::hint(if ui.ready(){local(s,"Трасса этого запроса отсутствует в текущем запуске.","This request trace is unavailable in the current run.")}else{local(s,"Чтение диагностики…","Reading diagnostics…")})};
+    Dialog::new("sandbox-diagnostics",local(s,"Контекст запроса","Request context")).open(true).fit().width(920.0)
         .on_close(move|s:&mut State|DiagnosticsUi::close(s,binding)).child(col().w_full().padding(12.0).shrink().min_h(0.0).child(body)).build(&sk::form_kit(),layer);
 }
 

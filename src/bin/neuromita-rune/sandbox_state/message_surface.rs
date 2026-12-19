@@ -40,7 +40,9 @@ impl State {
         let can_hide = last && self.sandbox_live() && !self.group_busy() && self.media_idle() && self.staged_file().is_none() && snapshot.actionable_messages.contains(&event);
         let can_edit = can_hide && message.role==MessageRole::User && message.speaker.as_deref()==Some("player") && message.fields.get("content").is_some_and(serde_json::Value::is_string);
         let fence = TimelineFence { at:snapshot.at, selection:snapshot.selection };
-        Some(MessageMenuRead { binding:MessageMenuBinding { dialog:MessageDialogBinding { scope,ticket }, fence }, event,index,point,copy_text,can_edit,can_hide })
+        let diagnostic_request = (self.sandbox_connected() && message.role == MessageRole::Assistant)
+            .then_some(message.request_id).flatten();
+        Some(MessageMenuRead { binding:MessageMenuBinding { dialog:MessageDialogBinding { scope,ticket }, fence }, event,index,point,copy_text,can_edit,can_hide,diagnostic_request })
     }
     pub(in crate::desktop) fn message_menu_intent(&mut self, binding: MessageMenuBinding, intent: MessageMenuIntent) -> Option<String> {
         if !binding.dialog.scope.current(self) || self.sandbox_ui.messages.menu.at(binding.dialog.ticket).is_none() { return None; }
@@ -54,6 +56,11 @@ impl State {
             MessageMenuIntent::Copy(expected) => {
                 self.sandbox_ui.messages.menu.close(binding.dialog.ticket);
                 (expected==read.copy_text).then_some(read.copy_text)
+            }
+            MessageMenuIntent::Diagnostics(request, section) if read.diagnostic_request == Some(request) => {
+                self.sandbox_ui.messages.menu.close(binding.dialog.ticket);
+                self.open_request_diagnostics(Some(request), section);
+                None
             }
             MessageMenuIntent::Edit if read.can_edit && read.binding.fence==binding.fence => {
                 self.sandbox_ui.messages.menu.close(binding.dialog.ticket);
