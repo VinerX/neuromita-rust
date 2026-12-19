@@ -41,7 +41,7 @@ impl State {
         let can_edit = can_hide && message.role==MessageRole::User && message.speaker.as_deref()==Some("player") && message.fields.get("content").is_some_and(serde_json::Value::is_string);
         let fence = TimelineFence { at:snapshot.at, selection:snapshot.selection };
         let diagnostic_request = (self.sandbox_connected() && message.role == MessageRole::Assistant)
-            .then_some(message.request_id).flatten();
+            .then_some(message.diagnostic_request()).flatten();
         Some(MessageMenuRead { binding:MessageMenuBinding { dialog:MessageDialogBinding { scope,ticket }, fence }, event,index,point,copy_text,can_edit,can_hide,diagnostic_request })
     }
     pub(in crate::desktop) fn message_menu_intent(&mut self, binding: MessageMenuBinding, intent: MessageMenuIntent) -> Option<String> {

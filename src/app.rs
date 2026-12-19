@@ -101,6 +101,7 @@ pub struct RuntimeLimits {
 pub struct ApplicationConfig {
     pub releases: Arc<dyn crate::releases::ReleaseFeed>,
     download_sources_root: Option<std::path::PathBuf>,
+    request_diagnostics_root: Option<std::path::PathBuf>,
     pub migrations: StartupMigrations,
     pub presets: PresetCatalog,
     pub prompts: Option<Arc<PromptCatalog>>,
@@ -149,6 +150,7 @@ impl ApplicationConfig {
         Self {
             releases: Arc::new(crate::releases::GithubReleaseFeed::default()),
             download_sources_root: None,
+            request_diagnostics_root: None,
             migrations: StartupMigrations::new(),
             server: ServerConfig::local_control(bind),
             game_link: None,
@@ -249,6 +251,7 @@ impl ApplicationConfig {
         };
         let mut config =
             Self::with_catalog(PresetCatalog::new(BTreeMap::new()), generator, limits, bind);
+        config.request_diagnostics_root = Some(data_directory.join("RequestContexts"));
         config.timeline = TimelineConfig::Persistent {
             database: data_directory.join("timeline.sqlite3"),
         };
@@ -810,6 +813,7 @@ impl ApplicationLifecycle {
         let ApplicationConfig {
             releases: release_feed,
             download_sources_root,
+            request_diagnostics_root,
             migrations,
             presets,
             prompts,
@@ -1038,9 +1042,10 @@ impl ApplicationLifecycle {
         } else {
             voice
         };
-        let registry = Arc::new(RequestRegistry::new_with_diagnostics(
+        let registry = Arc::new(RequestRegistry::with_archive(
             limits.discovery_buffer.get(),
             crate::request::DiagnosticsLimits::default(),
+            request_diagnostics_root,
         ));
         let selection_updates = timeline
             .lock()

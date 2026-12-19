@@ -5,7 +5,7 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -57,7 +57,7 @@ impl DiagnosticsLimits {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoundedText {
     pub text: String,
     pub bytes: usize,
@@ -92,7 +92,7 @@ fn truncate_utf8(value: &str, limit: usize) -> &str {
     &value[..end]
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RedactionSummary {
     pub credential_occurrences: usize,
     pub auth_url_occurrences: usize,
@@ -339,7 +339,7 @@ fn sanitize_url(token: &str) -> (String, bool) {
     (format!("{scheme}{authority}{tail}"), redacted)
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiagnosisMetadata {
     pub id: Uuid,
     pub character: CharacterId,
@@ -358,20 +358,20 @@ impl From<&RequestMetadata> for DiagnosisMetadata {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TraceMark {
     pub name: String,
     pub offset_ms: u64,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TraceTiming {
     pub started_at_unix_ms: u64,
     pub elapsed_ms: u64,
     pub marks: Vec<TraceMark>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DiagnosticState {
     Pending,
@@ -414,14 +414,14 @@ fn outcome_name(outcome: &RequestOutcome) -> &'static str {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiagnosticTransition {
     pub revision: u64,
     pub phase: EffectPhase,
     pub state: DiagnosticState,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FailureStage {
     Queue,
@@ -453,7 +453,7 @@ impl FailureStage {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TokenEstimatePart {
     pub index: usize,
     pub role: String,
@@ -461,7 +461,7 @@ pub struct TokenEstimatePart {
     pub estimated_tokens: u64,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TokenEstimate {
     pub method: String,
     pub input_chars: usize,
@@ -506,7 +506,7 @@ impl TokenEstimate {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ActualUsage {
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
@@ -523,27 +523,27 @@ impl From<&ProviderUsage> for ActualUsage {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UsageTrace {
     pub estimated: TokenEstimate,
     pub actual: Option<ActualUsage>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PromptMessageTrace {
     pub index: usize,
     pub role: String,
     pub text: BoundedText,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PromptTrace {
     pub system_instruction: Option<BoundedText>,
     pub messages: Vec<PromptMessageTrace>,
     pub messages_truncated: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContextSummary {
     pub branch_id: Uuid,
     pub through: u64,
@@ -553,7 +553,7 @@ pub struct ContextSummary {
     pub accepted_replies: u64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderRequestTrace {
     pub provider: String,
     pub protocol: String,
@@ -565,7 +565,7 @@ pub struct ProviderRequestTrace {
     pub body: BoundedText,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderResponseTrace {
     pub status: Option<u16>,
     pub raw_body: BoundedText,
@@ -574,7 +574,7 @@ pub struct ProviderResponseTrace {
     pub elapsed_ms: u64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DiagnosticOutcome {
     Success {
@@ -1138,7 +1138,7 @@ impl RequestTrace {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiagnosticView {
     pub schema_version: u32,
     pub request: DiagnosisMetadata,

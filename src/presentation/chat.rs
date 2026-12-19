@@ -65,6 +65,10 @@ impl ChatPresenter {
         self.api.registry.trace(id)
     }
 
+    pub fn diagnostic_view(&self, id: RequestId) -> Option<crate::request::DiagnosticView> {
+        self.api.registry.diagnostic_view(id)
+    }
+
     /// Use the same last-retained-request selection as the desktop GUI. A missing
     /// trace is not evidence that a request never existed (retention is bounded).
     pub fn latest_diagnostics(

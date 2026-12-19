@@ -3209,6 +3209,7 @@ mod tests {
         assert_eq!(facts[1].draft.payload["content"], json!([{"text":"I remember"}]));
         assert_ne!(facts[0].draft.payload["request_id"], json!(request));
         assert_eq!(facts[0].draft.payload["request_id"], facts[1].draft.payload["request_id"]);
+        assert_eq!(facts[1].draft.payload["diagnostic_request_id"], json!(request));
         assert_eq!(repo.owners(session).unwrap().len(), CharacterId::ALL.len());
         assert_eq!(repo.selection().unwrap().unwrap().branch_id, root);
         drop(repo);

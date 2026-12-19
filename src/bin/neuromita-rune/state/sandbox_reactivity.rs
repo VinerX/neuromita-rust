@@ -42,7 +42,7 @@ fn request_tick(previous: &ConversationSnapshot, revision: u64, requests: Vec<Re
 }
 
 fn message(id: u128, role: MessageRole) -> ProjectedMessage {
-    ProjectedMessage { event_id: EventId(uuid::Uuid::from_u128(id)), request_id: None,
+    ProjectedMessage { event_id: EventId(uuid::Uuid::from_u128(id)), request_id: None, diagnostic_request_id: None,
         kind: EventKind::PlayerMessage, message_id: id.to_string(), external_message_id: None,
         sequence: id as u64, learned_at: 0, occurred_at_unix_ms: 0, role, speaker: Some("player".into()),
         content: "fixture".into(), fields: Default::default() }
@@ -71,7 +71,8 @@ fn sandbox_read_only_request_context_follows_the_visible_assistant_reply() {
     let mut reply = message(2, MessageRole::Assistant);
     reply.kind = EventKind::CharacterMessage;
     reply.speaker = Some(CharacterId::Kind.to_string());
-    reply.request_id = Some(expected);
+    reply.request_id = Some(RequestId(uuid::Uuid::from_u128(21)));
+    reply.diagnostic_request_id = Some(expected);
     let mut next = snapshot(1, 3, vec![], vec![previous, reply, message(3, MessageRole::User)]);
     next.read_only = true;
     assert!(state.observe_conversation(origin, next).is_some());

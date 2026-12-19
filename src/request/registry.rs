@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    path::PathBuf,
     sync::{Arc, Mutex},
 };
 
@@ -17,18 +18,57 @@ pub(crate) struct RegistryInner {
     records: Mutex<HashMap<RequestId, Arc<RequestRecord>>>,
     accepted: Mutex<Option<broadcast::Sender<RequestHandle>>>,
     diagnostics: Mutex<DiagnosticsStore>,
+    diagnostic_archive: Option<PathBuf>,
 }
 
 impl RegistryInner {
     pub(crate) fn complete(&self, record: &RequestRecord) {
         let mut records = self.records.lock().expect("registry mutex poisoned");
-        if let Some(trace) = record.take_trace() {
+        let trace = record.take_trace();
+        if let Some(trace) = &trace {
             self.diagnostics
                 .lock()
                 .expect("diagnostics mutex poisoned")
-                .complete(trace);
+                .complete(Arc::clone(trace));
         }
         records.remove(&record.snapshot().metadata.id);
+        drop(records);
+        if let (Some(root), Some(trace)) = (&self.diagnostic_archive, trace)
+            && trace.complete
+            && trace.provider_request.is_some()
+            && matches!(trace.outcome, Some(DiagnosticOutcome::Success { .. }
+                | DiagnosticOutcome::PartialError { .. } | DiagnosticOutcome::AcceptedElsewhere { .. }))
+        {
+            if let Err(error) = Self::archive_view(root, &trace.view()) {
+                tracing::warn!(request_id = %trace.metadata.id, %error, "request context archive failed");
+            }
+        }
+    }
+
+    fn archive_view(root: &std::path::Path, view: &DiagnosticView) -> std::io::Result<()> {
+        std::fs::create_dir_all(root)?;
+        let bytes = serde_json::to_vec(view).map_err(std::io::Error::other)?;
+        crate::portable::file_publication::atomic_replace(&root.join(format!("{}.json", view.request.id)), &bytes)
+    }
+
+    fn archived_view(&self, id: RequestId) -> Option<DiagnosticView> {
+        let path = self.diagnostic_archive.as_ref()?.join(format!("{id}.json"));
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(error) => {
+                tracing::warn!(request_id = %id, %error, "request context archive read failed");
+                return None;
+            }
+        };
+        match serde_json::from_slice::<DiagnosticView>(&bytes) {
+            Ok(view) if view.request.id == id.0
+                && view.schema_version == super::diagnostics::DIAGNOSTIC_SCHEMA_VERSION => Some(view),
+            _ => {
+                tracing::warn!(request_id = %id, "invalid archived request context");
+                None
+            }
+        }
     }
 
     pub(crate) fn diagnostics_limits(&self) -> DiagnosticsLimits {
@@ -170,9 +210,18 @@ impl RequestRegistry {
         Self::new_with_diagnostics(discovery_capacity, DiagnosticsLimits::default())
     }
 
+    #[cfg(test)]
     pub(crate) fn new_with_diagnostics(
         discovery_capacity: usize,
         limits: DiagnosticsLimits,
+    ) -> Self {
+        Self::with_archive(discovery_capacity, limits, None)
+    }
+
+    pub(crate) fn with_archive(
+        discovery_capacity: usize,
+        limits: DiagnosticsLimits,
+        diagnostic_archive: Option<PathBuf>,
     ) -> Self {
         let (accepted, _) = broadcast::channel(discovery_capacity);
         Self {
@@ -180,6 +229,7 @@ impl RequestRegistry {
                 records: Mutex::new(HashMap::new()),
                 accepted: Mutex::new(Some(accepted)),
                 diagnostics: Mutex::new(DiagnosticsStore::new(limits)),
+                diagnostic_archive,
             }),
         }
     }
@@ -270,6 +320,10 @@ impl RequestRegistry {
             DiagnosticsLookup::Expired { .. } | DiagnosticsLookup::Missing => None,
         }
     }
+    pub(crate) fn diagnostic_view(&self, id: RequestId) -> Option<DiagnosticView> {
+        self.trace(id).map(|trace| trace.view()).or_else(|| self.inner.archived_view(id))
+    }
+
     pub(crate) fn observe(&self) -> RequestDiscovery {
         let records = self.inner.records.lock().expect("registry mutex poisoned");
         let accepted = self
@@ -461,6 +515,78 @@ mod tests {
                 .diagnostic_errors(DiagnosticScope::character(CharacterId::Kind), 8)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn accepted_request_diagnostics_survive_registry_restart_with_exact_identity() {
+        use crate::{
+            character::{AcceptedResponse, CharacterState},
+            generation::{PreparedRequest, ProviderKind, ProviderReply, ProviderUsage},
+            timeline::ContextAnchor,
+        };
+        use std::time::{Duration, SystemTime};
+
+        let root = std::env::temp_dir().join(format!("nm-request-context-{}", uuid::Uuid::new_v4()));
+        let registry = RequestRegistry::with_archive(4, DiagnosticsLimits::default(), Some(root.clone()));
+        let request = RequestId::new();
+        let branch = crate::timeline::domain::BranchId::new();
+        let record = RequestRecord::new(
+            Box::new(ReactRequest::new(CharacterId::Kind, EventId::new(), "fixture-secret", RequestSource::Presenter)),
+            request,
+            TimelineAdmission {
+                selection: TimelineSelection { branch_id: branch, generation: 1 },
+                context_epoch: 0,
+            },
+            test_configuration(),
+            Arc::downgrade(&registry.inner),
+            None,
+            None,
+        );
+        record.set_redaction_values(vec!["fixture-secret".to_owned()]);
+        record.provider_requested(PreparedRequest {
+            protocol: "google".into(),
+            dialect: "gemini".into(),
+            provider: ProviderKind::Gemini,
+            model: "fixture".into(),
+            endpoint: "https://example.test".into(),
+            temperature: None,
+            max_output_tokens: None,
+            prompt: Vec::new().into(),
+            payload_json: "request fixture-secret".into(),
+            captured_at: SystemTime::now(),
+        });
+        record.provider_replied(ProviderReply {
+            status: Some(200),
+            raw_body: "response fixture-secret".into(),
+            answer_text: Some("reply".into()),
+            complete: true,
+            finish_reason: None,
+            usage: Some(ProviderUsage { input_tokens: Some(123), output_tokens: Some(9), total_tokens: Some(132) }),
+            elapsed: Duration::ZERO,
+        });
+        let event = EventId::new();
+        record.finish(RequestOutcome::Success(AcceptedResponse {
+            game_invite: None,
+            text: "reply".into(),
+            segments: Vec::new().into(),
+            effects: Vec::new().into(),
+            state_after: CharacterState { accepted_replies: 1, revision: 1, attitude: 60.0, boredom: 10.0, stress: 5.0 },
+            event_id: event,
+            context: ContextAnchor { branch_id: branch.0, through: 1 },
+            audio: None,
+        }));
+        let original = registry.diagnostic_view(request).unwrap();
+        drop(registry);
+        let reopened = RequestRegistry::with_archive(4, DiagnosticsLimits::default(), Some(root.clone()));
+        let archived = reopened.diagnostic_view(request).unwrap();
+        assert_eq!(archived.request.id, request.0);
+        assert!(archived.complete);
+        assert!(matches!(archived.outcome, Some(DiagnosticOutcome::Success { event_id }) if event_id == event.0));
+        assert_eq!(archived.usage.actual.as_ref().unwrap().input_tokens, Some(123));
+        assert_eq!(serde_json::to_value(&archived).unwrap(), serde_json::to_value(&original).unwrap());
+        assert!(!std::fs::read_to_string(root.join(format!("{request}.json"))).unwrap().contains("fixture-secret"));
+        assert!(reopened.diagnostic_view(RequestId::new()).is_none());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

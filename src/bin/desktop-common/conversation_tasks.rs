@@ -240,7 +240,7 @@ impl<'a> ConversationTasks<'a> {
     ) {
         if self.accepts(origin) {
             let view = match request {
-                Some(id) => self.api.chat.trace(id).map(|trace| trace.view()),
+                Some(id) => self.api.chat.diagnostic_view(id),
                 None => self.api.chat.latest_diagnostic_view(origin.character),
             };
             publish(Update::DiagnosticView(origin, ticket, view.map(Arc::new)));

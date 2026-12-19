@@ -1053,6 +1053,9 @@ fn copy_sandbox_checkpoint(
             draft.payload.insert("copied_control".into(), json!({"kind": original_kind, "source_branch": fact.branch_id, "sequence": fact.sequence}));
         } else {
             if let Some(request) = draft.payload.get("request_id").and_then(Value::as_str).and_then(|value| Uuid::parse_str(value).ok()) {
+                if draft.kind == EventKind::CharacterMessage {
+                    draft.payload.entry("diagnostic_request_id".to_owned()).or_insert_with(|| json!(request));
+                }
                 let copied = requests.entry(request).or_insert_with(Uuid::new_v4);
                 draft.payload.insert("request_id".into(), json!(copied));
             }

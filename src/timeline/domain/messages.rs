@@ -23,6 +23,7 @@ pub enum MessageRole {
 pub struct ProjectedMessage {
     pub event_id: EventId,
     pub request_id: Option<RequestId>,
+    pub diagnostic_request_id: Option<RequestId>,
     pub kind: EventKind,
     pub message_id: String,
     pub external_message_id: Option<String>,
@@ -33,6 +34,12 @@ pub struct ProjectedMessage {
     pub speaker: Option<String>,
     pub content: String,
     pub fields: Map<String, Value>,
+}
+
+impl ProjectedMessage {
+    pub fn diagnostic_request(&self) -> Option<RequestId> {
+        self.diagnostic_request_id.or(self.request_id)
+    }
 }
 
 fn projected_text(content: &Value) -> String {
@@ -136,6 +143,10 @@ impl MessagePayload for ProjectedMessage {
             request_id: draft
                 .payload
                 .get("request_id")
+                .and_then(Value::as_str)
+                .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                .map(RequestId),
+            diagnostic_request_id: draft.payload.get("diagnostic_request_id")
                 .and_then(Value::as_str)
                 .and_then(|id| uuid::Uuid::parse_str(id).ok())
                 .map(RequestId),

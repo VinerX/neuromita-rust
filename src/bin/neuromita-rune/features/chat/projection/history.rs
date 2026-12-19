@@ -248,7 +248,7 @@ mod tests {
     use neuromita::{character::CharacterId, timeline::{conversation::ConversationSpeaker, domain::{BranchId, EventKind}}};
 
     fn message(id: u128, role: MessageRole) -> Arc<ProjectedMessage> {
-        Arc::new(ProjectedMessage { event_id: EventId(uuid::Uuid::from_u128(id)), request_id: None,
+        Arc::new(ProjectedMessage { event_id: EventId(uuid::Uuid::from_u128(id)), request_id: None, diagnostic_request_id: None,
             kind: EventKind::PlayerMessage, message_id: id.to_string(), external_message_id: None,
             sequence: id as u64, learned_at: 0, occurred_at_unix_ms: 0, role, speaker: None,
             content: "fixture".into(), fields: Default::default() })

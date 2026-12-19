@@ -289,7 +289,7 @@ impl State {
         let request = self.chat().conversation().snapshot().and_then(|snapshot| {
             snapshot.messages.iter().rev()
                 .filter(|message| message.role == MessageRole::Assistant)
-                .find_map(|message| message.request_id)
+                .find_map(|message| message.diagnostic_request())
         });
         self.open_request_diagnostics(request, super::sandbox_diagnostics::Section::Prompt);
     }
