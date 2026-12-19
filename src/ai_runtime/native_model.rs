@@ -725,10 +725,11 @@ impl NativeModelProcess {
             WORKER_PRECOMPILE_DEADLINE
         } else if matches!(command, "stream_start" | "stream_push" | "stream_finish" | "stream_cancel") {
             self.launch.request_timeout.min(Duration::from_secs(10))
-        } else if matches!(command, "warmup" | "infer")
-            && (matches!(self.vendor_contract, Some(VendorWorkerContract::F5))
-                || (self.launch.backend == NativeBackend::Trt
-                    && matches!(self.vendor_contract, Some(VendorWorkerContract::FishSpeech))))
+        } else if (command == "warmup" && matches!(self.vendor_contract, Some(VendorWorkerContract::Rvc)))
+            || (matches!(command, "warmup" | "infer")
+                && (matches!(self.vendor_contract, Some(VendorWorkerContract::F5))
+                    || (self.launch.backend == NativeBackend::Trt
+                        && matches!(self.vendor_contract, Some(VendorWorkerContract::FishSpeech)))))
         {
             self.launch.request_timeout.max(Duration::from_secs(180))
         } else {
