@@ -1265,6 +1265,7 @@ impl ApplicationLifecycle {
                     timeline: Arc::clone(&bindings.timeline),
                     timeline_assets: bindings.timeline_assets.clone(),
                     chat: Arc::clone(&bindings.chat),
+                    speech_capture: speech_capture.clone(),
                 })),
             ));
         }

@@ -4,7 +4,13 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{ai_runtime::AiService, audio::controller::SpeechSessionStamp, identity::CharacterId};
 
-/// Shared application speech capture administration for GUI and MCP clients.
+enum CaptureTrigger {
+    Configured,
+    VoiceActivity,
+    GameHold,
+}
+
+/// Shared application speech capture administration for GUI, MCP and Unity clients.
 /// Neither interface owns a separate ASR worker, controller, or transcript queue.
 #[derive(Clone)]
 pub(crate) struct SharedSpeechCapture {
@@ -12,7 +18,8 @@ pub(crate) struct SharedSpeechCapture {
     pub(crate) runtime: super::RuntimeStatePresenter,
     pub(crate) recognizer: Option<Arc<dyn crate::audio::session::SpeechTranscriber>>,
     pub(crate) audio_input: Arc<crate::audio::input_owner::AudioInputOwner>,
-    pub(crate) controller: Arc<tokio::sync::Mutex<crate::audio::controller::SpeechSessionController>>,
+    pub(crate) controller:
+        Arc<tokio::sync::Mutex<crate::audio::controller::SpeechSessionController>>,
     pub(crate) transcripts: Arc<crate::audio::transcript_bridge::SpeechTranscriptHub>,
     pub(crate) stop: CancellationToken,
 }
@@ -32,8 +39,61 @@ impl SharedSpeechCapture {
         expected: Option<SpeechSessionStamp>,
         hold: Option<uuid::Uuid>,
     ) -> Result<(), String> {
-        if self.stop.is_cancelled() {
-            return Err("application is stopping".into());
+        self.start_destination(
+            self.transcripts.destination(character, selection_revision),
+            ffmpeg,
+            ffplay,
+            if voice_activity {
+                CaptureTrigger::VoiceActivity
+            } else {
+                CaptureTrigger::Configured
+            },
+            expected,
+            hold,
+            self.stop.child_token(),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub(crate) async fn start_game_hold(
+        &self,
+        destination: Arc<dyn crate::audio::session::SpeechConversation>,
+        hold: uuid::Uuid,
+        stop: CancellationToken,
+    ) -> Result<SpeechSessionStamp, String> {
+        use crate::audio::controller::SpeechSessionPhase;
+        let expected = self.controller.lock().await.observation().stamp();
+        if !matches!(
+            expected.phase,
+            SpeechSessionPhase::Stopped | SpeechSessionPhase::Failed
+        ) {
+            return Err("another speech capture is running".into());
+        }
+        self.start_destination(
+            destination,
+            Default::default(),
+            Default::default(),
+            CaptureTrigger::GameHold,
+            Some(expected),
+            Some(hold),
+            stop,
+        )
+        .await
+    }
+
+    async fn start_destination(
+        &self,
+        destination: Arc<dyn crate::audio::session::SpeechConversation>,
+        ffmpeg: std::path::PathBuf,
+        ffplay: std::path::PathBuf,
+        trigger: CaptureTrigger,
+        expected: Option<SpeechSessionStamp>,
+        hold: Option<uuid::Uuid>,
+        stop: CancellationToken,
+    ) -> Result<SpeechSessionStamp, String> {
+        if self.stop.is_cancelled() || stop.is_cancelled() {
+            return Err("application or capture is stopping".into());
         }
         let settings = self
             .settings
@@ -79,18 +139,23 @@ impl SharedSpeechCapture {
             ffplay,
         )
         .map_err(|error| error.to_string())?;
-        let config = if voice_activity {
-            config.with_voice_activity()
-        } else {
-            config
+        let config = match trigger {
+            CaptureTrigger::GameHold => {
+                if !matches!(preferences.input_mode.as_str(), "radio" | "push_to_talk") {
+                    return Err("manual game capture requires push-to-talk or radio mode".into());
+                }
+                config.with_one_shot_hold()
+            }
+            CaptureTrigger::VoiceActivity => config.with_voice_activity(),
+            CaptureTrigger::Configured => config,
         };
         let handler = crate::audio::session::SpeechInputHandler::new(
             Arc::clone(recognizer),
-            self.transcripts.destination(character, selection_revision),
+            destination,
             crate::audio::controller::playback(&config),
         );
         self.audio_input
-            .start_capture_at(handler, self.stop.child_token(), config, expected, hold)
+            .start_capture_at(handler, stop, config, expected, hold)
             .await
             .map_err(|error| error.to_string())
     }
@@ -100,12 +165,35 @@ impl SharedSpeechCapture {
     }
 
     pub(crate) async fn stop_at(&self, expected: SpeechSessionStamp) -> Result<(), String> {
-        self.audio_input.stop_capture_at(Some(expected)).await.map_err(|error| error.to_string())
+        self.audio_input
+            .stop_capture_at(Some(expected))
+            .await
+            .map_err(|error| error.to_string())
     }
 
-    pub(crate) async fn begin_hold(&self, expected: SpeechSessionStamp, hold: uuid::Uuid) -> Result<(), String> {
-        if self.stop.is_cancelled() { return Err("application is stopping".into()); }
-        self.controller.lock().await.begin_hold(expected, hold).await.map_err(|error| error.to_string())
+    pub(crate) async fn begin_hold(
+        &self,
+        expected: SpeechSessionStamp,
+        hold: uuid::Uuid,
+    ) -> Result<(), String> {
+        if self.stop.is_cancelled() {
+            return Err("application is stopping".into());
+        }
+        self.controller
+            .lock()
+            .await
+            .begin_hold(expected, hold)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    pub(crate) async fn finish_game_hold(&self, hold: uuid::Uuid) -> Result<(), String> {
+        self.controller
+            .lock()
+            .await
+            .finish_hold(hold)
+            .await
+            .map_err(|error| error.to_string())
     }
 
     pub(crate) async fn end_hold(&self, hold: uuid::Uuid) {

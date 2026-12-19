@@ -168,7 +168,7 @@ impl AudioInputOwner {
         stop: CancellationToken,
         config: SpeechCaptureConfig,
     ) -> Result<(), SpeechCaptureError> {
-        self.start_capture_at(handler, stop, config, None, None).await
+        self.start_capture_at(handler, stop, config, None, None).await.map(|_| ())
     }
 
     pub(crate) async fn start_capture_at(
@@ -178,7 +178,7 @@ impl AudioInputOwner {
         config: SpeechCaptureConfig,
         expected: Option<SpeechSessionStamp>,
         hold: Option<uuid::Uuid>,
-    ) -> Result<(), SpeechCaptureError> {
+    ) -> Result<SpeechSessionStamp, SpeechCaptureError> {
         let _operation = self.operation.lock().await;
         if self.lifetime.is_cancelled() || stop.is_cancelled() {
             return Err(SpeechCaptureError::Stopped);
@@ -187,13 +187,18 @@ impl AudioInputOwner {
         if let Some(expected) = expected {
             capture.require_stamp(expected).await?;
         }
+        let monitor_running = self.updates.borrow().running;
+        if config.one_shot_hold && (monitor_running || self.suspended.lock().await.is_some()) {
+            return Err(SpeechCaptureError::AlreadyRunning);
+        }
         self.stop_watcher().await;
         self.monitor.lock().await.stop().await;
         self.suspended.lock().await.take();
         if self.lifetime.is_cancelled() || stop.is_cancelled() {
             return Err(SpeechCaptureError::Stopped);
         }
-        capture.start_with_hold(handler, stop, config, hold).await
+        capture.start_with_hold(handler, stop, config, hold).await?;
+        Ok(capture.observation().stamp())
     }
 
     pub async fn stop_capture(&self) {

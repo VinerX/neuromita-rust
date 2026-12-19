@@ -2,6 +2,7 @@
 //! the lifetime of the application; request state is owned by RequestHandle.
 mod camera;
 mod unity;
+mod unity_speech;
 pub(crate) use unity::recover_committed_deliveries;
 
 use crate::{
@@ -847,6 +848,7 @@ pub(crate) struct GameLinkServices {
     pub(crate) timeline: Arc<Mutex<crate::timeline::SessionTimeline>>,
     pub(crate) timeline_assets: Option<Arc<crate::timeline::storage::assets::TimelineAssetStore>>,
     pub(crate) chat: Arc<crate::request::ChatApiState>,
+    pub(crate) speech_capture: crate::presentation::speech_capture::SharedSpeechCapture,
 }
 
 impl GameLinkLifecycle {

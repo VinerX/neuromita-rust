@@ -132,12 +132,20 @@ pub struct SpeechCaptureConfig {
     pub threshold: VoiceThreshold,
     pub segment: SegmentConfig,
     pub radio_mode: bool,
+    pub(crate) one_shot_hold: bool,
 }
 
 impl SpeechCaptureConfig {
     pub(crate) fn with_voice_activity(mut self) -> Self {
         self.segment.mode = SpeechMode::Automatic;
         self.radio_mode = false;
+        self
+    }
+
+    pub(crate) fn with_one_shot_hold(mut self) -> Self {
+        self.segment.mode = SpeechMode::PushToTalk;
+        self.radio_mode = false;
+        self.one_shot_hold = true;
         self
     }
 
@@ -206,6 +214,7 @@ impl SpeechCaptureConfig {
             threshold,
             segment,
             radio_mode: preferences.input_mode == "radio",
+            one_shot_hold: false,
         })
     }
 }
@@ -314,7 +323,9 @@ impl SpeechSessionController {
                 "application is shutting down".into(),
             ));
         }
-        if hold.is_some() && (config.segment.mode != SpeechMode::PushToTalk || config.radio_mode) {
+        if (hold.is_some() && (config.segment.mode != SpeechMode::PushToTalk || config.radio_mode))
+            || (config.one_shot_hold && hold.is_none())
+        {
             return Err(SpeechCaptureError::HoldConflict);
         }
         self.epoch = uuid::Uuid::new_v4();
@@ -355,7 +366,7 @@ impl SpeechSessionController {
         self.sender.send_replace(SpeechSessionObservation {
             generation: self.epoch,
             snapshot: SpeechSessionSnapshot { phase: SpeechSessionPhase::Listening, last_error: None },
-            manual_hold: mode == SpeechMode::PushToTalk && !config.radio_mode,
+            manual_hold: mode == SpeechMode::PushToTalk && !config.radio_mode && !config.one_shot_hold,
         });
         let sender = self.sender.clone();
         let run_stop = stop.child_token();
@@ -375,7 +386,7 @@ impl SpeechSessionController {
                             AsrCaptureHealth::Unavailable => Some("ASR unavailable; reinitialize before another recording".to_owned()),
                         };
                         sender.send_if_modified(|observation| {
-                            if observation.generation != capture_session_id { return false; }
+                            if observation.generation != capture_session_id || observation.snapshot.phase != SpeechSessionPhase::Listening { return false; }
                             observation.snapshot = SpeechSessionSnapshot { phase: SpeechSessionPhase::Listening, last_error };
                             true
                         });
@@ -412,6 +423,9 @@ impl SpeechSessionController {
     pub async fn press(&mut self, pressed: bool) -> Result<(), SpeechCaptureError> {
         self.reap().await;
         let active = self.active.as_mut().ok_or(SpeechCaptureError::NotRunning)?;
+        if active.restart.config.one_shot_hold {
+            return Err(SpeechCaptureError::HoldConflict);
+        }
         active.control.send(SpeechControl::PushToTalk(pressed)).await
             .map_err(|_| SpeechCaptureError::NotRunning)?;
         active.hold = if pressed { HoldOwner::Unscoped } else { HoldOwner::Released };
@@ -422,7 +436,9 @@ impl SpeechSessionController {
         self.require_stamp(expected).await?;
         if expected.phase != SpeechSessionPhase::Listening { return Err(SpeechCaptureError::HoldConflict); }
         let active = self.active.as_mut().ok_or(SpeechCaptureError::NotRunning)?;
-        if active.restart.config.segment.mode != SpeechMode::PushToTalk || active.restart.config.radio_mode {
+        if active.restart.config.segment.mode != SpeechMode::PushToTalk
+            || active.restart.config.radio_mode || active.restart.config.one_shot_hold
+        {
             return Err(SpeechCaptureError::HoldConflict);
         }
         if active.hold == HoldOwner::Scoped(hold) { return Ok(()); }
@@ -434,16 +450,34 @@ impl SpeechSessionController {
 
     pub(crate) async fn end_hold(&mut self, hold: uuid::Uuid) {
         self.reap().await;
-        if let Some(active) = self.active.as_mut().filter(|active| active.hold == HoldOwner::Scoped(hold)) {
+        if let Some(active) = self.active.as_mut().filter(|active| active.hold == HoldOwner::Scoped(hold) && !active.restart.config.one_shot_hold) {
             active.hold = HoldOwner::Released;
             let _ = active.control.send(SpeechControl::PushToTalk(false)).await;
         }
+    }
+
+    pub(crate) async fn finish_hold(&mut self, hold: uuid::Uuid) -> Result<(), SpeechCaptureError> {
+        self.reap().await;
+        let active = self.active.as_mut().filter(|active|
+            active.hold == HoldOwner::Scoped(hold) && active.restart.config.one_shot_hold
+        ).ok_or(SpeechCaptureError::HoldConflict)?;
+        active.control.send(SpeechControl::FinishHold).await.map_err(|_| SpeechCaptureError::NotRunning)?;
+        active.hold = HoldOwner::Released;
+        self.sender.send_if_modified(|observation| {
+            if observation.snapshot.phase != SpeechSessionPhase::Listening { return false; }
+            observation.snapshot.phase = SpeechSessionPhase::Stopping;
+            true
+        });
+        Ok(())
     }
 
     pub async fn suspend(&mut self) -> Option<SuspendedCapture> {
         self.reap().await;
         let mut restart = self.active.as_ref()?.restart.clone();
         self.stop().await;
+        if restart.config.one_shot_hold {
+            return None;
+        }
         restart.epoch = self.epoch;
         Some(restart)
     }
@@ -614,6 +648,39 @@ mod tests {
         owner.press(false).await.unwrap();
         assert_eq!(owner.active.as_ref().unwrap().hold, HoldOwner::Released);
         owner.stop().await;
+        assert_eq!(owner.snapshot().phase, SpeechSessionPhase::Stopped);
+    }
+
+    #[tokio::test]
+    async fn one_shot_hold_is_owned_until_release_and_cannot_be_resumed() {
+        let mut owner = SpeechSessionController::default();
+        let hold = uuid::Uuid::new_v4();
+        let (_send, receive) = mpsc::channel(1);
+        owner.start_with(
+            fixture_handler(), CancellationToken::new(), fixture_config().with_one_shot_hold(), Some(hold),
+            |_| Ok(Box::new(FixtureCapture(receive))),
+        ).await.unwrap();
+        let mut observed = owner.observe();
+        let stamp = observed.borrow_and_update().stamp();
+        assert!(!observed.borrow().manual_hold);
+        assert!(matches!(owner.press(false).await, Err(SpeechCaptureError::HoldConflict)));
+        assert!(matches!(owner.begin_hold(stamp, uuid::Uuid::new_v4()).await, Err(SpeechCaptureError::HoldConflict)));
+        assert!(matches!(owner.finish_hold(uuid::Uuid::new_v4()).await, Err(SpeechCaptureError::HoldConflict)));
+        owner.finish_hold(hold).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if observed.borrow_and_update().snapshot.phase == SpeechSessionPhase::Stopped { break; }
+                observed.changed().await.unwrap();
+            }
+        }).await.unwrap();
+        assert_eq!(observed.borrow().generation, stamp.generation);
+
+        let (_send, receive) = mpsc::channel(1);
+        owner.start_with(
+            fixture_handler(), CancellationToken::new(), fixture_config().with_one_shot_hold(), Some(hold),
+            |_| Ok(Box::new(FixtureCapture(receive))),
+        ).await.unwrap();
+        assert!(owner.suspend().await.is_none());
         assert_eq!(owner.snapshot().phase, SpeechSessionPhase::Stopped);
     }
 

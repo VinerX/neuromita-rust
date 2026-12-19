@@ -50,6 +50,7 @@ enum Command {
     CreateTask(Task),
     ActionReceipt { character: CharacterId, data: ActionReceiptData },
     SpeechState { active: bool, character: String },
+    AsrPttState { active: bool, session_id: String, generation: u64, cancelled: bool },
 }
 
 #[derive(Deserialize)]
@@ -80,7 +81,9 @@ fn unity_id(id: Uuid) -> String {
 }
 
 #[derive(Default)]
-pub(super) struct Connection;
+pub(super) struct Connection {
+    speech: super::unity_speech::ManualCapture,
+}
 
 impl Connection {
     pub(super) async fn handle(
@@ -180,6 +183,13 @@ impl Connection {
                     Err(TimelineError::Invalid("Unity game hello is required"))
                 };
                 send(tx, result.unwrap_or_else(|reason| error(None, "action_receipt_rejected", reason))).await
+            }
+            Command::AsrPttState { active, session_id, generation, cancelled } => {
+                if !lease.session.is_some_and(|session| unity_id(session) == session_id) || (active && cancelled) {
+                    return send(tx, error(None, "invalid_capture", "invalid Unity speech session or state")).await;
+                }
+                self.speech.command(&api.speech_capture, tx, &lease.stop, session_id, generation, active, cancelled).await;
+                Ok(())
             }
             Command::SpeechState { active, character } => {
                 tracing::trace!(active, %character, "Unity speech state");
@@ -399,6 +409,7 @@ async fn send(tx: &mpsc::Sender<Value>, frame: Value) -> io::Result<()> {
 pub(super) fn settings_frame(snapshot: &SettingsSnapshot) -> Value {
     let camera = snapshot.values.capture.game_camera;
     let enabled = camera.enabled && camera.on_demand;
+    let asr = &snapshot.values.speech.asr;
     json!({
         "type": "loaded_settings",
         "body": {
@@ -410,7 +421,14 @@ pub(super) fn settings_frame(snapshot: &SettingsSnapshot) -> Value {
             "MITA_CAMERA_CONTINUOUS": false,
             "MITA_CAMERA_FRAMES_TO_SEND": camera.frames_to_send,
             "MITA_CAMERA_USE_FILE_TRANSFER": false,
-            "MIC_ACTIVE": false,
+            "MIC_ACTIVE": super::unity_speech::manual_enabled(asr),
+            "MIC_INSTANT_SENT": asr.instant_send,
+            "MIC_MUTE_WHILE_SPEAKING": asr.pause_while_speaking,
+            "ASR_INPUT_MODE": match asr.input_mode.as_str() {
+                "push_to_talk" => "ptt",
+                "radio" => "radio",
+                _ => "vad",
+            },
         },
     })
 }

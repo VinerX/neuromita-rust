@@ -180,6 +180,7 @@ impl SpeechConversation for ChatReplyTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpeechControl {
     PushToTalk(bool),
+    FinishHold,
     Reset,
     CancelPlayback,
 }
@@ -552,7 +553,9 @@ impl SpeechInputHandler {
                 }
                 control = controls.recv(), if controls_open => {
                     match control {
-                        Some(SpeechControl::PushToTalk(pressed)) => {
+                        Some(command @ (SpeechControl::PushToTalk(_) | SpeechControl::FinishHold)) => {
+                            let finish = command == SpeechControl::FinishHold;
+                            let pressed = command == SpeechControl::PushToTalk(true);
                             let new_press = pressed && !segmenter.is_pressed();
                             if new_press {
                                 capture_stream.invalidate();
@@ -565,8 +568,12 @@ impl SpeechInputHandler {
                                     token.cancel();
                             }
                             let completed = segmenter.set_pressed(pressed);
-                            if !asr_ready { continue; }
+                            if !asr_ready {
+                                if finish { break Err(SpeechSessionError::Asr("recognition unavailable at capture release".into())); }
+                                continue;
+                            }
                             if let Err(error) = dispatch.step_chunk(completed, segmenter.pending_samples(), segmenter.continues(), &send, &capture_stream) {
+                                if finish { break Err(error); }
                                 match error {
                                     SpeechSessionError::QueueFull => {
                                         dispatch.reset();
@@ -583,6 +590,7 @@ impl SpeechInputHandler {
                                     other => break Err(other),
                                 }
                             }
+                            if finish { break Ok(()); }
                         }
                         Some(SpeechControl::Reset | SpeechControl::CancelPlayback) => {
                             capture_stream.invalidate();
@@ -654,6 +662,7 @@ impl SpeechInputHandler {
             }
         };
         dispatch.reset();
+        drop(capture);
         drop(send);
         if capture_result.is_err() || stop.is_cancelled() {
             stop.cancel();
@@ -872,6 +881,40 @@ mod tests {
             frames.send([value; FRAME_SAMPLES]).await.unwrap();
             timeout(Duration::from_secs(2), observed.recv()).await.unwrap().unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn finishing_a_scoped_hold_drains_recognition_without_device_eof() {
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let handler = SpeechInputHandler::new(
+            Arc::new(Asr),
+            Arc::new(Chat(Arc::clone(&delivered))),
+            Arc::new(SilentPlayback),
+        );
+        let config = SegmentConfig {
+            mode: SpeechMode::PushToTalk,
+            pre_roll_frames: 0,
+            start_voice_frames: 2,
+            end_silence_frames: 3,
+            min_segment_frames: 2,
+            max_segment_frames: 25,
+        };
+        let (frames, receive) = mpsc::channel(16);
+        let (consumed, mut observed) = mpsc::unbounded_channel();
+        let (control, controls) = mpsc::channel(2);
+        let task = tokio::spawn(handler.run(
+            SignalledCapture { frames: receive, consumed },
+            SpeechSegmenter::new(Gate, config).unwrap(),
+            controls,
+            CancellationToken::new(),
+        ));
+        control.send(SpeechControl::PushToTalk(true)).await.unwrap();
+        feed_frames(&frames, &mut observed, &[100, 100, 100]).await;
+        assert!(delivered.lock().unwrap().is_empty());
+        control.send(SpeechControl::FinishHold).await.unwrap();
+        timeout(Duration::from_secs(2), task).await.unwrap().unwrap().unwrap();
+        assert_eq!(&*delivered.lock().unwrap(), &["hello from microphone"]);
+        assert!(frames.is_closed());
     }
 
     #[tokio::test]
