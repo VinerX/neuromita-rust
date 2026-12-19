@@ -118,7 +118,15 @@ impl JsonSettingsRepository {
     }
 
     pub fn export_to(&self, destination: &Path) -> Result<SettingsTransfer, SettingsError> {
-        let transfer = SettingsTransfer::portable(self.load()?)?;
+        self.export_profile(destination, false)
+    }
+
+    pub fn export_profile(&self, destination: &Path, include_requirements: bool) -> Result<SettingsTransfer, SettingsError> {
+        if destination == self.path || (destination.exists() && std::fs::canonicalize(destination).map_err(storage_error)? == std::fs::canonicalize(&self.path).map_err(storage_error)?) {
+            return Err(SettingsError::Storage("profile must not overwrite the live store".into()));
+        }
+        let stored = self.load()?;
+        let transfer = if include_requirements { SettingsTransfer::with_requirements(stored)? } else { SettingsTransfer::portable(stored)? };
         atomic_write(destination, &transfer.encode()?)?;
         Ok(transfer)
     }
@@ -136,18 +144,18 @@ impl JsonSettingsRepository {
         if format == SettingsImportFormat::Python {
             return Err(SettingsTransferError::PythonNeedsTarget.into());
         }
-        let mut imported = SettingsTransfer::prepare(format, bytes)?.into_stored();
+        let imported = SettingsTransfer::prepare(format, bytes)?;
         let _maintenance = self.maintenance_lock()?;
         // A missing destination has the restrictive default; a corrupt
         // destination cannot establish its local policy and must not be overwritten.
-        let local = match std::fs::read(&self.path) {
-            Ok(local) => SettingsTransfer::decode(&local)?.into_stored().settings,
+        let mut local = match std::fs::read(&self.path) {
+            Ok(local) => SettingsTransfer::decode_store(&local)?.into_stored().settings,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => AppSettings::initial_profile(),
             Err(error) => return Err(storage_error(error)),
         };
-        imported.settings.retain_local(&local);
-        let transfer = SettingsTransfer::new(imported)?;
-        atomic_write(&self.path, &transfer.encode()?)?;
+        imported.apply_preferences(&mut local);
+        let transfer = SettingsTransfer::new(StoredSettings {revision: imported.stored().revision, settings: local})?;
+        atomic_write(&self.path, &transfer.encode_store()?)?;
         Ok(transfer)
     }
 
@@ -186,7 +194,7 @@ impl JsonSettingsRepository {
             ));
         }
         let transfer = SettingsTransfer::new(settings.clone())?;
-        atomic_write_report(&self.path, &transfer.encode()?)
+        atomic_write_report(&self.path, &transfer.encode_store()?)
     }
 
     fn maintenance_lock(&self) -> Result<SettingsInstanceLease, SettingsError> {
@@ -225,7 +233,7 @@ impl JsonSettingsRepository {
             None
         };
         let baseline = match &original {
-            Some(raw) => SettingsTransfer::decode(raw)?.into_stored(),
+            Some(raw) => SettingsTransfer::decode_store(raw)?.into_stored(),
             None => StoredSettings {
                 revision: 0,
                 settings: AppSettings::initial_profile(),
@@ -310,7 +318,7 @@ impl JsonSettingsRepository {
         let mut updated = preview.transfer.stored().clone();
         updated.revision = next_revision;
         let transfer = SettingsTransfer::new(updated)?;
-        let encoded = transfer.encode()?;
+        let encoded = transfer.encode_store()?;
         let backup_path = if self.path.exists() {
             Some(self.backup_for_python_import()?)
         } else {
@@ -390,7 +398,7 @@ impl SettingsRepository for JsonSettingsRepository {
     fn load(&self) -> Result<StoredSettings, SettingsError> {
         let bytes =
             std::fs::read(&self.path).map_err(|error| SettingsError::Storage(error.to_string()))?;
-        Ok(SettingsTransfer::decode(&bytes)?.into_stored())
+        Ok(SettingsTransfer::decode_store(&bytes)?.into_stored())
     }
     fn save(&self, settings: &StoredSettings) -> Result<(), SettingsError> {
         self.save_report(settings).map(log_publication)
@@ -398,7 +406,7 @@ impl SettingsRepository for JsonSettingsRepository {
     fn save_report(&self, settings: &StoredSettings) -> Result<PublicationDurability, SettingsError> {
         let _lease = self.maintenance_lock()?;
         let transfer = SettingsTransfer::new(settings.clone())?;
-        atomic_write_report(&self.path, &transfer.encode()?)
+        atomic_write_report(&self.path, &transfer.encode_store()?)
     }
 }
 

@@ -37,37 +37,43 @@ impl From<SettingsTransferError> for SettingsError {
     }
 }
 
-/// A complete validated current-schema envelope, ready to export or apply.
+/// Validated input. Portable encoding and local storage use separate contracts.
 /// Preparation never mutates the live owner or its repository.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsTransfer {
     stored: StoredSettings,
+    requirements: Option<ProfileRequirements>,
 }
 
-impl super::AppSettings {
-    pub(super) fn retain_local(&mut self, local: &Self) {
-        self.mcp = local.mcp.clone();
-        self.capture.camera.device_id.clone_from(&local.capture.camera.device_id);
-        self.native_workers.clone_from(&local.native_workers);
-        self.native_knowledge.clone_from(&local.native_knowledge);
-        self.tensorrt.clone_from(&local.tensorrt);
-        let speech = &mut self.speech;
-        let here = &local.speech;
-        speech.asr.device_id.clone_from(&here.asr.device_id);
-        speech.asr.audio_backend.clone_from(&here.asr.audio_backend);
-        speech.asr.enabled = here.asr.enabled;
-        speech.asr_model.clone_from(&here.asr_model);
-        speech.tts_model.clone_from(&here.tts_model);
-        speech.voice_set.clone_from(&here.voice_set);
-        speech.rvc_model.clone_from(&here.rvc_model);
-        speech.tts_conversion.clone_from(&here.tts_conversion);
-    }
-}
+use super::{
+    AppSettings, ProfileRequirements,
+    profile::{Profile, UserPreferences},
+};
 
 impl SettingsTransfer {
-    pub(super) fn portable(mut stored: StoredSettings) -> Result<Self, SettingsTransferError> {
-        stored.settings.retain_local(&super::AppSettings::initial_profile());
-        Self::new(stored)
+    pub fn portable(stored: StoredSettings) -> Result<Self, SettingsTransferError> {
+        let mut settings = AppSettings::initial_profile();
+        UserPreferences::read(&stored.settings).apply(&mut settings);
+        Self::new(StoredSettings {
+            revision: stored.revision,
+            settings,
+        })
+    }
+
+    pub fn with_requirements(stored: StoredSettings) -> Result<Self, SettingsTransferError> {
+        let requirements = ProfileRequirements::from_settings(&stored.settings);
+        requirements.validate()?;
+        let mut transfer = Self::portable(stored)?;
+        transfer.requirements = Some(requirements);
+        Ok(transfer)
+    }
+
+    pub fn requirements(&self) -> Option<&ProfileRequirements> {
+        self.requirements.as_ref()
+    }
+
+    pub(super) fn apply_preferences(&self, local: &mut AppSettings) {
+        UserPreferences::read(&self.stored.settings).apply(local);
     }
 
     pub fn new(stored: StoredSettings) -> Result<Self, SettingsTransferError> {
@@ -75,7 +81,10 @@ impl SettingsTransfer {
             .settings
             .validate()
             .map_err(|error| SettingsTransferError::InvalidValue(error.to_string()))?;
-        Ok(Self { stored })
+        Ok(Self {
+            stored,
+            requirements: None,
+        })
     }
 
     pub fn prepare(
@@ -83,18 +92,51 @@ impl SettingsTransfer {
         bytes: &[u8],
     ) -> Result<Self, SettingsTransferError> {
         let stored = match format {
-            SettingsImportFormat::Rust => RustSettingsMigration.migrate(bytes)?,
+            SettingsImportFormat::Rust => return Self::decode(bytes),
             SettingsImportFormat::Python => PythonSettingsMigration.migrate(bytes)?,
         };
         Self::new(stored)
     }
 
+    pub fn save_profile_copy(&self, path: &std::path::Path) -> Result<(), SettingsError> {
+        crate::portable::file_publication::atomic_create(path, &self.encode()?)
+            .map_err(|error| SettingsError::Storage(error.to_string()))
+    }
+
     pub fn decode(bytes: &[u8]) -> Result<Self, SettingsTransferError> {
-        Self::prepare(SettingsImportFormat::Rust, bytes)
+        let profile: Profile = serde_json::from_slice(bytes)
+            .map_err(|e| SettingsTransferError::InvalidEnvelope(e.to_string()))?;
+        if let Some(requirements) = &profile.requirements {
+            requirements.validate()?;
+        }
+        let mut settings = AppSettings::initial_profile();
+        profile.preferences.apply(&mut settings);
+        let mut result = Self::new(StoredSettings {
+            revision: profile.revision,
+            settings,
+        })?;
+        result.requirements = profile.requirements;
+        Ok(result)
+    }
+
+    pub fn decode_store(bytes: &[u8]) -> Result<Self, SettingsTransferError> {
+        Self::new(RustSettingsMigration.migrate(bytes)?)
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, SettingsTransferError> {
-        let mut bytes = serde_json::to_vec_pretty(&self.stored)
+        Self::serialize(&Profile {
+            revision: self.stored.revision,
+            preferences: UserPreferences::read(&self.stored.settings),
+            requirements: self.requirements.clone(),
+        })
+    }
+
+    pub fn encode_store(&self) -> Result<Vec<u8>, SettingsTransferError> {
+        Self::serialize(&self.stored)
+    }
+
+    fn serialize(value: &impl serde::Serialize) -> Result<Vec<u8>, SettingsTransferError> {
+        let mut bytes = serde_json::to_vec_pretty(value)
             .map_err(|error| SettingsTransferError::InvalidEnvelope(error.to_string()))?;
         bytes.push(b'\n');
         Ok(bytes)

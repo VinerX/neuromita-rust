@@ -572,14 +572,30 @@ pub fn checkbox(
 
 pub fn checkbox_for<S: 'static>(key: &str, title: String, checked: bool, enabled: bool,
     action: impl Fn(&mut S) + 'static) -> El {
-    let visual = el().key(key)
+    let visual = checkbox_visual(key, checked);
+    rune_kit::headless::Checkbox::new(checked, visual)
+        .label(title)
+        .disabled(!enabled)
+        .on_toggle(action)
+        .build()
+}
+
+fn checkbox_visual(key: &str, checked: bool) -> El {
+    el().key(key)
         .focus_ring(2.0, 1.0, c(ACCENT))
         .size(20.0, 20.0)
         .radius(5.0)
         .center()
         .border(1.0, c(if checked { ACCENT_HOVER } else { MUTED }))
         .fill(c(if checked { ACCENT } else { SETTINGS_FIELD }))
-        .children(checked.then(|| glyph('\u{f00c}', 11.0, TEXT)));
+        .children(checked.then(|| glyph('\u{f00c}', 11.0, TEXT)))
+}
+
+pub fn labeled_checkbox_for<S: 'static>(key: &str, title: String, checked: bool, enabled: bool,
+    action: impl Fn(&mut S) + 'static) -> El {
+    let visual = row().key(key).w_full().items_center().gap(10.0)
+        .child(checkbox_visual(&format!("{key}-mark"), checked))
+        .child(label(title.clone(), 13.0, 500.0, TEXT).grow(1.0).min_w(0.0).wrap());
     rune_kit::headless::Checkbox::new(checked, visual)
         .label(title)
         .disabled(!enabled)

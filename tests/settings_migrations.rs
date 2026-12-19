@@ -56,7 +56,7 @@ fn strict_current_format_and_import_have_the_same_contract() {
         loaded
     );
     assert_eq!(
-        SettingsApi::prepare_import(SettingsImportFormat::Rust, &current)
+        SettingsApi::prepare_import(SettingsImportFormat::Rust, &SettingsTransfer::portable(loaded.clone()).unwrap().encode().unwrap())
             .unwrap()
             .stored(),
         &loaded

@@ -58,7 +58,7 @@ fn fixture(root: &Temp, python_settings: &[u8]) -> (PathBuf, PathBuf, Vec<u8>) {
         settings,
     })
     .unwrap()
-    .encode()
+    .encode_store()
     .unwrap();
     fs::write(active.join("settings.json"), &old).unwrap();
     (review, active, old)
@@ -68,10 +68,10 @@ fn fixture(root: &Temp, python_settings: &[u8]) -> (PathBuf, PathBuf, Vec<u8>) {
 fn activates_three_documents_and_only_changes_selected_preset_and_revision() {
     let root = Temp::new();
     let (review, active, old) = fixture(&root, br#"{"LAST_API_PRESET_ID":"18"}"#);
-    let before = SettingsTransfer::decode(&old).unwrap().into_stored();
+    let before = SettingsTransfer::decode_store(&old).unwrap().into_stored();
     let python_source = fs::read(review.join("python-source-settings.json")).unwrap();
     PresetActivation::apply_with_preferences(&review, &active).unwrap();
-    let mut after = SettingsTransfer::decode(&fs::read(active.join("settings.json")).unwrap())
+    let mut after = SettingsTransfer::decode_store(&fs::read(active.join("settings.json")).unwrap())
         .unwrap()
         .into_stored();
     assert_selected(&active);
@@ -163,8 +163,8 @@ fn composite_python_import_merges_supported_fields_and_selected_preset_atomicall
     );
     PresetActivation::apply_with_imported_settings(&review, &active, PythonUnmappedPolicy::Reject)
         .unwrap();
-    let before = SettingsTransfer::decode(&old).unwrap().into_stored();
-    let after = SettingsTransfer::decode(&fs::read(active.join("settings.json")).unwrap())
+    let before = SettingsTransfer::decode_store(&old).unwrap().into_stored();
+    let after = SettingsTransfer::decode_store(&fs::read(active.join("settings.json")).unwrap())
         .unwrap()
         .into_stored();
     assert_eq!(after.revision, before.revision + 1);
@@ -219,7 +219,7 @@ fn composite_import_unknown_fields_require_explicit_approval_before_any_write() 
     assert_eq!(inspected.skipped_keys, ["UNSUPPORTED_SECRET"]);
     assert_eq!(inspected.imported_keys, ["LANGUAGE"]);
     PresetActivation::apply_with_reviewed_settings(&review, &active, &inspected).unwrap();
-    let after = SettingsTransfer::decode(&fs::read(active.join("settings.json")).unwrap())
+    let after = SettingsTransfer::decode_store(&fs::read(active.join("settings.json")).unwrap())
         .unwrap()
         .into_stored();
     assert_selected(&active);
@@ -256,8 +256,8 @@ fn legacy_preference_only_activation_does_not_import_other_python_keys() {
         br#"{"LAST_API_PRESET_ID":18,"CHAT_FONT_SIZE":18,"REMINDERS_ENABLED":true}"#,
     );
     PresetActivation::apply_with_preferences(&review, &active).unwrap();
-    let before = SettingsTransfer::decode(&old).unwrap().into_stored();
-    let after = SettingsTransfer::decode(&fs::read(active.join("settings.json")).unwrap())
+    let before = SettingsTransfer::decode_store(&old).unwrap().into_stored();
+    let after = SettingsTransfer::decode_store(&fs::read(active.join("settings.json")).unwrap())
         .unwrap()
         .into_stored();
     assert_eq!(
@@ -487,7 +487,7 @@ fn schema_bound_fixture(
         settings,
     })
     .unwrap()
-    .encode()
+    .encode_store()
     .unwrap();
     fs::write(active.join("settings.json"), &old).unwrap();
     (staged, active, source, old, schemas)
@@ -516,7 +516,7 @@ fn schema_bound_three_file_activation_requires_matching_source_and_inventory() {
         PresetActivation::recover(&active).unwrap(),
         PresetRecovery::NoJournal
     );
-    let updated = SettingsTransfer::decode(&fs::read(active.join("settings.json")).unwrap())
+    let updated = SettingsTransfer::decode_store(&fs::read(active.join("settings.json")).unwrap())
         .unwrap()
         .into_stored();
     assert_selected(&active);
@@ -548,7 +548,7 @@ fn schema_bound_reviewed_settings_uses_exact_three_file_receipt() {
         &staged, &active, &approved, &schemas,
     )
     .unwrap();
-    let updated = SettingsTransfer::decode(&fs::read(active.join("settings.json")).unwrap())
+    let updated = SettingsTransfer::decode_store(&fs::read(active.join("settings.json")).unwrap())
         .unwrap()
         .into_stored();
     assert_selected(&active);
@@ -644,7 +644,7 @@ fn schema_bound_import_of_supported_settings_succeeds_without_omission_receipt()
         &schemas,
     )
     .unwrap();
-    let after = SettingsTransfer::decode(&fs::read(active.join("settings.json")).unwrap())
+    let after = SettingsTransfer::decode_store(&fs::read(active.join("settings.json")).unwrap())
         .unwrap()
         .into_stored();
     assert_selected(&active);

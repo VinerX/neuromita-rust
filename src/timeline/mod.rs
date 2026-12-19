@@ -53,7 +53,7 @@ pub use regenerate_receipt::{
     RegenerateRecoverySnapshot,
 };
 
-// Administrative purge is not reachable from generation or runtime until an authorized UI exists.
+pub use memory_purge::global::{GlobalAction, GlobalReview};
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod memory_purge;
 #[cfg(test)]

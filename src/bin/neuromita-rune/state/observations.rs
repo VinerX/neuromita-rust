@@ -243,7 +243,8 @@ impl State {
             | Update::SpeechSelectionAt(..) | Update::NativeError(_) | Update::AdminSaved | Update::RvcSelected(..)
             | Update::VoiceSetInventory(_) => self.page == Page::AiHub,
             Update::NativeDownloadStatus { .. } => self.page == Page::AiHub,
-            Update::SettingsReceipt(..) => self.page == Page::Settings || self.sandbox_session_mounted(),
+            Update::GlobalMaintenance(..) => self.settings_observe(&[Area::Characters]),
+            Update::Profile(..) | Update::SettingsReceipt(..) => self.page == Page::Settings || self.sandbox_session_mounted(),
             Update::Hardware(_) | Update::NativeRuntimeCleaned(..) => self.settings_observe(&[Area::AiEngine]),
             Update::BeatFinished(..) => self.beat_cache_mounted(),
             Update::Mcp(_) => self.page == Page::Settings && self.settings_ui.tab == Tab::Mcp,

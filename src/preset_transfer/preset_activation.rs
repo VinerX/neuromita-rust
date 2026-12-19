@@ -373,7 +373,7 @@ impl PresetActivation {
         let (source, _) = verified_staged_settings(review, &plan)?;
         let current = read_file(&active.join("settings.json"), SETTINGS_LIMIT)?
             .ok_or(PresetActivationError::SnapshotConflict)?;
-        let baseline = SettingsTransfer::decode(&current)
+        let baseline = SettingsTransfer::decode_store(&current)
             .map_err(|_| PresetActivationError::SnapshotConflict)?
             .into_stored();
         let (_, review) = imported_settings_preview(&source, &baseline, &current)?;
@@ -456,7 +456,7 @@ impl PresetActivation {
             let (python_settings, selected) = verified_staged_settings(review, &expected_plan)?;
             let settings_original = read_file(&active.join("settings.json"), SETTINGS_LIMIT)?
                 .ok_or(PresetActivationError::SnapshotConflict)?;
-            let baseline = SettingsTransfer::decode(&settings_original)
+            let baseline = SettingsTransfer::decode_store(&settings_original)
                 .map_err(|_| PresetActivationError::SnapshotConflict)?
                 .into_stored();
             let mut prompt_sets = Default::default();
@@ -494,7 +494,7 @@ impl PresetActivation {
                 .ok_or(PresetActivationError::SnapshotConflict)?;
             new[0] = select_imported_preset(&new[0], PresetId(selected), prompt_sets)?;
             let encoded = SettingsTransfer::new(stored)
-                .and_then(|value| value.encode())
+                .and_then(|value| value.encode_store())
                 .map_err(|_| PresetActivationError::SnapshotConflict)?;
             if encoded.len() > SETTINGS_LIMIT {
                 return Err(PresetActivationError::SnapshotConflict);
@@ -1222,7 +1222,7 @@ mod tests {
             settings: crate::settings::AppSettings::initial_profile(),
         })
         .unwrap()
-        .encode()
+        .encode_store()
         .unwrap();
         write_private(&active.join("settings.json"), &old_settings).unwrap();
         fs::remove_dir_all(old_review).unwrap();
@@ -1236,12 +1236,12 @@ mod tests {
             .unwrap();
         let review = root.path().join("three-files");
         plan.stage_new_directory(&review).unwrap();
-        let mut updated = SettingsTransfer::decode(&old_settings)
+        let mut updated = SettingsTransfer::decode_store(&old_settings)
             .unwrap()
             .into_stored();
         updated.revision += 1;
 
-        let new_settings = SettingsTransfer::new(updated).unwrap().encode().unwrap();
+        let new_settings = SettingsTransfer::new(updated).unwrap().encode_store().unwrap();
         let old = [old_pair[0].clone(), old_pair[1].clone(), old_settings];
         let next = [
             select_imported_preset(plan.file(NAMES[0]).unwrap(), PresetId(18), Default::default()).unwrap(),

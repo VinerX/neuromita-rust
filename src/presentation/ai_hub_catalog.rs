@@ -2,6 +2,8 @@
 
 use crate::ai_runtime::AiService;
 use std::collections::HashMap;
+mod profile;
+pub use profile::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]

@@ -223,7 +223,15 @@ impl<P: MessagePayload, S: Visibility> MessageFold<P,S> {
         let direct = observer.is_none_or(|character| {
             draft.observers.contains(&character) && learned_at == fact.sequence
         });
-        if observer.is_some() && direct && draft.kind == EventKind::CharacterContextReset {
+        let global_reset = draft.kind == EventKind::CharacterContextReset
+            && draft.payload.get("all_characters").and_then(Value::as_bool) == Some(true)
+            && CharacterId::ALL.iter().all(|id| draft.observers.contains(id));
+        if direct && draft.kind == EventKind::CharacterContextReset && (observer.is_some() || global_reset) {
+            if observer.is_none() {
+                for (id, message) in &self.known {
+                    if self.visible.contains(id) { changed(*id, message, false); }
+                }
+            }
             self.seen.clear();
             self.known.clear();
             self.visible.clear();
@@ -417,8 +425,7 @@ impl LauncherMessageProjection {
 }
 
 /// Privileged chronological read model for the launcher, never for model prompts.
-/// Explicit message revisions/hides are reflected; resets and knowledge changes
-/// affect character context only, not the user's record of the conversation.
+/// Personal resets preserve chronology. An explicit all-character reset clears it.
 pub(crate) fn launcher_messages(facts: &[TimelineFact]) -> Vec<ProjectedMessage> {
     let mut fold = MessageFold::default();
     for fact in facts {

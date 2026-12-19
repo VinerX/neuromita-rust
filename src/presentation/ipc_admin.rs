@@ -20,6 +20,7 @@ use crate::{
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "query", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum PresenterRead {
+    ProfilePreview { profile: String },
     SpeechInventory {},
     ChatDiagnostics {
         character: CharacterId,
@@ -294,6 +295,7 @@ fn profile_error(error: crate::settings::SettingsError) -> String {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "change", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum PresenterWrite {
+    ProfileImport { expected_revision: u64, profile: String },
     Settings {
         field: SettingsField,
         value: Value,
@@ -505,6 +507,12 @@ impl PresenterProbe {
 
     pub(crate) async fn admin_read(&self, query: PresenterRead) -> Result<Value, String> {
         match query {
+            PresenterRead::ProfilePreview { profile } => {
+                let profile = crate::settings::SettingsTransfer::decode(profile.as_bytes()).map_err(|e| e.to_string())?;
+                let revision = self.settings.snapshot().map_err(|e| e.to_string())?.revision;
+                let components = self.settings.review_profile(&profile, self.native.as_ref()).await?;
+                Ok(json!({"revision":revision, "components":components}))
+            }
             PresenterRead::ChatSelection {} => Ok(json!({"source":"chat_selection_presenter",
                     "selection":self.selection.snapshot(),"gui_session_required":false})),
             PresenterRead::SpeechDraft { include_content, authorization } => {
@@ -1385,6 +1393,11 @@ impl PresenterProbe {
 
     pub(crate) async fn admin_write(&self, change: PresenterWrite) -> Result<Value, String> {
         match change {
+            PresenterWrite::ProfileImport { expected_revision, profile } => {
+                let profile = crate::settings::SettingsTransfer::decode(profile.as_bytes()).map_err(|e| e.to_string())?;
+                let revision = self.settings.apply_profile(expected_revision, profile).await.map_err(|e| e.to_string())?;
+                Ok(json!({"revision":revision, "source":"settings_presenter"}))
+            }
             PresenterWrite::SpeechReview {
                 expected_character, expected_revision, review_revision, edited, authorization,
             } => {

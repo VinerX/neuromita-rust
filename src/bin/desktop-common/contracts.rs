@@ -146,7 +146,30 @@ pub enum ChatSubmission {
     File(String, String),
 }
 
+pub enum ProfileAction {
+    Export(std::path::PathBuf, bool),
+    Preview(std::path::PathBuf),
+    Apply(u64, Box<neuromita::settings::SettingsTransfer>),
+}
+
+pub enum ProfileResult {
+    Exported,
+    Preview(u64, Box<neuromita::settings::SettingsTransfer>, Option<neuromita::presentation::ai_hub_catalog::ProfileReview>),
+    Applied,
+}
+
+pub enum GlobalIntent {
+    Preview(neuromita::timeline::GlobalAction),
+    Confirm(neuromita::timeline::GlobalReview),
+}
+pub enum GlobalReceipt {
+    Preview(neuromita::timeline::GlobalReview),
+    Applied(Option<std::path::PathBuf>),
+}
+
 pub enum Command {
+    GlobalMaintenance(uuid::Uuid, GlobalIntent),
+    Profile(uuid::Uuid, ProfileAction),
     #[cfg(feature = "rune-ui")]
     CharacterInspector(uuid::Uuid, CharacterId, InspectorAction),
     CharacterMemory(uuid::Uuid, CharacterId, CharacterMemoryAction),
@@ -491,6 +514,8 @@ pub enum VoiceSetUpdate {
 
 
 pub enum Update {
+    GlobalMaintenance(uuid::Uuid, Result<GlobalReceipt, String>),
+    Profile(uuid::Uuid, Result<ProfileResult, String>),
     #[cfg(feature = "rune-ui")]
     CharacterInspector(uuid::Uuid, CharacterId, Result<InspectorOutcome, String>),
     BeatProgress(uuid::Uuid, neuromita::music::batch::BatchSummary),

@@ -3413,3 +3413,40 @@ fn rune_startup_update_single_flight_and_home_indicator() {
     rt.update(|s,_| s.navigate(Page::Home)); settle(&mut rt);
     assert!(rt.find("home-update-available").is_none());
 }
+
+#[test]
+fn global_maintenance_buttons_only_request_preview_and_retire_late_answers() {
+    use crate::desktop_common::contracts::GlobalIntent;
+    use neuromita::timeline::GlobalAction;
+    let (mut state, mut rx) = State::fixture_with_command_channel();
+    state.connection = Connection::Connected("fixture".into());
+    let mut rt = runtime(state);
+    tab(&mut rt, Tab::Section(SettingsArea::Characters));
+    for (key, action) in [
+        ("global-reset", GlobalAction::ResetHistories),
+        ("global-purge", GlobalAction::PurgeDeleted),
+    ] {
+        rt.update(|s, _| s.set_settings_section_open("characters-danger", true));
+        settle(&mut rt);
+        rt.update_if(|_, tx| { tx.scroll_into_view(key); true });
+        settle(&mut rt);
+        let (x, y) = rt.find(key).expect("global action");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        settle(&mut rt);
+        let ticket = std::iter::from_fn(|| rx.try_recv().ok()).find_map(|command| match command {
+            Command::GlobalMaintenance(ticket, GlobalIntent::Preview(actual)) => {
+                assert_eq!(action, actual);
+                Some(ticket)
+            }
+            Command::GlobalMaintenance(_, GlobalIntent::Confirm(_)) => panic!("missing consent"),
+            _ => None,
+        }).expect("preview dispatched");
+        assert!(rt.find("global-apply").is_none());
+        assert!(rt.find("global-dialog-content").is_some());
+        assert_eq!(rt.find(key), Some((x,y)), "opening a dialog must not move the trigger");
+        rt.update(|s, _| s.set_settings_section_open("characters-danger", false));
+        settle(&mut rt);
+        assert!(!rt.state.apply(Update::GlobalMaintenance(ticket, Err("retired".into()))));
+    }
+}

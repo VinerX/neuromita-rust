@@ -10,7 +10,11 @@ use super::features::history::{HistoryEditor, HistoryRequest};
 #[cfg(test)]
 pub(super) use super::features::history::HistoryPending;
 
+#[path = "character_global.rs"]
+pub(super) mod global;
+
 pub struct CharactersUi {
+    pub(super) global: global::GlobalUi,
     profile: CharacterProfile,
     pub search: TextEdit,
     pub sidebar_ratio: f32,
@@ -23,7 +27,7 @@ pub struct CharactersUi {
 }
 impl Default for CharactersUi {
     fn default() -> Self {
-        Self { profile: Default::default(), search: TextEdit::new(""), sidebar_ratio: 0.25, visited: false,
+        Self { global: Default::default(), profile: Default::default(), search: TextEdit::new(""), sidebar_ratio: 0.25, visited: false,
             debug: None, data: Default::default(), graph_reindex: false, history_ticket: 0, data_entry_generation: 0 }
     }
 }
@@ -36,10 +40,12 @@ impl CharactersUi {
         self.profile.receipt(ticket, character, result, snapshot)
     }
     pub fn close_popups(&mut self) {
+        self.global.dismiss();
         self.profile.retire_surface();
         self.data = Default::default();
     }
     pub fn interrupted(&mut self) {
+        self.global = Default::default();
         self.graph_reindex = false;
         self.profile.interrupted();
         self.close_popups();

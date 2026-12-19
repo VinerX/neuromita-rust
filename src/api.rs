@@ -569,6 +569,9 @@ impl SettingsApi {
     pub fn snapshot<T: SettingsSection>() -> Result<SectionSnapshot<T>, SettingsError> {
         Self::owner()?.snapshot()
     }
+    pub fn persistence_for(domain: crate::settings::SettingsDomain) -> Result<crate::settings::PersistenceState, SettingsError> {
+        Self::owner()?.persistence_for(domain)
+    }
     pub fn snapshot_all() -> Result<Arc<SettingsSnapshot>, SettingsError> {
         Self::owner()?.snapshot_all()
     }
