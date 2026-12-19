@@ -177,14 +177,24 @@ pub fn images(s:&State,v:&AppSettings,layer:&mut Vec<El>)->El{
     let mount=s.camera_surface_epoch();
     let camera_policy=v.capture.game_camera;
     let allow_game_camera = camera_policy.enabled && camera_policy.on_demand;
+    let screen = col().gap(8.0)
+        .child(control_toggle(s,"images-screen-allowed",local(s,"Разрешить снимки экрана","Allow screenshots"),None,v.capture.screen_allowed,true,StandardSurface::Screen,ControlEdit::Screen{observed:v.capture.screen_allowed}))
+        .child(number(s,Number::ScreenQuality,local(s,"Качество JPEG (%)","JPEG quality (%)")))
+        .child(number(s,Number::ScreenWidth,local(s,"Макс. ширина кадра","Maximum frame width")))
+        .child(number(s,Number::ScreenHeight,local(s,"Макс. высота кадра","Maximum frame height")));
     let camera=col().gap(8.0)
+        .child(control_toggle(s,"images-webcam-allowed",local(s,"Разрешить снимки камеры","Allow webcam snapshots"),None,v.capture.webcam_allowed,true,StandardSurface::Webcam,ControlEdit::Webcam{observed:v.capture.webcam_allowed}))
         .child(sk::field_row(local(s,"Камера","Camera"),camera_selector(s,v,ready,layer)))
+        .child(number(s,Number::WebcamQuality,local(s,"Качество JPEG (%)","JPEG quality (%)")))
+        .child(number(s,Number::WebcamWidth,local(s,"Макс. ширина кадра","Maximum frame width")))
+        .child(number(s,Number::WebcamHeight,local(s,"Макс. высота кадра","Maximum frame height")))
         .child(button(s,"images-refresh-cameras",local(s,"Обновить список","Refresh list"),ready,move|s|s.refresh_cameras_at(epoch,mount)))
         .children(cap.filter(|v|!v.status.is_empty()).map(|v|sk::hint(&v.status)));
     let game_camera=col().gap(8.0)
         .child(control_toggle(s,"game-camera-enable",local(s,"Разрешить снимки по запросу","Allow on-demand snapshots"),None,allow_game_camera,true,StandardSurface::GameCamera,ControlEdit::GameCamera{enabled:camera_policy.enabled,on_demand:camera_policy.on_demand}))
         .child(note(s,"Снимок из игры не отправляется модели автоматически.","Screenshots from the game are not sent to the model automatically."));
     col().w_full().gap(12.0)
+        .child(section(s,"images-screen",local(s,"Экран","Screen"),local(s,"Параметры снимков экрана в Песочнице.","Screenshot options in Sandbox."),'\u{f108}',true,screen))
         .child(section(s,"images-camera",local(s,"Веб-камера","Webcam"),local(s,"Устройство для ручного кадра в Песочнице.","Device for manual snapshots in Sandbox."),'\u{f030}',true,camera))
         .child(section(s,"images-mita",local(s,"Камера Миты","Mita camera"),local(s,"Игровой источник, отдельный от веб-камеры.","A game source, independent of the webcam."),'\u{f03d}',false,game_camera))
 }

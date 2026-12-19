@@ -7,15 +7,64 @@ use neuromita::reminders::TimeZoneId;
 use std::collections::BTreeMap;
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq,Ord,PartialOrd)]
-pub(super) enum Number { ChatFont, BubbleWidth, ToolDepth, Dedup, Results, Content, Window }
+pub(super) enum Number {
+    ChatFont, BubbleWidth, ToolDepth, Dedup, Results, Content, Window,
+    ScreenQuality, ScreenWidth, ScreenHeight,
+    WebcamQuality, WebcamWidth, WebcamHeight,
+}
 impl Number {
-    const ALL:[Self;7]=[Self::ChatFont,Self::BubbleWidth,Self::ToolDepth,Self::Dedup,Self::Results,Self::Content,Self::Window];
-    pub fn key(self)->&'static str { match self {Self::ChatFont=>"chat-font",Self::BubbleWidth=>"chat-bubble-width",Self::ToolDepth=>"tool-depth",Self::Dedup=>"dedup-threshold",Self::Results=>"rag-results",Self::Content=>"rag-chars",Self::Window=>"rag-window"} }
-    pub fn surface(self) -> StandardSurface {
-        match self { Self::ChatFont | Self::BubbleWidth => StandardSurface::Chat, Self::ToolDepth => StandardSurface::Request, Self::Dedup => StandardSurface::Memory, _ => StandardSurface::Rag }
+    const ALL: [Self; 13] = [
+        Self::ChatFont, Self::BubbleWidth, Self::ToolDepth, Self::Dedup,
+        Self::Results, Self::Content, Self::Window,
+        Self::ScreenQuality, Self::ScreenWidth, Self::ScreenHeight,
+        Self::WebcamQuality, Self::WebcamWidth, Self::WebcamHeight,
+    ];
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::ChatFont => "chat-font", Self::BubbleWidth => "chat-bubble-width",
+            Self::ToolDepth => "tool-depth", Self::Dedup => "dedup-threshold",
+            Self::Results => "rag-results", Self::Content => "rag-chars", Self::Window => "rag-window",
+            Self::ScreenQuality => "screen-quality", Self::ScreenWidth => "screen-width",
+            Self::ScreenHeight => "screen-height", Self::WebcamQuality => "webcam-quality",
+            Self::WebcamWidth => "webcam-width", Self::WebcamHeight => "webcam-height",
+        }
     }
-    fn bounds(self)->(u32,u32,u32) {match self {Self::ChatFont=>(6,96,1),Self::BubbleWidth=>(0,8192,50),Self::ToolDepth=>(1,5,1),Self::Dedup=>(500,1000,10),Self::Results=>(1,8,1),Self::Content=>(64,1200,16),Self::Window=>(1,64,1)}}
-    fn value(self,v:&AppSettings)->u32 {match self {Self::ChatFont=>v.interface.font_size.into(),Self::BubbleWidth=>v.interface.chat_presentation.max_bubble_width.into(),Self::ToolDepth=>v.tools.max_depth.into(),Self::Dedup=>v.memory.threshold_per_mille.into(),Self::Results=>v.history_generation.max_results.into(),Self::Content=>v.history_generation.max_content_chars.into(),Self::Window=>v.history_generation.active_messages.into()}}
+    pub fn surface(self) -> StandardSurface {
+        match self {
+            Self::ChatFont | Self::BubbleWidth => StandardSurface::Chat,
+            Self::ToolDepth => StandardSurface::Request,
+            Self::Dedup => StandardSurface::Memory,
+            Self::Results | Self::Content | Self::Window => StandardSurface::Rag,
+            Self::ScreenQuality | Self::ScreenWidth | Self::ScreenHeight => StandardSurface::Screen,
+            Self::WebcamQuality | Self::WebcamWidth | Self::WebcamHeight => StandardSurface::Webcam,
+        }
+    }
+    fn bounds(self) -> (u32, u32, u32) {
+        match self {
+            Self::ChatFont => (6, 96, 1), Self::BubbleWidth => (0, 8192, 50),
+            Self::ToolDepth => (1, 5, 1), Self::Dedup => (500, 1000, 10),
+            Self::Results => (1, 8, 1), Self::Content => (64, 1200, 16), Self::Window => (1, 64, 1),
+            Self::ScreenQuality | Self::WebcamQuality => (1, 100, 5),
+            Self::ScreenWidth | Self::ScreenHeight | Self::WebcamWidth | Self::WebcamHeight => (2, 4096, 16),
+        }
+    }
+    fn value(self, v: &AppSettings) -> u32 {
+        match self {
+            Self::ChatFont => v.interface.font_size.into(),
+            Self::BubbleWidth => v.interface.chat_presentation.max_bubble_width.into(),
+            Self::ToolDepth => v.tools.max_depth.into(),
+            Self::Dedup => v.memory.threshold_per_mille.into(),
+            Self::Results => v.history_generation.max_results.into(),
+            Self::Content => v.history_generation.max_content_chars.into(),
+            Self::Window => v.history_generation.active_messages.into(),
+            Self::ScreenQuality => v.capture.jpeg_quality.into(),
+            Self::ScreenWidth => v.capture.screen_size.width.into(),
+            Self::ScreenHeight => v.capture.screen_size.height.into(),
+            Self::WebcamQuality => v.capture.camera.jpeg_quality.into(),
+            Self::WebcamWidth => v.capture.camera.size.width.into(),
+            Self::WebcamHeight => v.capture.camera.size.height.into(),
+        }
+    }
     fn display(self,n:u32)->String {if matches!(self,Self::Dedup) {format!("{}.{:03}",n/1000,n%1000)}else{n.to_string()}}
     fn parse(self,text:&str)->Option<u32> {
         let t=text.trim();
@@ -29,7 +78,29 @@ impl Number {
         Self::BubbleWidth=>{let mut p=v.interface.chat_presentation;p.max_bubble_width=n as u16;Section::ChatPresentation(p)},
         Self::ToolDepth=>{let mut p=v.tools.clone();p.max_depth=n as u8;Section::Tools(p)},
         Self::Dedup=>{let mut p=v.memory;p.threshold_per_mille=n as u16;Section::Memory(p)},
-        _=>{let mut p=v.history_generation;match self {Self::Results=>p.max_results=n as u8,Self::Content=>p.max_content_chars=n as u16,Self::Window=>p.active_messages=n as u8,_=>unreachable!()}Section::History(p)}
+        Self::Results | Self::Content | Self::Window => {
+            let mut next = v.history_generation;
+            match self {
+                Self::Results => next.max_results = n as u8,
+                Self::Content => next.max_content_chars = n as u16,
+                Self::Window => next.active_messages = n as u8,
+                _ => unreachable!(),
+            }
+            Section::History(next)
+        },
+        _ => {
+            let mut next = v.capture.clone();
+            match self {
+                Self::ScreenQuality => next.jpeg_quality = n as u8,
+                Self::ScreenWidth => next.screen_size.width = n as u16,
+                Self::ScreenHeight => next.screen_size.height = n as u16,
+                Self::WebcamQuality => next.camera.jpeg_quality = n as u8,
+                Self::WebcamWidth => next.camera.size.width = n as u16,
+                Self::WebcamHeight => next.camera.size.height = n as u16,
+                _ => unreachable!(),
+            }
+            Section::Capture(next)
+        }
     }}
 }
 
@@ -145,7 +216,7 @@ impl ReminderUi {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum StandardSurface { Chat, Request, Memory, Rag, Web, Reminders, GameMod, Minigames, GameCamera, Visibility, Privacy }
+pub(super) enum StandardSurface { Chat, Request, Memory, Rag, Web, Reminders, GameMod, Minigames, Screen, Webcam, GameCamera, Visibility, Privacy }
 impl StandardSurface {
     fn section(self) -> (&'static str, bool) {
         match self {
@@ -153,6 +224,8 @@ impl StandardSurface {
             Self::Memory => ("models-memory", true), Self::Rag => ("models-rag", true),
             Self::Web => ("models-web", false), Self::Reminders => ("models-reminders", false),
             Self::GameMod => ("game-mod", true), Self::Minigames => ("game-minigames", true),
+            Self::Screen => ("images-screen", true),
+            Self::Webcam => ("images-camera", true),
             Self::GameCamera => ("images-mita", false),
             Self::Visibility => ("visibility", true), Self::Privacy => ("privacy", false),
         }
@@ -163,7 +236,7 @@ impl StandardSurface {
         match self {
             Self::Chat | Self::Visibility | Self::Privacy => Tab::General,
             Self::GameMod | Self::Minigames => Tab::Section(SettingsArea::Games),
-            Self::GameCamera => Tab::Section(SettingsArea::Images),
+            Self::Screen | Self::Webcam | Self::GameCamera => Tab::Section(SettingsArea::Images),
             _ => Tab::Section(SettingsArea::Models),
         }
     }
@@ -527,7 +600,9 @@ impl State {
         let allowed = match action {
             ControlEdit::Minigame { .. } => stamp.surface == StandardSurface::Minigames,
             ControlEdit::IgnoreRequests { .. } => stamp.surface == StandardSurface::GameMod,
-            ControlEdit::GameLink { .. } | ControlEdit::Screen { .. } | ControlEdit::Webcam { .. } | ControlEdit::Asr { .. } => false,
+            ControlEdit::GameLink { .. } | ControlEdit::Asr { .. } => false,
+            ControlEdit::Screen { .. } => stamp.surface == StandardSurface::Screen,
+            ControlEdit::Webcam { .. } => stamp.surface == StandardSurface::Webcam,
             ControlEdit::GameVoice { .. } => matches!(stamp.surface, StandardSurface::GameMod | StandardSurface::Chat),
             ControlEdit::GameCamera { .. } => stamp.surface == StandardSurface::GameCamera,
             ControlEdit::Visibility { .. } => stamp.surface == StandardSurface::Visibility,
@@ -581,6 +656,23 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn capture_numeric_settings_update_only_the_selected_source() {
+        let baseline = AppSettings::initial_profile();
+        let Section::Capture(screen) = Number::ScreenQuality.edit(&baseline, 35) else { panic!("capture settings") };
+        assert_eq!(screen.jpeg_quality, 35);
+        assert_eq!(screen.camera, baseline.capture.camera);
+        screen.validate().unwrap();
+
+        let Section::Capture(webcam) = Number::WebcamWidth.edit(&baseline, 960) else { panic!("capture settings") };
+        assert_eq!(webcam.camera.size.width, 960);
+        assert_eq!(webcam.screen_size, baseline.capture.screen_size);
+        assert_eq!(webcam.jpeg_quality, baseline.capture.jpeg_quality);
+        webcam.validate().unwrap();
+        assert_eq!(Number::ScreenQuality.bounds(), (1, 100, 5));
+        assert_eq!(Number::WebcamHeight.bounds(), (2, 4096, 16));
+    }
+
     #[test]
     fn numeric_draft_roundtrip_and_external_mcp_conflict() {
         let v = AppSettings::initial_profile();
