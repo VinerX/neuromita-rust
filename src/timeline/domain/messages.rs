@@ -398,8 +398,16 @@ pub(crate) struct LauncherMessageProjection {
     chronological: crate::timeline::MessageHistory,
 }
 
+fn launcher_displays(fact: &TimelineFact) -> bool {
+    fact.draft.kind != EventKind::CharacterObservation
+        || !fact.draft.payload.contains_key("unity_action_receipt")
+}
+
 impl LauncherMessageProjection {
     pub(crate) fn observe(&mut self, fact: &TimelineFact, changed: impl FnMut(EventId, &Arc<ProjectedMessage>, bool)) {
+        if !launcher_displays(fact) {
+            return;
+        }
         let mut changed=changed;
         let chronological=&mut self.chronological;
         self.fold.observe_changes(fact,fact.sequence,None,|event,message,added| {
@@ -421,7 +429,7 @@ impl LauncherMessageProjection {
 /// affect character context only, not the user's record of the conversation.
 pub(crate) fn launcher_messages(facts: &[TimelineFact]) -> Vec<ProjectedMessage> {
     let mut fold = MessageFold::default();
-    for fact in facts {
+    for fact in facts.iter().filter(|fact| launcher_displays(fact)) {
         fold.observe(fact, fact.sequence, None);
     }
     fold.into_messages()
@@ -439,6 +447,44 @@ pub fn character_messages(facts: &[TimelineFact], character: CharacterId) -> Vec
 mod launcher_tests {
     use super::*;
     use crate::timeline::{conversation::{ConversationAudience, ConversationMessage, ConversationSpeaker}, domain::{BranchId, SessionId, EventDraft}, message_actions::MessageAction};
+
+    #[test]
+    fn unity_receipt_stays_in_character_context_without_a_chat_bubble() {
+        let character = CharacterId::Kind;
+        let session_id = SessionId::new();
+        let branch_id = BranchId::new();
+        let observation = |sequence, content, receipt| {
+            let mut draft = EventDraft::new(EventKind::CharacterObservation);
+            draft.actor = Some(character.to_string());
+            draft.observers.insert(character);
+            draft.payload.insert("content".into(), serde_json::json!(content));
+            if receipt {
+                draft.payload.insert(
+                    "unity_action_receipt".into(),
+                    serde_json::json!({"field": "animations", "status": "completed"}),
+                );
+            }
+            TimelineFact { session_id, branch_id, sequence, draft }
+        };
+        let facts = [
+            observation(1, "The player rang the doorbell.", false),
+            observation(2, "Unity action execution receipt", true),
+        ];
+        let ordinary = facts[0].draft.id;
+        let receipt = facts[1].draft.id;
+
+        assert_eq!(launcher_messages(&facts).iter().map(|message| message.event_id).collect::<Vec<_>>(), [ordinary]);
+        let mut chronological = LauncherMessageProjection::default();
+        let mut added = Vec::new();
+        for fact in &facts {
+            chronological.observe(fact, |event, _, visible| {
+                if visible { added.push(event); }
+            });
+        }
+        assert_eq!(added, [ordinary]);
+        assert!(!chronological.is_visible(&receipt));
+        assert!(character_messages(&facts, character).iter().any(|message| message.event_id == receipt));
+    }
 
     #[test]
     fn launcher_chronology_does_not_change_character_knowledge() {
