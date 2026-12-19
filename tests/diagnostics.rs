@@ -197,6 +197,7 @@ async fn success_captures_exact_artifacts_usage_and_redacted_exports() {
                 input_tokens: Some(11),
                 output_tokens: Some(7),
                 total_tokens: Some(18),
+                cached_input_tokens: None,
             },
         })
         .unwrap();
@@ -442,6 +443,7 @@ async fn tcp_diagnostics_are_scoped_to_the_observing_client() {
                 input_tokens: Some(11),
                 output_tokens: Some(7),
                 total_tokens: Some(18),
+                cached_input_tokens: None,
             },
         })
         .unwrap();

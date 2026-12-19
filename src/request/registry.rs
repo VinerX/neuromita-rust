@@ -561,7 +561,7 @@ mod tests {
             answer_text: Some("reply".into()),
             complete: true,
             finish_reason: None,
-            usage: Some(ProviderUsage { input_tokens: Some(123), output_tokens: Some(9), total_tokens: Some(132) }),
+            usage: Some(ProviderUsage { input_tokens: Some(123), output_tokens: Some(9), total_tokens: Some(132), cached_input_tokens: Some(20) }),
             elapsed: Duration::ZERO,
         });
         let event = EventId::new();
@@ -583,6 +583,7 @@ mod tests {
         assert!(archived.complete);
         assert!(matches!(archived.outcome, Some(DiagnosticOutcome::Success { event_id }) if event_id == event.0));
         assert_eq!(archived.usage.actual.as_ref().unwrap().input_tokens, Some(123));
+        assert_eq!(archived.usage.actual.as_ref().unwrap().cached_input_tokens, Some(20));
         assert_eq!(serde_json::to_value(&archived).unwrap(), serde_json::to_value(&original).unwrap());
         assert!(!std::fs::read_to_string(root.join(format!("{request}.json"))).unwrap().contains("fixture-secret"));
         assert!(reopened.diagnostic_view(RequestId::new()).is_none());

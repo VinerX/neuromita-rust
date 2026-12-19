@@ -477,18 +477,20 @@ impl TokenEstimate {
         (chars as u64).div_ceil(4)
     }
 
-    fn set_input(&mut self, parts: impl IntoIterator<Item = (String, usize)>) {
+    fn set_input(&mut self, parts: impl IntoIterator<Item = (String, usize)>, max_parts: usize) {
         self.method = ESTIMATE_METHOD.into();
         self.per_message.clear();
         self.input_chars = 0;
         for (index, (role, chars)) in parts.into_iter().enumerate() {
             self.input_chars += chars;
-            self.per_message.push(TokenEstimatePart {
-                index,
-                role,
-                chars,
-                estimated_tokens: Self::tokens(chars),
-            });
+            if self.per_message.len() < max_parts {
+                self.per_message.push(TokenEstimatePart {
+                    index,
+                    role,
+                    chars,
+                    estimated_tokens: Self::tokens(chars),
+                });
+            }
         }
         self.input_tokens = Self::tokens(self.input_chars);
         self.recalculate();
@@ -511,6 +513,7 @@ pub struct ActualUsage {
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub total_tokens: Option<u64>,
+    pub cached_input_tokens: Option<u64>,
 }
 
 impl From<&ProviderUsage> for ActualUsage {
@@ -519,6 +522,7 @@ impl From<&ProviderUsage> for ActualUsage {
             input_tokens: usage.input_tokens,
             output_tokens: usage.output_tokens,
             total_tokens: usage.total_tokens,
+            cached_input_tokens: usage.cached_input_tokens,
         }
     }
 }
@@ -752,7 +756,6 @@ impl RequestTrace {
             messages: Vec::new(),
             messages_truncated: false,
         };
-        let mut parts = Vec::new();
         for message in request
             .prompt
             .iter()
@@ -768,17 +771,25 @@ impl RequestTrace {
                 PromptRole::System => continue,
             };
             let text = BoundedText::capture(&mut self.redactor, &message.text, limit);
-            parts.push((role.to_owned(), text.text.chars().count()));
             prompt.messages.push(PromptMessageTrace {
                 index: prompt.messages.len(),
                 role: role.into(),
                 text,
             });
         }
-        if let Some(system) = &prompt.system_instruction {
-            parts.insert(0, ("system".into(), system.text.chars().count()));
-        }
-        self.usage.estimated.set_input(parts);
+        let system_chars = request.prompt.iter().filter(|message| matches!(message.role, PromptRole::System))
+            .map(|message| message.text.chars().count()).sum();
+        let system = prompt.system_instruction.as_ref().map(|_| ("system".to_owned(), system_chars));
+        let parts = request.prompt.iter().filter_map(|message| {
+            let role = match message.role {
+                PromptRole::User => "user",
+                PromptRole::Assistant => "assistant",
+                PromptRole::System => return None,
+            };
+            Some((role.to_owned(), message.text.chars().count()))
+        });
+        self.usage.estimated.set_input(system.into_iter().chain(parts),
+            self.limits.max_messages.saturating_add(usize::from(prompt.system_instruction.is_some())));
         self.prompt = Some(prompt);
         self.provider_request = Some(ProviderRequestTrace {
             provider: provider_name(request.provider),
@@ -1609,6 +1620,25 @@ mod tests {
             assert!(!redacted.contains(secret), "{secret} leaked: {redacted}");
         }
         assert!(redactor.redactions.credential_occurrences >= 3);
+    }
+
+    #[test]
+    fn estimated_context_sums_the_full_prompt_even_when_trace_messages_are_bounded() {
+        let limits = DiagnosticsLimits { max_messages: 1, max_text_bytes: 8, ..DiagnosticsLimits::default() };
+        let mut trace = RequestTrace::new(metadata(CharacterId::Kind), "input", limits);
+        let prompt = [PromptRole::System, PromptRole::User, PromptRole::Assistant].map(|role| crate::generation::PromptMessage {
+            role, text: Arc::from("a".repeat(100)),
+        });
+        trace.provider_requested(PreparedRequest {
+            protocol: "google".into(), dialect: "gemini".into(), provider: ProviderKind::Gemini,
+            model: "fixture".into(), endpoint: "https://example.test".into(), temperature: None,
+            max_output_tokens: None, prompt: Vec::from(prompt).into(), payload_json: "{}".into(),
+            captured_at: SystemTime::now(),
+        });
+        assert_eq!(trace.usage.estimated.input_chars, 300);
+        assert_eq!(trace.usage.estimated.input_tokens, 75);
+        assert_eq!(trace.usage.estimated.per_message.len(), 2);
+        assert!(trace.prompt.as_ref().unwrap().messages_truncated);
     }
 
     #[test]

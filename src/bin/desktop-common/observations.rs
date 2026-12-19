@@ -296,7 +296,7 @@ mod tests {
             group: None, read_only: false, character, at: ContextAnchor { branch_id: uuid::Uuid::nil(), through: 0 },
             selection: TimelineSelection { branch_id: BranchId(uuid::Uuid::nil()), generation: 1 },
             state: Default::default(), messages: Default::default(), actionable_messages: Default::default(),
-            participants: Default::default(), accepted_replies: Default::default(),
+            participants: Default::default(), accepted_replies: Default::default(), latest_usage: None,
             requests: Arc::new(ChatModel { closed: false, revision: 0, requests: vec![], discovery_error: None }),
             settings: Arc::new(SettingsSnapshot { closed: false, revision: 0, values: AppSettings::initial_profile(), persisted_revision: None, persistence: PersistenceState::Pending }),
             preset: Default::default(), preset_name: None, model: Ok("model".into()), preset_setup_required: false,

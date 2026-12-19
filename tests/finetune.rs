@@ -229,6 +229,7 @@ fn fixture_ok(text: &str, total_tokens: u64) -> GenerationFixture {
                 input_tokens: Some(3),
                 output_tokens: Some(total_tokens - 3),
                 total_tokens: Some(total_tokens),
+                cached_input_tokens: None,
             }),
             elapsed: Duration::from_millis(1),
         }),

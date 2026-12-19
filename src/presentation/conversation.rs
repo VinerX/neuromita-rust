@@ -300,6 +300,7 @@ pub struct ConversationSnapshot {
     pub participants: Arc<super::ParticipantHistory>,
     /// Committed effects of visible accepted replies, not the raw model output.
     pub accepted_replies: Arc<super::AcceptedReplyHistory>,
+    pub latest_usage: Option<crate::request::UsageTrace>,
     pub requests: Arc<ChatModel>,
     pub settings: Arc<SettingsSnapshot>,
     pub preset: Option<PresetId>,
@@ -319,6 +320,7 @@ struct ScopedHistory {
     state: CharacterState,
     actionable_messages: Arc<EventSet>,
     last_group_input: Option<crate::identity::EventId>,
+    latest_usage: Option<crate::request::UsageTrace>,
 }
 
 #[derive(Default)]
@@ -851,7 +853,8 @@ impl ConversationPresenter {
             cache.group = None;
             (view.visible_messages,None)
         };
-        let projection = Arc::new(ScopedHistory { fence, scope, history, state: view.state, actionable_messages: Arc::new(actionable_messages), last_group_input });
+        let latest_usage = self.latest_visible_usage(history.messages.iter().map(Arc::as_ref));
+        let projection = Arc::new(ScopedHistory { fence, scope, history, state: view.state, actionable_messages: Arc::new(actionable_messages), last_group_input, latest_usage });
         cache.projection = Some(Arc::clone(&projection));
         Ok(projection)
     }
@@ -875,8 +878,15 @@ impl ConversationPresenter {
             actionable_messages: Arc::clone(&projection.actionable_messages),
             participants: Arc::clone(&projection.history.participants),
             accepted_replies: Arc::clone(&projection.history.accepted_replies),
+            latest_usage: projection.latest_usage.clone(),
             requests, settings, preset, preset_name, preset_setup_required: preset.is_none() || (model.is_err() && !self.presets.has_configured()), model,
         })
+    }
+
+    fn latest_visible_usage<'a>(&self, messages: impl DoubleEndedIterator<Item = &'a ProjectedMessage>) -> Option<crate::request::UsageTrace> {
+        let id = messages.rev().filter(|message| message.role == MessageRole::Assistant)
+            .find_map(ProjectedMessage::diagnostic_request)?;
+        self.chat.diagnostic_view(id).map(|view| view.usage)
     }
 
     pub fn characters(&self) -> &'static [CharacterId] {
@@ -1261,6 +1271,7 @@ impl ConversationPresenter {
         let (settings, preset, preset_name, model) = self.snapshot_metadata(character)?;
         let messages = view.view.messages();
         let actionable_messages = messages.iter().map(|m| m.event_id).collect();
+        let latest_usage = self.latest_visible_usage(messages.iter());
         Ok(ConversationSnapshot {
             group: None, read_only: self.read_only_at(fence)?, character, at: fence.at, selection: fence.selection,
             state: view.state,
@@ -1268,6 +1279,7 @@ impl ConversationPresenter {
             actionable_messages: Arc::new(actionable_messages),
             participants: Default::default(),
             accepted_replies: Arc::new(view.accepted_replies.into_iter().collect()),
+            latest_usage,
             requests, settings, preset, preset_name, preset_setup_required: preset.is_none() || (model.is_err() && !self.presets.has_configured()), model,
         })
     }

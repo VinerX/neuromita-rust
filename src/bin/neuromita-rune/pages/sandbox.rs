@@ -51,6 +51,25 @@ fn header_bar(s: &State, layer: &mut Vec<El>) -> El {
             .child(inspector::trigger(s)))
 }
 
+fn token_usage(s: &State) -> Option<El> {
+    let usage = s.chat().conversation().snapshot()?.latest_usage.as_ref()?;
+    let actual = usage.actual.as_ref();
+    let estimate = &usage.estimated;
+    let count = |reported: Option<u64>, estimated: u64| {
+        reported.map(|n| n.to_string()).unwrap_or_else(|| {
+            if estimate.method.is_empty() { "—".into() } else { format!("~{estimated}") }
+        })
+    };
+    let input = count(actual.and_then(|v| v.input_tokens), estimate.input_tokens);
+    let output = count(actual.and_then(|v| v.output_tokens), estimate.output_tokens);
+    let total = count(actual.and_then(|v| v.total_tokens), estimate.total_tokens);
+    let cache = actual.and_then(|v| v.cached_input_tokens).map(|n| format!(" · {} {n}", local(s, "кэш", "cache"))).unwrap_or_default();
+    let text = format!("{} {input} · {} {output} · {} {total}{cache}",
+        local(s, "Контекст", "Context"), local(s, "ответ", "reply"), local(s, "всего", "total"));
+    Some(label(text, 11.0, 500.0, MUTED).key("sandbox-token-usage").truncate()
+        .help(local(s, "Токены последней реплики. ~ — расчётная оценка.", "Tokens for the last reply. ~ denotes an estimate.")))
+}
+
 const ATTACH_TRIGGER: &str = "sandbox-toggle-capture";
 
 fn can_attach(s: &State) -> bool { s.can_attach() }
@@ -202,6 +221,7 @@ pub fn view(s: &State) -> El {
             else { tx.live_only(); }
         })
         .child(header)
+        .children(token_usage(s))
         .child(chat);
     rune_kit::root(super::super::shell(s,page),layer)
 }

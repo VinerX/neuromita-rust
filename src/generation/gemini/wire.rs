@@ -612,6 +612,7 @@ impl StreamParser {
                     input_tokens: counts["promptTokenCount"].as_u64(),
                     output_tokens: counts["candidatesTokenCount"].as_u64(),
                     total_tokens: counts["totalTokenCount"].as_u64(),
+                    cached_input_tokens: counts["cachedContentTokenCount"].as_u64(),
                 }
             });
         Ok(crate::generation::http::StreamUpdate {
@@ -723,6 +724,7 @@ pub(super) fn observation_metadata(bytes: &[u8]) -> ResponseObservation {
             input_tokens: field("promptTokenCount"),
             output_tokens: field("candidatesTokenCount"),
             total_tokens: field("totalTokenCount"),
+            cached_input_tokens: field("cachedContentTokenCount"),
         };
         (parsed != ProviderUsage::default()).then_some(parsed)
     });

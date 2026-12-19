@@ -732,6 +732,7 @@ fn stream_event(data: &str, protocol: OpenAiProtocol) -> Result<StreamUpdate, Ge
                         input_tokens: usage["input_tokens"].as_u64(),
                         output_tokens: usage["output_tokens"].as_u64(),
                         total_tokens: usage["total_tokens"].as_u64(),
+                        cached_input_tokens: usage["input_tokens_details"]["cached_tokens"].as_u64(),
                     });
             }
             Some(
@@ -860,6 +861,7 @@ fn stream_event(data: &str, protocol: OpenAiProtocol) -> Result<StreamUpdate, Ge
                     input_tokens: usage["prompt_tokens"].as_u64(),
                     output_tokens: usage["completion_tokens"].as_u64(),
                     total_tokens: usage["total_tokens"].as_u64(),
+                    cached_input_tokens: usage["prompt_tokens_details"]["cached_tokens"].as_u64(),
                 });
     }
     Ok(update)
@@ -908,6 +910,7 @@ fn observe(bytes: &[u8], protocol: OpenAiProtocol) -> ResponseMetadata {
             }]
             .as_u64(),
             total_tokens: usage["total_tokens"].as_u64(),
+            cached_input_tokens: usage[if responses { "input_tokens_details" } else { "prompt_tokens_details" }]["cached_tokens"].as_u64(),
         }),
     }
 }

@@ -23,7 +23,7 @@ fn snapshot(revision: u64, head: u64, requests: Vec<RequestView>, messages: Vec<
         selection: TimelineSelection { branch_id: BranchId(uuid::Uuid::nil()), generation: 1 },
         state: CharacterState { accepted_replies: 0, revision: 0, attitude: 0.0, boredom: 0.0, stress: 0.0 },
         actionable_messages: Arc::new(messages.iter().map(|m| m.event_id).collect()), messages: Arc::new(messages.into_iter().map(Arc::new).collect()),
-        participants: Default::default(), accepted_replies: Default::default(),
+        participants: Default::default(), accepted_replies: Default::default(), latest_usage: None,
         requests: Arc::new(ChatModel { closed: false, revision, requests, discovery_error: None }),
         settings: crate::desktop::settings_state::fixture(), preset: Default::default(), preset_name: Some("fixture".into()), model: Ok("model".into()), preset_setup_required: false,
     })
@@ -35,6 +35,7 @@ fn request_tick(previous: &ConversationSnapshot, revision: u64, requests: Vec<Re
         state: previous.state.clone(), messages: Arc::clone(&previous.messages),
         actionable_messages: Arc::clone(&previous.actionable_messages), participants: Arc::clone(&previous.participants),
         accepted_replies: Arc::clone(&previous.accepted_replies),
+        latest_usage: previous.latest_usage.clone(),
         requests: Arc::new(ChatModel { closed: false, revision, requests, discovery_error: None }),
         settings: Arc::clone(&previous.settings), preset: previous.preset,
         preset_name: previous.preset_name.clone(), model: Ok("model".into()), preset_setup_required: previous.preset_setup_required,
@@ -85,6 +86,28 @@ fn sandbox_read_only_request_context_follows_the_visible_assistant_reply() {
         if actual_origin == origin && id == expected));
     assert!(state.sandbox_ui.diagnostics.open);
 }
+
+#[test]
+fn sandbox_shows_last_reply_context_tokens_without_opening_debug() {
+    let (mut state, _commands) = State::fixture_with_command_channel();
+    state.connection = Connection::Connected("fixture".into());
+    state.selection = Some(neuromita::presentation::ChatSelection { character: CharacterId::Crazy, revision: 1 });
+    state.navigate(Page::Sandbox);
+    let origin = state.origin().unwrap();
+    let mut next = snapshot(1, 1, vec![], vec![message(1, MessageRole::Assistant)]);
+    let mut usage = neuromita::request::UsageTrace::default();
+    usage.actual = Some(neuromita::request::ActualUsage {
+        input_tokens: Some(1234), output_tokens: Some(56), total_tokens: Some(1290), cached_input_tokens: Some(700),
+    });
+    next.latest_usage = Some(usage);
+    assert!(state.observe_conversation(origin, next).is_some());
+    let mut rt = Runtime::new(state, crate::desktop::view, (1440.0, 900.0), Env::new(true, 1.0));
+    frame(&mut rt);
+    let value = text(&rt, "sandbox-token-usage").expect("visible token strip");
+    for count in ["1234", "56", "1290", "700"] { assert!(value.contains(count), "{value}"); }
+    assert!(!value.contains('~'));
+}
+
 
 #[test]
 fn sandbox_empty_preset_catalog_blocks_send_until_available_and_offers_settings() {
