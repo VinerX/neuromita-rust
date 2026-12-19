@@ -8,17 +8,17 @@ use std::{
 
 use neuromita::settings::{JsonSettingsRepository, PythonSettingsFileReview, SettingsImportFormat};
 
-pub const HELP: &str = "neuromita settings export --source STORE.json --destination BACKUP.json\n\
-    neuromita settings import --source BACKUP.json --destination STORE.json [--format rust|python] [--dry-run|--preview]\n\
+pub const HELP: &str = "neuromita settings export --source STORE.json --destination PROFILE.json [--include-requirements]\n\
+    neuromita settings import --source PROFILE.json --destination STORE.json [--format rust|python] [--dry-run|--preview]\n\
     For Python settings with skipped keys: --expect-source-sha256 HEX --expect-target-sha256 HEX|absent --accept-skipped-key NAME (repeat for every skipped key)\n\n\
     Offline operations: no Core and no GEMINI_API_KEY. Stop the application first.\n\
-    Rust imports require the current strict settings format; no dev migrations.\n\
+    Rust imports require a portable profile. Local devices and permissions stay on this machine.\n\
     The default format is rust. Python import overlays supported keys, lists omissions,\n\
     and requires exact source/target fingerprints and skipped-key approvals to omit fields.\n\
     Backups of both source and destination are kept by the Rust target.\n\
     Preset bodies, credentials and Timeline are not included.\n";
 
-pub fn run(arguments: Vec<OsString>) -> Result<(), Box<dyn Error>> {
+pub async fn run(arguments: Vec<OsString>) -> Result<(), Box<dyn Error>> {
     let mut arguments = arguments.into_iter();
     let command = arguments
         .next()
@@ -36,6 +36,7 @@ pub fn run(arguments: Vec<OsString>) -> Result<(), Box<dyn Error>> {
     let mut destination = None;
     let mut format = None;
     let mut dry_run = false;
+    let mut requirements = false;
     let mut source_sha256 = None;
     let mut target_sha256 = None;
     let mut accepted_skipped_keys = Vec::new();
@@ -45,6 +46,7 @@ pub fn run(arguments: Vec<OsString>) -> Result<(), Box<dyn Error>> {
             return Ok(());
         }
         match option.to_str() {
+            Some("--include-requirements") if !import && !requirements => requirements = true,
             Some("--source") => path_argument(&mut source, arguments.next())?,
             Some("--destination") => path_argument(&mut destination, arguments.next())?,
             Some("--dry-run" | "--preview") if import && !dry_run => dry_run = true,
@@ -83,7 +85,7 @@ pub fn run(arguments: Vec<OsString>) -> Result<(), Box<dyn Error>> {
     let format = format.unwrap_or(SettingsImportFormat::Rust);
     let has_approval =
         source_sha256.is_some() || target_sha256.is_some() || !accepted_skipped_keys.is_empty();
-    if (dry_run || has_approval) && (!import || format != SettingsImportFormat::Python) {
+    if has_approval && (!import || format != SettingsImportFormat::Python) {
         return Err(invalid("--preview and review approval require Python import").into());
     }
     if dry_run && has_approval {
@@ -159,14 +161,38 @@ pub fn run(arguments: Vec<OsString>) -> Result<(), Box<dyn Error>> {
             }
         }
     } else {
+        if dry_run {
+            let profile = neuromita::settings::SettingsTransfer::decode(&std::fs::read(&source)?)?;
+            match profile.requirements() {
+                None => println!("No component list. Compatibility unknown."),
+                Some(list) => {
+                    use neuromita::presentation::{NativeHubApi, ai_hub_catalog::ProfileReview};
+                    let root = std::path::absolute(&destination)?;
+                    let root = root
+                        .parent()
+                        .ok_or_else(|| invalid("destination has no data directory"))?;
+                    let native = NativeHubApi::new(
+                        neuromita::ai_runtime::native_service::AiHubNativeService::new(
+                            root.to_owned(),
+                        ),
+                    );
+                    let catalog = native.indexed_catalog().await.map_err(io::Error::other)?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&ProfileReview::inspect(list, &catalog))?
+                    );
+                }
+            }
+            return Ok(());
+        }
         let transfer = if import {
             let bytes = std::fs::read(&source)?;
             JsonSettingsRepository::new(destination).import_from(format, &bytes)?
         } else {
-            JsonSettingsRepository::new(source).export_to(&destination)?
+            JsonSettingsRepository::new(source).export_profile(&destination, requirements)?
         };
         println!(
-            "{} full Rust AppSettings (revision {})",
+            "{} portable Rust preferences (revision {})",
             if import { "Imported" } else { "Exported" },
             transfer.stored().revision
         );

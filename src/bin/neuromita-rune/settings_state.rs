@@ -350,6 +350,7 @@ impl State {
             let epoch = self.settings_ui.disclosure_epochs.entry(key).or_default();
             *epoch = epoch.checked_add(1).expect("section generation exhausted");
             match key {
+                "characters-danger" => self.characters_ui.global.dismiss(),
                 "characters-prompt" | "characters-provider" => self.retire_character_profile_surface(),
                 "models-rag" => self.knowledge_ui.close(),
                 "language" => self.settings_ui.language_combo.retire(),

@@ -596,30 +596,30 @@ impl AppSettings {
         }
     }
     pub fn validate(&self) -> Result<(), SettingsError> {
-        self.beats.validate()?;
-        self.mcp.validate()?;
-        self.speech.validate()?;
-        self.native_workers.validate()?;
-        self.worker_inference.validate()?;
-        self.native_knowledge.validate()?;
-        self.tensorrt.validate()?;
-        self.memory.validate()?;
-        self.history_generation.validate()?;
-        self.document_generation.validate()?;
-        self.tools
-            .validate()
-            .map_err(|error| SettingsError::Validation(error.to_string()))?;
-        if self.voice.voice.trim().is_empty() {
-            return Err(SettingsError::Validation(
-                "voice identifier must not be empty".into(),
-            ));
+        self.validate_changes(None)
+    }
+
+    pub(super) fn validate_changes(&self, before: Option<&Self>) -> Result<(), SettingsError> {
+        macro_rules! validate {
+            ($($field:ident),+) => {
+                $(if before.is_none_or(|old| old.$field != self.$field) {
+                    self.$field.validate()?;
+                })+
+            };
         }
-        self.capture.validate()?;
-        self.interface.chat_presentation.validate()?;
-        if !(6..=96).contains(&self.interface.font_size) {
-            return Err(SettingsError::Validation(
-                "font size must be between 6 and 96".into(),
-            ));
+        validate!(beats, mcp, speech, native_workers, worker_inference, native_knowledge,
+            tensorrt, memory, history_generation, document_generation, capture);
+        if before.is_none_or(|old| old.tools != self.tools) {
+            self.tools.validate().map_err(|error| SettingsError::Validation(error.to_string()))?;
+        }
+        if before.is_none_or(|old| old.voice != self.voice) && self.voice.voice.trim().is_empty() {
+            return Err(SettingsError::Validation("voice identifier must not be empty".into()));
+        }
+        if before.is_none_or(|old| old.interface != self.interface) {
+            self.interface.chat_presentation.validate()?;
+            if !(6..=96).contains(&self.interface.font_size) {
+                return Err(SettingsError::Validation("font size must be between 6 and 96".into()));
+            }
         }
         Ok(())
     }

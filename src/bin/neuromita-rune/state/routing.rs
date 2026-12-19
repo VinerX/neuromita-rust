@@ -51,7 +51,8 @@ impl Update {
             Self::IndexedCatalog(_) | Self::WorkerCatalogError(_) | Self::WorkerBrowserAt(..) | Self::SpeechDevices(_) => Route::follow(Follow::SPEECH),
             Self::VoiceSetAt(..) | Self::SpeechSelectionAt(..) => Route::follow(Follow::SPEECH_VOICE),
             Self::VoiceSetInventory(_) => Route::follow(Follow::VOICE),
-            Self::SettingsReceipt(..) | Self::InterfaceLanguageError(_) => Route::follow(Follow::VOICE_CAMERA),
+            Self::GlobalMaintenance(..) => Route::MAIN,
+            Self::Profile(..) | Self::SettingsReceipt(..) | Self::InterfaceLanguageError(_) => Route::follow(Follow::VOICE_CAMERA),
             Self::NativeError(_) | Self::RvcSelected(..) => Route::follow(Follow::KNOWLEDGE),
             Self::NativeDownloadStatus { .. } => Route::follow(Follow::TRANSFER),
             Self::Selection(_) | Self::Snapshot(..) | Self::VideoCapture(_) | Self::ChatReceipt(..)

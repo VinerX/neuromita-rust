@@ -351,7 +351,7 @@ async fn run(logging: &neuromita::diagnostics::DiagnosticBootstrap) -> Result<()
             neuromita::diagnostics::Boundary::CliStart,
             neuromita::diagnostics::Outcome::Started,
         );
-        return settings_cli::run(parameters);
+        return settings_cli::run(parameters).await;
     }
     let Some(options) = terminal::Options::parse()? else {
         return Ok(());

@@ -3639,6 +3639,35 @@ async fn mcp_presenter_controls_use_actual_gui_owners_and_snapshot_observations(
 }
 
 #[tokio::test]
+async fn portable_profile_preview_import_guards_revision_and_access() {
+    let fixture = Fixture::start(|_| {}).await;
+    let mut client = fixture.connect().await;
+    let presenter = &fixture.app.presenter().settings;
+    let original = presenter.snapshot().unwrap();
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&presenter.export().unwrap().encode().unwrap()).unwrap();
+    value["preferences"]["voice"]["volume"] = json!(37);
+    let mut preview = command("presenter_admin_read");
+    preview["query"] = json!({"query":"profile_preview","profile":value.to_string()});
+    client.send(preview.clone()).await;
+    let reply = client.until(|v| v["command_id"] == preview["command_id"]).await;
+    assert_eq!(reply["snapshot"]["revision"], original.revision);
+    assert_eq!(presenter.snapshot().unwrap().revision, original.revision);
+    let mut tampered = value.clone();
+    tampered["preferences"]["mcp"] = json!({"allow_content":true});
+    for (profile, success) in [(tampered, false), (value.clone(), true), (value, false)] {
+        let mut write = command("presenter_admin_write");
+        write["change"] = json!({"change":"profile_import","profile":profile.to_string(),"expected_revision":original.revision});
+        client.send(write.clone()).await;
+        let reply = client.until(|v| v["command_id"] == write["command_id"]).await;
+        assert_eq!(reply["type"] == "presenter_admin_write", success);
+        assert_eq!(presenter.snapshot().unwrap().values.mcp, original.values.mcp);
+    }
+    assert_eq!(presenter.voice.volume.get().get(), 37);
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
 async fn presenter_admin_reads_settings_memory_and_history_with_versioned_mutations() {
     let fixture = Fixture::start(|_| {}).await;
     let mut client = fixture.connect().await;

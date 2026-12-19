@@ -79,7 +79,7 @@ fn offline_export_and_import_roundtrip_without_api_key() {
     ]);
     assert!(exported.status.success(), "{}", stderr(&exported));
     assert!(
-        stdout(&exported).contains("Exported full Rust AppSettings (revision 5)"),
+        stdout(&exported).contains("Exported portable Rust preferences (revision 5)"),
         "{}",
         stdout(&exported)
     );
@@ -106,7 +106,7 @@ fn offline_export_and_import_roundtrip_without_api_key() {
     ]);
     assert!(imported.status.success(), "{}", stderr(&imported));
     assert!(
-        stdout(&imported).contains("Imported full Rust AppSettings (revision 5)"),
+        stdout(&imported).contains("Imported portable Rust preferences (revision 5)"),
         "{}",
         stdout(&imported)
     );
@@ -161,7 +161,7 @@ fn invalid_cli_import_preserves_the_destination() {
     ]);
     assert!(!rejected.status.success());
     assert!(
-        stderr(&rejected).contains("not a complete envelope"),
+        stderr(&rejected).contains("invalid settings transfer"),
         "{}",
         stderr(&rejected)
     );
@@ -437,4 +437,21 @@ fn offline_settings_import_with_explicit_paths_does_not_create_implicit_portable
     assert!(destination.exists());
     assert!(!unrelated_root.exists());
     assert_eq!(fs::read(&source).unwrap(), br#"{"LANGUAGE":"EN"}"#);
+}
+
+#[test]
+fn portable_preview_is_read_only_and_export_cannot_replace_the_source() {
+    let directory = TempDir::new();
+    let store = directory.path("settings.json");
+    let profile = directory.path("profile.json");
+    JsonSettingsRepository::new(store.clone()).save(&stored(5, 65)).unwrap();
+    let before = fs::read(&store).unwrap();
+    let source = store.to_str().unwrap();
+    let output = profile.to_str().unwrap();
+    assert!(!run(&["settings","export","--source",source,"--destination",source]).status.success());
+    assert!(run(&["settings","export","--source",source,"--destination",output]).status.success());
+    let preview = run(&["settings","import","--source",output,"--destination",source,"--preview"]);
+    assert!(preview.status.success(), "{}", stderr(&preview));
+    assert!(stdout(&preview).contains("No component list"));
+    assert_eq!(fs::read(store).unwrap(), before);
 }

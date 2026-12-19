@@ -491,6 +491,12 @@ impl ServerHandler for NeuroMita {
                     "character":{"type":"string"},"after_revision":{"type":"integer","minimum":0},
                     "after_version":{"type":"string","minLength":64,"maxLength":64},
                     "timeout_ms":{"type":"integer","minimum":1,"maximum":30000}})),
+            inspection_tool("presenter_profile_preview",
+                "Validate a portable settings profile JSON string and compare optional requirements against AI Hub. Returns target revision. No installation.",
+                &["profile"],json!({"profile":{"type":"string"}})),
+            admin_write_tool("presenter_profile_import",
+                "Apply portable preferences after preview at the target revision. Preserves devices and access. Requires --allow-write.",
+                &["profile","expected_revision"],json!({"profile":{"type":"string"},"expected_revision":{"type":"integer","minimum":0}})),
             inspection_tool("presenter_settings_read",
                 "Read an allowlisted settings area from the actual SettingsPresenter. Credentials withheld.",
                 &["area"], json!({"area":{"type":"string","enum":["interface","voice","memory","native_knowledge","capture","onboarding","tts","asr","history_generation","document_generation","tools","persistence"]}})),
@@ -730,6 +736,7 @@ impl ServerHandler for NeuroMita {
         if matches!(
             request.name.as_ref(),
             "presenter_settings_write"
+                | "presenter_profile_import"
                 | "presenter_character_profile_save"
                 | "presenter_character_preset"
                 | "presenter_character_prompt"
@@ -1138,6 +1145,15 @@ fn command_for_tool(name: &str, mut args: Map<String, Value>) -> Result<Value, E
                 }
             }
             json!({"command":"presenter_admin_read","query":query})
+        }
+        "presenter_profile_preview" => {
+            let profile = string(&mut args, "profile")?;
+            json!({"command":"presenter_admin_read","query":{"query":"profile_preview","profile":profile}})
+        }
+        "presenter_profile_import" => {
+            let profile = string(&mut args, "profile")?;
+            let expected_revision = args.remove("expected_revision").ok_or_else(|| ErrorData::invalid_params("missing expected_revision", None))?;
+            json!({"command":"presenter_admin_write","change":{"change":"profile_import","profile":profile,"expected_revision":expected_revision}})
         }
         "presenter_settings_read" => {
             let area = string(&mut args, "area")?;

@@ -80,54 +80,25 @@ fn export_is_a_complete_canonical_envelope() {
 
     let backup = fs::read(&backup_path).unwrap();
     let document: serde_json::Value = serde_json::from_slice(&backup).unwrap();
-    let object = document.as_object().unwrap();
-    let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
-    keys.sort_unstable();
-    assert_eq!(keys, ["revision", "settings"]);
-    let mut section_keys: Vec<&str> = object["settings"]
-        .as_object()
-        .unwrap()
-        .keys()
-        .map(String::as_str)
-        .collect();
-    section_keys.sort_unstable();
-    assert_eq!(
-        section_keys,
-        [
-            "beats",
-            "capture",
-            "document_generation",
-            "game_link",
-            "history_generation",
-            "interface",
-            "mcp",
-            "memory",
-            "minigames",
-            "native_knowledge",
-            "native_workers",
-            "onboarding",
-            "reminders",
-            "speech",
-            "tensorrt",
-            "tools",
-            "voice",
-            "worker_inference",
-        ]
-    );
-    assert_eq!(object["revision"], 12);
-
-    assert_eq!(fs::read(&store_path).unwrap(), backup);
+    assert_eq!(document["revision"], 12);
+    assert_eq!(document["preferences"]["voice"]["volume"], 42);
+    assert!(document.get("settings").is_none());
+    assert!(document.get("requirements").is_none());
+    for name in ["mcp", "native_workers", "native_knowledge", "device_id", "tensorrt", "media_root", "sources", "webcam_allowed"] {
+        assert!(!String::from_utf8_lossy(&backup).contains(&format!("\"{name}\"")));
+        let mut injected = document.clone();
+        injected["preferences"][name] = serde_json::json!({});
+        assert!(store.import(&serde_json::to_vec(&injected).unwrap()).is_err());
+        assert_eq!(store.load().unwrap(), settings);
+    }
+    assert!(store.import(&fs::read(&store_path).unwrap()).is_err());
     store.export_to(&directory.path("backup-2.json")).unwrap();
     assert_eq!(
         fs::read(directory.path("backup-2.json")).unwrap(),
         backup,
         "export is deterministic"
     );
-    assert_eq!(
-        JsonSettingsRepository::new(backup_path).load().unwrap(),
-        settings,
-        "an exported backup is itself a valid store"
-    );
+    assert_eq!(SettingsTransfer::decode(&backup).unwrap().stored(), &settings);
 }
 
 #[test]
@@ -166,9 +137,9 @@ fn model_memory_settings_roundtrip_and_reject_invalid_threshold() {
     };
     let bytes = SettingsTransfer::new(store.clone())
         .unwrap()
-        .encode()
+        .encode_store()
         .unwrap();
-    assert_eq!(SettingsTransfer::decode(&bytes).unwrap().stored(), &store);
+    assert_eq!(SettingsTransfer::decode_store(&bytes).unwrap().stored(), &store);
 
     for threshold in [0, 499, 1001, u16::MAX] {
         let mut invalid = store.clone();
@@ -181,7 +152,7 @@ fn model_memory_settings_roundtrip_and_reject_invalid_threshold() {
 }
 
 #[test]
-fn import_replaces_the_whole_store_idempotently() {
+fn import_applies_portable_preferences_idempotently() {
     let directory = TempDir::new();
     let backup = directory.path("backup.json");
     JsonSettingsRepository::new(directory.path("source.json"))
@@ -200,7 +171,7 @@ fn import_replaces_the_whole_store_idempotently() {
     assert_eq!(imported.stored().revision, 9);
     assert_eq!(destination.load().unwrap(), stored(9, 33));
     let first = fs::read(&destination_path).unwrap();
-    assert_eq!(first, bytes);
+    assert_ne!(first, bytes);
 
     destination.import(&bytes).unwrap();
     assert_eq!(fs::read(&destination_path).unwrap(), first);
@@ -210,27 +181,27 @@ fn import_replaces_the_whole_store_idempotently() {
 #[test]
 fn decode_classifies_strict_rejections() {
     let current = envelope(0, 4, &settings_json(80));
-    assert!(SettingsTransfer::decode(current.as_bytes()).is_ok());
+    assert!(SettingsTransfer::decode_store(current.as_bytes()).is_ok());
     assert!(matches!(
-        SettingsTransfer::decode(b"not json"),
+        SettingsTransfer::decode_store(b"not json"),
         Err(SettingsTransferError::MalformedJson(_))
     ));
     assert!(matches!(
-        SettingsTransfer::decode(br#"{"volume":80}"#),
+        SettingsTransfer::decode_store(br#"{"volume":80}"#),
         Err(SettingsTransferError::NotFullSettingsTransfer(_))
     ));
     assert!(matches!(
-        SettingsTransfer::decode(br#"{"revision":1}"#),
+        SettingsTransfer::decode_store(br#"{"revision":1}"#),
         Err(SettingsTransferError::NotFullSettingsTransfer(_))
     ));
     let historical = current.replacen("{", "{\"schema_version\":4,", 1);
     assert!(matches!(
-        SettingsTransfer::decode(historical.as_bytes()),
+        SettingsTransfer::decode_store(historical.as_bytes()),
         Err(SettingsTransferError::InvalidEnvelope(_))
     ));
     let duplicate = current.replacen("\"revision\":4", "\"revision\":4,\"revision\":5", 1);
     assert!(matches!(
-        SettingsTransfer::decode(duplicate.as_bytes()),
+        SettingsTransfer::decode_store(duplicate.as_bytes()),
         Err(SettingsTransferError::InvalidEnvelope(_))
     ));
     for broken in [
@@ -240,7 +211,7 @@ fn decode_classifies_strict_rejections() {
         envelope(0, 4, "{}"),
     ] {
         assert!(
-            SettingsTransfer::decode(broken.as_bytes()).is_err(),
+            SettingsTransfer::decode_store(broken.as_bytes()).is_err(),
             "{broken}"
         );
     }
@@ -264,9 +235,9 @@ fn retired_speech_ids_are_normalized_only_at_the_document_boundary() {
     previous["settings"]["speech"]["asr"]["recognizer_id"] = json!("whisper");
     previous["settings"]["speech"]["tts"]["local_model_id"] = json!("silero");
     let bytes = serde_json::to_vec(&previous).unwrap();
-    let migrated = SettingsTransfer::decode(&bytes).unwrap();
+    let migrated = SettingsTransfer::decode_store(&bytes).unwrap();
     assert_eq!(migrated.stored(), &store);
-    assert_eq!(serde_json::from_slice::<serde_json::Value>(&migrated.encode().unwrap()).unwrap(), canonical);
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&migrated.encode_store().unwrap()).unwrap(), canonical);
     let directory = TempDir::new();
     let path = directory.path("settings.json");
     fs::write(&path, &bytes).unwrap();
@@ -277,14 +248,14 @@ fn retired_speech_ids_are_normalized_only_at_the_document_boundary() {
     assert_eq!(serde_json::from_slice::<serde_json::Value>(&fs::read(&path).unwrap()).unwrap(), canonical);
 
     let duplicate = String::from_utf8(bytes).unwrap().replacen("\"recognizer_id\":\"whisper\"", "\"recognizer_id\":\"whisper\",\"recognizer_id\":\"whisper\"", 1);
-    assert!(matches!(SettingsTransfer::decode(duplicate.as_bytes()), Err(SettingsTransferError::InvalidEnvelope(_))));
+    assert!(matches!(SettingsTransfer::decode_store(duplicate.as_bytes()), Err(SettingsTransferError::InvalidEnvelope(_))));
     previous["settings"]["speech"]["asr"]["recognizer_id"] = json!("different");
-    assert!(matches!(SettingsTransfer::decode(&serde_json::to_vec(&previous).unwrap()), Err(SettingsTransferError::InvalidValue(_))));
+    assert!(matches!(SettingsTransfer::decode_store(&serde_json::to_vec(&previous).unwrap()), Err(SettingsTransferError::InvalidValue(_))));
     previous["settings"]["speech"]["asr"]["recognizer_id"] = json!(42);
-    assert!(SettingsTransfer::decode(&serde_json::to_vec(&previous).unwrap()).is_err());
+    assert!(SettingsTransfer::decode_store(&serde_json::to_vec(&previous).unwrap()).is_err());
     previous["settings"]["speech"]["asr"]["recognizer_id"] = json!("whisper");
     previous["settings"]["speech"]["asr"]["unexpected"] = json!(true);
-    assert!(matches!(SettingsTransfer::decode(&serde_json::to_vec(&previous).unwrap()), Err(SettingsTransferError::InvalidEnvelope(_))));
+    assert!(matches!(SettingsTransfer::decode_store(&serde_json::to_vec(&previous).unwrap()), Err(SettingsTransferError::InvalidEnvelope(_))));
 }
 
 #[test]
@@ -296,13 +267,13 @@ fn untyped_legacy_speech_id_never_activates_or_infers_a_worker() {
     previous["settings"]["speech"]["asr"]["recognizer_id"] = json!("whisper");
     previous["settings"]["speech"]["tts"]["local_model_id"] = json!("silero");
     previous["settings"]["speech"]["asr"]["model_languages"]["whisper"] = json!("en");
-    let migrated = SettingsTransfer::decode(&serde_json::to_vec(&previous).unwrap()).unwrap();
+    let migrated = SettingsTransfer::decode_store(&serde_json::to_vec(&previous).unwrap()).unwrap();
     let speech = &migrated.stored().settings.speech;
     assert_eq!(speech.model_for(AiService::Asr), None);
     assert_eq!(speech.model_for(AiService::Tts), None);
     assert_eq!(speech.asr.model_languages.get("whisper").map(String::as_str), Some("en"));
     previous["settings"]["speech"]["asr"]["enabled"] = json!(true);
-    assert!(matches!(SettingsTransfer::decode(&serde_json::to_vec(&previous).unwrap()), Err(SettingsTransferError::InvalidValue(_))));
+    assert!(matches!(SettingsTransfer::decode_store(&serde_json::to_vec(&previous).unwrap()), Err(SettingsTransferError::InvalidValue(_))));
 }
 
 #[cfg(windows)]

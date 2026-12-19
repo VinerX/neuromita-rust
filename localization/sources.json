@@ -1,4 +1,5 @@
 [
+  "src/bin/neuromita-rune/character_global.rs",
   "src/bin/neuromita-rune/character_history_actions.rs",
   "src/bin/neuromita-rune/character_memory.rs",
   "src/bin/neuromita-rune/characters_state.rs",

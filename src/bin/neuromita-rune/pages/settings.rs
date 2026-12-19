@@ -199,6 +199,7 @@ fn general(s: &State, v: &AppSettings) -> El {
                 v.interface.hide_private,true,StandardSurface::Privacy,ControlEdit::HidePrivate{observed:v.interface.hide_private},
             ),
         ))
+        .child(super::super::state::profile::panel(s))
         .child(sk::collapsible(
             s,
             "ipc",

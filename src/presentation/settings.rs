@@ -908,6 +908,31 @@ impl SettingsPresenter {
     pub fn observe(&self) -> Result<watch::Receiver<Arc<SettingsSnapshot>>, SettingsError> {
         self.owner.observe()
     }
+    pub fn persistence_for(&self, domain: crate::settings::SettingsDomain) -> Result<crate::settings::PersistenceState, SettingsError> {
+        self.owner.persistence_for(domain)
+    }
+    pub fn export_profile(&self, include_requirements: bool) -> Result<SettingsTransfer, SettingsError> {
+        if !include_requirements { return self.export(); }
+        let snapshot = self.snapshot()?;
+        Ok(SettingsTransfer::with_requirements(crate::settings::StoredSettings {
+            revision: snapshot.revision, settings: snapshot.values.clone(),
+        })?)
+    }
+
+    pub async fn review_profile(
+        &self, profile: &SettingsTransfer, native: Option<&super::NativeHubApi>,
+    ) -> Result<Option<super::ai_hub_catalog::ProfileReview>, String> {
+        let Some(list) = profile.requirements() else { return Ok(None); };
+        let catalog = native.ok_or("AI Hub unavailable")?.indexed_catalog().await?;
+        Ok(Some(super::ai_hub_catalog::ProfileReview::inspect(list, &catalog)))
+    }
+
+    pub async fn apply_profile(&self, expected: u64, profile: SettingsTransfer) -> Result<u64, SettingsError> {
+        let applied = self.import(expected, profile)?;
+        self.owner.flush().await?;
+        Ok(applied.revision)
+    }
+
     pub fn export(&self) -> Result<SettingsTransfer, SettingsError> {
         self.owner.export()
     }

@@ -1,0 +1,219 @@
+use super::State;
+use crate::desktop::{settings_kit as sk, settings_state::Tab};
+use crate::desktop_common::contracts::{Command, ProfileAction, ProfileResult};
+use neuromita::presentation::ai_hub_catalog::ComponentStatus;
+use rune::{El, FileDialogOptions, col};
+use uuid::Uuid;
+
+#[derive(Default)]
+pub(in crate::desktop) struct ProfileUi {
+    ticket: Option<Uuid>,
+    result: Option<Result<ProfileResult, String>>,
+    preview_id: Option<Uuid>,
+}
+
+impl ProfileUi {
+    pub(super) fn finish(&mut self, ticket: Uuid, result: Result<ProfileResult, String>) -> bool {
+        if self.ticket != Some(ticket) {
+            return false;
+        }
+        self.ticket = None;
+        self.preview_id = Some(ticket);
+        self.result = Some(result);
+        true
+    }
+}
+
+fn current(s: &State, epoch: u64) -> bool {
+    s.navigation_epoch() == epoch
+        && s.mount().settings() == Some(Tab::General)
+        && !s.settings_locked()
+}
+
+fn send(s: &mut State, ticket: Uuid, action: ProfileAction) {
+    if !s.dispatch(Command::Profile(ticket, action)) {
+        s.profile_ui.ticket = None;
+    }
+}
+
+fn status(value: ComponentStatus, ru: bool) -> &'static str {
+    use ComponentStatus::*;
+    let (a, b) = match value {
+        Installed => ("Установлено", "Installed"),
+        MissingWorker => ("Нет воркера", "Worker missing"),
+        MissingWeights => ("Нет весов", "Weights missing"),
+        MissingVoiceSet => ("Нет набора голосов", "Voice set missing"),
+        UnsupportedModel => ("Модель не поддерживается", "Unsupported model"),
+        IncompatibleBackend => ("Бэкенд несовместим", "Incompatible backend"),
+        MissingRuntime => ("Нет библиотек бэкенда", "Runtime missing"),
+        InventoryError => ("Не удалось проверить", "Check failed"),
+    };
+    if ru { a } else { b }
+}
+
+pub(in crate::desktop) fn panel(s: &State) -> El {
+    let ru = s.locale.as_str() == "ru";
+    let t = |a: &str, b: &str| if ru { a.to_owned() } else { b.to_owned() };
+    let epoch = s.navigation_epoch();
+    let ui = &s.profile_ui;
+    let enabled = ui.ticket.is_none() && !s.settings_locked();
+    let mut body = col().w_full().gap(8.0);
+    for (id, title, export) in [
+        (
+            "profile-save",
+            t("Экспорт настроек", "Export preferences"),
+            Some(false),
+        ),
+        (
+            "profile-components",
+            t("Экспорт со списком моделей", "Export with model list"),
+            Some(true),
+        ),
+        (
+            "profile-open",
+            t("Предпросмотр импорта", "Preview import"),
+            None,
+        ),
+    ] {
+        body = body.child(
+            sk::button_enabled(id, title.clone(), None, false, enabled, |v| v.h(38.0))
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                    if !current(s, epoch) || s.profile_ui.ticket.is_some() {
+                        tx.live_only();
+                        return;
+                    }
+                    let ticket = Uuid::new_v4();
+                    s.profile_ui = ProfileUi {
+                        ticket: Some(ticket),
+                        ..Default::default()
+                    };
+                    let options = FileDialogOptions {
+                        title: title.clone(),
+                        file_name: export.map(|_| "preferences.json".into()),
+                        ..Default::default()
+                    }
+                    .filter("JSON", &["json"]);
+                    let answer =
+                        move |s: &mut State, result: rune::FileDialogResult, _: &mut rune::Tx| {
+                            if s.profile_ui.ticket != Some(ticket) {
+                                return;
+                            }
+                            if !current(s, epoch) {
+                                s.profile_ui.ticket = None;
+                                return;
+                            }
+                            match result {
+                                Ok(Some(path)) => send(
+                                    s,
+                                    ticket,
+                                    match export {
+                                        Some(include) => ProfileAction::Export(path, include),
+                                        None => ProfileAction::Preview(path),
+                                    },
+                                ),
+                                Ok(None) => s.profile_ui.ticket = None,
+                                Err(error) => {
+                                    s.profile_ui.finish(ticket, Err(error.to_string()));
+                                }
+                            }
+                        };
+                    if export.is_some() {
+                        tx.save_file(options, answer)
+                    } else {
+                        tx.open_file(options, answer)
+                    }
+                })
+                .build(),
+        );
+    }
+    if ui.ticket.is_some() {
+        body = body.child(sk::hint(t("Обработка…", "Working…")));
+    }
+    match &ui.result {
+        Some(Ok(ProfileResult::Preview(revision, _, review))) => {
+            let preview = ui.preview_id;
+            if let Some(review) = review {
+                for (m, state) in &review.models {
+                    body = body.child(sk::hint(format!(
+                        "{} / {} — {}",
+                        m.worker,
+                        m.model,
+                        status(*state, ru)
+                    )));
+                }
+                if let Some((id, state)) = &review.voice_set {
+                    body = body.child(sk::hint(format!(
+                        "VoiceSet {} — {}",
+                        id,
+                        status(*state, ru)
+                    )));
+                }
+                if review.models.is_empty() && review.voice_set.is_none() {
+                    body = body.child(sk::hint(t(
+                        "Список моделей пуст",
+                        "No components requested",
+                    )));
+                }
+            } else {
+                body = body.child(sk::hint(t(
+                    "В профиле нет списка моделей. Сверка недоступна.",
+                    "No model list. Compatibility unknown.",
+                )));
+            }
+            let fresh = s.settings.as_ref().is_some_and(|v| v.revision == *revision);
+            if !fresh {
+                body = body.child(sk::hint(t(
+                    "Настройки изменились. Откройте файл заново.",
+                    "Settings changed. Reopen the file.",
+                )));
+            }
+            body = body.child(
+                sk::button_enabled(
+                    "profile-apply",
+                    t("Применить настройки", "Apply preferences"),
+                    None,
+                    true,
+                    enabled && fresh,
+                    |v| v.h(38.0),
+                )
+                .on_press(move |s: &mut State| {
+                    if !current(s, epoch)
+                        || s.profile_ui.preview_id != preview
+                        || s.profile_ui.ticket.is_some()
+                    {
+                        return;
+                    }
+                    let Some(Ok(ProfileResult::Preview(revision, profile, _))) =
+                        s.profile_ui.result.take()
+                    else {
+                        return;
+                    };
+                    let ticket = Uuid::new_v4();
+                    s.profile_ui.ticket = Some(ticket);
+                    send(s, ticket, ProfileAction::Apply(revision, profile));
+                })
+                .build(),
+            );
+        }
+        Some(Ok(ProfileResult::Applied)) => {
+            body = body.child(sk::hint(t("Настройки сохранены", "Preferences saved")))
+        }
+        Some(Ok(ProfileResult::Exported)) => {
+            body = body.child(sk::hint(t("Профиль экспортирован", "Profile exported")))
+        }
+        Some(Err(message)) => body = body.child(sk::hint(message.clone())),
+        None => {}
+    }
+    sk::collapsible(
+        s,
+        "profile-transfer",
+        t("Перенос настроек", "Transfer preferences"),
+        Some(t(
+            "Устройства, разрешения и выбор моделей сохранятся. Недостающие компоненты устанавливаются в AI Hub.",
+            "Devices, permissions and model selections stay local. Install missing components in AI Hub.",
+        )),
+        char::from_u32(0xf56f).unwrap(),
+        false,
+        body,
+    )
+}

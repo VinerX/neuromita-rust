@@ -686,13 +686,7 @@ fn editor(s: &State, layer: &mut Vec<El>) -> El {
             None,
             '\u{f071}',
             false,
-            label(
-                s.t(i18n("settings.characters.danger-note", "Глобальные операции удаления пока недоступны.")),
-                12.0,
-                400.0,
-                DANGER,
-            )
-            .wrap(),
+            super::super::characters_state::global::panel(s, layer),
         ));
     col()
         .key("characters-detail")

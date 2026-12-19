@@ -4,8 +4,13 @@ mod migration;
 mod model;
 pub use mcp::McpSettings;
 mod speech;
+mod runtime_selection;
+mod persistence;
+pub use persistence::SettingsDomain;
 pub(crate) mod storage;
 mod transfer;
+mod profile;
+pub use profile::{ProfileRequirements, ModelRequirement};
 mod worker_inference;
 mod workers;
 pub use worker_inference::{
@@ -98,6 +103,8 @@ pub struct SettingsConfig {
 }
 
 struct State {
+    durable: Option<Arc<StoredSettings>>,
+    atomic_revision: Option<u64>,
     initial_revision: u64,
     sections: model::SectionVersions,
     snapshot: Arc<SettingsSnapshot>,
@@ -157,10 +164,7 @@ impl SettingsOwner {
         transfer: SettingsTransfer,
     ) -> Result<Arc<SettingsSnapshot>, SettingsError> {
         self.change(Some(expected_revision), move |settings| {
-            // Profile transfer does not grant listener privileges on this machine.
-            let mut imported = transfer.into_stored().settings;
-            imported.retain_local(settings);
-            *settings = imported;
+            transfer.apply_preferences(settings);
         })
     }
     pub(crate) fn replace<T: SettingsSection>(
@@ -277,121 +281,6 @@ impl SettingsOwner {
             Ok(())
         })
     }
-    pub(crate) fn commit_worker_configuration(
-        &self,
-        expected: u64,
-        package: &str,
-        model: &str,
-        execution: Option<WorkerExecutionPreference>,
-        edits: Vec<WorkerInferenceEdit>,
-        conversion: WorkerConversionCommit,
-    ) -> Result<(), SettingsError> {
-        self.try_change(Some(expected), |values| {
-            for edit in edits {
-                values.worker_inference.edit(package, model, edit).map_err(SettingsError::Validation)?;
-            }
-            if let Some(choice) = execution {
-                values.native_workers.set(package.into(), model.into(), choice);
-            }
-            for edit in conversion.edits {
-                if edit.model.model_id != model || edit.model.worker_id() != Some(package) {
-                    return Err(SettingsError::Validation("Voice conversion belongs to another model".into()));
-                }
-                values.speech.set_rvc_enabled(&edit.model, edit.enabled)?;
-            }
-            if let Some((reference, suggestion)) = conversion.rvc_selection {
-                if let Some(preference) = suggestion {
-                    values.native_workers.set("rvc-v2".into(), reference.model_id.clone(), preference);
-                }
-                values.speech.rvc_model = Some(reference);
-            }
-            Ok(())
-        })?;
-        Ok(())
-    }
-
-    pub(crate) fn commit_speech_selection(
-        &self,
-        service: crate::ai_contract::AiService,
-        expected: Option<SpeechModelReference>,
-        model: Option<SpeechModelReference>,
-        suggestion: Option<(String, WorkerExecutionPreference)>,
-    ) -> Result<(), SettingsError> {
-        self.try_change(None, |values| {
-            let current = values.speech.model_for(service);
-            if current != expected && current != model {
-                return Err(SettingsError::Validation(
-                    "Speech selection changed during verification. Select the model again".into(),
-                ));
-            }
-            if let (Some(model), Some((package, preference))) = (&model, suggestion) {
-                if values
-                    .native_workers
-                    .for_package(&package)
-                    .is_some_and(|models| models.contains_key(&model.model_id))
-                {
-                    return Err(SettingsError::Validation(
-                        "Worker execution changed; select the model again".into(),
-                    ));
-                }
-                values
-                    .native_workers
-                    .set(package, model.model_id.clone(), preference);
-            }
-            values.speech.select_model(service, model)
-        })?;
-        Ok(())
-    }
-
-    pub(crate) fn commit_rvc_selection(
-        &self,
-        expected: Option<InstalledWorkerReference>,
-        model: InstalledWorkerReference,
-        suggestion: Option<WorkerExecutionPreference>,
-    ) -> Result<(), SettingsError> {
-        self.try_change(None, |values| {
-            if values.speech.rvc_model != expected {
-                return Err(SettingsError::Validation(
-                    "RVC selection changed; retry".into(),
-                ));
-            }
-            if let Some(preference) = suggestion {
-                if values
-                    .native_workers
-                    .for_package("rvc-v2")
-                    .is_some_and(|models| models.contains_key(&model.model_id))
-                {
-                    return Err(SettingsError::Validation(
-                        "RVC execution changed; retry".into(),
-                    ));
-                }
-                values
-                    .native_workers
-                    .set("rvc-v2".into(), model.model_id.clone(), preference);
-            }
-            values.speech.rvc_model = Some(model);
-            Ok(())
-        })?;
-        Ok(())
-    }
-
-    pub(crate) fn commit_native_knowledge(
-        &self,
-        expected: Option<NativeKnowledgeSelection>,
-        next: Option<NativeKnowledgeSelection>,
-    ) -> Result<(), SettingsError> {
-        self.try_change_owned(None, None, true, |values| {
-            if values.native_knowledge.0 != expected {
-                return Err(SettingsError::Validation(
-                    "Knowledge selection changed; refresh and retry".into(),
-                ));
-            }
-            values.native_knowledge.0 = next;
-            Ok(())
-        })?;
-        Ok(())
-    }
-
     fn try_change(
         &self,
         expected: Option<u64>,
@@ -431,7 +320,7 @@ impl SettingsOwner {
                     .into(),
             ));
         }
-        values.validate()?;
+        values.validate_changes(Some(&state.snapshot.values))?;
         if values == state.snapshot.values {
             return Ok(Arc::clone(&state.snapshot));
         }
@@ -453,6 +342,9 @@ impl SettingsOwner {
             persistence: PersistenceState::Pending,
         });
         let before = Arc::clone(&state.snapshot);
+        if SettingsDomain::spans_domains(&before.values, &snapshot.values) {
+            state.atomic_revision = Some(revision);
+        }
         state.sections.record(&before.values, &snapshot.values, revision);
         state.save_generation = generation;
         state.asr_policy_epoch = asr_policy_epoch;
@@ -479,6 +371,7 @@ pub struct SettingsLifecycle {
 
 impl SettingsLifecycle {
     pub(crate) async fn prepare(config: SettingsConfig) -> Result<Self, SettingsError> {
+        let from_store = matches!(&config.source, SettingsSource::Stored);
         let stored = match config.source {
             SettingsSource::Initial(settings) => {
                 let settings = *settings;
@@ -496,6 +389,7 @@ impl SettingsLifecycle {
             }
         };
         stored.settings.validate()?;
+        let durable = from_store.then(|| Arc::new(stored.clone()));
         let snapshot = Arc::new(SettingsSnapshot {
             closed: false,
             revision: stored.revision,
@@ -507,6 +401,8 @@ impl SettingsLifecycle {
         Ok(Self {
             owner: Arc::new(SettingsOwner {
                 state: Mutex::new(State {
+                    durable,
+                    atomic_revision: None,
                     initial_revision: stored.revision,
                     sections: Default::default(),
                     snapshot,
@@ -525,50 +421,6 @@ impl SettingsLifecycle {
         Arc::clone(&self.owner)
     }
 
-    async fn persist(&self) -> Result<(), SettingsError> {
-        let _persist = self.persist_lock.lock().await;
-        let (snapshot, generation) = {
-            let state = self.owner.state.lock().expect("settings mutex poisoned");
-            if state.snapshot.persistence == PersistenceState::Saved(state.snapshot.revision) {
-                return Ok(());
-            }
-            (Arc::clone(&state.snapshot), state.save_generation)
-        };
-        let stored = StoredSettings {
-            revision: snapshot.revision,
-            settings: snapshot.values.clone(),
-        };
-        let repository = Arc::clone(&self.repository);
-        let result = tokio::task::spawn_blocking(move || repository.save_report(&stored))
-            .await
-            .map_err(|error| SettingsError::Storage(error.to_string()))
-            .and_then(|result| result);
-        let mut state = self.owner.state.lock().expect("settings mutex poisoned");
-        if result.is_err() && state.save_generation != generation {
-            return result.map(|_| ());
-        }
-        let mut next = (*state.snapshot).clone();
-        match &result {
-            Ok(report) => {
-                if let crate::portable::PublicationDurability::PublishedDurabilityUnconfirmed(reason) = report { tracing::warn!(%reason, "settings publication durability unconfirmed"); }
-                next.persisted_revision = Some(snapshot.revision);
-                next.persistence = if next.revision == snapshot.revision {
-                    PersistenceState::Saved(snapshot.revision)
-                } else {
-                    PersistenceState::Pending
-                };
-            }
-            Err(error) => {
-                next.persistence = PersistenceState::Failed {
-                    revision: snapshot.revision,
-                    error: error.clone(),
-                };
-            }
-        }
-        state.snapshot = Arc::new(next);
-        self.owner.updates.send_replace(Arc::clone(&state.snapshot));
-        result.map(|_| ())
-    }
 }
 
 impl Lifecycle for SettingsLifecycle {

@@ -369,8 +369,64 @@
     "translation": "Danger zone — all characters"
   },
   "settings.characters.danger-note": {
-    "source": "Глобальные операции удаления пока недоступны.",
-    "translation": "Global deletion operations are not available yet."
+    "source": "Действия затрагивают всех персонажей активной ветки. Журнал событий и другие ветки сохраняются.",
+    "translation": "Actions affect all characters on the active branch. The event log and other branches are preserved."
+  },
+  "settings.characters.global.busy": {
+    "source": "Обработка данных…",
+    "translation": "Processing…"
+  },
+  "settings.characters.global.review-reset": {
+    "source": "История чата и рабочий контекст будут сброшены. Незащищённые воспоминания будут помечены удалёнными.",
+    "translation": "Chat history and working context will be reset. Unprotected memories will be marked as deleted."
+  },
+  "settings.characters.global.review-purge": {
+    "source": "Помеченные воспоминания будут удалены из текущей памяти. Перед удалением создаётся резервная копия в Backups/Memory.",
+    "translation": "Marked memories will be removed from current memory. A backup will be created in Backups/Memory first."
+  },
+  "settings.characters.global.affected": {
+    "source": "Затронуто персонажей",
+    "translation": "Characters affected"
+  },
+  "settings.characters.global.memories": {
+    "source": "Воспоминаний к удалению",
+    "translation": "Memories to remove"
+  },
+  "settings.characters.global.protected": {
+    "source": "Останутся защищёнными",
+    "translation": "Protected memories kept"
+  },
+  "settings.characters.global.messages": {
+    "source": "Сообщений в чате",
+    "translation": "Chat messages"
+  },
+  "settings.characters.global.cancel": {
+    "source": "Отмена",
+    "translation": "Cancel"
+  },
+  "settings.characters.global.consent": {
+    "source": "Подтверждаю действие для всех персонажей",
+    "translation": "I confirm this action for all characters"
+  },
+  "settings.characters.global.apply": {
+    "source": "Выполнить",
+    "translation": "Apply"
+  },
+  "settings.characters.global.empty": {
+    "source": "Нет помеченных записей для очистки.",
+    "translation": "No marked memories to remove."
+  },
+  "settings.characters.global.reset": {
+    "source": "Сбросить историю и память всех персонажей…",
+    "translation": "Reset history and memory for all characters…"
+  },
+  "settings.characters.global.purge": {
+    "source": "Очистить удалённые воспоминания…",
+    "translation": "Purge deleted memories…"
+  },
+  "settings.characters.global.done": {
+    "source": "Операция завершена.",
+    "translation": "Operation completed."
   },
   "settings.characters.title": {
     "source": "Настройки персонажей",

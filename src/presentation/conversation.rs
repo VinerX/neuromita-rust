@@ -426,6 +426,18 @@ pub struct ConversationPresenter {
 }
 
 impl ConversationPresenter {
+    pub fn review_global(&self, action: crate::timeline::GlobalAction) -> Result<crate::timeline::GlobalReview, String> {
+        self.timeline.lock().map_err(|_| "Timeline unavailable")?.review_global(action).map_err(|e|e.to_string())
+    }
+
+    pub fn confirm_global(&self, review: crate::timeline::GlobalReview, data_root: &std::path::Path) -> Result<Option<std::path::PathBuf>, String> {
+        if self.chat.snapshot().requests.iter().any(|r| !r.snapshot.is_resolved()) {
+            return Err("Wait for active requests to finish".into());
+        }
+        let batch = self.timeline.lock().map_err(|_| "Timeline unavailable")?.prepare_global(review).map_err(|e|e.to_string())?;
+        batch.apply(&self.timeline, data_root)
+    }
+
     pub async fn preview_change(
         &self,
         character: CharacterId,

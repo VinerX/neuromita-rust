@@ -21,6 +21,7 @@ pub(super) use shell::SettingsNavigation;
 mod ptt;
 #[path = "state/administration.rs"]
 mod administration;
+pub(super) mod profile;
 #[path = "state/observations.rs"]
 mod observations;
 #[path = "state/guide.rs"]
@@ -116,6 +117,7 @@ pub struct State {
     ptt: super::ptt_hold::Hold<Command, neuromita::audio::controller::SpeechSessionStamp>,
     pub settings: Option<Arc<SettingsSnapshot>>,
     // Rune's startup passes State by value through several frames on the main thread.
+    pub(super) profile_ui: profile::ProfileUi,
     pub settings_ui: Box<super::settings_state::SettingsUi>,
     pub(super) numeric_ui: Box<super::standard_state::NumberDrafts>,
     pub(super) mcp_ui: Box<super::standard_state::McpUi>,
@@ -220,6 +222,7 @@ impl State {
             navigation_epoch: 0,
             ptt: Default::default(),
             settings: None,
+            profile_ui: Default::default(),
             settings_ui: Default::default(),
             numeric_ui: Default::default(),
             mcp_ui: Default::default(),
@@ -761,6 +764,8 @@ impl State {
                 self.hub.error = Some(e);
             }
             Update::AdminSaved => return false,
+            Update::GlobalMaintenance(ticket,result) => return self.characters_ui.global.finish(ticket,result),
+            Update::Profile(ticket,result) => return self.profile_ui.finish(ticket,result),
             Update::SettingsReceipt(ticket,result) => return self.finish_settings_edit(ticket,result),
             Update::RvcSelected(ticket,result) => return self.hub.finish_rvc_selection(ticket,result),
             Update::TelegramAuth { phase, status } => return self.telegram_ui.observe_telegram_auth(phase, status),

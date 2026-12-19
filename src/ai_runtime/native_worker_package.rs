@@ -599,10 +599,16 @@ impl WorkerPackagePlan {
         self.installation_backend().or_else(|| self.backends.first().map(|backend| backend.backend))
     }
 
+    pub(crate) fn profile_backend_ready(&self, backend: NativeBackend) -> (bool, bool) {
+        let execution = self.execution_preference(backend, None)
+            .map(|choice| self.resolve_execution(choice));
+        self.execution_facts(execution.as_ref().ok())
+    }
+
     pub fn installation_backend(&self) -> Option<NativeBackend> {
         let candidates = self.backend_candidates();
         candidates.iter().copied().find(|backend| {
-            self.execution_preference(*backend, None).is_ok_and(|choice| self.execution_facts(Some(&self.resolve_execution(choice))) == (true, true))
+            self.profile_backend_ready(*backend) == (true, true)
         }).or_else(|| candidates.iter().copied().find(|backend| self.execution_preference(*backend, None).is_ok()))
     }
 

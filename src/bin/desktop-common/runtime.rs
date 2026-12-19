@@ -367,6 +367,7 @@ async fn observe(
         .ok_or("desktop has no NativeHub Presenter")?;
     let mut native_jobs = NativeJobs::new(native_owner.clone(), administration.settings.clone(), publish);
     let mut speech_model_tasks = SpeechTasks::new();
+    let mut settings_jobs = tokio::task::JoinSet::new();
     let mut core_views = CoreViews::default();
     let mut demand = ViewDemand::default();
     let mut speech_receipt = None;
@@ -441,6 +442,13 @@ async fn observe(
             _ = stop.cancelled() => {
                 return Ok(());
             },
+            result = settings_jobs.join_next(), if !settings_jobs.is_empty() => {
+                match result {
+                    Some(Ok(update)) => publish(update),
+                    Some(Err(error)) => publish(Update::Error(error.to_string())),
+                    None => {}
+                }
+            },
             changed = mcp_status.changed(), if !mcp_watch_closed => {
                 if changed.is_ok() { publish(Update::Mcp(mcp_status.borrow_and_update().clone())); }
                 else { mcp_watch_closed = true; }
@@ -478,6 +486,25 @@ async fn observe(
             }
             command = receive.recv() => {
                 match command {
+                Some(Command::GlobalMaintenance(ticket, intent)) => {
+                    let owner = presenter.clone();
+                    let root = directory.to_owned();
+                    settings_jobs.spawn(async move {
+                        let outcome = tokio::task::spawn_blocking(move || match intent {
+                            GlobalIntent::Preview(action) => owner.review_global(action).map(GlobalReceipt::Preview),
+                            GlobalIntent::Confirm(review) => owner.confirm_global(review, &root).map(GlobalReceipt::Applied),
+                        }).await.unwrap_or_else(|e| Err(e.to_string()));
+                        Update::GlobalMaintenance(ticket, outcome)
+                    });
+                },
+                Some(Command::Profile(ticket, action)) => {
+                    let settings = administration.settings.clone();
+                    let native = native_owner.clone();
+                    settings_jobs.spawn(async move {
+                        let outcome = profile_action(action, &settings, &native).await;
+                        Update::Profile(ticket, outcome)
+                    });
+                },
                 #[cfg(feature = "rune-ui")]
                 Some(Command::SettingsEdit(ticket, edit)) => {
                     let result = execute_settings_mutation(administration, &cloud.telegram, edit, publish).await;
@@ -840,4 +867,36 @@ async fn observe(
     beat_jobs.shutdown().await;
     dataset_jobs.shutdown().await;
     outcome
+}
+
+async fn profile_action(
+    action: ProfileAction,
+    settings: &neuromita::presentation::SettingsPresenter,
+    native: &neuromita::presentation::NativeHubApi,
+) -> Result<ProfileResult, String> {
+    match action {
+        ProfileAction::Export(path, requirements) => {
+            let profile = settings.export_profile(requirements).map_err(|e| e.to_string())?;
+            tokio::task::spawn_blocking(move || profile.save_profile_copy(&path))
+                .await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+            Ok(ProfileResult::Exported)
+        }
+        ProfileAction::Preview(path) => {
+            let expected = settings.snapshot().map_err(|e| e.to_string())?.revision;
+            let profile = tokio::task::spawn_blocking(move || {
+                use std::io::Read;
+                let mut bytes = Vec::new();
+                std::fs::File::open(path).map_err(|e| e.to_string())?.take(4_194_305)
+                    .read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+                if bytes.len() > 4_194_304 { return Err("Profile exceeds 4 MiB".to_owned()); }
+                neuromita::settings::SettingsTransfer::decode(&bytes).map_err(|e| e.to_string())
+            }).await.map_err(|e| e.to_string())??;
+            let review = settings.review_profile(&profile, Some(native)).await?;
+            Ok(ProfileResult::Preview(expected, Box::new(profile), review))
+        }
+        ProfileAction::Apply(expected, profile) => {
+            settings.apply_profile(expected, *profile).await.map_err(|e| e.to_string())?;
+            Ok(ProfileResult::Applied)
+        }
+    }
 }
