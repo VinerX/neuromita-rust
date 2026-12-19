@@ -24,24 +24,23 @@ pub(crate) struct RegistryInner {
 impl RegistryInner {
     pub(crate) fn complete(&self, record: &RequestRecord) {
         let mut records = self.records.lock().expect("registry mutex poisoned");
-        let trace = record.take_trace();
-        if let Some(trace) = &trace {
+        let mut archive_view = None;
+        if let Some(mut trace) = record.take_trace() {
+            let accepted = trace.complete && trace.provider_request.is_some()
+                && matches!(trace.outcome, Some(DiagnosticOutcome::Success { .. }
+                    | DiagnosticOutcome::PartialError { .. } | DiagnosticOutcome::AcceptedElsewhere { .. }));
+            archive_view = trace.take_archive_view(accepted);
             self.diagnostics
                 .lock()
                 .expect("diagnostics mutex poisoned")
-                .complete(Arc::clone(trace));
+                .complete(Arc::new(trace));
         }
         records.remove(&record.snapshot().metadata.id);
         drop(records);
-        if let (Some(root), Some(trace)) = (&self.diagnostic_archive, trace)
-            && trace.complete
-            && trace.provider_request.is_some()
-            && matches!(trace.outcome, Some(DiagnosticOutcome::Success { .. }
-                | DiagnosticOutcome::PartialError { .. } | DiagnosticOutcome::AcceptedElsewhere { .. }))
+        if let (Some(root), Some(view)) = (&self.diagnostic_archive, archive_view)
+            && let Err(error) = Self::archive_view(root, &view)
         {
-            if let Err(error) = Self::archive_view(root, &trace.view()) {
-                tracing::warn!(request_id = %trace.metadata.id, %error, "request context archive failed");
-            }
+            tracing::warn!(request_id = %view.request.id, %error, "request context archive failed");
         }
     }
 
@@ -69,6 +68,10 @@ impl RegistryInner {
                 None
             }
         }
+    }
+
+    pub(crate) fn archives_diagnostics(&self) -> bool {
+        self.diagnostic_archive.is_some()
     }
 
     pub(crate) fn diagnostics_limits(&self) -> DiagnosticsLimits {
@@ -321,7 +324,7 @@ impl RequestRegistry {
         }
     }
     pub(crate) fn diagnostic_view(&self, id: RequestId) -> Option<DiagnosticView> {
-        self.trace(id).map(|trace| trace.view()).or_else(|| self.inner.archived_view(id))
+        self.inner.archived_view(id).or_else(|| self.trace(id).map(|trace| trace.view()))
     }
 
     pub(crate) fn observe(&self) -> RequestDiscovery {
@@ -551,13 +554,17 @@ mod tests {
             endpoint: "https://example.test".into(),
             temperature: None,
             max_output_tokens: None,
-            prompt: Vec::new().into(),
-            payload_json: "request fixture-secret".into(),
+            prompt: [
+                crate::generation::PromptMessage { role: crate::generation::PromptRole::System, text: format!("{} fixture-secret", "s".repeat(20000)).into() },
+                crate::generation::PromptMessage { role: crate::generation::PromptRole::User, text: "question".into() },
+                crate::generation::PromptMessage { role: crate::generation::PromptRole::System, text: "later instruction".into() },
+            ].into(),
+            payload_json: format!("{} fixture-secret", "r".repeat(40000)).into(),
             captured_at: SystemTime::now(),
         });
         record.provider_replied(ProviderReply {
             status: Some(200),
-            raw_body: "response fixture-secret".into(),
+            raw_body: format!("{} fixture-secret", "a".repeat(40000)).into(),
             answer_text: Some("reply".into()),
             complete: true,
             finish_reason: None,
@@ -576,6 +583,18 @@ mod tests {
             audio: None,
         }));
         let original = registry.diagnostic_view(request).unwrap();
+        let retained = registry.trace(request).unwrap();
+        assert!(retained.prompt.as_ref().unwrap().system_instruction.as_ref().unwrap().truncated);
+        assert!(retained.provider_request.as_ref().unwrap().body.truncated);
+        assert!(retained.provider_response.as_ref().unwrap().raw_body.truncated);
+        let prompt = original.prompt.as_ref().unwrap();
+        assert!(!prompt.system_instruction.as_ref().unwrap().truncated);
+        assert!(prompt.system_instruction.as_ref().unwrap().text.ends_with("[REDACTED]"));
+        assert_eq!(prompt.messages[1].role, "system");
+        assert_eq!(prompt.messages[1].text.text, "later instruction");
+        assert!(!original.provider_request.as_ref().unwrap().body.truncated);
+        assert!(!original.provider_response.as_ref().unwrap().raw_body.truncated);
+        assert_eq!(original.usage.estimated.per_message.len(), 3);
         drop(registry);
         let reopened = RequestRegistry::with_archive(4, DiagnosticsLimits::default(), Some(root.clone()));
         let archived = reopened.diagnostic_view(request).unwrap();

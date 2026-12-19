@@ -154,11 +154,14 @@ impl RequestRecord {
             .map_or_else(DiagnosticsLimits::default, |registry| {
                 registry.diagnostics_limits()
             });
-        let trace = RequestTrace::new(
+        let mut trace = RequestTrace::new(
             snapshot.metadata.clone(),
             message.guidance(),
             diagnostics_limits,
         );
+        if registry.upgrade().is_some_and(|registry| registry.archives_diagnostics()) {
+            trace.enable_archive_capture();
+        }
         Arc::new(Self {
             inner: Mutex::new(Execution {
                 snapshot,
@@ -677,13 +680,12 @@ impl RequestRecord {
                 .clone(),
         }
     }
-    pub(crate) fn take_trace(&self) -> Option<Arc<RequestTrace>> {
+    pub(crate) fn take_trace(&self) -> Option<RequestTrace> {
         self.inner
             .lock()
             .expect("request mutex poisoned")
             .trace
             .take()
-            .map(Arc::new)
     }
     pub(crate) fn trace(&self) -> Option<Arc<RequestTrace>> {
         self.inner
