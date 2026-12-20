@@ -124,8 +124,8 @@ async fn capture(
     mut journal: File,
     checkout: &Value,
 ) -> Result<Value, String> {
-    let branch = || app.timeline_selection().branch_id.0.to_string();
-    let sandbox = branch();
+    let branch = || app.timeline_selection().branch_id.0;
+    let sandbox = branch().simple().to_string();
     let mut vars = BTreeMap::from([("sandbox".into(), json!(sandbox))]);
     let mut rows = vec![];
     writeln!(
@@ -145,8 +145,8 @@ async fn capture(
         )
         .await
         .map_err(|_| format!("{name}: no protocol boundary before deadline"))?;
-        row["branch"] = json!(branch());
-        history.capture(&mut row);
+
+        history.capture(branch(), &mut row);
         writeln!(journal, "{row}").unwrap();
         eprintln!(
             "{name}: owner={} frames={} calls={} history={}",

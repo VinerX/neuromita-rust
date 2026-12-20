@@ -5,6 +5,8 @@ use std::{
     path::Path,
 };
 
+use uuid::Uuid;
+
 pub struct History {
     db: Connection,
     cursors: BTreeMap<String, i64>,
@@ -20,12 +22,15 @@ impl History {
         }
     }
 
-    pub fn capture(&mut self, row: &mut Value) {
+    pub fn capture(&mut self, branch_id: Uuid, row: &mut Value) {
         for call in row["calls"].as_array().unwrap() {
             self.audiences
                 .insert(call["owner"].as_str().unwrap().into());
         }
-        let branch = row["branch"].as_str().unwrap();
+        // SQLite keys are hyphenated. Use GameLink UUID spelling throughout the trace.
+        let key = branch_id.to_string();
+        let branch = key.as_str();
+        row["branch"] = json!(branch_id.simple().to_string());
         let cursor = self.cursors.entry(branch.to_owned()).or_default();
         let tx = self.db.transaction().unwrap();
         let mut views: BTreeMap<_, Vec<Value>> =
@@ -69,9 +74,10 @@ impl History {
                         view.push(d["id"].clone());
                     }
                 }
+                let session: Uuid = serde_json::from_value(fact["session_id"].clone()).unwrap();
                 history.push(
-                    json!({"id":d["id"],"sequence":seq,"session":fact["session_id"],
-                    "branch":branch,"actor":d["actor"],"kind":d["kind"],"observers":witnesses,
+                    json!({"id":d["id"],"sequence":seq,"session":session.simple().to_string(),
+                    "branch":row["branch"],"actor":d["actor"],"kind":d["kind"],"observers":witnesses,
                     "links":links,"payload":d["payload"],"time":d["occurred_at_unix_ms"]}),
                 );
                 *cursor = seq;

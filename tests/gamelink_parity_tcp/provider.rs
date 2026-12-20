@@ -87,9 +87,18 @@ impl GenerationProvider for Synthetic {
                     text: json!(event.payload).to_string().into(),
                 });
             }
+            // Reply requests carry the visible message by event ID, not in current_input.
+            let text = match input.focus.intent {
+                TurnIntent::Reply(id) => input
+                    .view
+                    .message_by_event(id)
+                    .map(|message| Arc::from(message.content.as_str()))
+                    .unwrap_or_else(|| input.current_input.clone()),
+                _ => input.current_input.clone(),
+            };
             prompt.push(PromptMessage {
                 role: PromptRole::User,
-                text: input.current_input.clone(),
+                text,
             });
             let before = messages(&prompt);
             let final_prompt = apply_message_transforms(prompt, template.transforms());
