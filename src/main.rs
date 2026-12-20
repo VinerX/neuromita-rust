@@ -135,12 +135,24 @@ async fn run_cli(arguments: Vec<String>) -> ExitCode {
     }
 }
 
-async fn run_headless(arguments: &[String]) -> Result<(), Box<dyn Error>> {
+fn headless_options(
+    arguments: &[String],
+) -> Result<(Option<std::path::PathBuf>, u16), Box<dyn Error>> {
+    let mut port = None;
     let mut directory = None;
     let mut parameters = arguments.iter();
     while let Some(argument) = parameters.next() {
         match argument.as_str() {
             "--headless" => {}
+            "--game-link-port" => {
+                if port.is_some() {
+                    return Err("--game-link-port specified twice".into());
+                }
+                let value = parameters
+                    .next()
+                    .ok_or("--game-link-port requires a port")?;
+                port = Some(value.parse::<std::num::NonZeroU16>()?.get());
+            }
             "--data-dir" => {
                 directory = Some(std::path::PathBuf::from(
                     parameters.next().ok_or("--data-dir requires a path")?,
@@ -149,6 +161,40 @@ async fn run_headless(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             _ => return Err(format!("unsupported headless argument: {argument}").into()),
         }
     }
+    Ok((
+        directory,
+        port.unwrap_or(neuromita::app::standalone::GAME_LINK_PORT),
+    ))
+}
+
+#[test]
+fn headless_game_link_port() {
+    let parse =
+        |args: &[&str]| headless_options(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    assert_eq!(
+        parse(&["--headless"]).unwrap().1,
+        neuromita::app::standalone::GAME_LINK_PORT
+    );
+    assert_eq!(
+        parse(&[
+            "--game-link-port",
+            "54321",
+            "--headless",
+            "--data-dir",
+            "qa"
+        ])
+        .unwrap(),
+        (Some("qa".into()), 54321)
+    );
+    for invalid in ["0", "65536", "-1", "localhost:1000"] {
+        assert!(parse(&["--headless", "--game-link-port", invalid]).is_err());
+    }
+    assert!(parse(&["--headless", "--game-link-port"]).is_err());
+    assert!(parse(&["--game-link-port", "5000", "--game-link-port", "5001"]).is_err());
+}
+
+async fn run_headless(arguments: &[String]) -> Result<(), Box<dyn Error>> {
+    let (directory, port) = headless_options(arguments)?;
     let logging = neuromita::diagnostics::init().map_err(std::io::Error::other)?;
     let root = neuromita::portable::PortableDataRoot::resolve(directory.as_deref())?;
     root.ensure_writable()?;
@@ -158,12 +204,13 @@ async fn run_headless(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         root.path().to_owned(),
         voice.clone(),
     ));
-    let app = Box::pin(neuromita::app::standalone::start(
+    let app = Box::pin(neuromita::app::standalone::start_with_game_link_port(
         root.path(),
         None,
         voice,
         telegram,
         neuromita::video_capture::VideoCapture::for_desktop(root.path()),
+        port,
     ))
     .await
     .map_err(std::io::Error::other)?;
