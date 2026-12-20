@@ -152,9 +152,11 @@ pub(super) fn encode_observed(
         assets,
         super::super::live_multimodal::LiveDialect::Gemini,
     )?;
+    let availability = super::super::tools::ToolAvailability::for_context(tools.settings, &context);
     let mut prompt = conversation
         .system_segments(&context, prepared)
         .into_iter()
+        .chain(availability.skill_sections())
         .map(|text| PromptMessage {
             role: PromptRole::System,
             text: Arc::from(text),
@@ -171,7 +173,6 @@ pub(super) fn encode_observed(
     }));
     prompt.extend_from_slice(tools.history);
     origins.extend(std::iter::repeat_n(None, tools.history.len()));
-    let availability = super::super::tools::ToolAvailability::for_context(tools.settings, &context);
     if let Some(instructions) = super::super::tools::advertisement(availability) {
         origins.insert(0, None);
         prompt.insert(

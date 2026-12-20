@@ -66,10 +66,10 @@ impl WebFeature {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ToolToggle { Enabled, Calculator, MemorySearch, WebSearch, WebReader }
+pub enum ToolToggle { Enabled, Calculator, MemorySearch, WebSearch, WebReader, LoadSkill }
 impl ToolToggle {
     pub fn checked(self, value: &ToolSettings) -> bool {
-        match self { Self::Enabled => value.enabled, Self::Calculator => value.calculator, Self::MemorySearch => value.memory_search, Self::WebSearch => value.web.search_enabled, Self::WebReader => value.web.reader_enabled }
+        match self { Self::Enabled => value.enabled, Self::Calculator => value.calculator, Self::MemorySearch => value.memory_search, Self::WebSearch => value.web.search_enabled, Self::WebReader => value.web.reader_enabled, Self::LoadSkill => value.load_skill }
     }
     pub fn available(self, value: &ToolSettings) -> bool {
         match self {
@@ -77,6 +77,8 @@ impl ToolToggle {
             Self::Calculator | Self::MemorySearch => value.enabled,
             Self::WebSearch => value.enabled && value.web.search_endpoint.is_some(),
             Self::WebReader => value.enabled && !value.web.reader_allowed_hosts.is_empty(),
+            Self::LoadSkill => value.enabled && value.max_depth > 0
+                && value.skill_loading_mode == neuromita::generation_contract::SkillLoadingMode::OnDemand,
         }
     }
     pub fn candidate(self, current: &ToolSettings, observed: bool) -> Option<ToolSettings> {
@@ -88,6 +90,7 @@ impl ToolToggle {
             Self::MemorySearch => next.memory_search = !observed,
             Self::WebSearch => next.web.search_enabled = !observed,
             Self::WebReader => next.web.reader_enabled = !observed,
+            Self::LoadSkill => next.load_skill = !observed,
         }
         next.web.enabled = next.web.search_enabled || next.web.reader_enabled;
         next.validate().ok()?;

@@ -4,6 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 const MAX_SKILLS: usize = 64;
 const MAX_BODY_CHARS: usize = 20_000;
 const MAX_CATALOG_CHARS: usize = 1_200;
+const MAX_EAGER_CHARS: usize = 12_000;
+const MIN_EAGER_BODY_CHARS: usize = 200;
 const MAX_LOADED_SKILLS: usize = 2;
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -62,17 +64,54 @@ impl GameSkills {
     }
 
     pub(crate) fn catalog(&self) -> String {
-        let mut text = String::new();
-        let mut size = 0;
+        let mut text = String::from(concat!(
+            "[SKILLS]\n",
+            "Use load_skill to read one or two relevant skills by ID when the current scene needs them.\n",
+        ));
+        let closing = "[/SKILLS]";
+        let mut size = text.chars().count() + closing.len();
         for skill in self.0.values() {
-            let line = format!("- {}: {} {}\n", skill.id, skill.title, skill.description);
+            let line = if skill.description.is_empty() {
+                format!("- {}: {}\n", skill.id, skill.title)
+            } else {
+                format!("- {}: {} — {}\n", skill.id, skill.title, skill.description)
+            };
             size += line.chars().count();
             if size > MAX_CATALOG_CHARS {
                 break;
             }
             text.push_str(&line);
         }
+        text.push_str(closing);
         text
+    }
+
+    pub(crate) fn eager(&self) -> String {
+        let mut text = String::from(concat!(
+            "[LOADED SKILLS]\n",
+            "These instructions describe the current scene. Follow current observations and character rules.\n",
+        ));
+        let closing = "[/LOADED SKILLS]";
+        let mut remaining = MAX_EAGER_CHARS - text.chars().count() - closing.len();
+        for skill in self.0.values() {
+            let header = format!("## {} ({})\n", skill.title, skill.id);
+            let overhead = header.chars().count() + 1;
+            let body_budget = remaining.saturating_sub(overhead);
+            if body_budget < MIN_EAGER_BODY_CHARS {
+                break;
+            }
+            let body = clip(&skill.body, body_budget);
+            remaining -= overhead + body.chars().count();
+            text.push_str(&header);
+            text.push_str(&body);
+            text.push('\n');
+        }
+        text.push_str(closing);
+        text
+    }
+
+    pub(super) fn body(&self, id: &str) -> Option<&str> {
+        self.0.get(id).map(|skill| skill.body.as_str())
     }
 
     pub(crate) fn load(&self, ids: &[&str]) -> Result<String, &'static str> {

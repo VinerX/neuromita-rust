@@ -397,13 +397,18 @@ impl MessageHandler {
                     }
                     (history_window, selected)
                 };
+                let mut tools = settings.values.tools.clone();
+                if !profile.tools_enabled {
+                    tools.enabled = false;
+                    tools.max_depth = 0;
+                }
                 let request = GenerationRequest::new(context, preset, selected)
                     .with_history_window(history_window)
                     .with_model_memory_policy(settings.values.memory.model_add_policy())
                     .with_prompt(prompt)
                     .with_post_dsl(post_dsl)
                     .with_prompt_variables(variable_updates)
-                    .with_tools(if profile.tools_enabled { settings.values.tools.clone() } else { crate::generation::ToolSettings { enabled: false, max_depth: 0, ..Default::default() } })
+                    .with_tools(tools)
                     .with_assets(self.assets.clone());
                 self.dispatch_fence
                     .before_provider(id, record.admission(), record.regenerate_protocol())

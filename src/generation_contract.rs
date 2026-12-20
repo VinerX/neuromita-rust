@@ -171,12 +171,22 @@ impl ModelMemoryAddPolicy {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillLoadingMode {
+    #[default]
+    OnDemand,
+    Eager,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ToolSettings {
     pub enabled: bool,
     pub calculator: bool,
     pub memory_search: bool,
+    pub load_skill: bool,
+    pub skill_loading_mode: SkillLoadingMode,
     pub max_depth: u8,
     pub web: WebToolSettings,
 }
@@ -187,6 +197,8 @@ impl Default for ToolSettings {
             enabled: false,
             calculator: false,
             memory_search: true,
+            load_skill: false,
+            skill_loading_mode: SkillLoadingMode::OnDemand,
             max_depth: 2,
             web: WebToolSettings::default(),
         }
@@ -210,6 +222,7 @@ impl ToolSettings {
             && match name {
                 "calculator" => self.calculator,
                 "memory_search" => self.memory_search,
+                "load_skill" => self.load_skill && self.skill_loading_mode == SkillLoadingMode::OnDemand,
                 "web_search" => {
                     self.web.enabled
                         && self.web.search_enabled

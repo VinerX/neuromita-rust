@@ -295,9 +295,11 @@ impl OpenAiProvider {
             input.assets.as_deref(),
             dialect,
         )?;
+        let tools = super::tools::ToolAvailability::for_context(&input.tool_settings, &input.context);
         let mut prompt = conversation
             .system_segments(&input.context, input.prompt.as_ref())
             .into_iter()
+            .chain(tools.skill_sections())
             .map(|text| PromptMessage {
                 role: PromptRole::System,
                 text: text.into(),
@@ -314,7 +316,6 @@ impl OpenAiProvider {
         }));
         prompt.extend(input.tool_history.iter().cloned());
         origins.extend(std::iter::repeat_n(None, input.tool_history.len()));
-        let tools = super::tools::ToolAvailability::for_context(&input.tool_settings, &input.context);
         if let Some(instructions) = super::tools::advertisement(tools) {
             origins.insert(0, None);
             prompt.insert(

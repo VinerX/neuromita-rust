@@ -336,11 +336,12 @@ impl ReminderUi {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum StandardSurface { Chat, Request, Memory, Rag, Web, Reminders, GameMod, Dialogue, Minigames, Screen, Webcam, GameCamera, Visibility, Privacy }
+pub(super) enum StandardSurface { Chat, Request, Skills, Memory, Rag, Web, Reminders, GameMod, Dialogue, Minigames, Screen, Webcam, GameCamera, Visibility, Privacy }
 impl StandardSurface {
     fn section(self) -> (&'static str, bool) {
         match self {
             Self::Chat => ("chat", false), Self::Request => ("models-request", true),
+            Self::Skills => ("models-skills", true),
             Self::Memory => ("models-memory", true), Self::Rag => ("models-rag", true),
             Self::Web => ("models-web", false), Self::Reminders => ("models-reminders", false),
             Self::GameMod => ("game-mod", true), Self::Dialogue => ("game-dialogues", false), Self::Minigames => ("game-minigames", true),
@@ -367,6 +368,10 @@ pub(super) struct StandardStamp { surface: StandardSurface, navigation: u64, dis
 #[derive(Clone, Copy)]
 pub(super) enum ModelsEdit {
     Tools { field: ToolToggle, observed: bool },
+    SkillMode {
+        observed: neuromita::generation_contract::SkillLoadingMode,
+        next: neuromita::generation_contract::SkillLoadingMode,
+    },
     MemoryDedup { observed: bool },
     QueryTailEnabled { observed: bool },
     QueryTailRole { observed: HistoryQueryRole, next: HistoryQueryRole },
@@ -375,6 +380,7 @@ pub(super) enum ModelsEdit {
 impl ModelsEdit {
     pub fn surface(&self) -> StandardSurface {
         match self {
+            Self::Tools { field: ToolToggle::LoadSkill, .. } | Self::SkillMode { .. } => StandardSurface::Skills,
             Self::Tools { .. } => StandardSurface::Request,
             Self::MemoryDedup { .. } => StandardSurface::Memory,
             Self::QueryTailEnabled { .. } | Self::QueryTailRole { .. } => StandardSurface::Rag,
@@ -384,6 +390,11 @@ impl ModelsEdit {
     fn candidate(self, values: &AppSettings) -> Option<Section> {
         match self {
             Self::Tools { field, observed } => field.candidate(&values.tools, observed).map(Section::Tools),
+            Self::SkillMode { observed, next } if values.tools.skill_loading_mode == observed && next != observed => {
+                let mut tools = values.tools.clone();
+                tools.skill_loading_mode = next;
+                Some(Section::Tools(tools))
+            },
             Self::MemoryDedup { observed } if observed == values.memory.model_add_dedup_enabled => {
                 let mut next = values.memory;
                 next.model_add_dedup_enabled = !observed;

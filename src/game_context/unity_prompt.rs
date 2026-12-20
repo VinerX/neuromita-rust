@@ -44,6 +44,65 @@ pub(crate) fn static_sections(runtime: &GameRuntimeContext) -> impl Iterator<Ite
         })
 }
 
+pub(crate) fn scene_mechanics(
+    runtime: &GameRuntimeContext,
+    on_demand: bool,
+    eager: bool,
+) -> Option<String> {
+    let contract = runtime.world.get("prompt_contract_version")?.as_u64()?;
+    if contract < 2 {
+        return None;
+    }
+    let entries = runtime.world.get("scene_mechanics")?.as_array()?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut status = Vec::new();
+    let mut instructions = Vec::new();
+    let mut inlined = std::collections::BTreeSet::new();
+    for entry in entries {
+        let (mechanic, skill, state) = if let Some(name) = entry.as_str() {
+            (name, name, "available")
+        } else {
+            let Some(name) = entry.get("mechanic").or_else(|| entry.get("id")).and_then(Value::as_str) else {
+                continue;
+            };
+            let skill = entry.get("skill").or_else(|| entry.get("skill_id")).and_then(Value::as_str);
+            let state = entry.get("state").and_then(Value::as_str);
+            (name, skill.filter(|id| !id.trim().is_empty()).unwrap_or(name), state.unwrap_or("available"))
+        };
+        let mechanic = mechanic.trim();
+        let skill = skill.trim();
+        if mechanic.is_empty() || !seen.insert(mechanic.to_ascii_lowercase()) {
+            continue;
+        }
+        if state.trim().eq_ignore_ascii_case("unavailable") {
+            continue;
+        }
+        let body = runtime.skills.body(skill);
+        if body.is_none() || state.trim().eq_ignore_ascii_case("missing") {
+            status.push(format!("{mechanic}: skill {skill} was not delivered. Do not use this mechanic."));
+        } else {
+            status.push(format!("Available: {mechanic} (skill {skill})."));
+            if let Some(body) = body.filter(|_| !on_demand && !eager && inlined.insert(skill)) {
+                instructions.push(format!("--- {skill} ---\n{body}"));
+            }
+        }
+    }
+    if status.is_empty() {
+        return None;
+    }
+    if on_demand {
+        status.push("Before using a mechanic, read its skill with load_skill if the instructions are absent from this request.".into());
+    } else if eager {
+        status.push("Use only mechanics whose instructions appear in [LOADED SKILLS].".into());
+    }
+    status.extend(instructions);
+    block(
+        &status.join("\n"),
+        "Unity Scene Mechanics",
+        "These current mechanics have separate instructions and do not duplicate the intent contract.",
+    )
+}
+
 pub(crate) fn dynamic_sections(runtime: &GameRuntimeContext) -> Vec<String> {
     let mut sections = DYNAMIC_SECTIONS
         .into_iter()
@@ -101,6 +160,7 @@ fn block(text: &str, name: &str, guidance: &str) -> Option<String> {
         regex::Regex::new(concat!(
             r"(?i)\[\s*/?\s*(?:NeuroMita World State|MiSide World State|Unity Runtime Rules|",
             r"Unity Runtime Capabilities|Unity Intent Contract|Unity Static Catalog|Unity Runtime Events|",
+            r"Unity Scene Mechanics|SKILLS|LOADED SKILLS|",
             r"Active Cognitive Effects|Recent Effect Aftermath|Cognitive Effect|SYSTEM|SYSTEM INFO|",
             r"GAME_MASTER|GAME MASTER|System State|Behavior State|Current State|HISTORY SUMMARY|SPEAKER)\s*\]",
             r"|\[\s*/\s*[^\[\]\n]{0,48}\]",

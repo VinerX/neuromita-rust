@@ -76,6 +76,32 @@ fn tools(s:&State,v:&AppSettings)->El{
     body.child(number(s,Number::ToolDepth,local(s,"Макс. глубина цепочки тулов","Maximum tool chain depth"))).child(sk::value_row(local(s,"Напоминания","Reminders"),local(s,if v.reminders.enabled{"Включено"}else{"Выключено"},if v.reminders.enabled{"Enabled"}else{"Disabled"}))).child(note(s,"Поиск и чтение требуют настроенного HTTPS endpoint и списка разрешённых хостов.","Search and reading require a configured HTTPS endpoint and explicit host allowlist."))
 }
 
+fn skills(s: &State, tools: &neuromita::generation::ToolSettings) -> El {
+    use neuromita::generation_contract::SkillLoadingMode;
+    use super::super::features::web::ToolToggle;
+
+    let field = ToolToggle::LoadSkill;
+    let observed = field.checked(tools);
+    let stamp = s.standard_stamp(StandardSurface::Skills);
+    let mode = tools.skill_loading_mode;
+    let options = [
+        (SkillLoadingMode::OnDemand, "models-skills-on-demand", "По запросу", "On demand"),
+        (SkillLoadingMode::Eager, "models-skills-eager", "Всегда в промпте", "Always in prompt"),
+    ];
+    col().gap(8.0)
+        .child(row().w_full().gap(6.0).children(options.into_iter().map(|(next, key, ru, en)| {
+            sk::button_enabled(key, local(s, ru, en), None, mode == next,
+                s.standard_editable() && mode != next, std::convert::identity)
+                .on_press(move |s: &mut State| s.models_edit_at(stamp, ModelsEdit::SkillMode { observed: mode, next }))
+                .build()
+        })))
+        .child(models_toggle(s, "models-skills-load", local(s, "Разрешить load_skill", "Enable load_skill"),
+            observed, field.available(tools), ModelsEdit::Tools { field, observed }))
+        .child(note(s,
+            "Unity передаёт навыки текущей сцены. Загрузка по запросу требует включённых инструментов.",
+            "Unity supplies skills for the active scene. On-demand loading requires tool calls."))
+}
+
 fn knowledge_model(
     s: &State,
     v: &AppSettings,
@@ -233,6 +259,9 @@ pub fn models(s:&State,v:&AppSettings,layer:&mut Vec<El>)->El{
         .child(button(s,"models-open-hub","AI Hub".into(),true,|s|s.navigate(Page::AiHub)));
     col().w_full().gap(12.0)
         .child(section(s,"models-request",local(s,"Поведение запросов","Request behavior"),local(s,"Поведение запросов и работа инструментов. Параметры генерации — в API-пресете.","Request behavior and tools. Generation parameters belong to API presets."),'\u{f085}',true,tools(s,v)))
+        .child(section(s, "models-skills", local(s, "Навыки (Skills)", "Skills"),
+            local(s, "Инструкции для игровых механик текущей сцены.", "Instructions for active scene mechanics."),
+            '\u{f12e}', true, skills(s, &v.tools)))
         .child(section(s,"models-reactions",local(s,"Настройки реакций","Reaction settings"),local(s,"Провайдеры Reply, React и Initiate назначаются персонажу.","Reply, React and Initiate providers are assigned per character."),'\u{f0e7}',false,button(s,"models-open-characters",local(s,"Настроить персонажей","Configure characters"),true,|s|s.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Characters)))))
         .child(section(s,"models-memory",local(s,"Память","Memory"),local(s,"Управление тем, что персонаж запоминает.","Manage what the character remembers."),'\u{f004}',true,col().gap(8.0).child(models_toggle(s,"models-dedup",local(s,"Дедуп при добавлении","Deduplicate on add"),v.memory.model_add_dedup_enabled,true,ModelsEdit::MemoryDedup{observed:v.memory.model_add_dedup_enabled})).child(note(s,"Только воспоминания, предложенные моделью; ручной редактор не затрагивается.","Only model-proposed memories are affected; manual edits are unchanged.")).child(number(s,Number::Dedup,local(s,"Порог дедупа (0.5–1.0)","Dedup threshold (0.5–1.0)")))))
         .child(section(s,"models-web",local(s,"Веб-инструменты","Web tools"),local(s,"Адрес поиска и разрешённые домены чтения.","Search endpoint and allowed reader domains."),'\u{f0ac}',false,web_tools::view(s,&v.tools)))

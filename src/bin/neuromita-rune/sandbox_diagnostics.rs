@@ -188,6 +188,7 @@ fn section_style(name: &str, role: &str) -> Option<(Group, &'static str, char, &
         "LONG-TERM MEMORY" | "MEMORY ISLANDS" | "Relevant Memories" => (Group::Context, "memories", '\u{f5dc}', GREEN),
         "ENTITY RELATIONS" => (Group::Context, "entity relations", '\u{f542}', PURPLE),
         "RETRIEVED DOCUMENT EVIDENCE" | "RETRIEVED TIMELINE EVIDENCE" => (Group::Context, "retrieved evidence", '\u{f002}', "#2DD4BF"),
+        "Unity Scene Mechanics" => (Group::Prompt, "scene mechanics", '\u{f12e}', "#C084FC"),
         "SKILLS" | "GAME SKILLS" => (Group::Prompt, "skills catalog", '\u{f12e}', "#C084FC"),
         "Available Tools" => (Group::Prompt, "tools", '\u{f0ad}', BLUE),
         "Unity Runtime Rules" | "Unity Intent Contract" | "Unity Static Catalog" | "Unity Scene Mechanics" => (Group::Prompt, "Unity contract", '\u{f11b}', "#8B5CF6"),

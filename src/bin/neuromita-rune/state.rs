@@ -4192,6 +4192,51 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
     }
 
     #[test]
+    fn skills_settings_controls_update_and_persist() {
+        use neuromita::{generation_contract::SkillLoadingMode, settings::SettingsArea};
+        let _exclusive = crate::CORE_TEST_MUTEX.blocking_lock();
+        let profile = Profile(std::env::temp_dir().join(format!("rune-skills-{}", uuid::Uuid::new_v4())));
+        std::fs::create_dir(&profile.0).unwrap();
+        let (mut rt, rx) = open(&profile);
+        wait_for(&mut rt, &rx, |s| s.standard_editable());
+        rt.update_if(|s, _| {
+            s.select_settings_tab(super::super::settings_state::Tab::Section(SettingsArea::Models));
+            true
+        });
+        rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+
+        fn click(rt: &mut Runtime<State>, key: &str) {
+            let target = key.to_owned();
+            rt.update_if(move |_, tx| { tx.scroll_into_view(&target); true });
+            rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+            tap(rt, key);
+        }
+
+        let initial = &rt.state.settings.as_ref().unwrap().values.tools;
+        assert!(initial.enabled && initial.memory_search);
+        assert!(!initial.load_skill);
+        assert_eq!(initial.skill_loading_mode, SkillLoadingMode::OnDemand);
+        click(&mut rt, "models-skills-load");
+        wait_for(&mut rt, &rx, |s| s.standard_editable() && s.settings.as_ref().unwrap().values.tools.load_skill);
+        Screenshots::new().capture_at(&mut rt, "skills-on-demand", Some("models-skills-load"));
+
+        click(&mut rt, "models-skills-eager");
+        wait_for(&mut rt, &rx, |s| s.standard_editable() && s.settings.as_ref().is_some_and(|snapshot| {
+            snapshot.values.tools.skill_loading_mode == SkillLoadingMode::Eager
+                && snapshot.persisted_revision == Some(snapshot.revision)
+        }));
+        Screenshots::new().capture_at(&mut rt, "skills-eager", Some("models-skills-load"));
+
+        drop(rt);
+        drop(rx);
+        let (mut rt, rx) = open(&profile);
+        wait_for(&mut rt, &rx, |s| s.standard_editable());
+        let persisted = &rt.state.settings.as_ref().unwrap().values.tools;
+        assert_eq!(persisted.skill_loading_mode, SkillLoadingMode::Eager);
+        assert!(persisted.load_skill);
+    }
+
+    #[test]
     fn dialogue_settings_controls_update_and_persist() {
         use neuromita::settings::{DialogueSettings, SettingsArea};
         let _exclusive = crate::CORE_TEST_MUTEX.blocking_lock();

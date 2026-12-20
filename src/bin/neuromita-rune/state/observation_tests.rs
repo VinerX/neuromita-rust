@@ -1403,6 +1403,24 @@ fn standard_surface_retirement_and_field_delta_admission() {
     assert!(next.calculator);
     assert_eq!(next.max_depth, 4);
     state.apply(Update::SettingsReceipt(ticket, Err("test rejection".into())));
+    use neuromita::generation_contract::SkillLoadingMode;
+    state.set_settings_section_open("models-skills", true);
+    let skill_stamp = state.standard_stamp(StandardSurface::Skills);
+    state.models_edit_at(skill_stamp, ModelsEdit::SkillMode {
+        observed: SkillLoadingMode::OnDemand,
+        next: SkillLoadingMode::Eager,
+    });
+    let Command::SettingsEdit(ticket, SettingsMutation::Standard(_, StandardSettingsEdit::Tools(next))) =
+        commands.try_recv().unwrap() else { panic!("expected skill loading mode mutation") };
+    assert_eq!(next.skill_loading_mode, SkillLoadingMode::Eager);
+    assert_eq!(next.max_depth, 4);
+    state.apply(Update::SettingsReceipt(ticket, Err("test rejection".into())));
+    state.models_edit_at(skill_stamp, ModelsEdit::Tools { field: ToolToggle::LoadSkill, observed: false });
+    let Command::SettingsEdit(ticket, SettingsMutation::Standard(_, StandardSettingsEdit::Tools(next))) =
+        commands.try_recv().unwrap() else { panic!("expected load_skill mutation") };
+    assert!(next.load_skill);
+    assert_eq!(next.skill_loading_mode, SkillLoadingMode::OnDemand);
+    state.apply(Update::SettingsReceipt(ticket, Err("test rejection".into())));
     state.retire_standard_surfaces();
     state.models_edit_at(stamp, ModelsEdit::Tools { field: ToolToggle::Calculator, observed: false });
     assert!(commands.try_recv().is_err());
