@@ -70,15 +70,45 @@ impl MessageHandler {
         mut queue: mpsc::Receiver<RequestId>,
         stop: CancellationToken,
     ) {
+        // A template has one mailbox. A pending turn for one exact actor must
+        // not block a sibling, but turns for the same life stay in FIFO order.
+        let mut jobs = tokio::task::JoinSet::new();
+        let mut active = std::collections::HashMap::new();
+        let mut pending = std::collections::VecDeque::<(RequestId, Arc<RequestRecord>)>::new();
+        let limit = queue.max_capacity();
         loop {
-            let id = tokio::select! {
-                biased;
-                _ = stop.cancelled() => break,
-                item = queue.recv() => match item { Some(id) => id, None => break },
-            };
-            let Some(record) = self.registry.get(id) else {
+            if stop.is_cancelled() {
+                break;
+            }
+            let ready = pending.iter().position(|(_, record)| {
+                active.values().all(|scope| scope != &record.exact_scope)
+            });
+            let Some(index) = ready else {
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => break,
+                    result = jobs.join_next_with_id(), if !jobs.is_empty() => {
+                        let task_id = match result.expect("nonempty generation set") {
+                            Ok((task_id, ())) => task_id,
+                            Err(error) => {
+                                tracing::error!(panicked = error.is_panic(), "request task terminated");
+                                error.id()
+                            }
+                        };
+                        active.remove(&task_id);
+                    }
+                    item = queue.recv(), if active.len() + pending.len() <= limit
+                        && !active.values().any(Option::is_none) => {
+                        let Some(id) = item else { break };
+                        if let Some(record) = self.registry.get(id) {
+                            pending.push_back((id, record));
+                        }
+                    }
+                }
                 continue;
             };
+            let (id, record) = pending.remove(index).expect("pending generation");
+            let scope = record.exact_scope.clone();
             let Some(message) = record.try_start() else {
                 continue;
             };
@@ -86,7 +116,7 @@ impl MessageHandler {
             let stopping = stop.clone();
             let span = tracing::info_span!("generation", request_id = %id,
                 character = %record.snapshot().metadata.character_id);
-            let task = tokio::spawn(
+            let task = jobs.spawn(
                 async move {
                     let _guard = WorkGuard(Arc::clone(&record));
                     tracing::info!("request started");
@@ -112,11 +142,18 @@ impl MessageHandler {
                 }
                 .instrument(span),
             );
-            if let Err(error) = task.await {
-                tracing::error!(request_id = %id, panicked = error.is_panic(), "request task terminated");
-            }
+            active.insert(task.id(), scope);
         }
         queue.close();
+        for (_, record) in pending {
+            record.cancel_with_reason(CancelReason::QueueDrain);
+            record.finish_cancelled();
+        }
+        while let Some(result) = jobs.join_next().await {
+            if let Err(error) = result {
+                tracing::error!(panicked = error.is_panic(), "generation failed during shutdown");
+            }
+        }
         while let Some(id) = queue.recv().await {
             if let Some(record) = self.registry.get(id) {
                 record.cancel_with_reason(CancelReason::QueueDrain);
@@ -132,14 +169,16 @@ impl MessageHandler {
         stop: CancellationToken,
     ) {
         let id = record.snapshot().metadata.id;
-        let Some(character) = self.characters.get(message.character_id()) else {
+        let exact = record.exact_scope.as_ref();
+        let Some(character) = self.characters.for_request(message.character_id(), exact) else {
             record.finish(RequestOutcome::InternalError(record.failure("active character owner unavailable".into())));
             return;
         };
+        let owner = character.owner();
         let settings = record.admitted_settings();
         let voice_settings = settings.values.voice.clone();
         let profile = message.character_id().runtime_profile();
-        let voice_enabled = profile.voice_enabled && match message.source() {
+        let voice_enabled = exact.is_none() && profile.voice_enabled && match message.source() {
             RequestSource::Presenter | RequestSource::Scheduler | RequestSource::GameFollowUp => {
                 voice_settings.in_launcher
             }
@@ -208,7 +247,7 @@ impl MessageHandler {
         let mut observer = self
             .finetune
             .as_ref()
-            .filter(|collector| collector.enabled())
+            .filter(|collector| exact.is_none() && collector.enabled())
             .map(|collector| {
                 collector.observer(CaptureScope {
                     request_id: id,
@@ -222,9 +261,16 @@ impl MessageHandler {
             .document_generation
             .sources
             .get(&message.character_id())
-            .filter(|_| profile.knowledge_enabled)
+            .filter(|_| exact.is_none() && profile.knowledge_enabled)
             .cloned()
             .map(|source| (message.character_id(), source));
+        let context_invalidated = || async {
+            if let Some(scope) = exact {
+                self.characters.wait_for_actor_change(owner, scope).await;
+            } else {
+                context_epoch_changed(self.context_updates.clone(), acceptance.turn.context_epoch).await;
+            }
+        };
         let generated = tokio::select! {
             biased;
             _ = record.cancellation.cancelled() => GenerationRun::Cancelled,
@@ -236,7 +282,7 @@ impl MessageHandler {
                 record.cancel_with_reason(CancelReason::SelectionChanged);
                 GenerationRun::Cancelled
             }
-            _ = context_epoch_changed(self.context_updates.clone(), acceptance.turn.context_epoch) => {
+            _ = context_invalidated() => {
                 record.cancel_with_reason(CancelReason::ContextChanged);
                 GenerationRun::Cancelled
             }
@@ -245,7 +291,8 @@ impl MessageHandler {
                     TurnIntent::Reply(id) | TurnIntent::React(id) => Some(id),
                     TurnIntent::Initiate => None,
                 };
-                let (history_window, selected) = if !profile.knowledge_enabled {
+                // Template indexes cannot authorize private Hardcore evidence.
+                let (history_window, selected) = if exact.is_some() || !profile.knowledge_enabled {
                     let window = profile.history_message_limit.map(|limit| HistoryWindow::capture(&context.view, focus, limit));
                     (window, None)
                 } else {
@@ -410,6 +457,9 @@ impl MessageHandler {
                     .with_prompt_variables(variable_updates)
                     .with_tools(tools)
                     .with_assets(self.assets.clone());
+                if exact.is_some_and(|scope| !self.characters.exact_owner_current(owner, scope)) {
+                    return Err(GenerationError::Response("Hardcore actor lease expired".into()));
+                }
                 self.dispatch_fence
                     .before_provider(id, record.admission(), record.regenerate_protocol())
                     .map_err(GenerationError::Response)?;
@@ -539,7 +589,7 @@ impl MessageHandler {
                         record.finish_cancelled();
                         return;
                     }
-                    _ = context_epoch_changed(self.context_updates.clone(), acceptance.turn.context_epoch) => {
+                    _ = context_invalidated() => {
                         voice_task.abort();
                         let _ = voice_task.await;
                         self.finish_dataset_outcome(

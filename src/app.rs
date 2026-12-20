@@ -644,7 +644,8 @@ impl RequestIngress for TimelineRequestIngress {
         }) {
             return Err(SubmitError::StaleTimeline);
         }
-        timeline.assert_game_scope(character, scope).map_err(|_| SubmitError::StaleTimeline)?;
+        let instance = timeline.for_game_scope(character, scope).map_err(|_| SubmitError::StaleTimeline)?;
+        let timeline = instance.as_ref().map_or(&*timeline, |(_, scoped)| scoped);
         if let TurnIntent::Reply(_) | TurnIntent::React(_) = intent {
             timeline
                 .reaction_cause_at(character, intent, timeline.anchor())
@@ -678,7 +679,8 @@ impl RequestIngress for TimelineRequestIngress {
         if timeline.selection() != fence.selection || timeline.anchor() != fence.at {
             return Err(SubmitError::StaleTimeline);
         }
-        timeline.assert_game_scope(character, scope).map_err(|_| SubmitError::StaleTimeline)?;
+        let mut instance = timeline.for_game_scope(character, scope).map_err(|_| SubmitError::StaleTimeline)?;
+        let timeline = instance.as_mut().map_or(&mut *timeline, |(_, scoped)| scoped);
         let admission = timeline.admission(character, fence.selection)
             .map_err(|_| SubmitError::TimelineUnavailable)?;
         message.request_id = request;

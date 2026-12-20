@@ -378,7 +378,8 @@ impl RequestRegistry {
                 let admission = record.admission();
                 let reason = if admission.selection.generation < observed.selection.generation {
                     CancelReason::SelectionChanged
-                } else if admission.selection == observed.selection
+                } else if record.exact_scope.is_none()
+                    && admission.selection == observed.selection
                     && admission.context_epoch
                         < observed.epochs[&record.snapshot().metadata.character_id]
                 {

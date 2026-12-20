@@ -363,3 +363,34 @@ async fn death_before_first_turn_binds_only_the_named_secondary_kind() {
         .await;
     game.stop().await;
 }
+
+// The template mailbox must not make one Kind wait for the other Kind's provider.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn simultaneous_kind_turns_complete_independently_in_reverse_order() {
+    let _lock = TEST_LOCK.lock().await;
+    let db = Database::new();
+    let mut game = db.start().await;
+    let (a, b) = game.pair().await;
+    let first = player(&a, 0, "PrimaryPending");
+    let second = player(&b, 0, "SiblingPending");
+    let (first_uid, first_call) = game.begin(&first).await;
+    let (second_uid, second_call) = game.begin(&second).await;
+    assert_ne!(first_uid, second_uid);
+    knowledge(&first_call, &["PrimaryPending"], &["SiblingPending"]);
+    knowledge(&second_call, &["SiblingPending"], &["PrimaryPending"]);
+    game.finish_turn(&second, &second_uid, second_call, "SiblingFinished")
+        .await;
+    game.poll_exact(&first_uid, "PENDING").await;
+    game.finish_turn(&first, &first_uid, first_call, "PrimaryFinished")
+        .await;
+    let followup = reaction(&a, 0, "PrimaryAfter");
+    let (uid, call) = game.begin(&followup).await;
+    knowledge(
+        &call,
+        &["PrimaryPending", "PrimaryFinished", "PrimaryAfter"],
+        &["SiblingPending", "SiblingFinished"],
+    );
+    game.finish_turn(&followup, &uid, call, "PrimaryFollowup")
+        .await;
+    game.stop().await;
+}

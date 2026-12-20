@@ -24,6 +24,9 @@ use std::{io, sync::{Arc, Mutex}};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+mod cartridge;
+mod cartridge_link;
+mod cartridge_runtime;
 mod delivery;
 mod service;
 pub(super) use delivery::{Hub, OutputGuard};
@@ -92,14 +95,18 @@ fn request_key<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Uuid, D::Er
     if value.trim().is_empty() {
         return Err(serde::de::Error::custom("empty game request ID"));
     }
-    Ok(Uuid::parse_str(&value).unwrap_or_else(|_| {
+    Ok(request_identity(&value))
+}
+
+fn request_identity(value: &str) -> Uuid {
+    Uuid::parse_str(value).unwrap_or_else(|_| {
         let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
         digest.update(b"unity:create_task:");
         digest.update(value.as_bytes());
         let mut bytes = [0; 16];
         bytes.copy_from_slice(&digest.finish().as_ref()[..16]);
         Uuid::from_bytes(bytes)
-    }))
+    })
 }
 
 fn unity_id(id: Uuid) -> String {
@@ -136,6 +143,27 @@ impl Connection {
             return send(tx, error(None, "invalid_role", "Unity connection role mismatch")).await;
         }
         let hub = &lease.sessions.2;
+        // Cartridge names are dynamic and must never pass through CharacterId.
+        match cartridge_runtime::Turn::decode(&wire) {
+            Ok(None) => {}
+            Ok(Some(turn)) => {
+                let mut route = TaskRoute::new(&wire["req_id"], &turn.character, &turn.event);
+                let result = hub.admit(lease, api, config, delivery::Submission::Cartridge(turn), wire, &mut route);
+                return match result {
+                    Ok(()) => Ok(()),
+                    Err(reason) => send(tx, route.rejected(reason)).await,
+                };
+            }
+            Err(reason) => {
+                let id = match &wire["req_id"] {
+                    value @ (Value::String(_) | Value::Number(_)) => value,
+                    _ => &Value::Null,
+                };
+                let route = TaskRoute::new(id, wire["character"].as_str().unwrap_or_default(),
+                    wire["type"].as_str().unwrap_or_default());
+                return send(tx, route.rejected(reason)).await;
+            }
+        }
         let command = match Command::deserialize(&wire) {
             Ok(command) => command,
             Err(reason) => {
@@ -227,7 +255,7 @@ impl Connection {
             Command::CreateTask(task) => {
                 let mut route = TaskRoute::new(wire["req_id"].as_str().expect("decoded task id"),
                     task.character.as_str(), &task.kind);
-                let result = hub.admit(lease, api, config, task, wire, &mut route);
+                let result = hub.admit(lease, api, config, delivery::Submission::Actor(task), wire, &mut route);
                 match result {
                     Ok(()) => Ok(()),
                     Err(reason) => send(tx, route.rejected(reason)).await,
@@ -898,7 +926,7 @@ impl Task {
         let audience = self.audience();
         {
             let timeline = api.timeline.lock().map_err(|_| "timeline poisoned")?;
-            timeline.assert_game_scope(self.character, context.hardcore_scope.as_ref()).map_err(|error| error.to_string())?;
+            timeline.for_game_scope(self.character, context.hardcore_scope.as_ref()).map_err(|error| error.to_string())?;
             timeline.assert_gameplay_ready().map_err(|error| error.to_string())?;
         }
         match self.kind.as_str() {
@@ -956,7 +984,9 @@ impl Task {
                 self.attach_turn_observation(api, session, &mut context)?;
                 {
                     let mut timeline = api.timeline.lock().map_err(|_| "timeline poisoned")?;
-                    timeline.assert_game_scope(self.character, context.hardcore_scope.as_ref()).map_err(|error| error.to_string())?;
+                    let mut instance = timeline.for_game_scope(self.character, context.hardcore_scope.as_ref())
+                        .map_err(|error| error.to_string())?;
+                    let timeline = instance.as_mut().map_or(&mut *timeline, |(_, scoped)| scoped);
                     let expected = timeline.selection();
                     timeline
                         .ingest_semantic_events(
@@ -1011,7 +1041,7 @@ pub(super) struct TaskRoute {
 }
 
 impl TaskRoute {
-    pub(super) fn new(req_id: &str, character: &str, event: &str) -> Self {
+    pub(super) fn new(req_id: impl serde::Serialize, character: &str, event: &str) -> Self {
         Self {
             data: json!({"req_id": req_id, "character": character, "event_type": event}),
             kind: match event {

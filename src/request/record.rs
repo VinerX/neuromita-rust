@@ -15,6 +15,7 @@ pub(crate) struct RequestRecord {
     pub(crate) cancellation: CancellationToken,
     registry: Weak<RegistryInner>,
     admission: TimelineAdmission,
+    pub(crate) exact_scope: Option<crate::game_context::HardcoreTurnScope>,
     configuration: AdmittedConfiguration,
     cancel_ingress: Option<Arc<dyn super::RegenerateCancellation>>,
     regenerate_protocol: Option<RegenerateProtocol>,
@@ -162,7 +163,9 @@ impl RequestRecord {
         if registry.upgrade().is_some_and(|registry| registry.archives_diagnostics()) {
             trace.enable_archive_capture();
         }
+        let exact_scope = message.game_context().and_then(|game| game.hardcore_scope.clone());
         Arc::new(Self {
+            exact_scope,
             inner: Mutex::new(Execution {
                 snapshot,
                 dataset: DatasetCapture::default(),

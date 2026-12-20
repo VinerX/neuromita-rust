@@ -72,9 +72,10 @@ impl Access {
             return Err("character is on desktop".into());
         }
         let timeline = api.timeline.lock().map_err(|_| "timeline poisoned")?;
+        let instance = timeline.for_game_scope(character, exact.as_ref()).map_err(|e| e.to_string())?;
+        let timeline = instance.as_ref().map_or(&*timeline, |(_, scoped)| scoped);
         let turn = timeline
-            .assert_game_scope(character, exact.as_ref())
-            .and_then(|_| timeline.assert_gameplay_ready())
+            .assert_gameplay_ready()
             .and_then(|_| timeline.assert_selection(timeline.selection()))
             .and_then(|_| timeline.capture_turn(character, None, timeline.anchor()))
             .map_err(|error| error.to_string())?;
@@ -84,19 +85,40 @@ impl Access {
     fn current(&self, api: &GameLinkServices) -> bool {
         Self::capture(api, self.turn.character, self.exact.clone()).is_ok_and(|now| {
             now.turn.selection == self.turn.selection &&
-            // The exact stamp above checks the instance epoch. The primary
-            // template epoch is only authoritative for Sandbox requests.
-            (self.exact.is_some() || (now.turn.owner == self.turn.owner &&
-                now.turn.context_epoch == self.turn.context_epoch))
+            now.turn.owner == self.turn.owner &&
+            now.turn.context_epoch == self.turn.context_epoch
         })
     }
 }
 
+pub(super) enum Submission {
+    Actor(Task),
+    Cartridge(cartridge_runtime::Turn),
+}
+
+enum Authority {
+    Actor(Access),
+    Cartridge(cartridge_link::Scope),
+}
+
+impl Authority {
+    fn current(&self, api: &GameLinkServices) -> bool {
+        match self {
+            Self::Actor(access) => access.current(api),
+            Self::Cartridge(scope) => scope.current(api),
+        }
+    }
+
+    fn exact(&self) -> bool {
+        matches!(self, Self::Actor(access) if access.exact.is_some())
+    }
+}
+
 struct Entry {
-    fingerprint: ring::digest::Digest,
+    receipt: cartridge_runtime::Receipt,
     uid: Uuid,
     recipient: Uuid,
-    access: Access,
+    access: Authority,
     latest: Value,
     completed: Option<Instant>,
     revoked: bool,
@@ -104,12 +126,12 @@ struct Entry {
 
 impl Entry {
     fn available(&self, api: &GameLinkServices) -> bool {
-        !self.revoked && self.access.current(api)
+        !self.revoked && self.receipt.current() && self.access.current(api)
     }
 
     fn frame(&self, session: Uuid) -> Value {
         let mut frame = refresh_voice_path(self.latest.clone());
-        if self.access.exact.is_none() {
+        if !self.access.exact() {
             frame["body"]["data"]["client_id"] = json!(unity_id(session));
             frame["body"]["data"]["client_role"] = json!("game");
         }
@@ -120,6 +142,7 @@ impl Entry {
 #[derive(Default)]
 struct State {
     games: Vec<Peer>,
+    cartridges: cartridge_link::Cartridges,
     requests: HashMap<Uuid, Entry>,
     uids: HashMap<Uuid, Uuid>,
 }
@@ -138,15 +161,18 @@ impl State {
     }
 
     fn expire(&mut self, config: &GameLinkConfig) {
+        let now = Instant::now();
         self.requests.retain(|_, entry| {
-            if entry
-                .completed
-                .is_some_and(|at| at.elapsed() >= config.disconnected_session_ttl)
-                && !self
-                    .games
-                    .iter()
-                    .any(|peer| peer.session == entry.recipient)
-            {
+            let disconnected = !self
+                .games
+                .iter()
+                .any(|peer| peer.session == entry.recipient);
+            if entry.receipt.expired(
+                now,
+                entry.completed,
+                disconnected,
+                config.disconnected_session_ttl,
+            ) {
                 self.uids.remove(&entry.uid);
                 return false;
             }
@@ -256,8 +282,8 @@ impl Hub {
         state
             .lookup(connection, data.turn_uid, api)
             .filter(|entry| {
-                entry.access.turn.character == character
-                    && entry.access.exact.is_none()
+                matches!(&entry.access, Authority::Actor(access)
+                    if access.turn.character == character && access.exact.is_none())
                     && matches!(
                         entry.latest["status"].as_str(),
                         Some("SUCCESS" | "FAILED_ON_VOICEOVER")
@@ -275,7 +301,7 @@ impl Hub {
         // Python polls return the task dictionary, pushes wrap it in task_update.
         let mut frame = entry.frame(entry.recipient);
         let mut body = frame["body"].take();
-        if entry.access.exact.is_none()
+        if !entry.access.exact()
             && let Some(path) = body["result"]["voiceover_path"].as_str()
         {
             body["result"]["audio_path"] = json!(path);
@@ -288,7 +314,7 @@ impl Hub {
         lease: &ConnectionLease,
         api: &Arc<GameLinkServices>,
         config: &GameLinkConfig,
-        task: Task,
+        task: Submission,
         mut wire: Value,
         route: &mut TaskRoute,
     ) -> Result<(), String> {
@@ -297,20 +323,14 @@ impl Hub {
             .owner(lease.connection)
             .ok_or("Only the current game input owner can create tasks")?
             .session;
-        let fields = wire.as_object_mut().ok_or("invalid Unity request")?;
-        fields.remove("session_id");
-        fields.remove("client_role");
-        wire.sort_all_objects();
-        let fingerprint = ring::digest::digest(
-            &ring::digest::SHA256,
-            &serde_json::to_vec(&wire).map_err(|e| e.to_string())?,
-        );
+        let mut receipt = cartridge_runtime::Receipt::capture(&mut wire)?;
         state.expire(config);
-        let id = task.req_id;
+        let id = match &task {
+            Submission::Actor(task) => task.req_id,
+            Submission::Cartridge(turn) => request_identity(&turn.request),
+        };
         if let Some(entry) = state.requests.get_mut(&id) {
-            if entry.fingerprint.as_ref() != fingerprint.as_ref() {
-                return Err("Game request ID reused with different content".into());
-            }
+            entry.receipt.check_retry(&receipt)?;
             if !entry.available(api) {
                 return Err("Game request is no longer available".into());
             }
@@ -328,34 +348,20 @@ impl Hub {
         if state.requests.len() >= config.max_requests_per_session {
             return Err("game request capacity reached".into());
         }
-        let scope = task.exact_scope()?;
-        let access = Access::capture(api, task.character, scope.clone())?;
-        if scope.is_some() {
-            route.data["hardcore_actor_memory"] = task.context["hardcore_actor_memory"].clone();
-        }
-        let durable = scope.is_none() && task.is_player_reply();
-        let job = match task.kind.as_str() {
-            "system_info_flush" | "game_master_observe" => {
-                service::prepare(api, session, access.turn, &task, &self.observation)?
+        let (access, job, durable) = match task {
+            Submission::Actor(task) => self.prepare_actor(api, session, task, &wire, route)?,
+            Submission::Cartridge(turn) => {
+                let (scope, generation) = state.cartridges.prepare(api, turn, &mut receipt)?;
+                (
+                    Authority::Cartridge(scope),
+                    Job::Cartridge(Box::new(generation)),
+                    false,
+                )
             }
-            _ if task.character == CharacterId::GameMaster => {
-                return Err("invalid service task identity".into());
-            }
-            _ if durable => match recover_player_task(api, &task, &wire, route)? {
-                PlayerRecovery::Terminal(frame) => Job::Recovered(frame),
-                PlayerRecovery::Running(handle) => Job::Request(handle),
-                PlayerRecovery::Submit { input_exists } => Job::Request(task.submit(
-                    api,
-                    session,
-                    scope,
-                    Some((RequestId(id), input_exists)),
-                )?),
-            },
-            _ => Job::Request(task.submit(api, session, scope, None)?),
         };
         let uid = match &job {
             Job::Request(handle) => handle.id().0,
-            Job::Observe(..) => Uuid::new_v4(),
+            Job::Observe(..) | Job::Cartridge(_) => Uuid::new_v4(),
             Job::Recovered(_) => id,
         };
         let (latest, completed) = match &job {
@@ -363,7 +369,7 @@ impl Hub {
             _ => (route.frame(uid, 0, "PENDING", json!({}), None), None),
         };
         let entry = Entry {
-            fingerprint,
+            receipt,
             uid,
             recipient: session,
             access,
@@ -386,6 +392,43 @@ impl Hub {
         Ok(())
     }
 
+    fn prepare_actor(
+        &self,
+        api: &GameLinkServices,
+        session: Uuid,
+        task: Task,
+        wire: &Value,
+        route: &mut TaskRoute,
+    ) -> Result<(Authority, Job, bool), String> {
+        let id = task.req_id;
+        let scope = task.exact_scope()?;
+        let access = Access::capture(api, task.character, scope.clone())?;
+        if scope.is_some() {
+            route.data["hardcore_actor_memory"] = task.context["hardcore_actor_memory"].clone();
+        }
+        let durable = scope.is_none() && task.is_player_reply();
+        let job = match task.kind.as_str() {
+            "system_info_flush" | "game_master_observe" => {
+                service::prepare(api, session, access.turn, &task, &self.observation)?
+            }
+            _ if task.character == CharacterId::GameMaster => {
+                return Err("invalid service task identity".into());
+            }
+            _ if durable => match recover_player_task(api, &task, wire, route)? {
+                PlayerRecovery::Terminal(frame) => Job::Recovered(frame),
+                PlayerRecovery::Running(handle) => Job::Request(handle),
+                PlayerRecovery::Submit { input_exists } => Job::Request(task.submit(
+                    api,
+                    session,
+                    scope,
+                    Some((RequestId(id), input_exists)),
+                )?),
+            },
+            _ => Job::Request(task.submit(api, session, scope, None)?),
+        };
+        Ok((Authority::Actor(access), job, durable))
+    }
+
     async fn follow(
         self: Arc<Self>,
         api: Arc<GameLinkServices>,
@@ -395,18 +438,22 @@ impl Hub {
         uid: Uuid,
         durable: bool,
     ) {
-        let frame = tokio::select! {
+        let outcome = tokio::select! {
             biased;
             _ = self.shutdown.cancelled() => return,
             result = async {
-                match job {
+                let frame = match job {
+                    Job::Cartridge(generation) => {
+                        let current = || self.state().requests.get(&id).is_some_and(|entry| entry.available(&api));
+                        return Completion::Cartridge(generation.run(&api, current).await);
+                    }
                     Job::Request(handle) => match handle.wait().await {
                         Ok(snapshot) => route.update(&snapshot),
                         Err(_) => route.frame(uid, 1, "CANCELLED", json!({}), Some("Task is unavailable")),
                     },
                     Job::Observe(request, _permit) => {
                         if !self.state().requests.get(&id).is_some_and(|e| e.available(&api)) {
-                            return route.frame(uid,1,"ABORTED",json!({}),Some("GameMaster observation expired"));
+                            return Completion::Frame(route.frame(uid,1,"ABORTED",json!({}),Some("GameMaster observation expired")));
                         }
                         match api.generator.generate(*request).await {
                             Ok(proposal) => route.frame(uid, 1, "SUCCESS", service::control_reply(&proposal), None),
@@ -414,7 +461,8 @@ impl Hub {
                         }
                     }
                     Job::Recovered(_) => unreachable!(),
-                }
+                };
+                Completion::Frame(frame)
             } => result,
         };
         let mut state = self.state();
@@ -422,13 +470,13 @@ impl Hub {
             return;
         };
         let frame = if entry.available(&api) {
-            frame
+            outcome.publish(&route, uid)
         } else {
             entry.revoked = true;
             route.frame(
                 uid,
                 1,
-                if entry.access.exact.is_some() {
+                if entry.access.exact() || matches!(&entry.access, Authority::Cartridge(_)) {
                     "CANCELLED"
                 } else {
                     "ABORTED"
@@ -459,8 +507,46 @@ impl Hub {
     }
 }
 
+enum Completion {
+    Frame(Value),
+    Cartridge(Result<cartridge_runtime::Reply, cartridge_runtime::Failure>),
+}
+
+impl Completion {
+    // The hub lock protects the final insertion check, history and UID publication.
+    fn publish(self, route: &TaskRoute, uid: Uuid) -> Value {
+        match self {
+            Self::Frame(frame) => frame,
+            Self::Cartridge(Err(cartridge_runtime::Failure::Generation)) => route.frame(
+                uid,
+                1,
+                "FAILED_ON_GENERATION",
+                json!({}),
+                Some("Cartridge generation failed"),
+            ),
+            Self::Cartridge(outcome) => {
+                match outcome.ok().and_then(cartridge_runtime::Reply::commit) {
+                    Some(mut result) => {
+                        result["response_protocol_version"] =
+                            json!(crate::generation::RESPONSE_PROTOCOL_VERSION);
+                        route.frame(uid, 1, "SUCCESS", result, None)
+                    }
+                    None => route.frame(
+                        uid,
+                        1,
+                        "CANCELLED",
+                        json!({}),
+                        Some("Cartridge unavailable"),
+                    ),
+                }
+            }
+        }
+    }
+}
+
 pub(super) enum Job {
     Request(RequestHandle),
+    Cartridge(Box<cartridge_link::Generation>),
     Observe(Box<GenerationRequest>, OwnedMutexGuard<()>),
     Recovered(Value),
 }

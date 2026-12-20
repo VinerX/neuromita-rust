@@ -602,6 +602,63 @@ impl CharacterRegistry {
         Ok(active)
     }
 
+    pub(crate) fn for_request(
+        &self,
+        id: CharacterId,
+        scope: Option<&crate::game_context::HardcoreTurnScope>,
+    ) -> Option<CharacterHandle> {
+        let Some(scope) = scope else {
+            return self.get(id);
+        };
+        let instance = self.timeline.lock().ok()?.for_game_scope(id, Some(scope)).ok()?;
+        let Some((owner, timeline)) = instance else {
+            return self.get(id);
+        };
+        if self.stop.is_cancelled() || owner.template() != id || owner.is_primary() {
+            return None;
+        }
+        let mut character = Character::create(id);
+        character.state = state_at(&timeline, id, timeline.anchor()).ok()?;
+        let memory_updates = timeline.observe_memory_changes(id);
+        let handler = CharacterHandler::new(
+            owner, character, Arc::new(Mutex::new(timeline)), self.policy,
+            self.game_start.clone(), None,
+        );
+        let (commands, receive) = mpsc::channel(self.capacity);
+        self.tasks.spawn_on(handler.run(receive, self.stop.clone()), &self.runtime);
+        Some(CharacterHandle { owner, commands, memory_updates })
+    }
+
+    pub(crate) fn exact_owner_current(
+        &self,
+        owner: CharacterOwner,
+        scope: &crate::game_context::HardcoreTurnScope,
+    ) -> bool {
+        let Ok(timeline) = self.timeline.lock() else { return false };
+        if timeline.session() != owner.session() || scope.character_id != owner.template() {
+            return false;
+        }
+        match timeline.for_game_scope(owner.template(), Some(scope)) {
+            Ok(Some((current, _))) => current == owner,
+            Ok(None) => owner.is_primary(),
+            Err(_) => false,
+        }
+    }
+
+    pub(crate) async fn wait_for_actor_change(
+        &self,
+        owner: CharacterOwner,
+        scope: &crate::game_context::HardcoreTurnScope,
+    ) {
+        let mut changes = match self.timeline.lock() {
+            Ok(timeline) => timeline.observe_memory_changes(owner.template()),
+            Err(_) => return,
+        };
+        while self.exact_owner_current(owner, scope) {
+            if changes.changed().await.is_err() { break; }
+        }
+    }
+
     pub(crate) fn get(&self, id: CharacterId) -> Option<CharacterHandle> {
         let handle = self.refresh().ok()?.by_template.get(&id).cloned()?;
         debug_assert_eq!(handle.owner().template(), id);
