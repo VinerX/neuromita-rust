@@ -3,6 +3,7 @@
 mod camera;
 pub(crate) mod desktop;
 mod unity;
+mod unity_music;
 mod unity_speech;
 pub(crate) use unity::recover_committed_deliveries;
 
@@ -201,6 +202,7 @@ struct Session {
 #[derive(Clone)]
 enum Receipt {
     Request(RequestHandle),
+    UnityService(crate::timeline::selection::TimelineTurn, tokio::sync::watch::Receiver<Value>),
     Published(EventId),
     CameraObservation(EventId),
     Events(Vec<EventId>),
@@ -845,6 +847,7 @@ impl Drop for GameLinkLifecycle {
     }
 }
 pub(crate) struct GameLinkServices {
+    pub(crate) generator: Arc<crate::generation::ResponseGenerator>,
     pub(crate) desktop: desktop::Hub,
     pub(crate) settings: Arc<crate::settings::SettingsOwner>,
     pub(crate) timeline: Arc<Mutex<crate::timeline::SessionTimeline>>,
@@ -1066,7 +1069,7 @@ async fn client(
                     return desktop::serve(&line, &mut reader, &lease, &api, &config, &tx).await;
                 }
                 let unity = unity.get_or_insert_with(unity::Connection::default);
-                unity.handle(&line, &mut lease, &api, &config, &tx).await?;
+                unity.handle(&line, &mut lease, &api, &config, beats.as_ref(), &tx).await?;
                 continue;
             }
             let frame: Frame = match serde_json::from_str(&line) {
@@ -1119,6 +1122,7 @@ async fn client(
                             Receipt::CameraObservation(event)=>tx.send(json!({"type":"camera_observation_published","command_id":id,"event_id":event.0,"replayed":true})).await.map_err(io::Error::other)?,
                             Receipt::Events(events)=> tx.send(json!({"type":"events_published","command_id":id,"event_ids":events.iter().map(|e|e.0).collect::<Vec<_>>(),"replayed":true})).await.map_err(io::Error::other)?,
                             Receipt::Request(handle)=> { tx.send(json!({"type":"request_accepted","command_id":id,"request_id":handle.id().0,"replayed":true})).await.map_err(io::Error::other)?; tx.send(request_frame(&handle.snapshot(),session)).await.map_err(io::Error::other)?; },
+                            Receipt::UnityService(..) => return Err(io::Error::other("Unity receipt in a native session")),
                             Receipt::Ack(frame)=>tx.send(frame).await.map_err(io::Error::other)?,
                         }}
                         continue;

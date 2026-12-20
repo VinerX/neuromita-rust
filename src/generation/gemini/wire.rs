@@ -8,7 +8,7 @@ use crate::{
     generation::{
         GenerationError, PreparedPrompt, PromptMessage, PromptRole, ProviderUsage,
         conversation::{LlmConversation, LlmRole},
-        structured::StructuredResponse,
+        structured::{ResponseMode, StructuredResponse},
         transforms::{TrackedPrompt, apply_tracked_transforms},
     },
     knowledge::history_window::HistoryWindow,
@@ -640,7 +640,7 @@ pub(super) fn stream_event(
 
 pub(super) fn decode(
     bytes: &[u8],
-    allow_silent_gameplay: bool,
+    mode: ResponseMode,
 ) -> Result<StructuredResponse, GenerationError> {
     let raw: Value = serde_json::from_slice(bytes)
         .map_err(|_| GenerationError::Response("invalid Gemini JSON".into()))?;
@@ -688,7 +688,7 @@ pub(super) fn decode(
             "candidate has no answer text".into(),
         ));
     }
-    StructuredResponse::parse_for(&text, allow_silent_gameplay)
+    StructuredResponse::parse_for(&text, mode)
 }
 
 type ResponseObservation = crate::generation::http::ResponseMetadata;
@@ -748,7 +748,7 @@ mod tests {
     fn native_function_calls_fail_closed_in_stream_and_nonstream_codecs() {
         let item = json!({"candidates":[{"finishReason":"STOP","content":{"parts":[{"functionCall":{"name":"unknown","args":{}}},{"text":"{\"segments\":[{\"text\":\"hello\"}]}"}]}}]});
         assert!(stream_event(&item.to_string()).is_err());
-        assert!(decode(item.to_string().as_bytes(), false).is_err());
+        assert!(decode(item.to_string().as_bytes(), ResponseMode::Speech).is_err());
     }
 
     #[test]
@@ -1186,7 +1186,7 @@ mod tests {
             Some("{\"segments\":[{\"text\":\"answer\"}]}")
         );
         assert_eq!(
-            decode(&serde_json::to_vec(&body).unwrap(), false)
+            decode(&serde_json::to_vec(&body).unwrap(), ResponseMode::Speech)
                 .unwrap()
                 .full_text()
                 .as_ref(),
@@ -1199,13 +1199,25 @@ mod tests {
         let body = json!({"candidates":[{"content":{"parts":[{"text":
             r#"{"segments":[{"text":"hello","commands":["move"]}]}"#
         }]},"finishReason":"STOP"}]});
-        let response = decode(&serde_json::to_vec(&body).unwrap(), false).unwrap();
+        let response = decode(&serde_json::to_vec(&body).unwrap(), ResponseMode::Speech).unwrap();
         assert_eq!(response.segments[0].commands, ["move"]);
         assert!(response.ensure_supported_effects().is_err());
         let malformed = json!({"candidates":[{"content":{"parts":[{"text":
             r#"{"segments":[{"text":"hello","unexpected_effect":true}]}"#
         }]},"finishReason":"STOP"}]});
-        assert!(decode(&serde_json::to_vec(&malformed).unwrap(), false).is_err());
+        assert!(decode(&serde_json::to_vec(&malformed).unwrap(), ResponseMode::Speech).is_err());
+    }
+
+    #[test]
+    fn game_master_observation_needs_an_explicit_structured_result() {
+        let reply = |text: &str| serde_json::to_vec(&json!({"candidates":[{"content":{"parts":[{"text": text}]},
+            "finishReason":"STOP"}]})).unwrap();
+        let empty = reply(r#"{"segments":[]}"#);
+        assert!(decode(&empty, ResponseMode::GameMasterObservation).unwrap().segments.is_empty());
+        assert!(decode(&empty, ResponseMode::Speech).is_err());
+        assert!(decode(&empty, ResponseMode::ExactGameplay).is_err());
+        assert!(decode(&reply("{}"), ResponseMode::GameMasterObservation).is_err());
+        assert!(decode(&reply("not-json"), ResponseMode::GameMasterObservation).is_err());
     }
 
     #[test]
@@ -1218,19 +1230,19 @@ mod tests {
         let action = reply(json!({"text": "", "intents": [
             {"type": "actor.set_scale", "payload": {"scale": 1.15}}
         ]}));
-        assert!(matches!(decode(&action, false), Err(GenerationError::EmptySpoken)));
-        let response = decode(&action, true).unwrap();
+        assert!(matches!(decode(&action, ResponseMode::Speech), Err(GenerationError::EmptySpoken)));
+        let response = decode(&action, ResponseMode::ExactGameplay).unwrap();
         assert_eq!(response.full_text().as_ref(), "");
         assert_eq!(response.segments[0].intents[0].kind, "actor.set_scale");
 
         let emotion = reply(json!({"text": "", "emotions": ["happy"]}));
-        assert!(decode(&emotion, true).is_ok());
+        assert!(decode(&emotion, ResponseMode::ExactGameplay).is_ok());
 
         let no_action = reply(json!({"text": "", "idle_animations": [" "]}));
-        assert!(matches!(decode(&no_action, true), Err(GenerationError::EmptySpoken)));
+        assert!(matches!(decode(&no_action, ResponseMode::ExactGameplay), Err(GenerationError::EmptySpoken)));
 
         let malformed = reply(json!({"text": "", "intents": [{"type": " "}]}));
-        assert!(matches!(decode(&malformed, true), Err(GenerationError::Response(_))));
+        assert!(matches!(decode(&malformed, ResponseMode::ExactGameplay), Err(GenerationError::Response(_))));
     }
 
     #[test]
@@ -1242,9 +1254,9 @@ mod tests {
             json!({"candidates":[]}),
             json!({"candidates":[{"finishReason":"STOP"}]}),
         ] {
-            assert!(decode(&serde_json::to_vec(&body).unwrap(), false).is_err());
+            assert!(decode(&serde_json::to_vec(&body).unwrap(), ResponseMode::Speech).is_err());
         }
-        assert!(decode(b"not json", false).is_err());
+        assert!(decode(b"not json", ResponseMode::Speech).is_err());
     }
 
     #[test]

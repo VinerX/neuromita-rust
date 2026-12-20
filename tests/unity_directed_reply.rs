@@ -28,6 +28,9 @@ use neuromita::{
 use serde_json::json;
 use uuid::Uuid;
 
+#[path = "unity_directed_reply/service.rs"]
+mod service;
+
 #[path = "unity_directed_reply/desktop.rs"]
 mod desktop;
 

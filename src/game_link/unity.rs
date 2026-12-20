@@ -24,6 +24,8 @@ use std::{io, sync::{Arc, Mutex}};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+mod service;
+
 const PROTOCOL_VERSION: u64 = 1;
 // Eight base64 JPEG frames plus the runtime snapshot and wire metadata.
 pub(super) const MAX_COMMAND_BYTES: usize = 24 * 1024 * 1024;
@@ -44,6 +46,7 @@ enum Command {
         client_role: String,
     },
     GetSettings {},
+    GetMusicBeats(super::unity_music::Request),
     Timeline {
         req_id: String,
         protocol_version: u64,
@@ -84,6 +87,7 @@ fn unity_id(id: Uuid) -> String {
 
 #[derive(Default)]
 pub(super) struct Connection {
+    observation: Arc<tokio::sync::Mutex<()>>,
     speech: super::unity_speech::ManualCapture,
     speaking: Option<tokio::sync::watch::Sender<bool>>,
 }
@@ -95,6 +99,7 @@ impl Connection {
         lease: &mut ConnectionLease,
         api: &Arc<GameLinkServices>,
         config: &GameLinkConfig,
+        beats: Option<&Arc<super::GameBeatService>>,
         tx: &mpsc::Sender<Value>,
     ) -> io::Result<()> {
         let wire: Value = match serde_json::from_str(line) {
@@ -156,6 +161,7 @@ impl Connection {
                 }
                 Ok(())
             }
+            Command::GetMusicBeats(request) => super::unity_music::handle(request, beats, lease, tx).await,
             Command::GetSettings {} => {
                 let snapshot = api.settings.snapshot_all().map_err(io::Error::other)?;
                 send(tx, settings_frame(&snapshot)).await
@@ -243,8 +249,19 @@ impl Connection {
         let Some(session) = lease.session else {
             return send(tx, route.rejected("Unity game hello is required")).await;
         };
+        if !lease.sessions.is_active(session, lease.connection) || lease.stop.is_cancelled() {
+            return send(tx, route.rejected("Unity game no longer owns this connection")).await;
+        }
+        let receipt = lease.sessions.receipt(session, task.req_id);
+        if matches!(task.kind.as_str(), "system_info_flush" | "game_master_observe") {
+            let service = service::Dispatch { api, lease, session, tx, max: config.max_requests_per_session };
+            return service.start(task, route, wire, receipt, &self.observation).await;
+        }
+        if task.character == CharacterId::GameMaster || matches!(receipt, Some((_, Receipt::UnityService(..)))) {
+            return send(tx, route.rejected("invalid service task identity")).await;
+        }
         let durable = scope.is_none() && task.is_player_reply();
-        if let Some((fingerprint, Receipt::Request(handle))) = lease.sessions.receipt(session, task.req_id) {
+        if let Some((fingerprint, Receipt::Request(handle))) = receipt {
             let frame = if wire != fingerprint {
                 route.rejected("task request identity was reused for another turn")
             } else if durable {

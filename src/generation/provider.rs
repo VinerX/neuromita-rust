@@ -150,11 +150,22 @@ impl std::ops::Deref for GenerationInput {
     }
 }
 
+use super::structured::ResponseMode;
+
 impl GenerationInput {
-    pub(crate) fn allows_silent_gameplay(&self) -> bool {
-        self.context.runtime_context.as_ref().is_some_and(|runtime| {
-            runtime.executor == GameExecutor::Unity && runtime.hardcore_scope.is_some()
-        })
+    pub(crate) fn response_mode(&self) -> ResponseMode {
+        match self.context.runtime_context.as_deref() {
+            Some(runtime) if runtime.executor == GameExecutor::Unity => {
+                if runtime.hardcore_scope.is_some() {
+                    ResponseMode::ExactGameplay
+                } else if self.context.character_id == crate::identity::CharacterId::GameMaster {
+                    ResponseMode::GameMasterObservation
+                } else {
+                    ResponseMode::Speech
+                }
+            }
+            _ => ResponseMode::Speech,
+        }
     }
 }
 
@@ -169,20 +180,20 @@ impl ProposedResponse {
         structured: StructuredResponse,
         policy: ModelMemoryAddPolicy,
     ) -> Result<Self, GenerationError> {
-        Self::from_structured_for(structured, policy, GameExecutor::Native, false)
+        Self::from_structured_for(structured, policy, GameExecutor::Native, ResponseMode::Speech)
     }
 
     fn from_structured_for(
         mut structured: StructuredResponse,
         policy: ModelMemoryAddPolicy,
         executor: GameExecutor,
-        allow_silent_gameplay: bool,
+        mode: ResponseMode,
     ) -> Result<Self, GenerationError> {
         if executor == GameExecutor::Novel {
             structured = crate::game_context::novel::sanitize_response(structured);
         }
         executor.normalize_response_segments(&mut structured.segments);
-        structured.validate_for(allow_silent_gameplay)?;
+        structured.validate_for(mode)?;
         structured.normalize_segment_hints()?;
         structured.ensure_supported_effects_for(executor)?;
         let text = structured.full_text();
@@ -445,7 +456,7 @@ impl ResponseGenerator {
             structured,
             model_memory_policy,
             executor,
-            input.allows_silent_gameplay(),
+            input.response_mode(),
         ) {
             Ok(response) => Ok(response.with_character_variables(variables)),
             Err(error) => {
@@ -501,7 +512,7 @@ mod tests {
             structured,
             ModelMemoryAddPolicy::Ordinary,
             GameExecutor::Unity,
-            false,
+            ResponseMode::Speech,
         )
         .unwrap();
         assert_eq!(

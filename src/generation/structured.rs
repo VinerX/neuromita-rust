@@ -14,6 +14,13 @@ use uuid::Uuid;
 
 pub const RESPONSE_PROTOCOL_VERSION: u32 = 3;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResponseMode {
+    Speech,
+    ExactGameplay,
+    GameMasterObservation,
+}
+
 pub use crate::generation_contract::ModelMemoryAddPolicy;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -65,10 +72,10 @@ impl StructuredResponse {
     }
 
     pub fn parse(raw: &str) -> Result<Self, GenerationError> {
-        Self::parse_for(raw, false)
+        Self::parse_for(raw, ResponseMode::Speech)
     }
 
-    pub(crate) fn parse_for(raw: &str, allow_silent_gameplay: bool) -> Result<Self, GenerationError> {
+    pub(crate) fn parse_for(raw: &str, mode: ResponseMode) -> Result<Self, GenerationError> {
         let raw = raw.trim();
         let body = raw.split_once('\n').and_then(|(header, rest)| {
             let tag = header.trim_end().strip_prefix("```")?;
@@ -91,24 +98,29 @@ impl StructuredResponse {
                 "invalid structured response v3");
             GenerationError::Response(format!("invalid structured response v3: {error}"))
         })?;
-        result.validate_for(allow_silent_gameplay)?;
+        if mode == ResponseMode::GameMasterObservation
+            && !serde_json::from_str::<Value>(body).is_ok_and(|value| value["segments"].is_array())
+        {
+            return Err(GenerationError::Response("GameMaster observation requires explicit segments".into()));
+        }
+        result.validate_for(mode)?;
         Ok(result)
     }
 
     pub fn validate(&self) -> Result<(), GenerationError> {
-        self.validate_for(false)
+        self.validate_for(ResponseMode::Speech)
     }
 
-    pub(crate) fn validate_for(&self, allow_silent_gameplay: bool) -> Result<(), GenerationError> {
+    pub(crate) fn validate_for(&self, mode: ResponseMode) -> Result<(), GenerationError> {
         let has_spoken_text = !self.full_text().trim().is_empty();
-        let has_gameplay_action = allow_silent_gameplay && self.segments.iter().any(|segment| {
+        let has_gameplay_action = mode == ResponseMode::ExactGameplay && self.segments.iter().any(|segment| {
             segment.intents.iter().any(|intent| intent.kind != "hint.show")
                 || segment.emotions.iter()
                     .chain(&segment.animations)
                     .chain(&segment.idle_animations)
                     .any(|value| !value.trim().is_empty())
         });
-        if !has_spoken_text && !has_gameplay_action {
+        if mode != ResponseMode::GameMasterObservation && !has_spoken_text && !has_gameplay_action {
             return Err(GenerationError::EmptySpoken);
         }
         if self.segments.iter().any(|segment| {

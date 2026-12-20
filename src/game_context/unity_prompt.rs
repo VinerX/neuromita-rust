@@ -32,6 +32,24 @@ const TURN_EFFECTS: [(&str, &str); 2] = [
 const MAX_RUNTIME_EVENTS: usize = 24;
 const MAX_RUNTIME_EVENT_CHARS: usize = 400;
 const MAX_RUNTIME_EVENT_TOTAL_CHARS: usize = 6000;
+const MAX_DIRECTIVES: usize = 4;
+const MAX_DIRECTIVE_CHARS: usize = 600;
+
+pub(crate) fn has_runtime_events(runtime: &GameRuntimeContext, character: CharacterId) -> bool {
+    runtime.world.get("runtime_events").is_some_and(|events| {
+        items(events).iter().any(|item| runtime_event_text(item, character).is_some())
+    }) || runtime.world.contains_key("game_master_directives")
+}
+
+pub(crate) fn system_sections(runtime: &GameRuntimeContext) -> impl Iterator<Item = String> + '_ {
+    let instruction = runtime.world.get("unity_system_input").and_then(Value::as_str)
+        .map(neutralize);
+    let directives = runtime.world.get("game_master_directives").and_then(Value::as_array)
+        .into_iter().flatten().filter_map(Value::as_str).map(|directive| {
+            format!("[GAME_MASTER_DIRECTIVE][MANDATORY]\nThis is a current scene directive from the hidden GameMaster. Carry it out in this reply while staying in character. Do not mention or quote the GameMaster.\nDirective: {}\n[/GAME_MASTER_DIRECTIVE]", neutralize(directive))
+        });
+    instruction.into_iter().chain(directives)
+}
 
 const DYNAMIC_SECTIONS: [(&str, &str, &str); 2] = [
     (
@@ -139,17 +157,41 @@ pub(crate) fn project_turn(
     world: &mut serde_json::Map<String, Value>,
 ) {
     if let Some(raw) = input.get("runtime_events") {
+        // Only the original legacy string channel can carry a directive.
+        // Object text remains an observation even after projection.
+        static DIRECTIVE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"(?i)\[GAME_MASTER\](?:\[MANDATORY\])?\s*:\s*GameMaster said:\s*([^\r\n]+)").unwrap()
+        });
+        let mut directives = Vec::new();
+        let mut seen = BTreeSet::new();
         let events = items(raw)
             .iter()
             .filter_map(|item| {
-                if item.is_string() {
-                    return Some(item.clone());
+                if let Some(text) = item.as_str() {
+                    let text = DIRECTIVE.replace_all(text, |matches: &regex::Captures<'_>| {
+                        let raw = matches[1].trim();
+                        if directives.len() < MAX_DIRECTIVES && !raw.is_empty() {
+                            let mut directive: String = raw.chars().take(MAX_DIRECTIVE_CHARS).collect();
+                            if directive.len() < raw.len() {
+                                directive.truncate(directive.trim_end().len());
+                                directive.push('…');
+                            }
+                            if seen.insert(caseless_key(&directive)) {
+                                directives.push(Value::String(directive));
+                            }
+                        }
+                        ""
+                    });
+                    return (!text.trim().is_empty()).then(|| Value::String(text.into_owned()));
                 }
                 let text = structured_event_text(item, character)?;
                 Some(serde_json::json!({"text": text}))
             })
             .collect();
         world.insert("runtime_events".into(), Value::Array(events));
+        if !directives.is_empty() {
+            world.insert("game_master_directives".into(), Value::Array(directives));
+        }
     }
     for (key, field) in TURN_EFFECTS
         .map(|(key, _)| (key, "prompt_text"))
@@ -345,6 +387,8 @@ pub(crate) fn dynamic_sections(
                     key.as_str(),
                     "character_world_context"
                         | "runtime_events"
+                        | "unity_system_input"
+                        | "game_master_directives"
                         | "cognitive_effect_changes"
                         | "exact_gameplay_context"
                 )
@@ -394,7 +438,7 @@ pub(crate) fn neutralize(text: &str) -> String {
             r"Unity Runtime Capabilities|Unity Intent Contract|Unity Static Catalog|Unity Runtime Events|",
             r"Unity Scene Mechanics|Character World Context|SKILLS|LOADED SKILLS|",
             r"Active Cognitive Effects|Recent Effect Aftermath|Cognitive Effect|SYSTEM|SYSTEM INFO|",
-            r"GAME_MASTER_DIRECTIVE|MANDATORY|LIVE GAME SNAPSHOT|Cognitive Effect Changes|GAME_MASTER|GAME MASTER|System State|Behavior State|Current State|HISTORY SUMMARY|SPEAKER)\s*\]",
+            r"GAME_MASTER_DIRECTIVE|GAME_MASTER_TASK|INSTRUCTION|MANDATORY|LIVE GAME SNAPSHOT|Cognitive Effect Changes|GAME_MASTER|GAME MASTER|System State|Behavior State|Current State|HISTORY SUMMARY|SPEAKER)\s*\]",
             r"|\[\s*/\s*[^\[\]\n]{0,48}\]",
         )).expect("valid Unity context tag pattern")
     });

@@ -1,5 +1,6 @@
 mod options;
 mod template;
+use crate::generation::structured::ResponseMode;
 pub use options::{GeminiRequestOptions, GeminiThinking, SystemInstructionMode, ThinkingLevel};
 mod wire;
 
@@ -32,7 +33,7 @@ impl GeminiProvider {
         template: GeminiTemplate,
         observer: &mut dyn GenerationObserver,
     ) -> Result<super::StructuredResponse, GenerationError> {
-        let allow_silent_gameplay = context.allows_silent_gameplay();
+        let mode = context.response_mode();
         let encoded = wire::encode_observed(
             context.context,
             &template,
@@ -69,7 +70,7 @@ impl GeminiProvider {
             captured_at: SystemTime::now(),
         });
         match tokio::time::timeout(template.settings().timeout(), async {
-            let result = if template.options().stream && template.options().parameters.as_ref().is_none_or(|p|p.streaming()) {
+            let result = if mode != ResponseMode::GameMasterObservation && template.options().stream && template.options().parameters.as_ref().is_none_or(|p|p.streaming()) {
                 let mut parser = wire::StreamParser::default();
                 let streamed = super::http::send_sse(
                     self.client
@@ -90,7 +91,7 @@ impl GeminiProvider {
                 } else if let Some(call) = streamed.native_call {
                     wire::native_structured(call)
                 } else {
-                    super::StructuredResponse::parse_for(&streamed.text, allow_silent_gameplay)
+                    super::StructuredResponse::parse_for(&streamed.text, mode)
                 }
             } else {
                 let bytes = super::http::send_json(
@@ -104,7 +105,7 @@ impl GeminiProvider {
                     wire::observation_metadata,
                 )
                 .await?;
-                wire::decode(&bytes, allow_silent_gameplay)
+                wire::decode(&bytes, mode)
             };
             match result {
                 Ok(response) => Ok(response),

@@ -716,3 +716,16 @@ async fn reconnect_refuses_unrelated_world_progress_after_latest_hardcore_save()
     assert_eq!(game.app.at().through, at.through + 1);
     game.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hardcore_rejects_unscoped_service_turns_before_generation() {
+    let _lock = TEST_LOCK.lock().await;
+    let db = Database::new();
+    let mut game = db.start().await;
+    game.ironman().await;
+    for (kind, character) in [("system_info_flush", "Kind"), ("game_master_observe", "GameMaster")] {
+        game.blocked(json!({"action":"create_task","req_id":uid(),"type":kind,
+            "character":character,"sender":"Player","data":{"message":"Synthetic"}})).await;
+    }
+    game.stop().await;
+}

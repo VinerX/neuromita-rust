@@ -282,6 +282,30 @@ impl ChatApiState {
         self.submit(request, Submission::Regenerate(Regeneration::SameBranch(source, fence)), None)
     }
 
+    pub(crate) fn capture_model(
+        &self, character: CharacterId, intent: TurnIntent,
+    ) -> Result<(crate::generation::PresetId, crate::generation::GenerationPreset,
+        Option<Arc<crate::prompts::PromptSetSnapshot>>), SubmitError> {
+        let (id, prompt_set, model) = self.presets.assigned_model(character, Some(intent));
+        let preset_id = id.ok_or(SubmitError::PresetUnavailable)?;
+        let preset = model.map_err(|_| SubmitError::PresetUnavailable)?
+            .ok_or(SubmitError::PresetUnavailable)?;
+        let selected = prompt_set.as_deref();
+        if selected.is_some() && self.prompts.is_none() {
+            return Err(SubmitError::PromptUnavailable(
+                "prompt catalog is not configured for the explicitly selected prompt set".into(),
+            ));
+        }
+        let prompt = self
+            .prompts
+            .as_ref()
+            .map(|catalog| catalog.capture(character, selected))
+            .transpose()
+            .map_err(|error| SubmitError::PromptUnavailable(error.to_string()))?
+            .flatten();
+        Ok((preset_id, preset, prompt))
+    }
+
     fn submit(
         &self,
         request: impl GenerationCommand + 'static,
@@ -307,23 +331,7 @@ impl ChatApiState {
         if from_game && (!settings.values.game_link.enabled || settings.values.game_link.ignore_requests) {
             return Err(SubmitError::GameRequestsDisabled);
         }
-        let (id, prompt_set, model) = self.presets.assigned_model(request.character_id(), Some(request.intent()));
-        let preset_id = id.ok_or(SubmitError::PresetUnavailable)?;
-        let preset = model.map_err(|_| SubmitError::PresetUnavailable)?
-            .ok_or(SubmitError::PresetUnavailable)?;
-        let selected = prompt_set.as_deref();
-        if selected.is_some() && self.prompts.is_none() {
-            return Err(SubmitError::PromptUnavailable(
-                "prompt catalog is not configured for the explicitly selected prompt set".into(),
-            ));
-        }
-        let prompt = self
-            .prompts
-            .as_ref()
-            .map(|catalog| catalog.capture(request.character_id(), selected))
-            .transpose()
-            .map_err(|error| SubmitError::PromptUnavailable(error.to_string()))?
-            .flatten();
+        let (preset_id, preset, prompt) = self.capture_model(request.character_id(), request.intent())?;
         // Resource I/O happens before the admission mutex is acquired.
         if matches!(request.intent(), TurnIntent::React(_))
             && let Some(snapshot) = &prompt

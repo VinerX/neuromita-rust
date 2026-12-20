@@ -1,3 +1,4 @@
+use crate::generation::structured::ResponseMode;
 use super::{
     CredentialReference, GenerationError, GenerationInput, GenerationObserver, GenerationProvider,
     MessageTransform, PreparedRequest, PromptMessage, PromptRole, ProviderFuture, ProviderKind,
@@ -278,7 +279,11 @@ impl OpenAiProvider {
         template: OpenAiTemplate,
         observer: &mut dyn GenerationObserver,
     ) -> Result<StructuredResponse, GenerationError> {
-        let allow_silent_gameplay = input.allows_silent_gameplay();
+        let mode = input.response_mode();
+        let mut template = template;
+        if mode == ResponseMode::GameMasterObservation {
+            template.definition.options.stream = false;
+        }
         let conversation = LlmConversation::from_context_with_window(
             &input.context,
             &input.prepared_knowledge,
@@ -401,7 +406,7 @@ impl OpenAiProvider {
                     (OpenAiProtocol::Responses, None)
                         if result.finish_reason.as_deref() == Some("completed") =>
                     {
-                        StructuredResponse::parse_for(&result.text, allow_silent_gameplay)
+                        StructuredResponse::parse_for(&result.text, mode)
                     }
                     (_, Some(call))
                         if result.finish_reason.as_deref() == Some("tool_calls")
@@ -410,7 +415,7 @@ impl OpenAiProvider {
                         native_structured(call)
                     }
                     (_, None) if result.finish_reason.as_deref() == Some("stop") => {
-                        StructuredResponse::parse_for(&result.text, allow_silent_gameplay)
+                        StructuredResponse::parse_for(&result.text, mode)
                     }
                     _ => Err(GenerationError::Response(
                         "provider did not finish stream successfully".into(),
@@ -421,7 +426,7 @@ impl OpenAiProvider {
                     observe(bytes, config.protocol)
                 })
                 .await?;
-                decode(&bytes, config.protocol, allow_silent_gameplay)
+                decode(&bytes, config.protocol, mode)
             };
             if let Err(error) = &result
                 && !matches!(error, GenerationError::EmptySpoken)
@@ -919,7 +924,7 @@ fn observe(bytes: &[u8], protocol: OpenAiProtocol) -> ResponseMetadata {
 fn decode(
     bytes: &[u8],
     protocol: OpenAiProtocol,
-    allow_silent_gameplay: bool,
+    mode: ResponseMode,
 ) -> Result<StructuredResponse, GenerationError> {
     let body: Value = serde_json::from_slice(bytes)
         .map_err(|_| GenerationError::Response("provider returned invalid JSON".into()))?;
@@ -965,7 +970,7 @@ fn decode(
         .answer_text
         .filter(|text| !text.trim().is_empty())
         .ok_or_else(|| GenerationError::Response("provider has no answer text".into()))?;
-    StructuredResponse::parse_for(&text, allow_silent_gameplay)
+    StructuredResponse::parse_for(&text, mode)
 }
 
 #[cfg(test)]
@@ -1079,6 +1084,17 @@ mod tests {
     }
 
     #[test]
+    fn game_master_observation_allows_silent_intents_only_with_explicit_segments() {
+        let reply = |text: &str| serde_json::to_vec(&json!({"choices":[{"finish_reason":"stop",
+            "message":{"content":text}}]})).unwrap();
+        let valid = reply(r#"{"segments":[{"text":"","intents":[{"type":"dialogue.broadcast_system_message","payload":{"message":"Guide"}}]}]}"#);
+        assert!(decode(&valid, OpenAiProtocol::Compatible, ResponseMode::Speech).is_err());
+        let control = decode(&valid, OpenAiProtocol::Compatible, ResponseMode::GameMasterObservation).unwrap();
+        assert_eq!(control.segments[0].intents[0].payload["message"], "Guide");
+        assert!(decode(&reply("{}"), OpenAiProtocol::Compatible, ResponseMode::GameMasterObservation).is_err());
+    }
+
+    #[test]
     fn truncated_refused_tool_and_incomplete_outputs_are_rejected() {
         let answer = r#"{"segments":[{"text":"answer"}]}"#;
         for body in [
@@ -1090,7 +1106,7 @@ mod tests {
                 decode(
                     &serde_json::to_vec(&body).unwrap(),
                     OpenAiProtocol::Compatible,
-                    false,
+                    ResponseMode::Speech,
                 )
                 .is_err()
             );
@@ -1104,7 +1120,7 @@ mod tests {
                 decode(
                     &serde_json::to_vec(&body).unwrap(),
                     OpenAiProtocol::Responses,
-                    false,
+                    ResponseMode::Speech,
                 )
                 .is_err()
             );

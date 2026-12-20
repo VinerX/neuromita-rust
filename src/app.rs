@@ -1266,6 +1266,7 @@ impl ApplicationLifecycle {
         if let Some((lifecycle, _handle)) = game_link {
             owner.game_link_task = Some(tokio::spawn(
                 lifecycle.run_with_api(owner.server_stop.clone(), Arc::new(crate::game_link::GameLinkServices {
+                    generator: Arc::clone(&generator),
                     desktop: crate::game_link::desktop::Hub::new(video_capture.clone()),
                     settings: Arc::clone(&bindings.settings),
                     timeline: Arc::clone(&bindings.timeline),

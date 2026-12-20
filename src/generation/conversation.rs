@@ -347,6 +347,11 @@ impl LlmConversation {
         if let Some(guidance) = crate::game_context::GameExecutor::for_context(context).action_guidance() {
             segments.push(guidance.into());
         }
+        if let Some(runtime) = context.runtime_context.as_ref().filter(|runtime| {
+            runtime.executor == crate::game_context::GameExecutor::Unity && runtime.hardcore_scope.is_none()
+        }) {
+            segments.extend(crate::game_context::unity_prompt::system_sections(runtime));
+        }
         segments
             .into_iter()
             .filter(|s| !s.trim().is_empty())
@@ -574,6 +579,13 @@ impl LlmConversation {
             } else {
                 context.current_input.to_string()
             }),
+            TurnIntent::Initiate if context.runtime_context.as_ref().is_some_and(|runtime|
+                runtime.executor == crate::game_context::GameExecutor::Unity && runtime.world.contains_key("unity_system_input")
+            ) => {
+                // Some providers require a nonempty final user turn even for a system-only task.
+                (!messages.last().is_some_and(|m| m.role == LlmRole::User))
+                    .then(|| "Follow the current Unity system instruction.".to_owned())
+            }
             TurnIntent::Initiate => Some(context.current_input.to_string()),
         };
         if let Some(text) = task {
