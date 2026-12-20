@@ -1,6 +1,6 @@
+use super::history::hardcore_owner;
 use neuromita::{
     app::{ApplicationConfig, RuntimeLimits},
-    game_context::HardcoreTurnScope,
     game_link::GameLinkConfig,
     generation::{
         GenerationError, GenerationInput, GenerationObserver, GenerationPreset, GenerationProvider,
@@ -11,7 +11,6 @@ use neuromita::{
     },
     timeline::TimelineConfig,
 };
-use ring::digest::{self, SHA256};
 use serde_json::{Value, json};
 use std::{num::NonZeroUsize, path::Path, sync::Arc, time::Duration};
 use tokio::sync::{mpsc, oneshot};
@@ -45,23 +44,6 @@ fn messages(prompt: &[PromptMessage]) -> Value {
             })
             .collect(),
     )
-}
-
-// Use the parity protocol's UnitySessions owner key, derived only from the
-// admitted provider scope. Rust stores the session as a UUID, GameLink uses hex.
-fn hardcore_owner(scope: &HardcoreTurnScope) -> String {
-    let scope = json!(scope);
-    let session: Uuid = serde_json::from_value(scope["session_id"].clone()).unwrap();
-    let key = json!({
-        "instance_id": scope["actor_instance_id"].as_str().unwrap(),
-        "session_id": session.simple().to_string(),
-    });
-    let hash: String = digest::digest(&SHA256, key.to_string().as_bytes())
-        .as_ref()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    format!("hc_actor_{hash}_{}", scope["epoch"].as_u64().unwrap())
 }
 
 impl Synthetic {
