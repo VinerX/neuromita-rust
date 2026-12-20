@@ -2787,6 +2787,12 @@ mod api_acceptance {
         tap(&mut rt,"diagnostic-group-Context");
         assert!(rt.find("diagnostic-block-11").is_some());
         tap_select_option(&mut rt,"diagnostic-block-11");
+        rt.key(rune::KeyEvent{key:rune::Key::Command('f'),mods:rune::Mods{cmd:true,ctrl:true,..Default::default()}});
+        rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        assert_eq!(rt.presented_focus_key(),Some("diagnostic-search"));
+        rt.key(rune::KeyEvent{key:rune::Key::Text("rested".into()),mods:Default::default()});
+        rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        tap(&mut rt,"diagnostic-next");
         screenshots.capture(&mut rt,"diagnostic-fixture-message");
         let clipboard=rune::clipboard::memory();rt.use_clipboard(&clipboard);
         tap(&mut rt,"diagnostic-copy-block");

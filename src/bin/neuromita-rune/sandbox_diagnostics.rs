@@ -1,5 +1,5 @@
 use super::{settings_kit as sk, state::{State, ChatSurfaceStamp}, theme::*};
-use neuromita::{character::character_definition, request::{BoundedText, DiagnosticView}};
+use neuromita::{character::{CharacterId, character_definition}, request::{BoundedText, DiagnosticView}};
 use rune::{El, ScrollSpec, TextEdit, TextStyle, col, el, row, text_input};
 use rune::Family;
 use rune_kit::Dialog;
@@ -179,6 +179,8 @@ fn classify(role: &str, text: &str, current_input: bool) -> (Group, Option<Strin
     let known=match head {
         Some("LIVE GAME SNAPSHOT" | "Unity Runtime Capabilities" | "Unity Runtime Events" | "GROUP CONVERSATION") => Some((Group::Context,"Unity runtime")),
         Some("WORKING STATE") => Some((Group::Context,"working state")),
+        Some("Behavior State" | "Current State" | "System State" | "Active Cognitive Effects" | "Recent Effect Aftermath") => Some((Group::Context,"character state")),
+        Some("Multi-Character Environment" | "Character World Context" | "Character Environment") => Some((Group::Context,"runtime environment")),
         Some("PENDING REMINDERS") => Some((Group::Context,"reminders")),
         Some("LONG-TERM MEMORY" | "MEMORY ISLANDS" | "ENTITY RELATIONS" | "Relevant Memories") => Some((Group::Context,"memories")),
         Some("RETRIEVED DOCUMENT EVIDENCE" | "RETRIEVED TIMELINE EVIDENCE") => Some((Group::Context,"retrieved evidence")),
@@ -211,19 +213,51 @@ fn classify(role: &str, text: &str, current_input: bool) -> (Group, Option<Strin
     }
 }
 
+fn instruction_title(s:&State,text:&str)->String {
+    let Some(line)=text.lines().map(str::trim).find(|line|!line.is_empty()) else {
+        return local(s,"Инструкция","Instruction");
+    };
+    let heading=line.trim_start_matches('#').trim();
+    let shortened=heading.split_once(':').filter(|(name,_)|name.chars().count()<=48)
+        .map(|(name,_)|name).unwrap_or(heading);
+    let mut preview=shortened.chars().take(56).collect::<String>();
+    if shortened.chars().count()>56 {preview.push('…');}
+    preview
+}
+
+fn speaker(s:&State,text:&str)->Option<(String,&'static str,char)> {
+    let head=marker(text)?;
+    let identity=head.strip_prefix("Собеседник: ").or_else(||head.strip_prefix("Interlocutor: "))?;
+    let name=identity.split(" -> ").next()?.split(';').next()?.trim();
+    if name.eq_ignore_ascii_case("player") {
+        return Some((local(s,"Игрок","Player"),YELLOW,'\u{f007}'));
+    }
+    if name.eq_ignore_ascii_case("world") {
+        return Some(("World".into(),GREEN,'\u{f0e7}'));
+    }
+    let id=CharacterId::parse(name)?;
+    Some((s.t(character_definition(id).name),PURPLE,'\u{f544}'))
+}
+
 fn messages(s:&State, view:&DiagnosticView)->Vec<MessageBlock> {
     let Some(prompt)=&view.prompt else {return Vec::new()};
     let leading=usize::from(prompt.system_instruction.is_some());
     let ordered=prompt.system_instruction.iter().map(|text|(0,"system",text))
         .chain(prompt.messages.iter().map(|message|(message.index+leading,message.role.as_str(),&message.text)));
     let ordered=ordered.collect::<Vec<_>>();
-    let input_index=ordered.iter().rev().find(|(_,role,value)|*role=="user" && !view.input.text.is_empty() && value.text.trim()==view.input.text.trim()).map(|(index,_,_)|*index);
+    let input_index=ordered.iter().rev().find(|(_,role,value)|*role=="user" && !view.input.text.is_empty() && (value.text.trim()==view.input.text.trim() || (marker(&value.text).is_some_and(|head|head.starts_with("Собеседник: ")||head.starts_with("Interlocutor: ")) && value.text.split_once(']').is_some_and(|(_,body)|body.trim()==view.input.text.trim())))).map(|(index,_,_)|*index);
     ordered.into_iter().map(|(index,role,value)| {
-        let (group, name, color, icon, section)=classify(role,&value.text,input_index==Some(index));
+        let (group, name, mut color, mut icon, section)=classify(role,&value.text,input_index==Some(index));
         let title=name.unwrap_or_else(|| match role {
-            "system" => local(s,"Инструкция","Instruction"),
+            "system" => instruction_title(s,&value.text),
             "assistant" => s.t(character_definition(view.request.character).name),
-            _ => local(s,"Игрок","Player"),
+            _ => {
+                if let Some((name,actor_color,actor_icon))=speaker(s,&value.text) {
+                    color=actor_color;
+                    icon=actor_icon;
+                    name
+                } else {local(s,"Игрок","Player")}
+            }
         });
         let estimate=view.usage.estimated.per_message.iter().find(|p|p.index==index && p.role==role);
         MessageBlock {
@@ -264,7 +298,7 @@ fn tree(s:&State, view:&DiagnosticView, format:bool)->RequestTree {
             kind:BlockKind::Group(group),
         });
         for (index,message) in members {
-            blocks.push(Block {title:format!("{}. {}{}",message.index+1,message.title,message.tokens.map(|tokens|format!(" · ~{}",number(tokens))).unwrap_or_default()),text:message.text.clone(),kind:BlockKind::Message(index)});
+            blocks.push(Block {title:format!("{}. {}{}",message.index+1,message.title,message.tokens.map(|tokens|format!(" · ~{} · {}",number(tokens),fraction(tokens,estimated.input_tokens))).unwrap_or_default()),text:message.text.clone(),kind:BlockKind::Message(index)});
         }
     }
     blocks.extend([
@@ -411,13 +445,21 @@ fn navigation(s:&State,ui:&DiagnosticsUi,tree:&RequestTree,binding:DiagnosticBin
         let group=match tree.blocks[index].kind{BlockKind::Message(i)=>Some(tree.messages[i].group),_=>None};
         Some((index,group))
     };
+    let forward=target(true);
+    let backward=target(false);
     let nav=|key:&str,symbol:&str,next:bool|{
         let target=target(next);
         sk::button_enabled(key,symbol.into(),None,false,target.is_some(),|visual|visual.h(30.0).w(32.0).radius(4.0))
-            .on_press(move|s:&mut State|if let Some((index,group))=target{if let Some(ui)=DiagnosticsUi::at(s,binding){ui.select_block(index,group);}}).build()
+            .on_press(move|s:&mut State,tx:&mut rune::Tx|if let Some((index,group))=target{if let Some(ui)=DiagnosticsUi::at(s,binding){ui.select_block(index,group);tx.scroll_into_view(format!("diagnostic-block-{index}"));}}).build()
     };
     row().w_full().items_center().gap(5.0)
         .child(text_input(&ui.search,TextStyle::new(13.0,400.0)).key("diagnostic-search").label(local(s,"Поиск","Search")).single_line().h(30.0).padding(6.0).grow(1.0).min_w(0.0).radius(4.0).fill(c("#252535")).border(1.0,c(VIEW_BORDER)).color(c(TEXT)).placeholder(local(s,"Поиск… (Ctrl+F)","Search… (Ctrl+F)"),c(MUTED))
+             .on_key(move|s:&mut State,event,tx|{
+                if event.key!=rune::Key::Enter{return false;}
+                let target=if event.mods.shift{backward}else{forward};
+                if let Some((index,group))=target{if let Some(ui)=DiagnosticsUi::at(s,binding){ui.select_block(index,group);tx.scroll_into_view(format!("diagnostic-block-{index}"));}}
+                true
+            })
             .on_edit_opt(rune::edit_access_opt(move|s:&mut State|DiagnosticsUi::at(s,binding).map(|ui|&mut ui.search))).on_input_change(move|s:&mut State,_|if let Some(ui)=DiagnosticsUi::at(s,binding){ui.changed();}))
         .child(label(if ui.search.text.trim().is_empty(){String::new()}else{format!("{}/{}",current.map(|i|i+1).unwrap_or(0),count)},12.0,500.0,MUTED))
         .child(nav("diagnostic-prev","▲",false)).child(nav("diagnostic-next","▼",true))
@@ -542,6 +584,10 @@ mod tests {
         assert_eq!(classify("system","[SKILLS]\nRules",false).0,Group::Prompt);
         assert_eq!(classify("user","[LIVE GAME SNAPSHOT]\nWorld",false).0,Group::Context);
         assert_eq!(classify("assistant","[LONG-TERM MEMORY]\nFacts",false).0,Group::Context);
+        assert_eq!(classify("system","[Behavior State]\nRested",false).0,Group::Context);
+        let state=State::fixture();
+        assert_eq!(instruction_title(&state,"# Time awareness\nBody"),"Time awareness");
+        assert_eq!(speaker(&state,"[Собеседник: Kind -> player] Привет").unwrap().0,state.t(character_definition(CharacterId::Kind).name));
         assert_eq!(classify("user","[Event] Door",false).0,Group::History);
         assert_eq!(classify("user","hello",true).0,Group::Input);
         assert_eq!(classify("user","hello",false).0,Group::History);
