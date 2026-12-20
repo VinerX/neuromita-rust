@@ -340,13 +340,76 @@ pub(crate) fn validate_web_url(input: &str) -> Result<Url, GenerationError> {
     Ok(url)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct SegmentIntent {
     #[serde(rename = "type")]
     pub kind: String,
-    #[serde(default, deserialize_with = "object_or_json_string")]
     pub payload: Map<String, Value>,
+}
+
+impl<'de> Deserialize<'de> for SegmentIntent {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct WireIntent {
+            #[serde(rename = "type")]
+            kind: String,
+            #[serde(default = "empty_payload")]
+            payload: Value,
+        }
+
+        fn empty_payload() -> Value {
+            Value::Object(Map::new())
+        }
+
+        let WireIntent { kind, payload } = WireIntent::deserialize(deserializer)?;
+        let kind = kind.trim();
+        let payload = match (kind, payload) {
+            (_, Value::Object(fields)) => fields,
+            (
+                "inventory.take"
+                | "inventory.collect"
+                | "inventory.drop"
+                | "inventory.return"
+                | "inventory.equip_right"
+                | "inventory.equip_left"
+                | "inventory.equip_head"
+                | "load_skill",
+                value,
+            ) => shorthand_payload(kind, value),
+            (_, value) => object_or_json_string(value).map_err(serde::de::Error::custom)?,
+        };
+        Ok(Self {
+            kind: kind.to_owned(),
+            payload,
+        })
+    }
+}
+
+fn shorthand_payload(kind: &str, payload: Value) -> Map<String, Value> {
+    let decoded = match payload {
+        Value::String(raw) => match serde_json::from_str::<Value>(&raw) {
+            Ok(value) => value,
+            // A broken object or array must never become an item name or skill ID.
+            Err(_) if raw.trim_start().starts_with(['{', '[']) => return Map::new(),
+            // Python's json.loads also recognizes non-finite numeric constants.
+            Err(_) if matches!(raw.trim(), "NaN" | "Infinity" | "-Infinity") => return Map::new(),
+            Err(_) => Value::String(raw),
+        },
+        value => value,
+    };
+    match decoded {
+        Value::Object(fields) => fields,
+        Value::String(name) if !name.trim().is_empty() => {
+            let name = Value::String(name.trim().to_owned());
+            if kind == "load_skill" {
+                Map::from_iter([("ids".into(), Value::Array(vec![name]))])
+            } else {
+                Map::from_iter([("object".into(), name)])
+            }
+        }
+        _ => Map::new(),
+    }
 }
 
 pub(crate) fn object_or_json_string<'de, D>(deserializer: D) -> Result<Map<String, Value>, D::Error>
@@ -443,5 +506,114 @@ impl ResponseSegment {
         segment.intents.clear();
         segment.allow_sleep = None;
         segment
+    }
+}
+
+#[cfg(test)]
+mod intent_payload_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn inventory_shorthands_round_trip_as_objects() {
+        for kind in [
+            "inventory.take",
+            "inventory.collect",
+            "inventory.drop",
+            "inventory.return",
+            "inventory.equip_right",
+            "inventory.equip_left",
+            "inventory.equip_head",
+        ] {
+            for payload in [
+                json!(" Cat "),
+                json!(r#""Cat""#),
+                json!(r#"{"object":"Cat"}"#),
+                json!({"object":"Cat"}),
+            ] {
+                let wire = json!({"payload": payload, "type": format!(" {kind} ")});
+                let intent: SegmentIntent = serde_json::from_value(wire).unwrap();
+                assert_eq!(
+                    serde_json::to_value(intent).unwrap(),
+                    json!({"type":kind, "payload":{"object":"Cat"}})
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_inventory_payload_is_empty_and_preserves_other_intents() {
+        for payload in [
+            json!(""),
+            json!("  "),
+            json!("[]"),
+            json!("null"),
+            json!("123"),
+            json!("true"),
+            json!("NaN"),
+            json!("-Infinity"),
+            json!(r#"  {"object":"#),
+            json!(" [broken"),
+            json!(null),
+            json!(42),
+            json!(["Cat"]),
+        ] {
+            let segment: ResponseSegment = serde_json::from_value(json!({
+                "text":"hi",
+                "intents":[
+                    {"type":"inventory.take","payload":payload},
+                    {"type":"inventory.drop","payload":{"object":"Ball","quantity":2}}
+                ]
+            }))
+            .unwrap();
+            assert_eq!(segment.intents.len(), 2);
+            assert!(segment.intents[0].payload.is_empty());
+            assert_eq!(segment.intents[1].payload["object"], "Ball");
+            assert_eq!(segment.intents[1].payload["quantity"], 2);
+        }
+    }
+
+    #[test]
+    fn quoted_numeric_names_and_extra_object_fields_are_preserved() {
+        let wire = r#"{"text":"hi","intents":[
+            {"type":"inventory.take","payload":"\"123\""},
+            {"type":"inventory.collect","payload":"{\"object\":\"Cat\",\"count\":2}"}
+        ]}"#;
+        let segment: ResponseSegment = serde_json::from_str(wire).unwrap();
+        assert_eq!(segment.intents[0].payload["object"], "123");
+        assert_eq!(
+            json!(segment.intents[1].payload),
+            json!({"object":"Cat","count":2})
+        );
+    }
+
+    #[test]
+    fn skill_id_is_not_an_inventory_object() {
+        for raw in [" wardrobe ", r#""wardrobe""#, r#"{"ids":["wardrobe"]}"#] {
+            let intent: SegmentIntent = serde_json::from_value(json!({
+                "type":"load_skill", "payload":raw
+            }))
+            .unwrap();
+            assert_eq!(json!(intent.payload), json!({"ids":["wardrobe"]}));
+        }
+    }
+
+    #[test]
+    fn unrelated_intents_and_tool_arguments_still_require_objects() {
+        for kind in [
+            "inventory.execute",
+            "inventory.unequip_head",
+            "actor.start_fight",
+        ] {
+            let wire = json!({"type":kind,"payload":"Cat"});
+            assert!(serde_json::from_value::<SegmentIntent>(wire).is_err());
+        }
+        assert!(object_or_json_string(json!("Cat")).is_err());
+        let missing: SegmentIntent = serde_json::from_str(r#"{"type":"actor.sleep"}"#).unwrap();
+        assert!(missing.payload.is_empty());
+        assert!(
+            serde_json::from_str::<SegmentIntent>(r#"{"type":"inventory.take","extra":1}"#)
+                .is_err()
+        );
     }
 }
