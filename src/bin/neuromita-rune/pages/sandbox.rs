@@ -34,18 +34,21 @@ pub(super) fn character_avatar(s:&State, id:CharacterId, size:f32)->El {
     s.assets.portrait(id,size).unwrap_or_else(||letter_avatar(&s.t(character_definition(id).name),size,"#63364F","#FFE0F1"))
 }
 
+const CHAT_WIDTH: f32 = 900.0;
+const MESSAGE_GAP: f32 = 6.0;
+
 fn header_bar(s: &State, layer: &mut Vec<El>) -> El {
     let model = inspector::model_name(s);
     let stamp = s.chat_surface_stamp();
-    row().key("sandbox-header").w_full().h(42.0).gap(12.0).items_center()
+    row().key("sandbox-header").w_full().max_w(CHAT_WIDTH).h(44.0).gap(10.0).items_center()
         .child(row().grow(1.0).min_w(0.0).items_center().gap(8.0)
             .child(sk::glyph('\u{f0c3}',19.0,SETTINGS_HERO_ICON))
             .child(label(s.t(strings::nav_sandbox()),22.0,750.0,TEXT).truncate()))
         .child(inspector::character_choice(s,layer).w(176.0))
         .child(row().grow(1.0).min_w(0.0).gap(12.0).items_center().justify_end()
             .child(col().key("sandbox-active-model").grow(1.0).min_w(0.0).gap(2.0).items_end()
-                .child(label(local(s,"Модель","Model"),10.0,450.0,SUBTLE))
-                .child(label(&model,12.0,550.0,MUTED).max_w(320.0).w_full().truncate().help(model).align(rune::Align::End)))
+                .child(label(&model,12.0,550.0,MUTED).w_full().truncate().help(model).align(rune::Align::End))
+                .children(token_usage(s)))
             .child(icon_button("sandbox-request-context", local(s,"Контекст последнего запроса","Last request context"), '\u{f121}', 36.0, s.sandbox_connected(), false)
                 .on_press(move |s: &mut State| if s.chat_surface_current(stamp) { s.sandbox_diagnostics(); }).build())
             .child(inspector::trigger(s)))
@@ -66,8 +69,9 @@ fn token_usage(s: &State) -> Option<El> {
     let cache = actual.and_then(|v| v.cached_input_tokens).map(|n| format!(" · {} {n}", local(s, "кэш", "cache"))).unwrap_or_default();
     let text = format!("{} {input} · {} {output} · {} {total}{cache}",
         local(s, "Контекст", "Context"), local(s, "ответ", "reply"), local(s, "всего", "total"));
-    Some(label(text, 11.0, 500.0, MUTED).key("sandbox-token-usage").truncate()
-        .help(local(s, "Токены последней реплики. ~ — расчётная оценка.", "Tokens for the last reply. ~ denotes an estimate.")))
+    let hint = local(s, "Токены последней реплики. ~ — расчётная оценка.", "Tokens for the last reply. ~ denotes an estimate.");
+    Some(label(&text, 11.0, 500.0, MUTED).key("sandbox-token-usage").w_full().truncate()
+        .align(rune::Align::End).help(format!("{text}\n{hint}")))
 }
 
 const ATTACH_TRIGGER: &str = "sandbox-toggle-capture";
@@ -175,7 +179,7 @@ fn composer(s: &State) -> El {
     } else {
         input_box
     };
-    col().key("sandbox-composer-stack").w_full().max_w(780.0).min_w(0.0).gap(6.0)
+    col().key("sandbox-composer-stack").w_full().min_w(0.0).gap(6.0)
         .children(preset_setup(s)).children(speech_surface::transcript_strip(s, border)).child(composer)
 }
 
@@ -201,7 +205,7 @@ pub fn view(s: &State) -> El {
     let empty = is_empty_conversation(s);
     let centered = empty && !s.all_mitas_history() && !s.game_history_read_only() && s.media_idle() && s.staged_file().is_none();
     let header=header_bar(s,&mut layer);
-    let chat=col().key("sandbox-chat-host").w_full().max_w(980.0).grow(1.0).min_w(0.0).min_h(0.0).gap(10.0).items_center()
+    let chat=col().key("sandbox-chat-host").w_full().max_w(CHAT_WIDTH).grow(1.0).min_w(0.0).min_h(0.0).gap(10.0).items_center()
         .child(chat_history(s,empty,centered))
         .children(confirmation(s))
         .child(sk::operation_feedback("sandbox-operation-feedback", s.group_action_error().or_else(|| error_message(s)).map(|error| (error.to_owned(), DANGER))))
@@ -215,13 +219,12 @@ pub fn view(s: &State) -> El {
     messages::edit_dialog(s,&mut layer);
     messages::image_dialog(s,&mut layer);
     let scope = s.chat_surface_stamp();
-    let page=col().key("page-sandbox").w_full().h_full().fill(c(BACKGROUND)).px(24.0).py(16.0).gap(12.0).items_center()
+    let page=col().key("page-sandbox").w_full().h_full().fill(c(BACKGROUND)).px(24.0).py(14.0).gap(6.0).items_center()
         .on_layout_tx(move |s: &mut State, _, tx| {
             if s.chat_surface_current(scope) && s.set_sandbox_media_scale(tx.scale()) { s.queue_thumbnail(); }
             else { tx.live_only(); }
         })
         .child(header)
-        .children(token_usage(s))
         .child(chat);
     rune_kit::root(super::super::shell(s,page),layer)
 }
@@ -295,7 +298,7 @@ fn history_row(s:&State,show:bool,index:usize)->El {
 }
 
 fn messages(s: &State) -> El {
-    let mut list=col().key("chat-messages").gap(10.0).w_full().py(12.0).px(2.0);
+    let mut list=col().key("chat-messages").gap(MESSAGE_GAP).w_full().py(12.0).px(6.0);
     if let Some(snapshot)=s.chat().conversation().snapshot() {
         let show=show_system(s);
         let history=s.chat().conversation().history();
@@ -303,7 +306,7 @@ fn messages(s: &State) -> El {
         let hidden = cutoff.map_or(0, |through| history.row_count_through(show, &snapshot.messages, through));
         let count = history.len(show) - hidden;
         if count > 0 {
-            list=list.child(col().key("chat-message-rows").w_full().gap(10.0).growth(rune::GrowthSpec::default())
+            list=list.child(col().key("chat-message-rows").w_full().gap(MESSAGE_GAP).growth(rune::GrowthSpec::default())
                 .virtual_rows(count,72.0,
                     move |s: &State, index| s.chat().conversation().history().row(show, hidden + index).key.into(),
                     move |s: &State, index| history_row(s, show, hidden + index))

@@ -78,8 +78,12 @@ fn sender(s: &State, snapshot: &ConversationSnapshot, message: &ProjectedMessage
 fn avatar(s: &State, snapshot: &ConversationSnapshot, message: &ProjectedMessage, name: &str, visible: bool) -> El {
     if !visible { return el().size(AVATAR,AVATAR); }
     let id = message.speaker.as_deref().and_then(CharacterId::parse).or_else(|| (message.role == MessageRole::Assistant && message.speaker.is_none()).then_some(snapshot.character));
-    if let Some(id) = id { return character_avatar(s,id,AVATAR); }
-    letter_avatar(name,AVATAR,palette(message.role).avatar,"#F1F5FC")
+    let face = if let Some(id) = id {
+        character_avatar(s, id, AVATAR)
+    } else {
+        letter_avatar(name, AVATAR, palette(message.role).avatar, "#F1F5FC")
+    };
+    face.key(format!("sandbox-avatar-{}", message.event_id.0))
 }
 
 fn timestamp(s: &State, message: &ProjectedMessage) -> Option<(String, String)> {
@@ -137,7 +141,7 @@ fn bubble(s: &State, snapshot: &ConversationSnapshot, message: &ProjectedMessage
         s.message_menu_open(scope,id,index,point,&menu_text,last);
     });
     let card=bubble_limit(s,context_menu(menu_key,card,None).build_trigger(&sk::form_kit()).shrink().min_w(0.0),0.0);
-    let mut line=row().w_full().gap(8.0).items_end().py(4.0);
+    let mut line=row().w_full().gap(8.0).items_end().py(3.0);
     match role {
         MessageRole::Assistant => {line=line.child(avatar(s,snapshot,message,&name,last)).child(card).child(spacer());}
         MessageRole::User => {line=line.child(spacer()).child(card).child(avatar(s,snapshot,message,&name,last));}

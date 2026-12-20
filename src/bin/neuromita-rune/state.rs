@@ -3216,9 +3216,23 @@ mod api_acceptance {
             tx.scroll_to_bottom_instant("chat-scroll");true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         let disclosure=format!("sandbox-structured-{}",reply_id.0);let body=format!("sandbox-structured-body-{}",reply_id.0);
         assert!(rt.presented(&format!("sandbox-bubble-{}-1",reply_id.0)).is_some());assert!(rt.presented(&body).is_none());
+        screenshots.capture_at(&mut rt, "sandbox-messages-collapsed", Some(&disclosure));
         tap(&mut rt,&disclosure);assert!(rt.state.sandbox_ui.messages.expanded(reply_id));assert!(rt.presented(&body).is_some());
         for kind in ["memory","graph","reminder tool result","schedule"] { let key=format!("sandbox-effect-{}-{kind}",reply_id.0); assert!(rt.presented(&key).is_some(),"missing {key}"); }
-        screenshots.capture_at(&mut rt,"sandbox-messages-brief",Some(&disclosure));
+        let avatar = format!("sandbox-avatar-{}", reply_id.0);
+        for viewport in [(1440.0, 900.0), (1120.0, 680.0)] {
+            rt.set_viewport(viewport, 1.0);
+            rt.update(|_, tx| tx.scroll_into_view(&avatar));
+            rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+            let area = rt.presented(&avatar).unwrap().0;
+            let history = rt.presented("chat-scroll").unwrap().0;
+            assert_eq!(area[2], area[3], "portrait must retain a square frame");
+            assert!(area[0] >= history[0] && area[1] >= history[1]
+                && area[0] + area[2] <= history[0] + history[2]
+                && area[1] + area[3] <= history[1] + history[3],
+                "portrait clipped by the history pane at {viewport:?}: {area:?}, {history:?}");
+        }
+        screenshots.capture_at(&mut rt,"sandbox-messages-brief",Some(&avatar));
         rt.update_if(|s,_|{std::sync::Arc::make_mut(s.settings.as_mut().unwrap()).values.interface.structured_display=StructuredDisplayMode::Json;true});
         screenshots.capture_at(&mut rt,"sandbox-messages-json",Some(&disclosure));
         rt.update_if(move|s,_|{s.chat.conversation_fixture().edit_snapshot(|snapshot| { snapshot.messages=saved; Arc::make_mut(&mut snapshot.accepted_replies).remove(&reply_id); });true});
@@ -3932,7 +3946,10 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
             assert!(rt.presented("sandbox-inspector").is_none());
             assert!(rt.presented("sandbox-empty-state").is_some());
             let composer=rt.presented("chat-composer").unwrap().0;
-            assert!(composer[2] <= 780.1,"composer width: {composer:?}");
+            for (name, area) in [("heading", header), ("composer", composer)] {
+                assert!((area[0] - chat[0]).abs() < 1.0 && (area[2] - chat[2]).abs() < 1.0,
+                    "{name} should align with the conversation: {area:?}, {chat:?}");
+            }
             assert!(composer[1]+composer[3] < h-60.0,"empty composer should sit near the greeting: {composer:?}");
             rt.update(|_,tx|tx.focus("sandbox-inspector-toggle",true));rt.frame(0.016);assert_eq!(rt.presented_focus_key(),Some("sandbox-inspector-toggle"));
             rt.key(rune::KeyEvent{key:rune::Key::Enter,mods:Default::default()});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
