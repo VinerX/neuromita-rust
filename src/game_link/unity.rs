@@ -13,7 +13,7 @@ use crate::{
     timeline::{
         camera_observation::{CameraFrame, CameraMode, CameraObservation},
         conversation::{ConversationAudience, ConversationMessage, ConversationSpeaker},
-        domain::{EventKind, RequestEvidence, TimelineError},
+        domain::{EventKind, RequestEvidence, TimelineError, TimelineMessagePart},
         tv_observation::TvObservation,
         ingress::{SemanticBatch, SemanticEvent},
     },
@@ -234,7 +234,7 @@ impl Connection {
         let Some(session) = lease.session else {
             return send(tx, route.rejected("Unity game hello is required")).await;
         };
-        let durable = scope.is_none() && task.kind == "answer" && task.sender.eq_ignore_ascii_case("Player");
+        let durable = scope.is_none() && task.is_player_reply();
         if let Some((fingerprint, Receipt::Request(handle))) = lease.sessions.receipt(session, task.req_id) {
             let frame = if wire != fingerprint {
                 route.rejected("task request identity was reused for another turn")
@@ -381,7 +381,8 @@ fn recover_player_task(
     let fingerprint = fingerprint.as_ref().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
     let active = api.chat.active_request(id).map_err(|error| error.to_string())?;
     let timeline = api.timeline.lock().map_err(|_| "timeline poisoned")?;
-    if let Some(frame) = timeline.unity_player_task(id, task.character, &fingerprint).map_err(|error| error.to_string())? {
+    if let Some(mut frame) = timeline.unity_player_task(id, task.character, &fingerprint).map_err(|error| error.to_string())? {
+        frame["body"]["data"]["event_type"] = route.data["event_type"].clone();
         return Ok(PlayerRecovery::Terminal(frame));
     }
     if let Some(handle) = active {
@@ -572,6 +573,77 @@ impl Task {
         })
     }
 
+    fn is_player_reply(&self) -> bool {
+        matches!(self.kind.as_str(), "answer" | "easel_drawing")
+            && self.sender.eq_ignore_ascii_case("Player")
+    }
+
+    fn attach_easel_drawing(
+        &self,
+        api: &GameLinkServices,
+        message: &mut ConversationMessage,
+    ) -> Result<(), String> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use crate::{
+            timeline::visual_assets,
+            vision::{ImageInput, MAX_FILE_BYTES, Perspective, Trigger, VisualSource},
+        };
+
+        let settings = api.settings.snapshot_all().map_err(|error| error.to_string())?;
+        if settings.values.game_link.ignore_requests || !settings.values.capture.game_images_allowed {
+            return Err("Blocked by settings".into());
+        }
+        if self.context.get("image_source").and_then(Value::as_str) != Some("easel")
+            || self.context.get("image_manifest_path").is_some_and(|path| !path.is_null())
+        {
+            return Err("easel drawings require socket transfer from the in-game easel".into());
+        }
+        let frames = self
+            .context
+            .get("image_base64_list")
+            .and_then(Value::as_array)
+            .ok_or("easel drawing contains no image")?;
+        let [frame] = frames.as_slice() else {
+            return Err("easel drawing requires exactly one image".into());
+        };
+        let encoded = frame.as_str().ok_or("easel drawing is not base64")?;
+        if encoded.len() > MAX_FILE_BYTES.div_ceil(3) * 4 {
+            return Err("easel drawing exceeds its size limit".into());
+        }
+        let bytes = STANDARD
+            .decode(encoded)
+            .map_err(|_| "invalid easel drawing base64")?;
+        let media_type = match image::guess_format(&bytes) {
+            Ok(image::ImageFormat::Jpeg) => "image/jpeg",
+            Ok(image::ImageFormat::Png) => "image/png",
+            _ => return Err("easel drawing image bytes must be JPEG or PNG".into()),
+        };
+        let store = api.timeline_assets.as_ref().ok_or("Timeline asset owner unavailable")?;
+        let prepared = visual_assets::prepare(
+            store,
+            VisualSource::Easel,
+            Perspective::Player,
+            Trigger::ExplicitSend,
+            &[ImageInput { media_type, bytes: &bytes }],
+        )
+        .map_err(|error| error.to_string())?;
+        if api.settings.snapshot_all().map_err(|error| error.to_string())?.revision != settings.revision {
+            return Err("settings changed during easel drawing import".into());
+        }
+
+        let mut text = "[Easel drawing] The player is showing you their drawing from the in-game easel.".to_owned();
+        if let Some(prompt) = self.text(&["message"]) {
+            text.push('\n');
+            text.push_str(prompt);
+        }
+        let parts = std::iter::once(TimelineMessagePart::Text { text })
+            .chain(prepared.assets.into_iter().map(|asset| TimelineMessagePart::Image { asset }))
+            .collect::<Vec<_>>();
+        message.content = serde_json::to_value(parts).expect("typed message parts serialize to JSON");
+        message.visual_provenance = Some(prepared.provenance);
+        Ok(())
+    }
+
     fn publish_camera_snapshot(&self, api: &GameLinkServices, session: Uuid) -> Result<(), String> {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
         use crate::{timeline::visual_assets, vision::{ImageInput, Perspective, Trigger, VisualSource, MAX_CAPTURE_FRAMES, MAX_CAPTURE_BYTES}};
@@ -689,9 +761,15 @@ impl Task {
             timeline.assert_gameplay_ready().map_err(|error| error.to_string())?;
         }
         match self.kind.as_str() {
-            "answer" if self.sender.eq_ignore_ascii_case("Player") => {
-                let text = self.text(&["message"]).ok_or("player message is empty")?;
-                self.attach_tv_observation(api, &mut context)?;
+            "answer" | "easel_drawing" if self.is_player_reply() => {
+                let drawing = self.kind == "easel_drawing";
+                let text = if drawing {
+                    ""
+                } else {
+                    let text = self.text(&["message"]).ok_or("player message is empty")?;
+                    self.attach_tv_observation(api, &mut context)?;
+                    text
+                };
                 let mut message = ConversationMessage::new(
                     unity_id(self.req_id),
                     ConversationSpeaker::Player,
@@ -700,6 +778,9 @@ impl Task {
                 );
                 message.id = EventId(self.req_id);
                 message.audience = audience.clone();
+                if drawing && !durable.is_some_and(|(_, exists)| exists) {
+                    self.attach_easel_drawing(api, &mut message)?;
+                }
                 let fence = {
                     let timeline = api.timeline.lock().map_err(|_| "timeline poisoned")?;
                     TimelineFence {

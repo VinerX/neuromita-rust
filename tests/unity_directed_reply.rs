@@ -539,12 +539,29 @@ async fn unity_tcp_publishes_message_and_chooses_reply_react_or_initiate() {
     app.shutdown().await.unwrap();
 }
 
+async fn receive_unity(
+    reader: &mut tokio::io::BufReader<tokio::net::tcp::OwnedReadHalf>,
+    wanted: &str,
+    terminal: bool,
+) -> serde_json::Value {
+    use tokio::io::AsyncBufReadExt;
+
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).await.unwrap() > 0);
+            let frame: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if frame["type"] == wanted && (!terminal || matches!(frame["status"].as_str(), Some("SUCCESS" | "FAILED_ON_VOICEOVER" | "FAILED_ON_GENERATION" | "ABORTED" | "CANCELLED"))) { return frame; }
+        }
+    }).await.expect("Unity response timeout")
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unity_tv_observation_routes_socket_frames_and_subtitles() {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use neuromita::settings::{CaptureSettings, SettingsApi};
     use neuromita::timeline::{domain::parse_message_content, storage::assets::TimelineAssetStore};
-    use tokio::{io::{AsyncBufReadExt, AsyncWriteExt, BufReader}, net::TcpStream};
+    use tokio::{io::{AsyncWriteExt, BufReader}, net::TcpStream};
 
     let _lock = TEST_LOCK.lock().await;
     let (sent, mut calls) = mpsc::unbounded_channel();
@@ -556,19 +573,9 @@ async fn unity_tv_observation_routes_socket_frames_and_subtitles() {
     let app = ApplicationLifecycle::start(config).await.unwrap();
     let (read, mut write) = TcpStream::connect(app.game_link().unwrap().address()).await.unwrap().into_split();
     let mut reader = BufReader::new(read);
-    async fn receive(reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>, wanted: &str, terminal: bool) -> serde_json::Value {
-        timeout(Duration::from_secs(10), async {
-            loop {
-                let mut line = String::new();
-                assert!(reader.read_line(&mut line).await.unwrap() > 0);
-                let frame: serde_json::Value = serde_json::from_str(&line).unwrap();
-                if frame["type"] == wanted && (!terminal || matches!(frame["status"].as_str(), Some("SUCCESS" | "FAILED_ON_VOICEOVER" | "FAILED_ON_GENERATION" | "ABORTED" | "CANCELLED"))) { return frame; }
-            }
-        }).await.expect("Unity response timeout")
-    }
     write.write_all(b"{\"action\":\"hello\",\"client_role\":\"game\"}\n").await.unwrap();
-    receive(&mut reader, "hello_ack", false).await;
-    let settings = receive(&mut reader, "loaded_settings", false).await;
+    receive_unity(&mut reader, "hello_ack", false).await;
+    let settings = receive_unity(&mut reader, "loaded_settings", false).await;
     assert_eq!(settings["body"]["ENABLE_IMAGE_ANALYSIS"], true);
     assert_eq!(settings["body"]["MITA_CAMERA_ENABLED"], false);
     assert_eq!(settings["body"]["IMAGE_TRANSPORT_MODE"], "socket");
@@ -593,15 +600,15 @@ async fn unity_tv_observation_routes_socket_frames_and_subtitles() {
     assert!(observation.content.contains("Dialogue on television"));
     assert_eq!(observation.fields["tv_observation"]["frame_count"], 8);
     call.reply.send(Arc::from("I liked the video.")).unwrap();
-    assert_eq!(receive(&mut reader, "task_update", true).await["status"], "SUCCESS");
+    assert_eq!(receive_unity(&mut reader, "task_update", true).await["status"], "SUCCESS");
     let head = app.at().through;
     write.write_all(format!("{task}\n").as_bytes()).await.unwrap();
-    assert_eq!(receive(&mut reader, "task_update", true).await["status"], "SUCCESS");
+    assert_eq!(receive_unity(&mut reader, "task_update", true).await["status"], "SUCCESS");
     assert_eq!(app.at().through, head);
     assert!(calls.try_recv().is_err());
 
     SettingsApi::edit::<CaptureSettings>(|settings| settings.game_images_allowed = false).unwrap();
-    let updated = receive(&mut reader, "loaded_settings", false).await;
+    let updated = receive_unity(&mut reader, "loaded_settings", false).await;
     assert_eq!(updated["body"]["ENABLE_IMAGE_ANALYSIS"], false);
     task["req_id"] = json!(Uuid::new_v4());
     task["type"] = json!("react");
@@ -615,7 +622,83 @@ async fn unity_tv_observation_routes_socket_frames_and_subtitles() {
     assert!(observation.content.contains("Another line"));
     assert!(parse_message_content(&observation.fields["content"]).unwrap().iter().all(|part| part.asset().is_none()));
     call.reply.send(Arc::from("I heard that.")).unwrap();
-    assert_eq!(receive(&mut reader, "task_update", true).await["status"], "SUCCESS");
+    assert_eq!(receive_unity(&mut reader, "task_update", true).await["status"], "SUCCESS");
+    app.shutdown().await.unwrap();
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unity_easel_drawing_is_a_player_attachment() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use neuromita::settings::{CaptureSettings, SettingsApi};
+    use neuromita::timeline::{domain::parse_message_content, storage::assets::TimelineAssetStore};
+    use tokio::{io::{AsyncWriteExt, BufReader}, net::TcpStream};
+
+    let _lock = TEST_LOCK.lock().await;
+    let (sent, mut calls) = mpsc::unbounded_channel();
+    let root = std::env::temp_dir().join(format!("nm-unity-easel-{}", Uuid::new_v4()));
+    let mut config = config(sent);
+    config.timeline_assets = Some(Arc::new(
+        TimelineAssetStore::new(root.join("assets"), 2 * 1024 * 1024).unwrap(),
+    ));
+    config.game_link = Some(neuromita::game_link::GameLinkConfig::new("127.0.0.1:0".parse().unwrap()));
+    let app = ApplicationLifecycle::start(config).await.unwrap();
+    let (read, mut write) = TcpStream::connect(app.game_link().unwrap().address()).await.unwrap().into_split();
+    let mut reader = BufReader::new(read);
+    write.write_all(b"{\"action\":\"hello\",\"client_role\":\"game\"}\n").await.unwrap();
+    receive_unity(&mut reader, "loaded_settings", false).await;
+
+    let jpeg = include_bytes!("../assets/launcher_ui/bg.jpg");
+    let request = Uuid::new_v4();
+    let mut task = json!({
+        "action":"create_task","req_id":request,"type":"easel_drawing","character":"Kind","sender":"Player",
+        "participants":["Kind"],"data":{"message":"What did I draw?"},
+        "context":{"image_source":"easel","image_base64_list":[STANDARD.encode(jpeg)]}
+    });
+    write.write_all(format!("{task}\n").as_bytes()).await.unwrap();
+    let call = timeout(Duration::from_secs(10), calls.recv()).await.unwrap().unwrap();
+    let messages = call.context.view.messages();
+    let drawing = messages.iter().find(|message| message.event_id.0 == request).unwrap();
+    assert_eq!(drawing.kind, EventKind::PlayerMessage);
+    assert_eq!(drawing.fields["provenance"]["source"], "easel");
+    assert!(drawing.content.contains("[Easel drawing]"));
+    assert!(drawing.content.contains("What did I draw?"));
+    let parts = parse_message_content(&drawing.fields["content"]).unwrap();
+    let asset = parts.iter().find_map(|part| part.asset()).unwrap();
+    assert_eq!(asset.media_type, "image/jpeg");
+    assert_eq!(asset.size, jpeg.len() as u64);
+    call.reply.send(Arc::from("I see green.")).unwrap();
+    let reply = receive_unity(&mut reader, "task_update", true).await;
+    assert_eq!(reply["status"], "SUCCESS");
+    assert_eq!(reply["body"]["data"]["event_type"], "easel_drawing");
+    let head = app.at().through;
+
+    write.write_all(format!("{task}\n").as_bytes()).await.unwrap();
+    let replay = receive_unity(&mut reader, "task_update", true).await;
+    assert_eq!(replay["status"], "SUCCESS");
+    assert_eq!(replay["body"]["data"], reply["body"]["data"]);
+    assert_eq!(replay["body"]["result"], reply["body"]["result"]);
+    assert_eq!(app.at().through, head);
+    assert!(calls.try_recv().is_err());
+
+    task["req_id"] = json!(Uuid::new_v4());
+    let invalid = json!([STANDARD.encode(b"not an image")]);
+    let valid = std::mem::replace(&mut task["context"]["image_base64_list"], invalid);
+    write.write_all(format!("{task}\n").as_bytes()).await.unwrap();
+    let rejected = receive_unity(&mut reader, "task_update", true).await;
+    assert_eq!(rejected["status"], "ABORTED");
+    assert!(rejected["body"]["error"].as_str().unwrap().contains("image bytes"));
+
+    SettingsApi::edit::<CaptureSettings>(|settings| settings.game_images_allowed = false).unwrap();
+    receive_unity(&mut reader, "loaded_settings", false).await;
+    task["req_id"] = json!(Uuid::new_v4());
+    task["context"]["image_base64_list"] = valid;
+    write.write_all(format!("{task}\n").as_bytes()).await.unwrap();
+    let rejected = receive_unity(&mut reader, "task_update", true).await;
+    assert_eq!(rejected["body"]["error"], "Blocked by settings");
+    assert_eq!(app.at().through, head);
+    assert!(calls.try_recv().is_err());
+
     app.shutdown().await.unwrap();
     std::fs::remove_dir_all(root).ok();
 }
