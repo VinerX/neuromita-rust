@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use crate::timeline::storage::SqliteTimelineRepository;
 
 /// A detached, explicitly authorized mapping. This does not reserve identities
-/// or write to the destination; a future importer must repeat collision checks
+/// or write to the destination. Import repeats collision checks
 /// inside the same transaction as canonical publication.
 #[derive(Debug)]
 pub struct BoundPythonArchive<'a> {
@@ -26,7 +26,7 @@ impl<'a> BoundPythonArchive<'a> {
         SessionId(self.source.identities.session.candidate_uuid)
     }
 
-    /// Detached session-owned metadata for the future atomic native import.
+    /// Detached session-owned metadata for atomic native import.
     /// Event payloads are intentionally not duplicated here.
     pub fn provenance(&self) -> SessionProvenance {
         let identities = &self.source.identities;
@@ -100,22 +100,40 @@ impl InspectedPythonArchive {
         destination: &TimelineStore,
         observers: &BTreeMap<String, CharacterId>,
     ) -> Result<BoundPythonArchive<'a>, PythonArchiveError> {
+        self.check_memory(destination, observers)
+            .map(|(bound, _)| bound)
+    }
+
+    // Only the current snapshot can prove a replay. Never cache that decision
+    // on a binding that may outlive this snapshot or be used with another store.
+    pub(super) fn check_memory<'a>(
+        &'a self,
+        destination: &TimelineStore,
+        observers: &BTreeMap<String, CharacterId>,
+    ) -> Result<(BoundPythonArchive<'a>, bool), PythonArchiveError> {
+        let bound = bind(self, observers)?;
         let existing = destination.persisted_branches();
-        bind(
-            self,
-            observers,
-            existing.iter().map(|branch| {
-                (
-                    branch.info.session_id.0,
-                    branch.info.id.0,
-                    branch
-                        .events
-                        .iter()
-                        .map(|fact| fact.draft.id.0)
-                        .collect::<Vec<_>>(),
-                )
-            }),
-        )
+        let session = bound.native_session();
+        let replay = destination.session_provenance(session).is_some();
+        let unrelated = existing
+            .iter()
+            .filter(|branch| !replay || branch.info.session_id != session);
+        self.identities
+            .ensure_unoccupied(unrelated.flat_map(|branch| {
+                [branch.info.session_id.0, branch.info.id.0]
+                    .into_iter()
+                    .chain(branch.events.iter().map(|fact| fact.draft.id.0))
+            }))?;
+        if replay
+            && !bound
+                .prepare_canonical()?
+                .matches_session(destination, &existing)
+        {
+            return Err(PythonArchiveError::Invalid(
+                "Python session differs from existing import",
+            ));
+        }
+        Ok((bound, replay))
     }
 
     /// Reopen/snapshot validation is read-only. The final SQLite transaction
@@ -126,18 +144,35 @@ impl InspectedPythonArchive {
         destination: &SqliteTimelineRepository,
         observers: &BTreeMap<String, CharacterId>,
     ) -> Result<BoundPythonArchive<'a>, PythonArchiveError> {
+        self.check_sqlite(destination, observers)
+            .map(|(bound, _)| bound)
+    }
+
+    #[cfg(feature = "sqlite-system")]
+    pub(super) fn check_sqlite<'a>(
+        &'a self,
+        destination: &SqliteTimelineRepository,
+        observers: &BTreeMap<String, CharacterId>,
+    ) -> Result<(BoundPythonArchive<'a>, bool), PythonArchiveError> {
         let snapshot = destination
             .archive_snapshot()
             .map_err(|_| PythonArchiveError::Invalid("destination SQLite snapshot unavailable"))?;
-        self.bind_memory(&snapshot, observers)
+        self.check_memory(&snapshot, observers)
     }
 }
 
 fn bind<'a>(
     source: &'a InspectedPythonArchive,
     observers: &BTreeMap<String, CharacterId>,
-    occupied: impl IntoIterator<Item = (uuid::Uuid, uuid::Uuid, Vec<uuid::Uuid>)>,
 ) -> Result<BoundPythonArchive<'a>, PythonArchiveError> {
+    // The public plan is inspectable and editable by callers. Authority stays
+    // with the validated document, including the original sub-millisecond time.
+    let (identities, times) = super::source_metadata(&source.envelope)?;
+    if identities != source.identities || times != source.event_times {
+        return Err(PythonArchiveError::Invalid(
+            "Python inspection plan changed",
+        ));
+    }
     let declared = source
         .identities
         .observer_ids
@@ -175,13 +210,6 @@ fn bind<'a>(
             ));
         }
     }
-    let mut all = Vec::new();
-    for (session, branch, events) in occupied {
-        all.push(session);
-        all.push(branch);
-        all.extend(events);
-    }
-    source.identities.ensure_unoccupied(all)?;
     Ok(BoundPythonArchive {
         source,
         observers: observers.clone(),

@@ -702,14 +702,14 @@ fn python_detached_conversion_rehydrates_python_image_attachment_as_typed_parts(
 }
 
 #[test]
-fn python_detached_conversion_rejects_event_observed_disclosure() {
+fn python_detached_conversion_preserves_disclosure_across_fork() {
     use neuromita::timeline::domain::TimelineStore;
     let modified = alter(|doc| {
         doc["branches"][0]["head_sequence"] = json!(4);
         let observation = json!({
             "event_id":"observation:new", "session_id":"session:русский",
             "branch_id":"child", "sequence":4, "kind":"EventObserved",
-            "payload":{}, "actor_id":null, "observers":["A"],
+            "payload":{}, "actor_id":null, "observers":["B"],
             "links":[["observes", "59bcbaeb163b57fb939cc4589b16d8c4"]],
             "occurred_at":"2026-11-07T06:28:44.739655+00:00", "schema_version":1
         });
@@ -721,21 +721,42 @@ fn python_detached_conversion_rejects_event_observed_disclosure() {
             "branch_id":"child", "key":"observe", "event_ids":["observation:new"],
             "intent": {"command":{},"events":[{
                 "event_id":"observation:new","kind":"EventObserved", "payload":{},
-                "actor_id":null,"observers":["A"], "schema_version":1,
+                "actor_id":null,"observers":["B"], "schema_version":1,
                 "links":[["observes","59bcbaeb163b57fb939cc4589b16d8c4"]]
             }]}
         }));
     });
+    use neuromita::character::CharacterId;
+    use neuromita::timeline::{EventId, domain::EventKind};
     let source = inspect_python_archive(&modified).unwrap();
+    let mut observers = explicit_observers();
+    observers.insert("B".into(), CharacterId::Kind);
     let bound = source
-        .bind_memory(&TimelineStore::new(), &explicit_observers())
+        .bind_memory(&TimelineStore::new(), &observers)
         .unwrap();
-    assert!(matches!(
-        bound.prepare_canonical(),
-        Err(PythonArchiveError::Invalid(
-            "Python event semantics not representable in Rust"
-        ))
-    ));
+    let prepared = bound.prepare_canonical().unwrap();
+    let id = |source_id: &str| {
+        EventId(
+            source
+                .identities
+                .events
+                .iter()
+                .find(|e| e.source == source_id)
+                .unwrap()
+                .candidate_uuid,
+        )
+    };
+    let original = id("59bcbaeb163b57fb939cc4589b16d8c4");
+    let disclosure = prepared.fact(id("observation:new")).unwrap();
+    assert_eq!(disclosure.sequence, 4);
+    assert_eq!(disclosure.draft.kind, EventKind::CharacterKnowledgeRevealed);
+    assert_eq!(disclosure.draft.payload["event_ids"], json!([original.0]));
+    assert_eq!(disclosure.draft.observers, [CharacterId::Kind].into());
+    assert_eq!(
+        prepared.fact(original).unwrap().draft.observers,
+        [CharacterId::Crazy].into()
+    );
+    assert_eq!(prepared.receipt_count(), 3);
 }
 
 #[test]
@@ -1036,7 +1057,7 @@ fn python_revision_converts_verified_binary_attachments_without_cross_character_
 }
 
 #[test]
-fn python_verified_archive_imports_atomically_into_memory_and_refuses_reimport() {
+fn python_verified_archive_imports_atomically_into_memory_and_replays_without_changes() {
     use neuromita::timeline::domain::TimelineStore;
     use neuromita::timeline::storage::archive::export_memory;
     use neuromita::timeline::storage::assets::TimelineAssetStore;
@@ -1058,7 +1079,10 @@ fn python_verified_archive_imports_atomically_into_memory_and_refuses_reimport()
     );
     let native_archive = export_memory(&destination, session, &store).unwrap();
     assert!(!native_archive.is_empty());
-    assert!(bound.import_memory(&mut destination, &store).is_err());
+    assert_eq!(
+        bound.import_memory(&mut destination, &store).unwrap(),
+        session
+    );
     assert_eq!(
         destination.session_provenance(session),
         Some(&bound.provenance())
@@ -1093,7 +1117,10 @@ fn python_verified_archive_imports_into_sqlite_and_survives_reopen() {
             .unwrap();
         session = bound.import_sqlite(&mut destination, &store).unwrap();
         native_archive = export_sqlite(&destination, session, &store).unwrap();
-        assert!(bound.import_sqlite(&mut destination, &store).is_err());
+        assert_eq!(
+            bound.import_sqlite(&mut destination, &store).unwrap(),
+            session
+        );
     }
     {
         let reopened = SqliteTimelineRepository::open(&path).unwrap();
@@ -1201,7 +1228,16 @@ fn python_sqlite_import_stale_binding_cannot_overwrite_another_writer() {
     let fresh = source.bind_sqlite(&first, &explicit_observers()).unwrap();
     let session = fresh.import_sqlite(&mut first, &assets).unwrap();
     let original = export_sqlite(&first, session, &assets).unwrap();
-    assert!(stale.import_sqlite(&mut second, &assets).is_err());
+    assert_eq!(stale.import_sqlite(&mut second, &assets).unwrap(), session);
+    let mut conflicting =
+        serde_json::from_slice::<Value>(&source.to_python_json().unwrap()).unwrap();
+    conflicting["operations"][1]["intent"]["command"] = json!({"different":true});
+    let changed = inspect_python_archive(&serde_json::to_vec(&conflicting).unwrap()).unwrap();
+    let stale_conflict = changed
+        .bind_memory(&Default::default(), &explicit_observers())
+        .unwrap();
+    assert!(stale_conflict.import_sqlite(&mut second, &assets).is_err());
+    assert!(changed.bind_sqlite(&second, &explicit_observers()).is_err());
     assert_eq!(export_sqlite(&second, session, &assets).unwrap(), original);
     drop(first);
     drop(second);
@@ -1428,7 +1464,7 @@ fn python_redundant_disclosure_is_still_rejected_by_native_conversion() {
     assert!(matches!(
         bound.prepare_canonical(),
         Err(PythonArchiveError::Invalid(
-            "Python event semantics not representable in Rust"
+            "disclosure would change first acquisition"
         ))
     ));
 }
@@ -2035,4 +2071,491 @@ fn python_image_only_message_survives_sqlite_reopen() {
     );
     drop(reopened);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+fn disclosure_history() -> Value {
+    let mut doc: Value = serde_json::from_slice(include_bytes!(
+        "fixtures/python_session_archive_asset_20261107.json"
+    ))
+    .unwrap();
+    let original = doc["events"][1]["event_id"].clone();
+    let message_id = doc["events"][1]["payload"]["message_id"].clone();
+    let image = doc["events"][1]["payload"]["attachments"][0].clone();
+    let mut camera = image.clone();
+    camera["display_role"] = json!("assistant");
+    let content =
+        json!([{"type":"text","text":"before"},camera,{"type":"text","text":"after"},image]);
+    let payload = json!({"message_id":message_id,"content":content,
+        "message":{"message_id":message_id,"content":content,"image_descriptions":["fixture"]}});
+    doc["events"][1]["payload"] = payload.clone();
+    doc["operations"][1]["intent"]["events"][0]["payload"] = payload;
+    doc["branches"][0]["head_sequence"] = json!(7);
+    doc["branches"][1]["head_sequence"] = json!(3);
+    for (branch, sequence, id, kind, links) in [
+        (
+            "main",
+            3,
+            "parent",
+            "EventObserved",
+            json!([["observes", original]]),
+        ),
+        (
+            "child",
+            4,
+            "first",
+            "EventObserved",
+            json!([["observes", original]]),
+        ),
+        ("child", 5, "edit", "MessageRevised", json!([])),
+        ("child", 6, "reset", "CharacterContextReset", json!([])),
+        (
+            "child",
+            7,
+            "again",
+            "EventObserved",
+            json!([["observes", original]]),
+        ),
+    ] {
+        append_disclosure_audit_event(&mut doc, branch, sequence, id, kind, &["B"], links);
+        if kind == "MessageRevised" {
+            let changes = json!({"event_id":original,"message":{"message_id":message_id,
+                "content":[camera,{"type":"text","text":"edited"}]}});
+            doc["events"].as_array_mut().unwrap().last_mut().unwrap()["payload"] = changes.clone();
+            // replace_history discloses and revises in a single Python append.
+            let operations = doc["operations"].as_array_mut().unwrap();
+            let mut edit = operations.pop().unwrap();
+            edit["intent"]["events"][0]["payload"] = changes;
+            let batch = operations.last_mut().unwrap();
+            batch["event_ids"].as_array_mut().unwrap().push(json!(id));
+            batch["intent"]["events"]
+                .as_array_mut()
+                .unwrap()
+                .push(edit["intent"]["events"][0].take());
+        }
+    }
+    doc["operations"].as_array_mut().unwrap().push(json!({
+        "branch_id":"child","key":"empty","event_ids":[],"intent":{"command":{},"events":[]}
+    }));
+    doc
+}
+
+fn disclosure_observers() -> std::collections::BTreeMap<String, neuromita::character::CharacterId> {
+    let mut observers = explicit_observers();
+    observers.insert("B".into(), neuromita::character::CharacterId::Kind);
+    observers
+}
+
+fn assert_disclosure_history(
+    timeline: &impl neuromita::timeline::domain::TimelineRepository,
+    source: &neuromita::timeline::storage::python_archive::InspectedPythonArchive,
+) {
+    use neuromita::character::CharacterId::{Crazy, Kind};
+    use neuromita::timeline::domain::{BranchId, character_messages, parse_message_content};
+    for (name, head) in [("main", 3), ("child", 7)] {
+        let branch = BranchId(
+            source
+                .identities
+                .branches
+                .iter()
+                .find(|id| id.source == name)
+                .unwrap()
+                .candidate_uuid,
+        );
+        let facts = timeline.world(branch).unwrap();
+        assert_eq!(facts.len(), head);
+        let original = &facts[0].draft.payload;
+        assert_eq!(original["content"], original["message"]["content"]);
+        assert_eq!(
+            original["python_image_display_roles"],
+            json!({"1":"assistant"})
+        );
+        if name == "child" {
+            assert_eq!(
+                facts[4].draft.payload["python_image_display_roles"],
+                json!({"0":"assistant"})
+            );
+        }
+        assert_eq!(
+            original["message"]["image_descriptions"],
+            json!(["fixture"])
+        );
+        let parts = parse_message_content(&original["content"]).unwrap();
+        assert_eq!(parts.len(), 4);
+        assert!(parts[1].asset().is_some());
+        assert_eq!(parts[1], parts[3]);
+        for prefix in 0..=head {
+            for observer in [Crazy, Kind] {
+                let acquired: Vec<_> = timeline
+                    .view(branch, observer, Some(prefix as u64))
+                    .unwrap()
+                    .into_iter()
+                    .map(|event| (event.fact.sequence, event.learned_at))
+                    .collect();
+                let expected: &[(u64, u64)] = match (observer, name, prefix) {
+                    (_, _, 0) => &[],
+                    (Crazy, _, _) => &[(1, 1)],
+                    (Kind, "main", 3) => &[(1, 3), (3, 3)],
+                    (Kind, "child", 4) => &[(1, 4), (4, 4)],
+                    (Kind, "child", 5) => &[(1, 4), (4, 4), (5, 5)],
+                    (Kind, "child", 6) => &[(6, 6)],
+                    (Kind, "child", 7) => &[(6, 6), (1, 7), (7, 7)],
+                    _ => &[],
+                };
+                assert_eq!(acquired, expected, "{name} / {observer:?} / {prefix}");
+                if prefix > 0 {
+                    assert_eq!(
+                        timeline
+                            .knows(branch, observer, facts[0].draft.id, Some(prefix as u64))
+                            .unwrap(),
+                        expected.iter().any(|(seq, _)| *seq == 1)
+                    );
+                }
+                let messages = character_messages(&facts[..prefix], observer);
+                assert_eq!(
+                    messages.len(),
+                    usize::from(expected.iter().any(|(seq, _)| *seq == 1))
+                );
+                if let Some(message) = messages.first() {
+                    let edited = observer == Kind && prefix == 5;
+                    assert_eq!(
+                        message.content,
+                        if edited { "edited" } else { "before after" }
+                    );
+                    let visible = parse_message_content(&message.fields["content"]).unwrap();
+                    if edited {
+                        assert_eq!(visible.len(), 2);
+                        assert_eq!(visible[0], parts[1]);
+                    } else {
+                        assert_eq!(visible, parts);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn python_disclosure_preserves_every_prefix_and_retries_in_memory() {
+    use neuromita::timeline::domain::{BranchId, TimelineStore};
+    use neuromita::timeline::storage::{archive::export_memory, assets::TimelineAssetStore};
+    let bytes = serde_json::to_vec(&disclosure_history()).unwrap();
+    let source = inspect_python_archive(&bytes).unwrap();
+    let root = std::env::temp_dir().join(format!("nm-python-knowledge-{}", uuid::Uuid::new_v4()));
+    let assets = TimelineAssetStore::new(&root, 16 * 1024 * 1024).unwrap();
+    let mut timeline = TimelineStore::new();
+    let bound = source
+        .bind_memory(&timeline, &disclosure_observers())
+        .unwrap();
+    let session = bound.import_memory(&mut timeline, &assets).unwrap();
+    assert_disclosure_history(&timeline, &source);
+    let initial = export_memory(&timeline, session, &assets).unwrap();
+    let child = BranchId(
+        source
+            .identities
+            .branches
+            .iter()
+            .find(|id| id.source == "child")
+            .unwrap()
+            .candidate_uuid,
+    );
+    let batch = timeline.world(child).unwrap()[3..5].to_vec();
+    let drafts = batch.iter().map(|fact| fact.draft.clone()).collect();
+    assert_eq!(
+        timeline
+            .append(child, 0, "first", json!({}), drafts)
+            .unwrap(),
+        batch
+    );
+    assert!(
+        timeline
+            .append(child, 7, "first", json!({}), vec![batch[0].draft.clone()])
+            .is_err()
+    );
+    assert!(
+        timeline
+            .append(child, 0, "empty", json!({}), vec![])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        source
+            .bind_memory(&timeline, &disclosure_observers())
+            .unwrap()
+            .import_memory(&mut timeline, &assets)
+            .unwrap(),
+        session
+    );
+    assert_eq!(initial, export_memory(&timeline, session, &assets).unwrap());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&source.to_python_json().unwrap()).unwrap(),
+        disclosure_history()
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(feature = "sqlite-system")]
+#[test]
+fn python_disclosure_survives_sqlite_reopen_and_idempotent_rebind() {
+    use neuromita::timeline::storage::{
+        SqliteTimelineRepository, archive::export_sqlite, assets::TimelineAssetStore,
+    };
+    let bytes = serde_json::to_vec(&disclosure_history()).unwrap();
+    let root = std::env::temp_dir().join(format!("nm-python-reopen-{}", uuid::Uuid::new_v4()));
+    let assets = TimelineAssetStore::new(root.join("assets"), 16 * 1024 * 1024).unwrap();
+    let path = root.join("timeline.sqlite");
+    let mut previous = None;
+    for _ in 0..2 {
+        let source = inspect_python_archive(&bytes).unwrap();
+        let mut timeline = SqliteTimelineRepository::open(&path).unwrap();
+        let bound = source
+            .bind_sqlite(&timeline, &disclosure_observers())
+            .unwrap();
+        let session = bound.import_sqlite(&mut timeline, &assets).unwrap();
+        assert_disclosure_history(&timeline, &source);
+        let exported = export_sqlite(&timeline, session, &assets).unwrap();
+        if let Some(initial) = &previous {
+            assert_eq!(initial, &exported);
+        }
+        previous = Some(exported);
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn python_replay_refuses_changed_history_bindings_or_missing_assets_without_writing() {
+    use neuromita::timeline::domain::{BranchId, EventDraft, EventKind, TimelineStore};
+    use neuromita::timeline::storage::{archive::export_memory, assets::TimelineAssetStore};
+    let root = std::env::temp_dir().join(format!("nm-python-conflict-{}", uuid::Uuid::new_v4()));
+    let assets = TimelineAssetStore::new(root.join("assets"), 16 * 1024 * 1024).unwrap();
+    let empty = TimelineAssetStore::new(root.join("empty"), 16 * 1024 * 1024).unwrap();
+    let mut timeline = TimelineStore::new();
+    let doc = disclosure_history();
+    let source = inspect_python_archive(&serde_json::to_vec(&doc).unwrap()).unwrap();
+    let bound = source
+        .bind_memory(&timeline, &disclosure_observers())
+        .unwrap();
+    let session = bound.import_memory(&mut timeline, &assets).unwrap();
+    let initial = export_memory(&timeline, session, &assets).unwrap();
+    assert!(bound.import_memory(&mut timeline, &empty).is_err());
+    let mut swapped = disclosure_observers();
+    let (a, b) = (swapped["A"], swapped["B"]);
+    swapped.insert("A".into(), b);
+    swapped.insert("B".into(), a);
+    assert!(source.bind_memory(&timeline, &swapped).is_err());
+    for case in ["payload", "time", "receipt", "empty"] {
+        let mut changed = doc.clone();
+        match case {
+            "payload" => {
+                changed["events"][1]["payload"]["message"]["image_descriptions"] =
+                    json!(["different"]);
+                changed["operations"][1]["intent"]["events"][0]["payload"] =
+                    changed["events"][1]["payload"].clone();
+            }
+            "time" => {
+                changed["events"][1]["occurred_at"] = json!("2026-11-07T06:28:44.733918+00:00")
+            }
+            "receipt" => changed["operations"][1]["key"] = json!("another-key"),
+            "empty" => {
+                changed["operations"].as_array_mut().unwrap().pop();
+            }
+            _ => unreachable!(),
+        }
+        let conflict = inspect_python_archive(&serde_json::to_vec(&changed).unwrap()).unwrap();
+        assert!(
+            conflict
+                .bind_memory(&timeline, &disclosure_observers())
+                .is_err(),
+            "{case}"
+        );
+        let stale = conflict
+            .bind_memory(&TimelineStore::new(), &disclosure_observers())
+            .unwrap();
+        assert!(
+            stale.import_memory(&mut timeline, &empty).is_err(),
+            "{case}"
+        );
+    }
+    assert!(!root.join("empty/objects").exists());
+    assert_eq!(initial, export_memory(&timeline, session, &assets).unwrap());
+    let branch = BranchId(
+        source
+            .identities
+            .branches
+            .iter()
+            .find(|id| id.source == "main")
+            .unwrap()
+            .candidate_uuid,
+    );
+    timeline
+        .append(
+            branch,
+            3,
+            "later",
+            json!({}),
+            vec![EventDraft::new(EventKind::UnityEvent)],
+        )
+        .unwrap();
+    let extended = export_memory(&timeline, session, &assets).unwrap();
+    assert!(bound.import_memory(&mut timeline, &assets).is_err());
+    assert_eq!(
+        extended,
+        export_memory(&timeline, session, &assets).unwrap()
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn python_rejects_lossy_disclosures_and_ambiguous_media_before_staging() {
+    use neuromita::timeline::{domain::TimelineStore, storage::assets::TimelineAssetStore};
+    let root = std::env::temp_dir().join(format!("nm-python-invalid-{}", uuid::Uuid::new_v4()));
+    let assets = TimelineAssetStore::new(&root, 16 * 1024 * 1024).unwrap();
+    let mut timeline = TimelineStore::new();
+    for case in [
+        "group", "actor", "payload", "causal", "mirror", "extra", "native",
+    ] {
+        let mut doc = disclosure_history();
+        let mut observers = disclosure_observers();
+        match case {
+            "group" => {
+                doc["events"][3]["observers"] = json!(["B", "C"]);
+                observers.insert("C".into(), neuromita::character::CharacterId::Cappie);
+            }
+            "actor" => doc["events"][3]["actor_id"] = json!("A"),
+            "payload" => doc["events"][3]["payload"] = json!({"reason":"must survive"}),
+            "causal" => {
+                doc["events"][3]["links"] = json!([
+                    ["caused_by", doc["events"][2]["event_id"]],
+                    ["observes", doc["events"][1]["event_id"]]
+                ])
+            }
+            "mirror" => doc["events"][1]["payload"]["message"]["content"] = json!("different"),
+            "extra" | "native" => {
+                let content = &mut doc["events"][1]["payload"]["content"];
+                if case == "extra" {
+                    content[1]["caption"] = json!("must survive");
+                } else {
+                    content[0] = json!({"type":"image","asset":{"digest":"0".repeat(64),"size":0,"media_type":"image/png"}});
+                }
+                doc["events"][1]["payload"]["message"]["content"] = content.clone();
+            }
+            _ => unreachable!(),
+        }
+        for (event, operation) in [(1, 1), (3, 2)] {
+            for field in ["actor_id", "observers", "payload", "links"] {
+                doc["operations"][operation]["intent"]["events"][0][field] =
+                    doc["events"][event][field].clone();
+            }
+        }
+        let source = inspect_python_archive(&serde_json::to_vec(&doc).unwrap()).unwrap();
+        let bound = source.bind_memory(&timeline, &observers).unwrap();
+        assert!(
+            bound.import_memory(&mut timeline, &assets).is_err(),
+            "{case}"
+        );
+        assert!(
+            timeline
+                .session_provenance(bound.native_session())
+                .is_none()
+        );
+    }
+    assert!(!root.join("objects").exists());
+    assert!(!root.join("staging").exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn python_history_without_disclosures_replays_fork_media_edit_and_empty_receipt() {
+    use neuromita::timeline::domain::{BranchId, TimelineStore, character_messages};
+    use neuromita::timeline::storage::{archive::export_memory, assets::TimelineAssetStore};
+    let mut doc: Value = serde_json::from_slice(&python_presentation_fixture(include_bytes!(
+        "fixtures/python_session_archive_asset_20261107.json"
+    )))
+    .unwrap();
+    doc["operations"].as_array_mut().unwrap().push(json!({
+        "branch_id":"main","key":"empty","event_ids":[],"intent":{"command":{},"events":[]}
+    }));
+    let source = inspect_python_archive(&serde_json::to_vec(&doc).unwrap()).unwrap();
+    let root =
+        std::env::temp_dir().join(format!("nm-python-presentation-{}", uuid::Uuid::new_v4()));
+    let assets = TimelineAssetStore::new(&root, 16 * 1024 * 1024).unwrap();
+    let mut store = TimelineStore::new();
+    let bound = source.bind_memory(&store, &explicit_observers()).unwrap();
+    let session = bound.import_memory(&mut store, &assets).unwrap();
+    let snapshot = export_memory(&store, session, &assets).unwrap();
+    assert_eq!(bound.import_memory(&mut store, &assets).unwrap(), session);
+    for id in &source.identities.branches {
+        let branch = BranchId(id.candidate_uuid);
+        let facts = store.world(branch).unwrap();
+        let observer = explicit_observers()["A"];
+        let messages = character_messages(&facts, observer);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].learned_at, 1);
+        if id.source == "main" {
+            assert!(character_messages(&facts[..4], observer).is_empty());
+            assert_eq!(
+                messages[0].fields["content"],
+                doc["events"][3]["payload"]["message"]["content"]
+            );
+            assert!(
+                store
+                    .append(branch, 0, "empty", json!({}), vec![])
+                    .unwrap()
+                    .is_empty()
+            );
+        } else {
+            assert!(messages[0].fields["content"].is_array());
+        }
+    }
+    assert_eq!(export_memory(&store, session, &assets).unwrap(), snapshot);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn python_import_binds_only_the_inspected_identities_and_times() {
+    use neuromita::timeline::domain::TimelineStore;
+    let timeline = TimelineStore::new();
+    let mut source = inspect_python_archive(PYTHON_ARCHIVE).unwrap();
+    source.identities.session.candidate_uuid = uuid::Uuid::new_v4();
+    assert!(
+        source
+            .bind_memory(&timeline, &explicit_observers())
+            .is_err()
+    );
+    let mut source = inspect_python_archive(PYTHON_ARCHIVE).unwrap();
+    source.event_times.clear();
+    assert!(
+        source
+            .bind_memory(&timeline, &explicit_observers())
+            .is_err()
+    );
+}
+
+#[test]
+fn python_world_note_keeps_author_and_private_audience() {
+    use neuromita::timeline::domain::{EventKind, TimelineStore};
+    let bytes = alter(|doc| {
+        doc["events"][1]["kind"] = json!("SessionNote");
+        doc["events"][1]["actor_id"] = json!("World");
+        doc["operations"][1]["intent"]["events"][0]["kind"] = json!("SessionNote");
+        doc["operations"][1]["intent"]["events"][0]["actor_id"] = json!("World");
+    });
+    let source = inspect_python_archive(&bytes).unwrap();
+    let prepared = source
+        .bind_memory(&TimelineStore::new(), &explicit_observers())
+        .unwrap()
+        .prepare_canonical()
+        .unwrap();
+    let id = source
+        .identities
+        .events
+        .iter()
+        .find(|id| id.source == "59bcbaeb163b57fb939cc4589b16d8c4")
+        .unwrap();
+    let note = &prepared
+        .fact(neuromita::timeline::EventId(id.candidate_uuid))
+        .unwrap()
+        .draft;
+    assert_eq!(note.kind, EventKind::SessionNote);
+    assert_eq!(note.actor.as_deref(), Some("World"));
+    assert_eq!(note.observers, [explicit_observers()["A"]].into());
 }
