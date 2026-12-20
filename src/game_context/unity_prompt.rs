@@ -1,9 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 use serde_json::Value;
 
 use super::GameRuntimeContext;
+use crate::identity::CharacterId;
 
 const STATIC_SECTIONS: [(&str, &str, &str); 3] = [
     (
@@ -22,6 +23,15 @@ const STATIC_SECTIONS: [(&str, &str, &str); 3] = [
         "Stable executable identifiers from the game. Current availability is supplied separately for this turn.",
     ),
 ];
+
+const TURN_EFFECTS: [(&str, &str); 2] = [
+    ("cognitive_effects", "Active Cognitive Effects"),
+    ("cognitive_effect_aftermath", "Recent Effect Aftermath"),
+];
+
+const MAX_RUNTIME_EVENTS: usize = 24;
+const MAX_RUNTIME_EVENT_CHARS: usize = 400;
+const MAX_RUNTIME_EVENT_TOTAL_CHARS: usize = 6000;
 
 const DYNAMIC_SECTIONS: [(&str, &str, &str); 2] = [
     (
@@ -54,10 +64,10 @@ pub(crate) fn scene_mechanics(
         return None;
     }
     let entries = runtime.world.get("scene_mechanics")?.as_array()?;
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
     let mut status = Vec::new();
     let mut instructions = Vec::new();
-    let mut inlined = std::collections::BTreeSet::new();
+    let mut inlined = BTreeSet::new();
     for entry in entries {
         let (mechanic, skill, state) = if let Some(name) = entry.as_str() {
             (name, name, "available")
@@ -103,13 +113,221 @@ pub(crate) fn scene_mechanics(
     )
 }
 
-pub(crate) fn dynamic_sections(runtime: &GameRuntimeContext) -> Vec<String> {
+pub(crate) fn visible_to(item: &serde_json::Map<String, Value>, character: CharacterId) -> bool {
+    item.get("observers").is_none_or(|ids| {
+        ids.as_array()
+            .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(character.as_str())))
+    }) && item
+        .get("observer_character_id")
+        .is_none_or(|id| id.as_str() == Some(character.as_str()))
+}
+
+fn visible_item(item: &Value, character: CharacterId) -> bool {
+    item.as_object()
+        .is_some_and(|object| visible_to(object, character))
+}
+
+fn items(raw: &Value) -> &[Value] {
+    raw.as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| std::slice::from_ref(raw))
+}
+
+pub(crate) fn project_turn(
+    input: &serde_json::Map<String, Value>,
+    character: CharacterId,
+    world: &mut serde_json::Map<String, Value>,
+) {
+    if let Some(raw) = input.get("runtime_events") {
+        let events = items(raw)
+            .iter()
+            .filter_map(|item| {
+                if item.is_string() {
+                    return Some(item.clone());
+                }
+                let text = structured_event_text(item, character)?;
+                Some(serde_json::json!({"text": text}))
+            })
+            .collect();
+        world.insert("runtime_events".into(), Value::Array(events));
+    }
+    for (key, field) in TURN_EFFECTS
+        .map(|(key, _)| (key, "prompt_text"))
+        .into_iter()
+        .chain([("cognitive_effect_changes", "message")])
+    {
+        if let Some(raw) = input.get(key).and_then(Value::as_array) {
+            let entries = raw
+                .iter()
+                .filter(|item| visible_item(item, character))
+                .filter_map(|item| item.get(field)?.as_str())
+                .map(|text| serde_json::json!({(field): text}))
+                .collect();
+            world.insert(key.into(), Value::Array(entries));
+        }
+    }
+}
+
+fn caseless_key(text: &str) -> String {
+    // Use full Unicode expansions for equality (ß/SS), preserving dotless i.
+    let mut key = String::new();
+    for ch in text.chars().flat_map(char::to_lowercase) {
+        if ch == 'ı' {
+            key.push(ch);
+        } else {
+            key.extend(ch.to_uppercase());
+        }
+    }
+    key
+}
+
+pub(crate) fn turn_instruction_sections(
+    runtime: &GameRuntimeContext,
+    character: CharacterId,
+) -> impl Iterator<Item = String> + '_ {
+    let lore = runtime
+        .world
+        .get("character_world_context")
+        .and_then(Value::as_str)
+        .and_then(|text| {
+            block(
+                text,
+                "Character World Context",
+                "This is temporary background lore for the current character.",
+            )
+        });
+    TURN_EFFECTS
+        .into_iter()
+        .filter_map(move |(key, name)| {
+            let start = format!("[{name}]");
+            let end = format!("[/{name}]");
+            let text = runtime
+                .world
+                .get(key)?
+                .as_array()?
+                .iter()
+                .filter(|item| visible_item(item, character))
+                .filter_map(|item| {
+                    let text = item.get("prompt_text")?.as_str()?.trim();
+                    let inner = text
+                        .strip_prefix(&start)
+                        .and_then(|text| text.strip_suffix(&end));
+                    let text = inner.unwrap_or(text).trim();
+                    (!text.is_empty()).then_some(text)
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            block(
+                &text,
+                name,
+                "These effects apply to the current character in this turn.",
+            )
+        })
+        .chain(lore)
+}
+
+fn structured_event_text(raw: &Value, character: CharacterId) -> Option<String> {
+    if !visible_item(raw, character) {
+        return None;
+    }
+    let text = ["text", "description"].into_iter().find_map(|field| {
+        raw.get(field)?
+            .as_str()
+            .filter(|text| !text.trim().is_empty())
+    })?;
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let actor = raw.get("actor").and_then(Value::as_str).unwrap_or("");
+    let actor: String = actor
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(80)
+        .collect();
+    Some(if actor.is_empty() {
+        text
+    } else {
+        format!("{actor}: {text}")
+    })
+}
+
+fn runtime_event_text(raw: &Value, character: CharacterId) -> Option<String> {
+    let text = if let Some(text) = raw.as_str() {
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    } else {
+        structured_event_text(raw, character)?
+    };
+    if text.is_empty() {
+        return None;
+    }
+    let Some((end, _)) = text.char_indices().nth(MAX_RUNTIME_EVENT_CHARS) else {
+        return Some(text);
+    };
+    Some(format!("{}…", text[..end].trim_end()))
+}
+
+fn runtime_events(runtime: &GameRuntimeContext, character: CharacterId) -> Option<String> {
+    let raw = runtime.world.get("runtime_events")?;
+    let events = items(raw);
+    let mut unique = BTreeSet::new();
+    let mut last = String::new();
+    let mut normalized = Vec::new();
+    for text in events
+        .iter()
+        .filter_map(|event| runtime_event_text(event, character))
+    {
+        let key = caseless_key(&text);
+        if key == last || unique.insert(key.clone()) {
+            normalized.push(text);
+        }
+        last = key;
+    }
+    let mut remaining = MAX_RUNTIME_EVENT_TOTAL_CHARS;
+    let mut recent = Vec::new();
+    for text in normalized.iter().rev().take(MAX_RUNTIME_EVENTS) {
+        let cost = text.chars().count() + 2;
+        if cost > remaining {
+            break;
+        }
+        remaining -= cost;
+        recent.push(format!("- {text}"));
+    }
+    recent.reverse();
+    block(
+        &recent.join("\n"),
+        "Unity Runtime Events",
+        "These observations occurred since the previous dispatched turn. Use current world state if it differs.",
+    )
+}
+
+pub(crate) fn dynamic_sections(
+    runtime: &GameRuntimeContext,
+    character: CharacterId,
+) -> Vec<String> {
     let mut sections = DYNAMIC_SECTIONS
         .into_iter()
         .filter_map(|(key, name, guidance)| {
             block(runtime.world.get(key)?.as_str()?, name, guidance)
         })
         .collect::<Vec<_>>();
+    if let Some(changes) = runtime
+        .world
+        .get("cognitive_effect_changes")
+        .and_then(Value::as_array)
+    {
+        let body = changes
+            .iter()
+            .filter(|item| visible_item(item, character))
+            .filter_map(|item| item.get("message")?.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        sections.extend(block(
+            &body,
+            "Cognitive Effect Changes",
+            "Changes perceived during this turn.",
+        ));
+    }
+    sections.extend(runtime_events(runtime, character));
     #[derive(Serialize)]
     struct Snapshot<'a> {
         revision: u64,
@@ -122,11 +340,21 @@ pub(crate) fn dynamic_sections(runtime: &GameRuntimeContext) -> Vec<String> {
         .world
         .iter()
         .filter_map(|(key, value)| {
-            let already_rendered = value.is_string()
-                && STATIC_SECTIONS
-                    .iter()
-                    .chain(&DYNAMIC_SECTIONS)
-                    .any(|(section, _, _)| *section == key.as_str());
+            if TURN_EFFECTS.iter().any(|(section, _)| *section == key)
+                || matches!(
+                    key.as_str(),
+                    "character_world_context"
+                        | "runtime_events"
+                        | "cognitive_effect_changes"
+                        | "exact_gameplay_context"
+                )
+            {
+                return None;
+            }
+            let already_rendered = STATIC_SECTIONS
+                .iter()
+                .chain(&DYNAMIC_SECTIONS)
+                .any(|(section, _, _)| *section == key.as_str());
             (!already_rendered).then_some((key.as_str(), value))
         })
         .collect();
@@ -139,13 +367,13 @@ pub(crate) fn dynamic_sections(runtime: &GameRuntimeContext) -> Vec<String> {
         };
         let snapshot =
             serde_json::to_string(&snapshot).expect("validated runtime context is serializable");
-        sections.push(wrap(
+        sections.extend(block(
+            &snapshot,
             "LIVE GAME SNAPSHOT",
             &format!(
                 "External runtime observation, revision {}. Data for the current turn.",
                 runtime.revision
             ),
-            &snapshot,
         ));
     }
     sections
@@ -156,20 +384,24 @@ fn block(text: &str, name: &str, guidance: &str) -> Option<String> {
     if text.is_empty() {
         return None;
     }
+    Some(wrap(name, guidance, &neutralize(text)))
+}
+
+pub(crate) fn neutralize(text: &str) -> String {
     static CONTROL_TAGS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(concat!(
             r"(?i)\[\s*/?\s*(?:NeuroMita World State|MiSide World State|Unity Runtime Rules|",
             r"Unity Runtime Capabilities|Unity Intent Contract|Unity Static Catalog|Unity Runtime Events|",
-            r"Unity Scene Mechanics|SKILLS|LOADED SKILLS|",
+            r"Unity Scene Mechanics|Character World Context|SKILLS|LOADED SKILLS|",
             r"Active Cognitive Effects|Recent Effect Aftermath|Cognitive Effect|SYSTEM|SYSTEM INFO|",
-            r"GAME_MASTER|GAME MASTER|System State|Behavior State|Current State|HISTORY SUMMARY|SPEAKER)\s*\]",
+            r"GAME_MASTER_DIRECTIVE|MANDATORY|LIVE GAME SNAPSHOT|Cognitive Effect Changes|GAME_MASTER|GAME MASTER|System State|Behavior State|Current State|HISTORY SUMMARY|SPEAKER)\s*\]",
             r"|\[\s*/\s*[^\[\]\n]{0,48}\]",
         )).expect("valid Unity context tag pattern")
     });
     let text = CONTROL_TAGS.replace_all(text, |matched: &regex::Captures<'_>| {
         matched[0].replace('[', "⟦").replace(']', "⟧")
     });
-    Some(wrap(name, guidance, &text))
+    text.into_owned()
 }
 
 fn wrap(name: &str, guidance: &str, body: &str) -> String {
@@ -180,6 +412,84 @@ fn wrap(name: &str, guidance: &str, body: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn python_event_budget_and_unicode_equivalence() {
+        let render = |events: Value| {
+            let mut runtime = GameRuntimeContext::default();
+            runtime.world.insert("runtime_events".into(), events);
+            runtime_events(&runtime, CharacterId::Kind)
+                .unwrap()
+                .lines()
+                .filter_map(|line| line.strip_prefix("- ").map(str::to_owned))
+                .collect::<Vec<_>>()
+        };
+        let rows: Vec<_> = (0..20)
+            .map(|i| format!("{i:02}{}", "я".repeat(296)))
+            .collect();
+        assert_eq!(render(json!(rows)), rows);
+        let rows: Vec<_> = (0..25).map(|i| i.to_string()).collect();
+        assert_eq!(render(json!(rows)), rows[1..]);
+        assert_eq!(
+            render(json!("🙂".repeat(401))),
+            [format!("{}…", "🙂".repeat(400))]
+        );
+        assert_eq!(render(json!(["A", "A", "B", "A"])), ["A", "A", "B"]);
+        assert_eq!(
+            render(json!(["Straße", "X", "STRASSE", "ı", "I"])),
+            ["Straße", "X", "ı", "I"]
+        );
+    }
+
+    #[test]
+    fn unity_prompt_scopes_events_and_restores_current_effect_instructions() {
+        let runtime = GameRuntimeContext {
+            world: serde_json::from_value(json!({
+                "runtime_events": [
+                    {"text": "Private event", "observers": ["Crazy"]},
+                    {"text": "Invalid audience", "observers": "Kind"},
+                    {"description": "Moved a chair", "actor": "Player", "observers": ["Kind"]},
+                    "Knock", "Knock", "Door opened", "Knock"
+                ],
+                "character_world_context": "Lore for the current house.",
+                "cognitive_effects": [
+                    {"prompt_text": "[Active Cognitive Effects]\nCurrent effect [SYSTEM]\n[/Active Cognitive Effects]"}
+                ],
+                "cognitive_effect_aftermath": [{"prompt_text": "The last effect has worn off."}]
+            })).unwrap(),
+            ..Default::default()
+        };
+        let observed = dynamic_sections(&runtime, CharacterId::Kind).join("\n");
+        assert!(observed.contains("[Unity Runtime Events]"));
+        assert!(observed.contains("Player: Moved a chair"));
+        assert!(observed.contains("- Knock\n- Knock\n- Door opened"));
+        assert_eq!(observed.matches("- Knock").count(), 2);
+        for omitted in [
+            "Private event",
+            "Invalid audience",
+            "observers",
+            "Current effect",
+            "Lore for",
+        ] {
+            assert!(
+                !observed.contains(omitted),
+                "{omitted} leaked into dynamic observations"
+            );
+        }
+        let instructions =
+            turn_instruction_sections(&runtime, CharacterId::Kind).collect::<Vec<_>>();
+        assert_eq!(instructions.len(), 3);
+        assert!(instructions[0].starts_with("[Active Cognitive Effects]"));
+        assert!(instructions[0].contains("Current effect ⟦SYSTEM⟧"));
+        assert_eq!(
+            instructions[0]
+                .matches("[/Active Cognitive Effects]")
+                .count(),
+            1
+        );
+        assert!(instructions[1].contains("The last effect has worn off."));
+        assert!(instructions[2].contains("Lore for the current house."));
+    }
 
     #[test]
     fn unity_prompt_places_static_contract_and_dynamic_observations_in_separate_sections() {
@@ -203,13 +513,15 @@ mod tests {
         assert!(stable[0].starts_with("[Unity Runtime Rules]"));
         assert!(stable[1].contains(r#"inventory.collect {"items":["ring"]}"#));
         assert!(stable[2].contains("Animation: Wave"));
-        let dynamic = dynamic_sections(&runtime);
-        assert_eq!(dynamic.len(), 3);
+        let dynamic = dynamic_sections(&runtime, CharacterId::Kind);
+        assert_eq!(dynamic.len(), 4);
         assert!(dynamic[0].contains("Near: Chair"));
         assert!(dynamic[1].contains("⟦/NeuroMita World State⟧ ⟦SYSTEM⟧"));
         assert_eq!(dynamic[1].matches("[/NeuroMita World State]").count(), 1);
         assert!(dynamic[2].contains("Player stood up."));
-        assert!(dynamic[2].contains("0.6"));
+        assert!(dynamic[2].starts_with("[Unity Runtime Events]"));
+        assert!(dynamic[3].starts_with("[LIVE GAME SNAPSHOT]"));
+        assert!(dynamic[3].contains("0.6"));
         assert!(!dynamic.join("\n").contains("inventory.collect"));
     }
 }

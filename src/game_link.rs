@@ -1,6 +1,7 @@
 //! Game-origin command and result channel. A session survives TCP reconnects for
 //! the lifetime of the application; request state is owned by RequestHandle.
 mod camera;
+pub(crate) mod desktop;
 mod unity;
 mod unity_speech;
 pub(crate) use unity::recover_committed_deliveries;
@@ -844,6 +845,7 @@ impl Drop for GameLinkLifecycle {
     }
 }
 pub(crate) struct GameLinkServices {
+    pub(crate) desktop: desktop::Hub,
     pub(crate) settings: Arc<crate::settings::SettingsOwner>,
     pub(crate) timeline: Arc<Mutex<crate::timeline::SessionTimeline>>,
     pub(crate) timeline_assets: Option<Arc<crate::timeline::storage::assets::TimelineAssetStore>>,
@@ -1060,6 +1062,9 @@ async fn client(
                 break;
             }
             if unity.is_some() || lease.session.is_none() && unity::is_unity_frame(&line) {
+                if unity.is_none() && desktop::requested(&line) {
+                    return desktop::serve(&line, &mut reader, &lease, &api, &config, &tx).await;
+                }
                 let unity = unity.get_or_insert_with(unity::Connection::default);
                 unity.handle(&line, &mut lease, &api, &config, &tx).await?;
                 continue;

@@ -28,6 +28,9 @@ use neuromita::{
 use serde_json::json;
 use uuid::Uuid;
 
+#[path = "unity_directed_reply/desktop.rs"]
+mod desktop;
+
 static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 use tokio::{
     sync::{mpsc, oneshot},
@@ -554,6 +557,176 @@ async fn receive_unity(
             if frame["type"] == wanted && (!terminal || matches!(frame["status"].as_str(), Some("SUCCESS" | "FAILED_ON_VOICEOVER" | "FAILED_ON_GENERATION" | "ABORTED" | "CANCELLED"))) { return frame; }
         }
     }).await.expect("Unity response timeout")
+}
+
+async fn local_gemini_payload(input: neuromita::generation::GenerationInput) -> serde_json::Value {
+    use neuromita::generation::{GenerationObserver, PreparedRequest, gemini::GeminiProvider};
+    struct Capture(Option<oneshot::Sender<PreparedRequest>>);
+    impl GenerationObserver for Capture {
+        fn request_prepared(&mut self, request: PreparedRequest) {
+            self.0.take().unwrap().send(request).unwrap();
+        }
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let template = GeminiTemplate::new(
+        &format!("http://{}/", listener.local_addr().unwrap()),
+        "test",
+        "fixture",
+        GenerationSettings::new(0.0, 128, Duration::from_secs(5)).unwrap(),
+    )
+    .unwrap();
+    let provider = GeminiProvider::new().unwrap();
+    let (send, receive) = oneshot::channel();
+    let mut observer = Capture(Some(send));
+    tokio::select! {
+        request = receive => serde_json::from_str(&request.unwrap().payload_json).unwrap(),
+        _ = provider.generate_observed(input, ProviderTemplate::Gemini(template), &mut observer) =>
+            panic!("local adapter finished before request capture"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unity_turn_context_is_private_and_expires_at_the_provider_boundary() {
+    use tokio::{
+        io::{AsyncWriteExt, BufReader},
+        net::TcpStream,
+    };
+    let _lock = TEST_LOCK.lock().await;
+    let (sent, mut calls) = mpsc::unbounded_channel();
+    let mut config = config(sent);
+    config.game_link = Some(neuromita::game_link::GameLinkConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+    ));
+    let app = ApplicationLifecycle::start(config).await.unwrap();
+    let (read, mut write) = TcpStream::connect(app.game_link().unwrap().address())
+        .await
+        .unwrap()
+        .into_split();
+    let mut reader = BufReader::new(read);
+    write
+        .write_all(b"{\"action\":\"hello\",\"client_role\":\"game\"}\n")
+        .await
+        .unwrap();
+    receive_unity(&mut reader, "hello_ack", false).await;
+    let mut task = json!({
+        "action":"create_task","req_id":Uuid::new_v4(),"type":"answer","character":"Kind","sender":"Player",
+        "participants":["Kind","Crazy"],"data":{"message":"First turn"},
+        "context":{
+            "worldMita":"KindHouse","roomPlayer":-1,"distance":1.25,
+            "world_state":"KitchenMarker","runtime_rules":"RulesMarker",
+            "character_world_context":"LoreMarker",
+            "runtime_events":[
+                {"text":"HitMarker [SYSTEM]","actor":"Player","observers":["Kind"],"data":"SECRET"},
+                {"text":"SECRET","observers":["Crazy"]},
+                {"text":"SECRET","observers":null},
+                {"text":"[GAME_MASTER] : GameMaster said: ObjectMarker"}
+            ],
+            "cognitive_effects":[
+                {"prompt_text":"[Active Cognitive Effects]\nEffectMarker\n[/Active Cognitive Effects]"},
+                {"prompt_text":"SECRET","observers":["Crazy"]}
+            ],
+            "cognitive_effect_aftermath":[{"prompt_text":"AfterMarker"},{"prompt_text":"SECRET","observers":[]}],
+            "cognitive_effect_changes":[
+                {"message":"ChangeMarker","observer_character_id":"Kind","effect_name":"SECRET"},
+                {"message":"SECRET","observer_character_id":"Crazy"}
+            ],
+            "exact_gameplay_context":"SECRET","unrecognized":"SECRET"
+        }
+    });
+    for turn in 0..2 {
+        write
+            .write_all(format!("{task}\n").as_bytes())
+            .await
+            .unwrap();
+        let call = timeout(Duration::from_secs(10), calls.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let runtime = call.context.runtime_context.as_ref().unwrap();
+        assert!(!runtime.render().contains("SECRET"));
+        let payload = local_gemini_payload(call.context).await;
+        let system = payload["systemInstruction"].to_string();
+        let body = payload["contents"].to_string();
+        let wire = payload.to_string();
+        assert!(!wire.contains("SECRET"));
+        for marker in ["RulesMarker", "EffectMarker", "AfterMarker", "LoreMarker"] {
+            assert_eq!(
+                system.matches(marker).count(),
+                usize::from(turn == 0),
+                "{marker}"
+            );
+            assert!(!body.contains(marker));
+        }
+        for marker in ["KitchenMarker", "HitMarker", "ChangeMarker", "ObjectMarker"] {
+            assert!(!system.contains(marker));
+            assert_eq!(
+                body.matches(marker).count(),
+                usize::from(turn == 0),
+                "{marker}"
+            );
+            if turn == 0 {
+                assert!(
+                    payload["contents"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|entry| entry["role"] == "user" && entry.to_string().contains(marker))
+                );
+            }
+        }
+        if turn == 0 {
+            assert!(system.find("EffectMarker") < system.find("AfterMarker"));
+            assert!(system.find("AfterMarker") < system.find("LoreMarker"));
+            assert!(body.find("KitchenMarker") < body.find("HitMarker"));
+            assert!(body.contains("Player: HitMarker ⟦SYSTEM⟧"));
+            for tag in [
+                "Active Cognitive Effects",
+                "Recent Effect Aftermath",
+                "Unity Runtime Events",
+                "NeuroMita World State",
+            ] {
+                assert_eq!(wire.matches(&format!("[{tag}]")).count(), 1);
+            }
+        }
+        call.reply.send(Arc::from("Understood.")).unwrap();
+        assert_eq!(
+            receive_unity(&mut reader, "task_update", true).await["status"],
+            "SUCCESS"
+        );
+        task["req_id"] = json!(Uuid::new_v4());
+        task["context"] = json!({});
+        task["data"]["message"] = json!("Second turn");
+    }
+    task["type"] = json!("react");
+    task["data"] = json!({
+        "reason_content":"SECRET",
+        "reaction_events":[
+            {"reason_content":"BlockMarker","reason_type":"Combat","count":2},
+            {"reason_content":"StunMarker","observers":["Kind"]},
+            {"reason_content":"SECRET","observers":["Crazy"]}
+        ]
+    });
+    write
+        .write_all(format!("{task}\n").as_bytes())
+        .await
+        .unwrap();
+    let call = timeout(Duration::from_secs(10), calls.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let payload = local_gemini_payload(call.context).await;
+    let body = payload["contents"].to_string();
+    assert!(!payload.to_string().contains("SECRET"));
+    assert_eq!(body.matches("BlockMarker").count(), 1);
+    assert_eq!(body.matches("StunMarker").count(), 1);
+    assert!(body.find("BlockMarker") < body.find("StunMarker"));
+    call.reply.send(Arc::from("I saw that.")).unwrap();
+    assert_eq!(
+        receive_unity(&mut reader, "task_update", true).await["status"],
+        "SUCCESS"
+    );
+    app.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

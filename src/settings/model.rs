@@ -546,11 +546,13 @@ const fn legacy_guide_completed() -> bool {
 pub struct GameLinkSettings {
     pub enabled: bool,
     pub ignore_requests: bool,
+    pub desktop_allowed: bool,
+    pub desktop_watch_allowed: bool,
 }
 
 impl Default for GameLinkSettings {
     fn default() -> Self {
-        Self { enabled: true, ignore_requests: false }
+        Self { enabled: true, ignore_requests: false, desktop_allowed: true, desktop_watch_allowed: false }
     }
 }
 

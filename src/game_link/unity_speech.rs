@@ -135,6 +135,10 @@ fn deliver(output: &mpsc::Sender<Value>, connection: &CancellationToken, frame: 
 }
 
 impl ManualCapture {
+    pub(super) fn cancel_active(&mut self) {
+        self.active.take();
+    }
+
     pub(super) async fn command(
         &mut self,
         services: &SharedSpeechCapture,

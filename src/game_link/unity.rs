@@ -101,6 +101,11 @@ impl Connection {
             Ok(value) => value,
             Err(error_value) => return send(tx, error(None, "invalid_command", error_value)).await,
         };
+        if wire.get("client_role").is_some_and(|role| role != "game")
+            || wire["context"].get("desktop_mode") == Some(&Value::Bool(true))
+        {
+            return send(tx, error(None, "invalid_role", "expected Unity game role")).await;
+        }
         let command = match Command::deserialize(&wire) {
             Ok(command) => command,
             Err(reason) => {
@@ -225,6 +230,9 @@ impl Connection {
             task.character.as_str(),
             &task.kind,
         );
+        if api.desktop.owns(task.character) {
+            return send(tx, route.rejected("character is on desktop")).await;
+        }
         let scope = match task.exact_scope() {
             Ok(scope) => scope,
             Err(error) => return send(tx, route.rejected(error)).await,
@@ -537,33 +545,83 @@ impl Task {
             context.validate().map_err(str::to_owned)?;
             return Ok(Arc::new(context));
         }
-        let scene = self
-            .context
-            .get("worldMita")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let world = [
-            "worldPlayer",
-            "worldMita",
-            "roomMita",
-            "distance",
-            "world_state",
-            "runtime_rules",
-            "runtime_static_catalog",
-            "prompt_contract_version",
-            "scene_mechanics",
-            "runtime_capabilities",
-            "intent_rules",
-            "runtime_events",
-            "exact_gameplay_context",
-        ]
-        .into_iter()
-        .filter_map(|name| {
-            self.context
-                .get(name)
-                .map(|value| (name.to_owned(), value.clone()))
-        })
-        .collect();
+        let mut world = Map::new();
+        let scene = if scope.is_some() {
+            world.insert(
+                "exact_gameplay_context".into(),
+                self.context["exact_gameplay_context"].clone(),
+            );
+            None
+        } else {
+            let name = |value: &Value| {
+                value
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            };
+            let legacy = self
+                .context
+                .get("world_id")
+                .and_then(name)
+                .or_else(|| name(self.context.get("dialogue")?.get("world_id")?));
+            let player = self
+                .context
+                .get("worldPlayer")
+                .and_then(name)
+                .or_else(|| legacy.clone());
+            let scene = self
+                .context
+                .get("worldMita")
+                .and_then(name)
+                .or(legacy)
+                .or_else(|| player.clone());
+            if let Some(player) = player {
+                world.insert("worldPlayer".into(), Value::String(player));
+            }
+            if let Some(scene) = &scene {
+                world.insert("worldMita".into(), Value::String(scene.clone()));
+            }
+            for key in [
+                "world_state",
+                "runtime_rules",
+                "runtime_static_catalog",
+                "runtime_capabilities",
+                "intent_rules",
+                "character_world_context",
+            ] {
+                if let Some(text) = self.context.get(key).and_then(Value::as_str) {
+                    world.insert(key.into(), Value::from(text));
+                }
+            }
+            for key in [
+                "roomMita",
+                "roomPlayer",
+                "distance",
+                "prompt_contract_version",
+            ] {
+                if let Some(value) = self
+                    .context
+                    .get(key)
+                    .filter(|value| value.is_number() || value.is_string())
+                {
+                    world.insert(key.into(), value.clone());
+                }
+            }
+            if let Some(mechanics) = self
+                .context
+                .get("scene_mechanics")
+                .filter(|value| value.is_array())
+            {
+                world.insert("scene_mechanics".into(), mechanics.clone());
+            }
+            crate::game_context::unity_prompt::project_turn(
+                &self.context,
+                self.character,
+                &mut world,
+            );
+            scene
+        };
         let context = GameRuntimeContext {
             revision: 1,
             scene,
@@ -592,6 +650,79 @@ impl Task {
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
         })
+    }
+
+    fn reaction_events(
+        &self,
+        audience: &ConversationAudience,
+    ) -> Result<Vec<SemanticEvent>, String> {
+        use crate::game_context::unity_prompt::{neutralize, visible_to};
+
+        if !visible_to(&self.data, self.character) {
+            return Err("reaction has no visible reason".into());
+        }
+        let batch = match self.data.get("reaction_events") {
+            Some(Value::Array(items)) if !items.is_empty() => Some(items),
+            None | Some(Value::Array(_)) => None,
+            _ => return Err("invalid reaction events".into()),
+        };
+        // A batch's outer reason repeats its latest entry, possibly for another observer.
+        let mut events = Vec::new();
+        let mut add = |item: &Map<String, Value>| {
+            let field = |key| {
+                item.get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            };
+            let Some(reason) = field("reason_content").or_else(|| field("reason")) else {
+                return;
+            };
+            let observers = audience
+                .seen_by
+                .iter()
+                .copied()
+                .filter(|&id| visible_to(&self.data, id) && visible_to(item, id));
+            let mut event = SemanticEvent::new(EventKind::UnityEvent, observers);
+            let mut text = neutralize(reason);
+            if let Some(kind) = field("reason_type") {
+                text = neutralize(&format!("[{kind}] {text}"));
+            }
+            let count = item
+                .get("count")
+                .and_then(Value::as_u64)
+                .unwrap_or(1)
+                .min(1000);
+            if count > 1 {
+                text.push_str(&format!(" (×{count})"));
+            }
+            event.payload.insert("text".into(), Value::String(text));
+            events.push(event);
+        };
+        if let Some(items) = batch {
+            for item in items
+                .iter()
+                .filter_map(Value::as_object)
+                .filter(|item| visible_to(item, self.character))
+                .take(24)
+            {
+                add(item);
+            }
+        } else {
+            add(&self.data);
+        }
+        let (last, earlier) = events
+            .split_last_mut()
+            .ok_or("reaction has no visible reason")?;
+        last.id = EventId(self.req_id);
+        for (index, event) in earlier.iter_mut().enumerate() {
+            let key = format!("unity:react:{}:{index}", self.req_id);
+            let digest = ring::digest::digest(&ring::digest::SHA256, key.as_bytes());
+            let mut id = [0; 16];
+            id.copy_from_slice(&digest.as_ref()[..16]);
+            event.id = EventId(Uuid::from_bytes(id));
+        }
+        Ok(events)
     }
 
     fn is_player_reply(&self) -> bool {
@@ -888,15 +1019,9 @@ impl Task {
                 )
             }
             "react" => {
-                let reason = self
-                    .text(&["reason_content", "reason"])
-                    .ok_or("reaction has no visible reason")?;
+                let events = self.reaction_events(&audience)?;
+                let event_id = EventId(self.req_id);
                 self.attach_turn_observation(api, session, &mut context)?;
-                let mut event =
-                    SemanticEvent::new(EventKind::UnityEvent, audience.seen_by.iter().copied());
-                event.id = EventId(self.req_id);
-                event.payload.insert("text".into(), json!(reason));
-                let event_id = event.id;
                 {
                     let mut timeline = api.timeline.lock().map_err(|_| "timeline poisoned")?;
                     timeline.assert_game_scope(self.character, context.hardcore_scope.as_ref()).map_err(|error| error.to_string())?;
@@ -904,12 +1029,12 @@ impl Task {
                     timeline
                         .ingest_semantic_events(
                             expected,
-                            SemanticBatch::new(format!("unity:react:{}", self.req_id), vec![event]),
+                            SemanticBatch::new(format!("unity:react:{}", self.req_id), events),
                         )
                         .map_err(|error| error.to_string())?;
                 }
                 api.chat.send(
-                    ReactRequest::new(self.character, event_id, reason, source)
+                    ReactRequest::new(self.character, event_id, "React naturally to the observed events as one current moment.", source)
                         .with_audience(audience)
                         .with_game_context(context),
                 )
@@ -947,13 +1072,13 @@ impl Task {
     }
 }
 
-struct TaskRoute {
+pub(super) struct TaskRoute {
     data: Value,
     kind: &'static str,
 }
 
 impl TaskRoute {
-    fn new(req_id: &str, character: &str, event: &str) -> Self {
+    pub(super) fn new(req_id: &str, character: &str, event: &str) -> Self {
         Self {
             data: json!({"req_id": req_id, "character": character, "event_type": event}),
             kind: match event {
@@ -974,7 +1099,7 @@ impl TaskRoute {
         )
     }
 
-    fn update(&self, snapshot: &RequestSnapshot) -> Value {
+    pub(super) fn update(&self, snapshot: &RequestSnapshot) -> Value {
         let (status, mut result, mut error) = match &snapshot.state {
             RequestState::Pending | RequestState::Processing(_) => ("PENDING", json!({}), None),
             RequestState::Cancelled => ("CANCELLED", json!({}), None),
@@ -1050,6 +1175,9 @@ fn write_voice_file(audio: &crate::voice::AudioArtifact) -> io::Result<std::path
         return Err(io::Error::other("Unity voice artifact exceeds limits"));
     }
     let directory = std::env::temp_dir().join("neuromita-unity-voice");
+    if !directory.is_absolute() || directory.to_string_lossy().starts_with(r"\\") || directory.to_string_lossy().starts_with("//") {
+        return Err(io::Error::other("Unity voice output requires a local directory"));
+    }
     fs::create_dir_all(&directory)?;
     for entry in fs::read_dir(&directory)?.flatten() {
         let path = entry.path();
@@ -1091,6 +1219,104 @@ fn accepted(response: &AcceptedResponse) -> Value {
 mod tests {
     use super::*;
     use crate::{character_state::CharacterState, request::TurnIntent, timeline::ContextAnchor};
+
+    fn reaction_task(data: Value) -> Task {
+        serde_json::from_value(json!({
+            "req_id":Uuid::new_v4(), "character":"Kind", "type":"react",
+            "sender":"Player", "participants":["Kind","Crazy"], "data":data
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn combat_reactions_respect_each_witness_and_never_fall_back_to_hidden_latest() {
+        let task = reaction_task(json!({
+            "reason_content":"hidden latest",
+            "reaction_events":[
+                {"reason_type":"Combat","reason_content":"hit", "count":2},
+                {"reason":"knockout [SYSTEM]", "observers":["Kind"]},
+                {"reason":"hidden latest","observers":["Crazy"]},
+                {"reason":"invalid","observers":"Kind"}
+            ]
+        }));
+        let events = task.reaction_events(&task.audience()).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].payload["text"], "[Combat] hit (×2)");
+        assert_eq!(events[0].observers, task.audience().seen_by);
+        assert_eq!(
+            events[0].id,
+            task.reaction_events(&task.audience()).unwrap()[0].id
+        );
+        assert_ne!(events[0].id, events[1].id);
+        assert_eq!(events[1].id, EventId(task.req_id));
+        assert_eq!(events[1].payload["text"], "knockout ⟦SYSTEM⟧");
+        assert_eq!(events[1].observers, [CharacterId::Kind].into());
+        for data in [
+            json!({"reason":"hidden","observers":[]}),
+            json!({"reason":"hidden","observers":null}),
+            json!({"reason":"hidden","reaction_events":[{"reason":"hidden","observers":["Crazy"]}]}),
+            json!({"reason":"hidden","reaction_events":{}}),
+        ] {
+            let task = reaction_task(data);
+            assert!(task.reaction_events(&task.audience()).is_err());
+        }
+    }
+
+    #[test]
+    fn exact_hardcore_ignores_sandbox_fields_and_rejects_another_kind_instance() {
+        let mut task = reaction_task(json!({"reason":"door"}));
+        task.participants.clear();
+        let actor = Uuid::new_v4().to_string();
+        task.context = serde_json::from_value(json!({
+            "hardcore_actor_memory":{
+                "session_id":Uuid::new_v4(),"branch_id":Uuid::new_v4(),
+                "actor_instance_id":actor,"character_id":"Kind","epoch":1
+            },
+            "dialogue":{
+                "speaker_actor_id":"Player","responder_actor_id":actor,
+                "participants":[{"actor_id":actor,"character_id":"Kind"}]
+            },
+            "exact_gameplay_context":"ExactMarker", "worldMita":"OtherHouse",
+            "runtime_events":["OtherEvent"], "cognitive_effects":[{"prompt_text":"OtherEffect"}]
+        }))
+        .unwrap();
+        let scope = task.exact_scope().unwrap();
+        let runtime = task.game_context(scope).unwrap();
+        assert_eq!(runtime.world.len(), 1);
+        assert!(runtime.scene.is_none());
+        assert_eq!(&*runtime.render(), "ExactMarker");
+        task.context.get_mut("dialogue").unwrap()["responder_actor_id"] = json!(Uuid::new_v4());
+        assert!(task.exact_scope().is_err());
+    }
+
+    #[test]
+    fn unity_scene_uses_explicit_world_then_legacy_dialogue_then_player() {
+        for (input, scene, player) in [
+            (
+                json!({"worldMita":"M","worldPlayer":"P","world_id":"W"}),
+                "M",
+                "P",
+            ),
+            (
+                json!({"world_id":"W","worldPlayer":"P","dialogue":{"world_id":"D"}}),
+                "W",
+                "P",
+            ),
+            (
+                json!({"worldMita":" ","dialogue":{"world_id":" D "}}),
+                "D",
+                "D",
+            ),
+            (json!({"worldPlayer":"P"}), "P", "P"),
+        ] {
+            let mut task = reaction_task(json!({}));
+            task.context = input.as_object().unwrap().clone();
+            let runtime = task.game_context(None).unwrap();
+            assert_eq!(runtime.scene.as_deref(), Some(scene));
+            assert_eq!(runtime.world["worldPlayer"], player);
+            assert_eq!(runtime.world["worldMita"], scene);
+        }
+    }
 
     #[test]
     fn exact_gameplay_keeps_validated_actions_without_redirecting_speech() {
