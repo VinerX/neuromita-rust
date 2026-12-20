@@ -102,6 +102,9 @@ impl State {
             self.observe_voice_controls(&next.values);
             if values_changed {
                 self.observe_standard(&next.values);
+                self.sandbox_ui.messages.set_structured_default(
+                    next.values.interface.chat_presentation.structured_expanded_by_default,
+                );
             }
             self.numeric_ui.finish_if_idle(self.settings_ui.pending.is_some());
             if tts_changed {

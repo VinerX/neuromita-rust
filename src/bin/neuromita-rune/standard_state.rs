@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 pub(super) enum Number {
     ChatFont, BubbleWidth, ToolDepth, Dedup, Results, Content, Window,
     ScreenQuality, ScreenWidth, ScreenHeight,
-    WebcamQuality, WebcamWidth, WebcamHeight,
+    WebcamQuality, WebcamWidth, WebcamHeight, GameCameraFrames,
     RagCache, RagRrfK, RagMinMethods, RagRerankWeight, RagRerankLimit,
 }
 
@@ -24,11 +24,11 @@ enum NumericChange {
 }
 
 impl Number {
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 19] = [
         Self::ChatFont, Self::BubbleWidth, Self::ToolDepth, Self::Dedup,
         Self::Results, Self::Content, Self::Window,
         Self::ScreenQuality, Self::ScreenWidth, Self::ScreenHeight,
-        Self::WebcamQuality, Self::WebcamWidth, Self::WebcamHeight,
+        Self::WebcamQuality, Self::WebcamWidth, Self::WebcamHeight, Self::GameCameraFrames,
         Self::RagCache, Self::RagRrfK, Self::RagMinMethods, Self::RagRerankWeight, Self::RagRerankLimit,
     ];
     pub fn key(self) -> &'static str {
@@ -39,6 +39,7 @@ impl Number {
             Self::ScreenQuality => "screen-quality", Self::ScreenWidth => "screen-width",
             Self::ScreenHeight => "screen-height", Self::WebcamQuality => "webcam-quality",
             Self::WebcamWidth => "webcam-width", Self::WebcamHeight => "webcam-height",
+            Self::GameCameraFrames => "game-camera-frames",
             Self::RagCache => "rag-cache", Self::RagRrfK => "rag-rrf-k",
             Self::RagMinMethods => "rag-min-methods", Self::RagRerankWeight => "rag-reranker-weight",
             Self::RagRerankLimit => "rag-reranker-limit",
@@ -53,6 +54,7 @@ impl Number {
                 | Self::RagMinMethods | Self::RagRerankWeight | Self::RagRerankLimit => StandardSurface::Rag,
             Self::ScreenQuality | Self::ScreenWidth | Self::ScreenHeight => StandardSurface::Screen,
             Self::WebcamQuality | Self::WebcamWidth | Self::WebcamHeight => StandardSurface::Webcam,
+            Self::GameCameraFrames => StandardSurface::GameCamera,
         }
     }
     fn bounds(self) -> (u32, u32, u32) {
@@ -62,6 +64,7 @@ impl Number {
             Self::Results => (1, 8, 1), Self::Content => (64, 1200, 16), Self::Window => (1, 64, 1),
             Self::ScreenQuality | Self::WebcamQuality => (1, 100, 5),
             Self::ScreenWidth | Self::ScreenHeight | Self::WebcamWidth | Self::WebcamHeight => (2, 4096, 16),
+            Self::GameCameraFrames => (1, neuromita::settings::GameCameraSettings::MAX_FRAMES.into(), 1),
             Self::RagCache => (1, 32768, 128),
             Self::RagRrfK => (1, u32::MAX, 1),
             Self::RagMinMethods => (1, 4, 1),
@@ -84,6 +87,7 @@ impl Number {
             Self::WebcamQuality => v.capture.camera.jpeg_quality.into(),
             Self::WebcamWidth => v.capture.camera.size.width.into(),
             Self::WebcamHeight => v.capture.camera.size.height.into(),
+            Self::GameCameraFrames => v.capture.game_camera.frames_to_send.into(),
             _ => self.knowledge_value(v.native_knowledge.0.as_ref()).unwrap_or_default(),
         }
     }
@@ -158,6 +162,7 @@ impl Number {
                 Self::WebcamQuality => next.camera.jpeg_quality = n as u8,
                 Self::WebcamWidth => next.camera.size.width = n as u16,
                 Self::WebcamHeight => next.camera.size.height = n as u16,
+                Self::GameCameraFrames => next.game_camera.frames_to_send = n as u8,
                 _ => unreachable!(),
             }
             Section::Capture(next)
@@ -362,6 +367,7 @@ impl State {
             match f {
                 Number::ToolDepth=>v.tools.enabled,
                 Number::Dedup=>v.memory.model_add_dedup_enabled,
+                Number::GameCameraFrames => v.capture.game_camera.enabled && v.capture.game_camera.on_demand,
                 Number::Results|Number::Content|Number::Window=>v.history_generation.mode!=HistoryGenerationMode::Off,
                 f if f.is_knowledge() => !self.hub.busy() && f.knowledge_value(v.native_knowledge.0.as_ref()).is_some(),
                 _=>true,
@@ -696,7 +702,8 @@ impl State {
             ControlEdit::GameCamera { .. } => stamp.surface == StandardSurface::GameCamera,
             ControlEdit::Visibility { .. } => stamp.surface == StandardSurface::Visibility,
             ControlEdit::HidePrivate { .. } => stamp.surface == StandardSurface::Privacy,
-            ControlEdit::ChatVoice { .. } | ControlEdit::ChatTimestamps { .. } | ControlEdit::ChatSystem { .. } | ControlEdit::Structured { .. } => stamp.surface == StandardSurface::Chat,
+            ControlEdit::ChatVoice { .. } | ControlEdit::ChatTimestamps { .. } | ControlEdit::ChatSystem { .. } | ControlEdit::Structured { .. }
+                | ControlEdit::StructuredExpanded { .. } => stamp.surface == StandardSurface::Chat,
         };
         if allowed && self.standard_surface(stamp, stamp.surface) { self.apply_standard_control(action); }
     }
@@ -732,7 +739,8 @@ impl State {
     }
     pub(super) fn chat_visibility_at(&mut self, binding: Option<ChatVisibilityBinding>, action: super::features::standard_controls::ControlEdit) {
         use super::features::standard_controls::ControlEdit;
-        if !matches!(action, ControlEdit::ChatSystem { .. } | ControlEdit::ChatTimestamps { .. } | ControlEdit::Structured { .. }) { return; }
+        if !matches!(action, ControlEdit::ChatSystem { .. } | ControlEdit::ChatTimestamps { .. } | ControlEdit::Structured { .. }
+            | ControlEdit::StructuredExpanded { .. }) { return; }
         match binding {
             Some(ChatVisibilityBinding::Settings(stamp)) => self.standard_control_at(stamp, action),
             Some(ChatVisibilityBinding::Sandbox(binding)) if self.inspector_current(binding, super::sandbox_state::InspectorTab::Debug) && self.standard_editable() => self.apply_standard_control(action),
@@ -758,6 +766,11 @@ mod tests {
         assert_eq!(webcam.screen_size, baseline.capture.screen_size);
         assert_eq!(webcam.jpeg_quality, baseline.capture.jpeg_quality);
         webcam.validate().unwrap();
+        let Some(NumericChange::Standard(Section::Capture(game_camera))) = Number::GameCameraFrames.edit(&baseline, 2) else { panic!("capture settings") };
+        let mut expected = baseline.capture.clone();
+        expected.game_camera.frames_to_send = 2;
+        assert_eq!(game_camera, expected);
+        game_camera.validate().unwrap();
         assert_eq!(Number::ScreenQuality.bounds(), (1, 100, 5));
         assert_eq!(Number::WebcamHeight.bounds(), (2, 4096, 16));
     }

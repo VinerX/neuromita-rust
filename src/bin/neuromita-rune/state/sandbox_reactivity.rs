@@ -822,6 +822,26 @@ fn rune_reactivity_structured_memo_tracks_payload_expansion_and_scope() {
     let key=format!("sandbox-structured-{}",id.0);
     let body=format!("sandbox-structured-body-{}",id.0);
     assert!(rt.presented(&key).is_some());assert!(rt.presented(&body).is_none());
+    let collapsed = rt.state.message_expansion(id, false);
+    let mut settings = rt.state.settings.as_deref().unwrap().clone();
+    let update = |settings: &neuromita::settings::SettingsSnapshot| Update::Administration(Box::new(
+        crate::desktop_common::contracts::AdministrationSnapshot {
+            settings: Arc::new(settings.clone()),
+            presets: neuromita::presentation::PresetsView {
+                assignments: Default::default(), revision: 20, records: vec![], providers: vec![], parameters: vec![],
+            },
+            prompt_sets: vec![],
+        },
+    ));
+    settings.revision += 1;
+    settings.values.interface.chat_presentation.structured_expanded_by_default = true;
+    rt.update_if(|s,tx|s.apply_rendered(update(&settings),tx));frame(&mut rt);rt.settle_all();frame(&mut rt);
+    assert!(rt.presented(&body).is_some());
+    settings.revision += 1;
+    settings.values.interface.chat_presentation.structured_expanded_by_default = false;
+    rt.update_if(|s,tx|s.apply_rendered(update(&settings),tx));frame(&mut rt);rt.settle_all();frame(&mut rt);
+    assert!(rt.presented(&body).is_none());
+    assert_ne!(rt.state.message_expansion(id, false), collapsed);
     rt.update(|_,tx|tx.focus(&key,true));frame(&mut rt);
     rt.key(rune::KeyEvent{key:rune::Key::Enter,mods:Default::default()});frame(&mut rt);rt.settle_all();frame(&mut rt);
     assert!(rt.state.sandbox_ui.messages.expanded(id));assert!(rt.presented(&body).is_some());

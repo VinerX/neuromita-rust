@@ -208,6 +208,9 @@ impl PythonSettingsMigration {
                 "SHOW_SYSTEM_MESSAGES" => {
                     proposed.settings.interface.chat_presentation.show_system_messages = python_bool(key, value)?;
                 }
+                "STRUCTURED_EXPANDED_DEFAULT" => {
+                    proposed.settings.interface.chat_presentation.structured_expanded_by_default = python_bool(key, value)?;
+                }
                 "ENABLE_GAMES" => proposed.settings.minigames.enabled = python_bool(key, value)?,
                 "ALLOW_GAMES_WHEN_CONNECTED" => proposed.settings.minigames.allow_with_unity = python_bool(key, value)?,
                 "ENABLE_GAME_CHESS" => proposed.settings.minigames.chess = python_bool(key, value)?,

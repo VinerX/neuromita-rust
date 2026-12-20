@@ -25,6 +25,7 @@ pub enum ControlEdit {
     ChatVoice { observed: bool },
     ChatTimestamps { observed: bool },
     ChatSystem { observed: bool },
+    StructuredExpanded { observed: bool },
     Structured { observed: StructuredDisplayMode, desired: StructuredDisplayMode },
 }
 pub enum Candidate {
@@ -86,6 +87,12 @@ impl ControlEdit {
                 let mut next = current.interface.chat_presentation;
                 if next.show_timestamps != observed { return None; }
                 next.show_timestamps = !observed;
+                StandardSettingsEdit::ChatPresentation(next)
+            }
+            Self::StructuredExpanded { observed } => {
+                let mut next = current.interface.chat_presentation;
+                if next.structured_expanded_by_default != observed { return None; }
+                next.structured_expanded_by_default = !observed;
                 StandardSettingsEdit::ChatPresentation(next)
             }
             Self::ChatSystem { observed } => {

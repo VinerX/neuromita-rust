@@ -251,7 +251,7 @@ pub fn images(s:&State,v:&AppSettings,layer:&mut Vec<El>)->El{
         .children(cap.filter(|v|!v.status.is_empty()).map(|v|sk::hint(&v.status)));
     let game_camera=col().gap(8.0)
         .child(control_toggle(s,"game-camera-enable",local(s,"Разрешить снимки по запросу","Allow on-demand snapshots"),None,allow_game_camera,true,StandardSurface::GameCamera,ControlEdit::GameCamera{enabled:camera_policy.enabled,on_demand:camera_policy.on_demand}))
-        .child(note(s,"Снимок из игры не отправляется модели автоматически.","Screenshots from the game are not sent to the model automatically."));
+        .child(number(s, Number::GameCameraFrames, local(s, "Макс. кадров на запрос", "Maximum frames per request")));
     col().w_full().gap(12.0)
         .child(section(s,"images-screen",local(s,"Экран","Screen"),local(s,"Параметры снимков экрана в Песочнице.","Screenshot options in Sandbox."),'\u{f108}',true,screen))
         .child(section(s,"images-camera",local(s,"Веб-камера","Webcam"),local(s,"Устройство для ручного кадра в Песочнице.","Device for manual snapshots in Sandbox."),'\u{f030}',true,camera))

@@ -114,6 +114,10 @@ impl MessageUi {
     }
     fn retire_epoch(&mut self) { self.epoch = self.epoch.checked_add(1).expect("message surface epoch exhausted"); }
 
+    pub fn set_structured_default(&mut self, expanded: bool) {
+        self.expanded.set_default(expanded);
+    }
+
     pub fn expansion(&self, id: EventId, series: bool) -> Publication<bool> {
         let map = if series { &self.expanded_series } else { &self.expanded };
         map.publication(id)
@@ -134,8 +138,9 @@ impl MessageUi {
     pub fn observe(&mut self, snapshot:&neuromita::presentation::ConversationSnapshot, history:&HistoryRows, reset:bool, fence:neuromita::request::TimelineFence) {
         if reset {
             self.retire_epoch();
-            let epoch = self.epoch;
-            *self = Self { epoch, system_epoch:self.system_epoch, ..Self::default() };
+            let mut expanded = std::mem::take(&mut self.expanded);
+            expanded.clear_overrides();
+            *self = Self { epoch: self.epoch, system_epoch: self.system_epoch, expanded, ..Self::default() };
         }
         let lookup=|id| history.message(snapshot,id);
         self.thumbnails.observe(fence,lookup);

@@ -4207,6 +4207,16 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         click(&mut rt,"chat-bubble-width-down");wait_for(&mut rt,&rx,|s|s.settings.as_ref().is_some_and(|v|v.values.interface.chat_presentation.max_bubble_width==550&&v.persisted_revision==Some(v.revision))&&!s.settings_locked());
         click(&mut rt,"settings-chat-timestamps");wait_for(&mut rt,&rx,|s|s.settings.as_ref().is_some_and(|v|!v.values.interface.chat_presentation.show_timestamps&&v.persisted_revision==Some(v.revision))&&!s.settings_locked());
         click(&mut rt,"settings-chat-system");wait_for(&mut rt,&rx,|s|s.settings.as_ref().is_some_and(|v|!v.values.interface.chat_presentation.show_system_messages&&v.persisted_revision==Some(v.revision))&&!s.settings_locked());
+        click(&mut rt, "settings-structured-brief");
+        wait_for(&mut rt, &rx, |s| s.settings.as_ref().is_some_and(|v| {
+            v.values.interface.structured_display == neuromita::settings::StructuredDisplayMode::Brief
+                && v.persisted_revision == Some(v.revision)
+        }) && !s.settings_locked());
+        click(&mut rt, "settings-structured-expanded");
+        wait_for(&mut rt, &rx, |s| s.settings.as_ref().is_some_and(|v| {
+            v.values.interface.chat_presentation.structured_expanded_by_default
+                && v.persisted_revision == Some(v.revision)
+        }) && !s.settings_locked());
         let mut screenshots=Screenshots::new();screenshots.capture_at(&mut rt,"chat-presentation-settings",Some("settings-structured-off"));
         let who=rt.state.selection.unwrap().character;let event=ChatApi::publish_message(who,UserInput::new("A sufficiently long message to test bubble width. ".repeat(12)).unwrap()).unwrap();
         rt.update_if(|s,_|{s.navigate(Page::Sandbox);s.dispatch(Command::Refresh);true});wait_for(&mut rt,&rx,|s|s.chat.conversation().snapshot().is_some_and(|v|v.messages.iter().any(|m|m.event_id==event)));
@@ -4217,7 +4227,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         let system_key=format!("sandbox-bubble-{}-0",system.0);assert!(rt.find(&system_key).is_none());
         rt.update_if(|s,_|{std::sync::Arc::make_mut(s.settings.as_mut().unwrap()).values.interface.chat_presentation.show_system_messages=true;true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);assert!(rt.find(&system_key).is_some());
         rt.update_if(|s,_|{let p=&mut std::sync::Arc::make_mut(s.settings.as_mut().unwrap()).values.interface.chat_presentation;p.show_timestamps=true;p.max_bubble_width=0;true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);assert!(rt.find(&timestamp).is_some());assert!(rt.presented(&key).unwrap().0[2]>550.0);
-        drop(rt);drop(rx);let (rt,rx)=open(&profile);assert_eq!(rt.state.settings.as_ref().unwrap().values.interface.chat_presentation,neuromita::settings::ChatPresentationSettings{max_bubble_width:550,show_timestamps:false,show_system_messages:false});drop(rt);drop(rx);
+        drop(rt);drop(rx);let (rt,rx)=open(&profile);assert_eq!(rt.state.settings.as_ref().unwrap().values.interface.chat_presentation,neuromita::settings::ChatPresentationSettings{max_bubble_width:550,show_timestamps:false,show_system_messages:false,structured_expanded_by_default:true});drop(rt);drop(rx);
     }
 
     #[test]

@@ -25,7 +25,7 @@ impl<T: Copy> Publication<T> {
     pub fn generation(self) -> u64 { self.generation }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Disclosure<T> {
     value: T,
     generation: u64,

@@ -58,9 +58,13 @@ pub struct GameCameraSettings {
     pub frames_to_send: u8,
 }
 
+impl GameCameraSettings {
+    pub const MAX_FRAMES: u8 = crate::vision::MAX_CAPTURE_FRAMES as u8;
+}
+
 impl Default for GameCameraSettings {
     fn default() -> Self {
-        Self { enabled: false, retired_continuous: (), on_demand: true, frames_to_send: 4 }
+        Self { enabled: false, retired_continuous: (), on_demand: true, frames_to_send: Self::MAX_FRAMES }
     }
 }
 
@@ -100,7 +104,7 @@ impl CaptureSettings {
         {
             return Err(SettingsError::Validation("invalid capture interval, JPEG quality, dimensions or camera device".into()));
         }
-        if !(1..=4).contains(&self.game_camera.frames_to_send) {
+        if !(1..=GameCameraSettings::MAX_FRAMES).contains(&self.game_camera.frames_to_send) {
             return Err(SettingsError::Validation("invalid in-game camera transfer frame limit".into()));
         }
         Ok(())
@@ -148,9 +152,17 @@ pub struct ChatPresentationSettings {
     pub max_bubble_width: u16,
     pub show_timestamps: bool,
     pub show_system_messages: bool,
+    pub structured_expanded_by_default: bool,
 }
 impl Default for ChatPresentationSettings {
-    fn default() -> Self { Self { max_bubble_width: 600, show_timestamps: true, show_system_messages: true } }
+    fn default() -> Self {
+        Self {
+            max_bubble_width: 600,
+            show_timestamps: true,
+            show_system_messages: true,
+            structured_expanded_by_default: false,
+        }
+    }
 }
 impl ChatPresentationSettings {
     pub fn validate(self) -> Result<(), SettingsError> {
@@ -783,7 +795,12 @@ mod structured_display_tests {
         value["interface"].as_object_mut().unwrap().remove("chat_presentation");
         let mut decoded: AppSettings = serde_json::from_value(value).unwrap();
         assert_eq!(decoded.interface.chat_presentation, ChatPresentationSettings::default());
-        decoded.interface.chat_presentation = ChatPresentationSettings {max_bubble_width:0,show_timestamps:false,show_system_messages:false};
+        decoded.interface.chat_presentation = ChatPresentationSettings {
+            max_bubble_width: 0,
+            show_timestamps: false,
+            show_system_messages: false,
+            structured_expanded_by_default: true,
+        };
         decoded.validate().unwrap();
         assert_eq!(serde_json::from_value::<AppSettings>(serde_json::to_value(&decoded).unwrap()).unwrap(),decoded);
         decoded.interface.chat_presentation.max_bubble_width = 8193;
