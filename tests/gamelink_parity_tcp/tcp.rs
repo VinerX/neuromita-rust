@@ -152,11 +152,7 @@ impl Wire {
                         Some("hello_ack") => done = frame["owns_player_input"] != true,
                         Some("loaded_settings") => done = packet["action"] == "hello",
                         Some("task_update") => {
-                            let relevant = match &expected_uid {
-                                Some(uid) => frame["uid"] == *uid,
-                                None => frame["body"]["data"]["req_id"] == packet["req_id"],
-                            };
-                            if relevant && frame["status"] != "PENDING" {
+                            if finishes_step(packet, expected_uid.as_ref(), &frame) {
                                 done = true;
                             }
                         }
@@ -192,4 +188,33 @@ impl Wire {
         row["calls"] = Value::Array(calls);
         row
     }
+}
+
+fn finishes_step(packet: &Value, released_uid: Option<&Value>, frame: &Value) -> bool {
+    // Polls return a snapshot of the original request, including its original req_id.
+    if packet["action"] == "get_task_status" {
+        return !packet["task_uid"].is_null() && frame["uid"] == packet["task_uid"];
+    }
+    let relevant = match released_uid {
+        Some(uid) => frame["uid"] == *uid,
+        None => frame["body"]["data"]["req_id"] == packet["req_id"],
+    };
+    relevant && frame["status"] != "PENDING"
+}
+
+#[test]
+fn poll_matches_original_task_even_when_still_pending() {
+    let packet = json!({"action":"get_task_status","task_uid":"original","req_id":"poll"});
+    let mut frame =
+        json!({"uid":"original","status":"PENDING","body":{"data":{"req_id":"create"}}});
+    assert!(finishes_step(&packet, None, &frame));
+    assert!(!finishes_step(
+        &json!({"action":"create_task","req_id":"create"}),
+        None,
+        &frame
+    ));
+    frame["status"] = json!("SUCCESS");
+    assert!(finishes_step(&packet, None, &frame));
+    frame["uid"] = json!("other");
+    assert!(!finishes_step(&packet, None, &frame));
 }
