@@ -444,6 +444,10 @@ pub(super) fn settings_frame(snapshot: &SettingsSnapshot) -> Value {
         "body": {
             "settings_revision": snapshot.revision,
             "IGNORE_GAME_REQUESTS": snapshot.values.game_link.ignore_requests,
+            "MITA_DIALOGUE_AUTO": snapshot.values.dialogue.automatic,
+            "DIALOGUE_AUTO_ROUNDS": snapshot.values.dialogue.minimum_rounds,
+            "DIALOGUE_MAX_CHAIN_TURNS": snapshot.values.dialogue.maximum_chain_turns,
+            "DIALOGUE_MAX_CONTINUES": snapshot.values.dialogue.maximum_continuations,
             "ENABLE_IMAGE_ANALYSIS": snapshot.values.capture.game_images_allowed,
             "MITA_CAMERA_ENABLED": enabled && (camera.on_demand || camera.continuous),
             "MITA_CAMERA_ON_DEMAND": enabled && camera.on_demand,

@@ -554,6 +554,42 @@ impl Default for GameLinkSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DialogueSettings {
+    pub automatic: bool,
+    pub minimum_rounds: u8,
+    pub maximum_chain_turns: u8,
+    pub maximum_continuations: u8,
+}
+
+impl Default for DialogueSettings {
+    fn default() -> Self {
+        Self {
+            automatic: true,
+            minimum_rounds: 1,
+            maximum_chain_turns: 24,
+            maximum_continuations: 3,
+        }
+    }
+}
+
+impl DialogueSettings {
+    pub const ROUNDS: std::ops::RangeInclusive<u8> = 1..=24;
+    pub const CHAIN_TURNS: std::ops::RangeInclusive<u8> = 1..=200;
+    pub const CONTINUATIONS: std::ops::RangeInclusive<u8> = 0..=12;
+
+    pub fn validate(&self) -> Result<(), SettingsError> {
+        if !Self::ROUNDS.contains(&self.minimum_rounds)
+            || !Self::CHAIN_TURNS.contains(&self.maximum_chain_turns)
+            || !Self::CONTINUATIONS.contains(&self.maximum_continuations)
+        {
+            return Err(SettingsError::Validation("invalid dialogue limits".into()));
+        }
+        Ok(())
+    }
+}
+
 fn allow_existing_capability() -> bool { true }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -606,6 +642,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub minigames: MinigameSettings,
     #[serde(default)]
+    pub dialogue: DialogueSettings,
+    #[serde(default)]
     pub game_link: GameLinkSettings,
     pub mcp: super::McpSettings,
     #[serde(default)]
@@ -639,6 +677,7 @@ impl AppSettings {
             beats: BeatSettings::default(),
             game_link: GameLinkSettings::default(),
             minigames: MinigameSettings::default(),
+            dialogue: DialogueSettings::default(),
             mcp: super::McpSettings::default(),
             onboarding: OnboardingSettings::default(),
             voice: VoiceSettings {
@@ -695,7 +734,7 @@ impl AppSettings {
                 })+
             };
         }
-        validate!(beats, mcp, speech, native_workers, worker_inference, native_knowledge,
+        validate!(beats, dialogue, mcp, speech, native_workers, worker_inference, native_knowledge,
             tensorrt, memory, history_generation, document_generation, capture);
         if before.is_none_or(|old| old.tools != self.tools) {
             self.tools.validate().map_err(|error| SettingsError::Validation(error.to_string()))?;
@@ -764,6 +803,7 @@ sections! {
     super::McpSettings => mcp,
     GameLinkSettings => game_link,
     MinigameSettings => minigames,
+    DialogueSettings => dialogue,
     BeatSettings => beats,
 }
 

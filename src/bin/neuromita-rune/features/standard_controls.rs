@@ -15,6 +15,7 @@ pub enum GameCameraField { Enabled, Continuous, OnDemand }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ControlEdit {
     Minigame { field: MinigameField, observed: bool },
+    AutomaticDialogue { observed: bool },
     IgnoreRequests { observed: bool },
     GameLink { observed: bool },
     Screen { observed: bool },
@@ -49,6 +50,12 @@ impl ControlEdit {
                     MinigameField::SeaBattle => next.sea_battle = !observed,
                 }
                 StandardSettingsEdit::Minigames(next)
+            }
+            Self::AutomaticDialogue { observed } => {
+                let mut next = current.dialogue;
+                if next.automatic != observed { return None; }
+                next.automatic = !observed;
+                StandardSettingsEdit::Dialogue(next)
             }
             Self::IgnoreRequests { observed } => {
                 let mut next = current.game_link;

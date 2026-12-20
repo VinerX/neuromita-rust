@@ -4189,6 +4189,46 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
     }
 
     #[test]
+    fn dialogue_settings_controls_update_and_persist() {
+        use neuromita::settings::{DialogueSettings, SettingsArea};
+        let _exclusive = crate::CORE_TEST_MUTEX.blocking_lock();
+        let profile = Profile(std::env::temp_dir().join(format!("rune-dialogue-{}", uuid::Uuid::new_v4())));
+        std::fs::create_dir(&profile.0).unwrap();
+        let (mut rt, rx) = open(&profile);
+        wait_for(&mut rt, &rx, |s| s.standard_editable());
+        rt.update_if(|s, _| {
+            s.select_settings_tab(super::super::settings_state::Tab::Section(SettingsArea::Games));
+            true
+        });
+        rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+        fn click(rt: &mut Runtime<State>, key: &str) {
+            let target = key.to_owned();
+            rt.update_if(move |_, tx| { tx.scroll_into_view(&target); true });
+            rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+            tap(rt, key);
+        }
+        click(&mut rt, "settings-section-game-dialogues");
+        click(&mut rt, "dialogue-rounds-up");
+        wait_for(&mut rt, &rx, |s| s.standard_editable() && s.settings.as_ref().unwrap().values.dialogue.minimum_rounds == 2);
+        click(&mut rt, "dialogue-chain-turns-up");
+        wait_for(&mut rt, &rx, |s| s.standard_editable() && s.settings.as_ref().unwrap().values.dialogue.maximum_chain_turns == 25);
+        click(&mut rt, "dialogue-automatic");
+        wait_for(&mut rt, &rx, |s| s.standard_editable() && !s.settings.as_ref().unwrap().values.dialogue.automatic);
+        use super::super::standard_state::Number;
+        assert!(!rt.state.standard_number_enabled(Number::DialogueRounds));
+        assert!(!rt.state.standard_number_enabled(Number::DialogueChainTurns));
+        assert!(rt.state.standard_number_enabled(Number::DialogueContinuations));
+        click(&mut rt, "dialogue-continuations-down");
+        let expected = DialogueSettings { automatic: false, minimum_rounds: 2, maximum_chain_turns: 25, maximum_continuations: 2 };
+        wait_for(&mut rt, &rx, |s| s.standard_editable() && s.settings.as_ref().is_some_and(|v| v.values.dialogue == expected && v.persisted_revision == Some(v.revision)));
+        Screenshots::new().capture_at(&mut rt, "dialogue-settings", Some("dialogue-automatic"));
+        drop(rt); drop(rx);
+        let (mut rt, rx) = open(&profile);
+        wait_for(&mut rt, &rx, |s| s.standard_editable());
+        assert_eq!(rt.state.settings.as_ref().unwrap().values.dialogue, expected);
+    }
+
+    #[test]
     fn beat_settings_index_shared_profile_cache_and_persist() {
         let _exclusive=crate::CORE_TEST_MUTEX.blocking_lock();
         let profile=Profile(std::env::temp_dir().join(format!("rune-beats-{}",uuid::Uuid::new_v4())));

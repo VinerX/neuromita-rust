@@ -4,11 +4,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 macro_rules! preferences {
-    ($($name:ident: $ty:ty => $($field:ident).+),+ $(,)?) => {
+    ($($(#[$attr:meta])* $name:ident: $ty:ty => $($field:ident).+),+ $(,)?) => {
         #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
         #[serde(deny_unknown_fields)]
         pub(super) struct UserPreferences {
-            $($name: $ty,)+
+            $($(#[$attr])* $name: $ty,)+
         }
         impl UserPreferences {
             pub(super) fn read(source: &AppSettings) -> Self {
@@ -27,6 +27,8 @@ preferences! {
     reminders: RemindersSettings => reminders,
     onboarding: OnboardingSettings => onboarding,
     minigames: MinigameSettings => minigames,
+    #[serde(default)]
+    dialogue: DialogueSettings => dialogue,
     memory: MemorySettings => memory,
     history_generation: HistoryGenerationSettings => history_generation,
     document_results: u8 => document_generation.max_results,

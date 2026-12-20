@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 #[derive(Clone,Copy,Debug,Eq,PartialEq,Ord,PartialOrd)]
 pub(super) enum Number {
     ChatFont, BubbleWidth, ToolDepth, Dedup, Results, Content, Window,
+    DialogueRounds, DialogueChainTurns, DialogueContinuations,
     ScreenQuality, ScreenWidth, ScreenHeight,
     WebcamQuality, WebcamWidth, WebcamHeight,
     GameCameraFrames, GameCameraInterval, GameCameraBuffer, GameCameraQuality,
@@ -25,9 +26,10 @@ enum NumericChange {
 }
 
 impl Number {
-    const ALL: [Self; 24] = [
+    const ALL: [Self; 27] = [
         Self::ChatFont, Self::BubbleWidth, Self::ToolDepth, Self::Dedup,
         Self::Results, Self::Content, Self::Window,
+        Self::DialogueRounds, Self::DialogueChainTurns, Self::DialogueContinuations,
         Self::ScreenQuality, Self::ScreenWidth, Self::ScreenHeight,
         Self::WebcamQuality, Self::WebcamWidth, Self::WebcamHeight,
         Self::GameCameraFrames, Self::GameCameraInterval, Self::GameCameraBuffer, Self::GameCameraQuality,
@@ -38,6 +40,8 @@ impl Number {
             Self::ChatFont => "chat-font", Self::BubbleWidth => "chat-bubble-width",
             Self::ToolDepth => "tool-depth", Self::Dedup => "dedup-threshold",
             Self::Results => "rag-results", Self::Content => "rag-chars", Self::Window => "rag-window",
+            Self::DialogueRounds => "dialogue-rounds", Self::DialogueChainTurns => "dialogue-chain-turns",
+            Self::DialogueContinuations => "dialogue-continuations",
             Self::ScreenQuality => "screen-quality", Self::ScreenWidth => "screen-width",
             Self::ScreenHeight => "screen-height", Self::WebcamQuality => "webcam-quality",
             Self::WebcamWidth => "webcam-width", Self::WebcamHeight => "webcam-height",
@@ -59,6 +63,7 @@ impl Number {
             Self::Results | Self::Content | Self::Window | Self::RagTailMessages | Self::RagTailChars
                 | Self::RagCache | Self::RagRrfK
                 | Self::RagMinMethods | Self::RagRerankWeight | Self::RagRerankLimit => StandardSurface::Rag,
+            Self::DialogueRounds | Self::DialogueChainTurns | Self::DialogueContinuations => StandardSurface::Dialogue,
             Self::ScreenQuality | Self::ScreenWidth | Self::ScreenHeight => StandardSurface::Screen,
             Self::WebcamQuality | Self::WebcamWidth | Self::WebcamHeight => StandardSurface::Webcam,
             Self::GameCameraFrames | Self::GameCameraInterval | Self::GameCameraBuffer
@@ -69,6 +74,16 @@ impl Number {
         match self {
             Self::ChatFont => (6, 96, 1), Self::BubbleWidth => (0, 8192, 50),
             Self::ToolDepth => (1, 5, 1), Self::Dedup => (500, 1000, 10),
+            Self::DialogueRounds | Self::DialogueChainTurns | Self::DialogueContinuations => {
+                use neuromita::settings::DialogueSettings;
+                let range = match self {
+                    Self::DialogueRounds => DialogueSettings::ROUNDS,
+                    Self::DialogueChainTurns => DialogueSettings::CHAIN_TURNS,
+                    Self::DialogueContinuations => DialogueSettings::CONTINUATIONS,
+                    _ => unreachable!(),
+                };
+                ((*range.start()).into(), (*range.end()).into(), 1)
+            },
             Self::Results => (1, 8, 1), Self::Content => (64, 1200, 16), Self::Window => (1, 64, 1),
             Self::ScreenQuality | Self::WebcamQuality | Self::GameCameraQuality => (1, 100, 5),
             Self::ScreenWidth | Self::ScreenHeight | Self::WebcamWidth | Self::WebcamHeight => (2, 4096, 16),
@@ -92,6 +107,9 @@ impl Number {
             Self::ChatFont => v.interface.font_size.into(),
             Self::BubbleWidth => v.interface.chat_presentation.max_bubble_width.into(),
             Self::ToolDepth => v.tools.max_depth.into(),
+            Self::DialogueRounds => v.dialogue.minimum_rounds.into(),
+            Self::DialogueChainTurns => v.dialogue.maximum_chain_turns.into(),
+            Self::DialogueContinuations => v.dialogue.maximum_continuations.into(),
             Self::Dedup => v.memory.threshold_per_mille.into(),
             Self::Results => v.history_generation.max_results.into(),
             Self::Content => v.history_generation.max_content_chars.into(),
@@ -162,6 +180,16 @@ impl Number {
         Self::ChatFont=>Section::InterfaceFontSize(n as u16),
         Self::BubbleWidth=>{let mut p=v.interface.chat_presentation;p.max_bubble_width=n as u16;Section::ChatPresentation(p)},
         Self::ToolDepth=>{let mut p=v.tools.clone();p.max_depth=n as u8;Section::Tools(p)},
+        Self::DialogueRounds | Self::DialogueChainTurns | Self::DialogueContinuations => {
+            let mut next = v.dialogue;
+            match self {
+                Self::DialogueRounds => next.minimum_rounds = n as u8,
+                Self::DialogueChainTurns => next.maximum_chain_turns = n as u8,
+                Self::DialogueContinuations => next.maximum_continuations = n as u8,
+                _ => unreachable!(),
+            }
+            Section::Dialogue(next)
+        },
         Self::Dedup=>{let mut p=v.memory;p.threshold_per_mille=n as u16;Section::Memory(p)},
         Self::Results | Self::Content | Self::Window | Self::RagTailMessages | Self::RagTailChars => {
             let mut next = v.history_generation;
@@ -308,14 +336,14 @@ impl ReminderUi {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum StandardSurface { Chat, Request, Memory, Rag, Web, Reminders, GameMod, Minigames, Screen, Webcam, GameCamera, Visibility, Privacy }
+pub(super) enum StandardSurface { Chat, Request, Memory, Rag, Web, Reminders, GameMod, Dialogue, Minigames, Screen, Webcam, GameCamera, Visibility, Privacy }
 impl StandardSurface {
     fn section(self) -> (&'static str, bool) {
         match self {
             Self::Chat => ("chat", false), Self::Request => ("models-request", true),
             Self::Memory => ("models-memory", true), Self::Rag => ("models-rag", true),
             Self::Web => ("models-web", false), Self::Reminders => ("models-reminders", false),
-            Self::GameMod => ("game-mod", true), Self::Minigames => ("game-minigames", true),
+            Self::GameMod => ("game-mod", true), Self::Dialogue => ("game-dialogues", false), Self::Minigames => ("game-minigames", true),
             Self::Screen => ("images-screen", true),
             Self::Webcam => ("images-camera", true),
             Self::GameCamera => ("images-mita", false),
@@ -327,7 +355,7 @@ impl StandardSurface {
         use neuromita::settings::SettingsArea;
         match self {
             Self::Chat | Self::Visibility | Self::Privacy => Tab::General,
-            Self::GameMod | Self::Minigames => Tab::Section(SettingsArea::Games),
+            Self::GameMod | Self::Dialogue | Self::Minigames => Tab::Section(SettingsArea::Games),
             Self::Screen | Self::Webcam | Self::GameCamera => Tab::Section(SettingsArea::Images),
             _ => Tab::Section(SettingsArea::Models),
         }
@@ -417,6 +445,7 @@ impl State {
             let v=&snapshot.values;
             match f {
                 Number::ToolDepth=>v.tools.enabled,
+                Number::DialogueRounds | Number::DialogueChainTurns => v.dialogue.automatic,
                 Number::Dedup=>v.memory.model_add_dedup_enabled,
                 Number::GameCameraInterval => v.capture.effective_game_camera().enabled && v.capture.game_camera.continuous,
                 Number::GameCameraFrames | Number::GameCameraBuffer | Number::GameCameraQuality => {
@@ -756,6 +785,7 @@ impl State {
         let allowed = match action {
             ControlEdit::Minigame { .. } => stamp.surface == StandardSurface::Minigames,
             ControlEdit::IgnoreRequests { .. } => stamp.surface == StandardSurface::GameMod,
+            ControlEdit::AutomaticDialogue { .. } => stamp.surface == StandardSurface::Dialogue,
             ControlEdit::GameLink { .. } | ControlEdit::Asr { .. } => false,
             ControlEdit::Screen { .. } | ControlEdit::ScreenOnSend { .. } => stamp.surface == StandardSurface::Screen,
             ControlEdit::Webcam { .. } => stamp.surface == StandardSurface::Webcam,

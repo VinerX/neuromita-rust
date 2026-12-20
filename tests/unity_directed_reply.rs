@@ -811,3 +811,47 @@ async fn unity_continuous_camera_frames_follow_the_recipient_and_turn() {
     app.shutdown().await.unwrap();
     std::fs::remove_dir_all(root).ok();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unity_dialogue_settings_reach_the_game_and_preserve_direct_replies() {
+    use neuromita::settings::{DialogueSettings, SettingsApi};
+    use tokio::{io::{AsyncWriteExt, BufReader}, net::TcpStream};
+
+    let _lock = TEST_LOCK.lock().await;
+    let (sent, mut calls) = mpsc::unbounded_channel();
+    let mut config = config(sent);
+    config.game_link = Some(neuromita::game_link::GameLinkConfig::new("127.0.0.1:0".parse().unwrap()));
+    let app = ApplicationLifecycle::start(config).await.unwrap();
+    let (read, mut write) = TcpStream::connect(app.game_link().unwrap().address()).await.unwrap().into_split();
+    let mut reader = BufReader::new(read);
+    write.write_all(b"{\"action\":\"hello\",\"client_role\":\"game\"}\n").await.unwrap();
+    receive_unity(&mut reader, "hello_ack", false).await;
+    let initial = receive_unity(&mut reader, "loaded_settings", false).await;
+    assert_eq!(initial["body"]["MITA_DIALOGUE_AUTO"], true);
+    assert_eq!(initial["body"]["DIALOGUE_AUTO_ROUNDS"], 1);
+    assert_eq!(initial["body"]["DIALOGUE_MAX_CHAIN_TURNS"], 24);
+    assert_eq!(initial["body"]["DIALOGUE_MAX_CONTINUES"], 3);
+
+    SettingsApi::edit::<DialogueSettings>(|settings| {
+        settings.automatic = false;
+        settings.minimum_rounds = 2;
+        settings.maximum_chain_turns = 5;
+        settings.maximum_continuations = 0;
+    }).unwrap();
+    let changed = receive_unity(&mut reader, "loaded_settings", false).await;
+    assert_eq!(changed["body"]["MITA_DIALOGUE_AUTO"], false);
+    assert_eq!(changed["body"]["DIALOGUE_AUTO_ROUNDS"], 2);
+    assert_eq!(changed["body"]["DIALOGUE_MAX_CHAIN_TURNS"], 5);
+    assert_eq!(changed["body"]["DIALOGUE_MAX_CONTINUES"], 0);
+    assert!(SettingsApi::edit::<DialogueSettings>(|settings| settings.maximum_continuations = 13).is_err());
+
+    let task = json!({
+        "action":"create_task","req_id":Uuid::new_v4(),"type":"answer","character":"Kind","sender":"Player",
+        "participants":["Kind"],"data":{"message":"Can you hear me?"},"context":{}
+    });
+    write.write_all(format!("{task}\n").as_bytes()).await.unwrap();
+    let call = timeout(Duration::from_secs(10), calls.recv()).await.unwrap().unwrap();
+    call.reply.send(Arc::from("Yes.")).unwrap();
+    assert_eq!(receive_unity(&mut reader, "task_update", true).await["status"], "SUCCESS");
+    app.shutdown().await.unwrap();
+}

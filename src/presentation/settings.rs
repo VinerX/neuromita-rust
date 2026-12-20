@@ -381,6 +381,7 @@ pub enum StandardSettingsEdit {
     Mcp(crate::settings::McpSettings),
     GameLink(crate::settings::GameLinkSettings),
     Minigames(crate::settings::MinigameSettings),
+    Dialogue(crate::settings::DialogueSettings),
     Beats(crate::settings::BeatSettings),
     Reminders(crate::settings::RemindersSettings),
 }
@@ -396,6 +397,7 @@ impl StandardSettingsEdit {
             Self::Mcp(v) => values.mcp = v.clone(),
             Self::GameLink(v) => values.game_link = *v,
             Self::Minigames(v) => values.minigames = *v,
+            Self::Dialogue(v) => values.dialogue = *v,
             Self::Beats(v) => values.beats = v.clone(),
             Self::Reminders(v) => values.reminders = v.clone(),
         }
@@ -675,6 +677,7 @@ impl SettingsPresenter {
             StandardSettingsEdit::Mcp(v) => { self.owner.replace(revision, v)?; }
             StandardSettingsEdit::GameLink(v) => { self.owner.replace(revision, v)?; }
             StandardSettingsEdit::Minigames(v) => { self.owner.replace(revision, v)?; }
+            StandardSettingsEdit::Dialogue(v) => { self.owner.replace(revision, v)?; }
             StandardSettingsEdit::Beats(v) => { self.owner.replace(revision, v)?; }
             StandardSettingsEdit::Reminders(v) => { self.owner.replace(revision, v)?; }
         }
