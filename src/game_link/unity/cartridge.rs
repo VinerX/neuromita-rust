@@ -90,13 +90,23 @@ fn integer(obj: &Object, key: &str, default: usize) -> Option<usize> {
 }
 
 impl<'a> CartridgeSession<'a> {
+    pub const MAX_HISTORY: usize = 40;
+
+    pub fn valid_character(character: &str) -> bool {
+        legacy(character) || character.strip_prefix("Cartridge_").is_some_and(valid_id)
+    }
+
+    pub fn recognizes(character: &str) -> bool {
+        character.starts_with("Cartridge_") || legacy(character)
+    }
+
     /// Classify before decoding a closed CharacterId. Ordinary turns never
     /// inherit a catalog, even if a client supplied one in their context.
     pub fn from_context(
         character: &'a str,
         context: &'a Map<String, Value>,
     ) -> Result<Option<Self>, CartridgeError> {
-        if !character.starts_with("Cartridge_") && !legacy(character) {
+        if !Self::recognizes(character) {
             return Ok(None);
         }
         let payload = context
@@ -172,7 +182,7 @@ impl<'a> CartridgeSession<'a> {
                 integer(row, "contextCharacters", 12000).ok_or(InvalidLimits)?;
             // Unity string.Length counts UTF-16 code units, including surrogate pairs.
             let length = prompt.encode_utf16().count();
-            if !(2..=40).contains(&history_messages)
+            if !(2..=Self::MAX_HISTORY).contains(&history_messages)
                 || !(1000..=32000).contains(&context_characters)
                 || length > 16000
                 || length + 1000 > context_characters
