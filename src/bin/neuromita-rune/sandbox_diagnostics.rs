@@ -190,7 +190,7 @@ fn section_style(name: &str, role: &str) -> Option<(Group, &'static str, char, &
         "RETRIEVED DOCUMENT EVIDENCE" | "RETRIEVED TIMELINE EVIDENCE" => (Group::Context, "retrieved evidence", '\u{f002}', "#2DD4BF"),
         "SKILLS" | "GAME SKILLS" => (Group::Prompt, "skills catalog", '\u{f12e}', "#C084FC"),
         "Available Tools" => (Group::Prompt, "tools", '\u{f0ad}', BLUE),
-        "Unity Runtime Rules" | "Unity Intent Contract" => (Group::Prompt, "Unity contract", '\u{f11b}', "#8B5CF6"),
+        "Unity Runtime Rules" | "Unity Intent Contract" | "Unity Static Catalog" | "Unity Scene Mechanics" => (Group::Prompt, "Unity contract", '\u{f11b}', "#8B5CF6"),
         "WORKING STATE PROTOCOL" => (Group::Prompt, "working state protocol", '\u{f017}', "#22D3EE"),
         "LOADED SKILLS" => (if role == "system" { Group::Prompt } else { Group::History }, "loaded skills", '\u{f12e}', "#C084FC"),
         "Event" => (Group::History, "history", '\u{f0e7}', GREEN),
