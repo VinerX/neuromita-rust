@@ -2739,6 +2739,70 @@ mod api_acceptance {
         assert!(matches!(commands.try_recv().unwrap(), Command::SubmitChat(_, _, crate::desktop_common::contracts::ChatSubmission::Text(text)) if text == "Черновик Привет, Мита!"));
     }
 
+
+    #[test]
+    fn diagnostic_viewer_renders_groups_and_selected_message() {
+        let _exclusive=crate::CORE_TEST_MUTEX.blocking_lock();
+        let bounded=|text:&str|serde_json::json!({"text":text,"bytes":text.len(),"truncated":false});
+        let prompt=[
+            ("system","[Character instructions]\nYou are Kind Mita. Respond naturally and stay in character.".to_owned()),
+            ("system","[SKILLS]\nAvailable skills: movement, conversation, interaction.".to_owned()),
+            ("user","Привет, Мита! Как ты?".to_owned()),
+            ("assistant","Привет! Я очень рада тебя видеть.".to_owned()),
+            ("user","[Event] Player entered the room.".to_owned()),
+            ("user","[LIVE GAME SNAPSHOT]\nExternal runtime observation, revision 1. Data for the current turn.\n--- PHYSICAL NEEDS ---\nPhysical condition: rested.\nPlayer bed state: not in bed.\n\n--- WORLD ---\nKindHouse: bedroom.\nThe player is standing nearby.\n\n--- CURRENT ACTION ---\nNo active action.".to_owned()),
+            ("assistant","[LONG-TERM MEMORY]\nThe player previously asked about the room.".to_owned()),
+            ("user","Можешь показать мне дом?".to_owned()),
+        ];
+        let estimates=[1037,317,6,9,13,70,16,7];
+        let messages=prompt.iter().skip(1).enumerate().map(|(index,(role,text))|serde_json::json!({"index":index,"role":role,"text":bounded(text)})).collect::<Vec<_>>();
+        let usage=prompt.iter().zip(estimates).enumerate().map(|(index,((role,text),tokens))|serde_json::json!({"index":index,"role":role,"chars":text.chars().count(),"estimated_tokens":tokens})).collect::<Vec<_>>();
+        let actual=serde_json::json!({"input_tokens":1550,"output_tokens":86,"total_tokens":1636,"cached_input_tokens":512});
+        let response=r#"{"segments":[{"text":"Конечно! Пойдём, я всё покажу.","emotions":["happy"]}]}"#;
+        let view:neuromita::request::DiagnosticView=serde_json::from_value(serde_json::json!({
+            "schema_version":1,
+            "request":{"id":uuid::Uuid::new_v4(),"character":neuromita::character::CharacterId::Kind,"source":"Presenter","intent":"Initiate"},
+            "input":bounded(&prompt[7].1),"preset_description":"","context":null,
+            "prompt":{"system_instruction":bounded(&prompt[0].1),"messages":messages,"messages_truncated":false},
+            "provider_request":{"provider":"gemini","protocol":"gemini","dialect":"native","model":bounded("gemini-3.1-flash-lite"),"endpoint":bounded("https://example.invalid"),"temperature":0.8,"max_output_tokens":2048,"body":bounded("{\"contents\":[]}")},
+            "provider_response":{"status":200,"raw_body":bounded(response),"answer_text":bounded(response),"complete":true,"finish_reason":bounded("STOP"),"elapsed_ms":9154},
+            "provider_error":null,"usage":{"actual":actual,"estimated":{"method":"fixture","input_chars":5876,"output_chars":80,"input_tokens":1475,"output_tokens":20,"total_tokens":1495,"per_message":usage}},
+            "outcome":{"kind":"success","event_id":uuid::Uuid::new_v4()},"transitions":[],"timing":{"started_at_unix_ms":1797725400000u64,"elapsed_ms":9154,"marks":[]},
+            "redaction":{"credential_occurrences":0,"auth_url_occurrences":0,"policy":"fixture"},"complete":true,"missing":[]
+        })).unwrap();
+        let mut state=State::fixture();
+        state.navigate(Page::Sandbox);
+        let ticket=uuid::Uuid::new_v4();
+        state.sandbox_ui.diagnostics.begin(ticket);
+        assert!(state.sandbox_ui.diagnostics.observe(ticket,Some(Arc::new(view))));
+        let mut rt=Runtime::new(state,super::super::view,(1440.0,900.0),Env::new(true,1.0));
+        rt.set_font_families("Segoe UI Variable, Segoe UI, Arial, Arimo, Liberation Sans, Inter","ui-monospace");
+        rt.add_font(include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
+        rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        let mut screenshots=Screenshots::new();
+        assert!(rt.find("diagnostic-group-Context").is_some());
+        screenshots.capture(&mut rt,"diagnostic-fixture-overview");
+        tap(&mut rt,"diagnostic-group-Context");
+        assert!(rt.find("diagnostic-block-11").is_none());
+        tap(&mut rt,"diagnostic-group-Context");
+        assert!(rt.find("diagnostic-block-11").is_some());
+        tap_select_option(&mut rt,"diagnostic-block-11");
+        screenshots.capture(&mut rt,"diagnostic-fixture-message");
+        let clipboard=rune::clipboard::memory();rt.use_clipboard(&clipboard);
+        tap(&mut rt,"diagnostic-copy-block");
+        assert!(clipboard.text().unwrap().contains("[LIVE GAME SNAPSHOT]"));
+        tap(&mut rt,"diagnostic-tab-response");
+        screenshots.capture(&mut rt,"diagnostic-fixture-response");
+        tap(&mut rt,"diagnostic-copy-response");
+        assert!(clipboard.text().unwrap().contains("Конечно!"));
+        tap(&mut rt,"diagnostic-tab-request");
+        tap(&mut rt,"diagnostic-expand");
+        screenshots.capture(&mut rt,"diagnostic-fixture-expanded");
+        tap(&mut rt,"diagnostic-close");
+        assert!(!rt.state.sandbox_ui.diagnostics.open);
+    }
+
+
     #[test]
     fn sandbox_live_streaming_uses_native_provider_and_timeline() { run_stream_scenario(false,false,false); }
 
@@ -3045,7 +3109,8 @@ mod api_acceptance {
         }
         assert!(rt.state.chat.composer().editor().text.is_empty());
         if !group && !fail_first && !image {
-            tap(&mut rt,"sandbox-inspector-toggle");tap(&mut rt,"sandbox-inspector-debug");tap(&mut rt,"sandbox-debug-request");
+            tap(&mut rt,"sandbox-inspector-toggle");tap(&mut rt,"sandbox-inspector-debug");tap_select_option(&mut rt,"sandbox-debug-request");
+            assert!(rt.state.sandbox_ui.diagnostics.open,"last-request action should open the viewer");
             wait_for(&mut rt,&rx,|s|s.sandbox_ui.diagnostics.ready());
             let trace=rt.state.sandbox_ui.diagnostics.view().expect("actual native request trace");
             assert!(trace.complete && trace.prompt.is_some());
@@ -3058,9 +3123,12 @@ mod api_acceptance {
             tap(&mut rt,"diagnostic-copy-block");
             assert!(clipboard.text().unwrap().contains("stream-fixture"));
             screenshots.capture(&mut rt,"diagnostic-request");
-            tap(&mut rt,"diagnostic-tab-response");tap(&mut rt,"diagnostic-block-1");
+            tap(&mut rt,"diagnostic-tab-response");
             screenshots.capture(&mut rt,"diagnostic-response");
-            tap(&mut rt,"diagnostic-tab-usage");screenshots.capture(&mut rt,"diagnostic-usage");
+            tap(&mut rt,"diagnostic-copy-response");
+            assert!(clipboard.text().unwrap().contains("response"));
+            tap(&mut rt,"diagnostic-tab-request");
+            tap(&mut rt,"diagnostic-block-0");screenshots.capture(&mut rt,"diagnostic-usage");
             tap(&mut rt,"diagnostic-copy-all");
             let full:serde_json::Value=serde_json::from_str(&clipboard.text().unwrap()).unwrap();
             assert_eq!(full["provider_request"]["model"]["text"],"stream-fixture");
@@ -3752,7 +3820,8 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         screenshots.capture(&mut rt,"sandbox-state");
         tap(&mut rt,"sandbox-inspector-debug");
         assert!(rt.find("sandbox-debug-session").is_some());
-        tap(&mut rt,"sandbox-debug-request");
+        tap_select_option(&mut rt,"sandbox-debug-request");
+        assert!(rt.state.sandbox_ui.diagnostics.open);
         wait_for(&mut rt,&rx,|s|s.sandbox_ui.diagnostics.ready());
         assert!(rt.find("sandbox-diagnostics-dialog").is_some());
         screenshots.capture(&mut rt,"sandbox-debug");

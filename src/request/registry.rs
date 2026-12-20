@@ -565,7 +565,7 @@ mod tests {
         record.provider_replied(ProviderReply {
             status: Some(200),
             raw_body: format!("{} fixture-secret", "a".repeat(40000)).into(),
-            answer_text: Some("reply".into()),
+            answer_text: Some("reply fixture-secret".into()),
             complete: true,
             finish_reason: None,
             usage: Some(ProviderUsage { input_tokens: Some(123), output_tokens: Some(9), total_tokens: Some(132), cached_input_tokens: Some(20) }),
@@ -594,6 +594,9 @@ mod tests {
         assert_eq!(prompt.messages[1].text.text, "later instruction");
         assert!(!original.provider_request.as_ref().unwrap().body.truncated);
         assert!(!original.provider_response.as_ref().unwrap().raw_body.truncated);
+        let answer=original.provider_response.as_ref().unwrap().answer_text.as_ref().unwrap();
+        assert!(answer.text.starts_with("reply "));
+        assert!(!answer.text.contains("fixture-secret"));
         assert_eq!(original.usage.estimated.per_message.len(), 3);
         drop(registry);
         let reopened = RequestRegistry::with_archive(4, DiagnosticsLimits::default(), Some(root.clone()));

@@ -578,6 +578,8 @@ pub struct ProviderRequestTrace {
 pub struct ProviderResponseTrace {
     pub status: Option<u16>,
     pub raw_body: BoundedText,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_text: Option<BoundedText>,
     pub complete: bool,
     pub finish_reason: Option<BoundedText>,
     pub elapsed_ms: u64,
@@ -865,6 +867,9 @@ impl RequestTrace {
                 &reply.raw_body,
                 if self.archive.is_some() { usize::MAX } else { self.limits.max_body_bytes },
             ),
+            answer_text: reply.answer_text.as_ref().map(|answer| BoundedText::capture(
+                &mut self.redactor, answer, if self.archive.is_some() { usize::MAX } else { limit },
+            )),
             complete: reply.complete,
             finish_reason: reply
                 .finish_reason
@@ -875,6 +880,7 @@ impl RequestTrace {
         self.provider_response = Some(if let Some(archive) = &mut self.archive {
             let bounded = ProviderResponseTrace {
                 raw_body: response.raw_body.bounded(self.limits.max_body_bytes),
+                answer_text: response.answer_text.as_ref().map(|answer|answer.bounded(limit)),
                 ..response.clone()
             };
             archive.provider_response = Some(Arc::new(response));
