@@ -9,7 +9,6 @@ use neuromita::{
         apply_message_transforms,
         gemini::{GeminiTemplate, GenerationSettings},
     },
-    request::TurnIntent,
     timeline::TimelineConfig,
 };
 use ring::digest::{self, SHA256};
@@ -29,6 +28,7 @@ struct Synthetic {
     calls: mpsc::UnboundedSender<Call>,
     response: String,
     lore: Value,
+    database: std::path::PathBuf,
 }
 
 fn messages(prompt: &[PromptMessage]) -> Value {
@@ -95,60 +95,49 @@ impl GenerationProvider for Synthetic {
 
     fn generate(&self, input: GenerationInput, template: ProviderTemplate) -> ProviderFuture<'_> {
         Box::pin(async move {
-            // This fixture consumes the admitted turn only, without replaying prior dialogue.
-            let owner = input
-                .runtime_context
-                .as_ref()
-                .and_then(|runtime| runtime.hardcore_scope.as_ref())
-                .map(hardcore_owner)
-                .unwrap_or_else(|| input.character_id.to_string());
-            let mut prompt = vec![PromptMessage {
-                role: PromptRole::System,
-                text: "synthetic state".into(),
-            }];
-            if let Some(runtime) = &input.runtime_context {
-                if let Some(lore) = runtime
-                    .world
-                    .get("worldMita")
-                    .and_then(Value::as_str)
-                    .or(runtime.scene.as_deref())
-                    .and_then(|world| self.lore[world].as_str())
-                {
-                    prompt.push(PromptMessage {
-                        role: PromptRole::System,
-                        text: lore.into(),
-                    });
-                }
-                prompt.push(PromptMessage {
-                    role: PromptRole::User,
-                    text: runtime.render(),
-                });
-            }
-            if let TurnIntent::React(id) = input.focus.intent
-                && let Some(event) = input
-                    .view
-                    .world_events()
-                    .into_iter()
-                    .find(|e| e.event_id == id)
-            {
-                prompt.push(PromptMessage {
-                    role: PromptRole::User,
-                    text: json!(event.payload).to_string().into(),
-                });
-            }
-            // Reply requests carry the visible message by event ID, not in current_input.
-            let text = match input.focus.intent {
-                TurnIntent::Reply(id) => input
-                    .view
-                    .message_by_event(id)
-                    .map(|message| Arc::from(message.content.as_str()))
-                    .unwrap_or_else(|| input.current_input.clone()),
-                _ => input.current_input.clone(),
+            let mut input = input;
+            let runtime = input.runtime_context.as_deref();
+            let owner = if let Some(scope) = runtime.and_then(|r| r.hardcore_scope.as_ref()) {
+                let stamp = json!(scope);
+                let actual = input.context.actor_key();
+                let db = rusqlite::Connection::open_with_flags(
+                    &self.database,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .unwrap();
+                // Do not infer the actual history owner from the caller's requested instance.
+                let (actor, template, epoch): (String, String, i64) = db
+                    .query_row(
+                        "SELECT actor_id,template_id,epoch FROM timeline_unity_hardcore_actors
+                     WHERE session_id=?1 AND owner_id=?2",
+                        (actual.session.0.to_string(), actual.actor.0.to_string()),
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .expect("missing provider actor binding");
+                assert_eq!(json!(actual.session), stamp["session_id"]);
+                assert_eq!(actor, stamp["actor_instance_id"]);
+                assert_eq!(template, input.character_id.to_string());
+                assert_eq!(epoch, stamp["epoch"]);
+                hardcore_owner(scope)
+            } else {
+                input.character_id.to_string()
             };
-            prompt.push(PromptMessage {
-                role: PromptRole::User,
-                text,
-            });
+            // Only the prompt assets are synthetic. History, events, visibility,
+            // roles and the current task use the same builder as production.
+            let lore = runtime
+                .and_then(|r| {
+                    r.world
+                        .get("worldMita")
+                        .and_then(Value::as_str)
+                        .or(r.scene.as_deref())
+                })
+                .and_then(|world| self.lore[world].as_str());
+            input.prompt = Some(neuromita::generation::PreparedPrompt::new(
+                "offline-parity".into(),
+                vec!["synthetic state".into()],
+                lore.into_iter().map(str::to_owned).collect(),
+            ));
+            let prompt = input.text_prompt();
             self.dispatch(json!({"owner":owner}), prompt, template)
                 .await
         })
@@ -195,6 +184,7 @@ pub fn config(
         calls,
         response: plan["stub"]["response"].as_str().unwrap().into(),
         lore: plan["lore"].clone(),
+        database: database.to_owned(),
     });
     let capacity = NonZeroUsize::new(plan["steps"].as_array().unwrap().len()).unwrap();
     let bind = "127.0.0.1:0".parse().unwrap();

@@ -193,6 +193,13 @@ pub struct CharacterContext {
     pub(crate) game_guard: Option<crate::identity::EventId>,
 }
 
+impl CharacterContext {
+    /// Timeline owner that actually captured this context, independent of the requested template.
+    pub fn actor_key(&self) -> crate::timeline::domain::ActorKey {
+        self.turn.owner
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CharacterView {
     pub read_version: ContextReadVersion,
