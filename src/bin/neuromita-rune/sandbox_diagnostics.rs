@@ -174,28 +174,36 @@ fn marker(text: &str) -> Option<&str> {
     (name.len()<=80 && !name.contains('\n')).then_some(name)
 }
 
-fn classify(role: &str, text: &str, current_input: bool) -> (Group, Option<String>, &'static str, char, &'static str) {
-    let head=marker(text);
-    let known=match head {
-        Some("LIVE GAME SNAPSHOT" | "Unity Runtime Capabilities" | "Unity Runtime Events" | "GROUP CONVERSATION") => Some((Group::Context,"Unity runtime")),
-        Some("WORKING STATE") => Some((Group::Context,"working state")),
-        Some("Behavior State" | "Current State" | "System State" | "Active Cognitive Effects" | "Recent Effect Aftermath") => Some((Group::Context,"character state")),
-        Some("Multi-Character Environment" | "Character World Context" | "Character Environment") => Some((Group::Context,"runtime environment")),
-        Some("PENDING REMINDERS") => Some((Group::Context,"reminders")),
-        Some("LONG-TERM MEMORY" | "MEMORY ISLANDS" | "ENTITY RELATIONS" | "Relevant Memories") => Some((Group::Context,"memories")),
-        Some("RETRIEVED DOCUMENT EVIDENCE" | "RETRIEVED TIMELINE EVIDENCE") => Some((Group::Context,"retrieved evidence")),
-        Some("SKILLS") => Some((Group::Prompt,"skills catalog")),
-        Some("Unity Runtime Rules" | "Unity Intent Contract") => Some((Group::Prompt,"Unity contract")),
-        Some("WORKING STATE PROTOCOL") => Some((Group::Prompt,"working state protocol")),
-        Some("LOADED SKILLS") if role=="system" => Some((Group::Prompt,"loaded skills")),
-        Some("LOADED SKILLS") => Some((Group::History,"loaded skills")),
-        Some("Event") => Some((Group::History,"history")),
-        Some(name) if name.starts_with("Event:") || name.starts_with("Past session event") => Some((Group::History,"history")),
-        _ => None,
+fn section_style(name: &str, role: &str) -> Option<(Group, &'static str, char, &'static str)> {
+    let style = match name {
+        "LIVE GAME SNAPSHOT" | "Unity Runtime Capabilities" | "Unity Runtime Events" => (Group::Context, "Unity runtime", '\u{f11b}', "#8B5CF6"),
+        "Scene State" | "Character World Context" | "NeuroMita World State" | "MiSide World State" => (Group::Context, "world state", '\u{f015}', "#4ADE80"),
+        "GROUP CONVERSATION" | "Multi-Character Environment" => (Group::Context, "participants", '\u{f500}', "#FBBF24"),
+        "Character Environment" => (Group::Context, "runtime environment", '\u{f06c}', "#2DD4BF"),
+        "WORKING STATE" | "Current State" => (Group::Context, "working state", '\u{f017}', "#22D3EE"),
+        "Behavior State" => (Group::Context, "behavior state", '\u{f080}', "#F472B6"),
+        "System State" => (Group::Context, "system state", '\u{f1e6}', "#38BDF8"),
+        "Active Cognitive Effects" | "Recent Effect Aftermath" => (Group::Context, "cognitive effects", '\u{f06e}', "#F472B6"),
+        "PENDING REMINDERS" => (Group::Context, "reminders", '\u{f0f3}', AMBER),
+        "LONG-TERM MEMORY" | "MEMORY ISLANDS" | "Relevant Memories" => (Group::Context, "memories", '\u{f5dc}', GREEN),
+        "ENTITY RELATIONS" => (Group::Context, "entity relations", '\u{f542}', PURPLE),
+        "RETRIEVED DOCUMENT EVIDENCE" | "RETRIEVED TIMELINE EVIDENCE" => (Group::Context, "retrieved evidence", '\u{f002}', "#2DD4BF"),
+        "SKILLS" | "GAME SKILLS" => (Group::Prompt, "skills catalog", '\u{f12e}', "#C084FC"),
+        "Available Tools" => (Group::Prompt, "tools", '\u{f0ad}', BLUE),
+        "Unity Runtime Rules" | "Unity Intent Contract" => (Group::Prompt, "Unity contract", '\u{f11b}', "#8B5CF6"),
+        "WORKING STATE PROTOCOL" => (Group::Prompt, "working state protocol", '\u{f017}', "#22D3EE"),
+        "LOADED SKILLS" => (if role == "system" { Group::Prompt } else { Group::History }, "loaded skills", '\u{f12e}', "#C084FC"),
+        "Event" => (Group::History, "history", '\u{f0e7}', GREEN),
+        name if name.starts_with("Event:") || name.starts_with("Past session event") => (Group::History, "history", '\u{f0e7}', GREEN),
+        _ => return None,
     };
-    if let Some((group,section))=known {
-        let icon=if section=="history"{'\u{f0e7}'}else{group.icon()};
-        return (group, head.map(str::to_owned), group.color(), icon, section);
+    Some(style)
+}
+
+fn classify(role: &str, text: &str, current_input: bool) -> (Group, Option<String>, &'static str, char, &'static str) {
+    let head = marker(text);
+    if let Some((group, section, icon, color)) = head.and_then(|name| section_style(name, role)) {
+        return (group, head.map(str::to_owned), color, icon, section);
     }
     if role=="system" {
         return (Group::Prompt, head.map(str::to_owned), BLUE, '\u{f013}',"character prompts");
@@ -228,7 +236,7 @@ fn instruction_title(s:&State,text:&str)->String {
     preview
 }
 
-fn speaker(s:&State,text:&str)->Option<(String,&'static str,char)> {
+fn speaker(s:&State,text:&str,owner:CharacterId)->Option<(String,&'static str,char)> {
     let head=marker(text)?;
     let identity=head.strip_prefix("Собеседник: ").or_else(||head.strip_prefix("Interlocutor: "))?;
     let name=identity.split(" -> ").next()?.split(';').next()?.trim();
@@ -239,7 +247,9 @@ fn speaker(s:&State,text:&str)->Option<(String,&'static str,char)> {
         return Some(("World".into(),GREEN,'\u{f0e7}'));
     }
     let id=CharacterId::parse(name)?;
-    Some((s.t(character_definition(id).name),PURPLE,'\u{f544}'))
+    const OTHER_ACTORS: [&str; 10] = ["#F472B6", "#38BDF8", "#FB923C", "#2DD4BF", "#E879F9", "#A3E635", "#FCA5A5", "#FBBF24", "#818CF8", "#C4B5FD"];
+    let color = if id == owner { PURPLE } else { OTHER_ACTORS[id.index()] };
+    Some((s.t(character_definition(id).name),color,'\u{f544}'))
 }
 
 fn messages(s:&State, view:&DiagnosticView)->Vec<MessageBlock> {
@@ -256,7 +266,7 @@ fn messages(s:&State, view:&DiagnosticView)->Vec<MessageBlock> {
             "system" => instruction_title(s,&value.text),
             "assistant" => s.t(character_definition(view.request.character).name),
             _ => {
-                if let Some((name,actor_color,actor_icon))=speaker(s,&value.text) {
+                if let Some((name,actor_color,actor_icon))=speaker(s,&value.text,view.request.character) {
                     color=actor_color;
                     icon=actor_icon;
                     name
@@ -336,8 +346,21 @@ fn code(value:&str,query:&str,highlight:bool)->El {
         }
     } else {
         for (start,line) in value.split_inclusive('\n').scan(0usize,|offset,line|{let start=*offset;*offset+=line.len();Some((start,line))}) {
-            if marker(line).is_some() || line.trim().starts_with("---") {
-                spans.push(rune::Span::new(start,start+line.trim_end().len()).color(c(GREEN)));
+            let heading = line.trim();
+            let color = if let Some(name) = marker(heading) {
+                Some(section_style(name.trim_start_matches('/'), "system").map(|(_, _, _, color)| color).unwrap_or(GREEN))
+            } else if let Some(name) = heading.strip_prefix("---").and_then(|value| value.strip_suffix("---")) {
+                Some(match name.trim() {
+                    "PHYSICAL NEEDS" | "BEHAVIOR" => "#F472B6",
+                    "WORLD" | "SCENE" => "#4ADE80",
+                    "CURRENT ACTION" | "ACTIONS" => AMBER,
+                    _ => GREEN,
+                })
+            } else {
+                None
+            };
+            if let Some(color) = color {
+                spans.push(rune::Span::new(start,start+line.trim_end().len()).color(c(color)));
             }
         }
     }
@@ -380,20 +403,21 @@ fn group_chart(s:&State,v:&DiagnosticView,messages:&[MessageBlock])->El {
     let total=v.usage.estimated.input_tokens;
     let mut sections=BTreeMap::new();
     for message in messages {
-        let entry=sections.entry(message.section).or_insert((0u64,message.group));
+        let color = if message.group == Group::History && message.section == "history" { BLUE } else { message.color };
+        let entry=sections.entry(message.section).or_insert((0u64,color));
         entry.0+=message.tokens.unwrap_or_default();
     }
     let mut sections=sections.into_iter().collect::<Vec<_>>();
     sections.sort_by_key(|(_, (tokens,_))|std::cmp::Reverse(*tokens));
     col().w_full().max_w(540.0).gap(2.0)
         .child(label(local(s,"Оценка по разделам (доля контекста)","Estimated by section (context share)"),12.0,500.0,MUTED))
-        .children(sections.into_iter().map(|(name,(tokens,group))|{
+        .children(sections.into_iter().map(|(name,(tokens,color))|{
             let proportion=if total==0{0.0}else{(tokens as f32/total as f32).clamp(0.0,1.0)};
             row().w_full().gap(7.0).items_center()
-                .child(label(name,12.0,450.0,group.color()).w(140.0).truncate())
+                .child(label(name,12.0,450.0,color).w(140.0).truncate())
                 .child(label(format!("~{}",number(tokens)),12.0,500.0,BLUE).w(58.0))
                 .child(label(fraction(tokens,total),12.0,400.0,MUTED).w(51.0))
-                .child(row().grow(1.0).h(9.0).radius(2.0).fill(c(VIEW_BORDER)).child(el().grow(proportion).h_full().radius(2.0).fill(c(group.color()))).child(el().grow(1.0-proportion).h_full()))
+                .child(row().grow(1.0).h(9.0).radius(2.0).fill(c(VIEW_BORDER)).child(el().grow(proportion).h_full().radius(2.0).fill(c(color))).child(el().grow(1.0-proportion).h_full()))
         }))
 }
 
@@ -591,11 +615,21 @@ mod tests {
         assert_eq!(classify("system","[Behavior State]\nRested",false).0,Group::Context);
         let state=State::fixture();
         assert_eq!(instruction_title(&state,"# Time awareness\nBody"),"Time awareness");
-        assert_eq!(speaker(&state,"[Собеседник: Kind -> player] Привет").unwrap().0,state.t(character_definition(CharacterId::Kind).name));
+        assert_eq!(speaker(&state,"[Собеседник: Kind -> player] Привет",CharacterId::Kind).unwrap().0,state.t(character_definition(CharacterId::Kind).name));
         assert_eq!(classify("user","[Event] Door",false).0,Group::History);
         assert_eq!(classify("user","Unity action execution receipt: {}",false).0,Group::Context);
         assert_eq!(classify("user","hello",true).0,Group::Input);
         assert_eq!(classify("user","hello",false).0,Group::History);
+        let behavior = classify("system", "[Behavior State]", false);
+        let world = classify("user", "[Scene State]", false);
+        let memory = classify("assistant", "[LONG-TERM MEMORY]", false);
+        let skills = classify("system", "[GAME SKILLS]", false);
+        assert_eq!((behavior.2, behavior.3), ("#F472B6", '\u{f080}'));
+        assert_eq!((world.2, world.3), ("#4ADE80", '\u{f015}'));
+        assert_eq!((memory.2, memory.3), (GREEN, '\u{f5dc}'));
+        assert_eq!((skills.2, skills.3), ("#C084FC", '\u{f12e}'));
+        assert_eq!(speaker(&state, "[Interlocutor: Kind -> player] Hi", CharacterId::Kind).unwrap().1, PURPLE);
+        assert_ne!(speaker(&state, "[Interlocutor: Mila -> Kind] Hi", CharacterId::Kind).unwrap().1, PURPLE);
     }
 
     #[test]

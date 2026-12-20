@@ -2752,9 +2752,12 @@ mod api_acceptance {
             ("user","[Event] Player entered the room.".to_owned()),
             ("user","[LIVE GAME SNAPSHOT]\nExternal runtime observation, revision 1. Data for the current turn.\n--- PHYSICAL NEEDS ---\nPhysical condition: rested.\nPlayer bed state: not in bed.\n\n--- WORLD ---\nKindHouse: bedroom.\nThe player is standing nearby.\n\n--- CURRENT ACTION ---\nNo active action.".to_owned()),
             ("assistant","[LONG-TERM MEMORY]\nThe player previously asked about the room.".to_owned()),
+            ("user","[Behavior State]\nMood is calm.".to_owned()),
+            ("user","[WORKING STATE]\nCurrent topic is the house.".to_owned()),
+            ("user","[ENTITY RELATIONS]\nThe player knows this Mita.".to_owned()),
             ("user","Можешь показать мне дом?".to_owned()),
         ];
-        let estimates=[1037,317,6,9,13,70,16,7];
+        let estimates=[1037,317,6,9,13,70,16,8,11,12,7];
         let messages=prompt.iter().skip(1).enumerate().map(|(index,(role,text))|serde_json::json!({"index":index,"role":role,"text":bounded(text)})).collect::<Vec<_>>();
         let usage=prompt.iter().zip(estimates).enumerate().map(|(index,((role,text),tokens))|serde_json::json!({"index":index,"role":role,"chars":text.chars().count(),"estimated_tokens":tokens})).collect::<Vec<_>>();
         let actual=serde_json::json!({"input_tokens":1550,"output_tokens":86,"total_tokens":1636,"cached_input_tokens":512});
@@ -2762,11 +2765,11 @@ mod api_acceptance {
         let view:neuromita::request::DiagnosticView=serde_json::from_value(serde_json::json!({
             "schema_version":1,
             "request":{"id":uuid::Uuid::new_v4(),"character":neuromita::character::CharacterId::Kind,"source":"Presenter","intent":"Initiate"},
-            "input":bounded(&prompt[7].1),"preset_description":"","context":null,
+            "input":bounded(&prompt.last().unwrap().1),"preset_description":"","context":null,
             "prompt":{"system_instruction":bounded(&prompt[0].1),"messages":messages,"messages_truncated":false},
             "provider_request":{"provider":"gemini","protocol":"gemini","dialect":"native","model":bounded("gemini-3.1-flash-lite"),"endpoint":bounded("https://example.invalid"),"temperature":0.8,"max_output_tokens":2048,"body":bounded("{\"contents\":[]}")},
             "provider_response":{"status":200,"raw_body":bounded(response),"answer_text":bounded(response),"complete":true,"finish_reason":bounded("STOP"),"elapsed_ms":9154},
-            "provider_error":null,"usage":{"actual":actual,"estimated":{"method":"fixture","input_chars":5876,"output_chars":80,"input_tokens":1475,"output_tokens":20,"total_tokens":1495,"per_message":usage}},
+            "provider_error":null,"usage":{"actual":actual,"estimated":{"method":"fixture","input_chars":5876,"output_chars":80,"input_tokens":1506,"output_tokens":20,"total_tokens":1526,"per_message":usage}},
             "outcome":{"kind":"success","event_id":uuid::Uuid::new_v4()},"transitions":[],"timing":{"started_at_unix_ms":1797725400000u64,"elapsed_ms":9154,"marks":[]},
             "redaction":{"credential_occurrences":0,"auth_url_occurrences":0,"policy":"fixture"},"complete":true,"missing":[]
         })).unwrap();
