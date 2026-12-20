@@ -34,19 +34,7 @@ impl GeminiProvider {
         observer: &mut dyn GenerationObserver,
     ) -> Result<super::StructuredResponse, GenerationError> {
         let mode = context.response_mode();
-        let encoded = wire::encode_observed(
-            context.context,
-            &template,
-            &context.prepared_knowledge,
-            context.history_window.as_ref(),
-            context.prompt.as_ref(),
-            wire::WireTools {
-                history: &context.tool_history,
-                native_history: &context.native_tool_history,
-                settings: &context.tool_settings,
-            },
-            context.assets.as_deref(),
-        )?;
+        let encoded = wire::encode_observed(&context, &template)?;
         self.send_encoded(encoded, template, mode, None, observer).await
     }
 

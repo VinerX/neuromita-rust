@@ -18,6 +18,7 @@ mod resilience;
 pub use resilience::{FallbackPreset, PresetResilience, PresetResilienceEdit, ReserveKeyEdit, MAX_RESERVE_KEYS, MAX_FALLBACKS};
 pub mod python_import;
 mod structured;
+mod text_prompt;
 mod tools;
 mod transforms;
 mod web_tools;

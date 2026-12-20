@@ -3,20 +3,16 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 use super::GeminiTemplate;
-use crate::{
-    character::CharacterContext,
-    generation::{
-        GenerationError, PreparedPrompt, PromptMessage, PromptRole, ProviderUsage,
-        conversation::{LlmConversation, LlmRole},
-        structured::{ResponseMode, StructuredResponse},
-        transforms::{TrackedPrompt, apply_tracked_transforms},
-    },
-    knowledge::history_window::HistoryWindow,
+use crate::generation::{
+    GenerationError, GenerationInput, PromptMessage, PromptRole, ProviderUsage,
+    structured::{ResponseMode, StructuredResponse},
+    transforms::{TrackedPrompt, apply_tracked_transforms},
 };
 
 #[cfg(test)]
 use crate::{
-    generation::conversation::{message_text, project_history},
+    character::CharacterContext,
+    generation::conversation::{LlmConversation, LlmRole, message_text, project_history},
     timeline::view::MitaView,
 };
 
@@ -107,21 +103,25 @@ pub(super) fn encode_with_memory(
     template: &GeminiTemplate,
     memory: &Option<String>,
 ) -> GenerateContent {
-    encode_observed(
+    let mut input = fixture_input(context);
+    input.prepared_knowledge = memory.clone();
+    encode_observed(&input, template)
+        .expect("test fixture uses only text messages")
+        .body
+}
+
+#[cfg(test)]
+fn fixture_input(context: CharacterContext) -> GenerationInput {
+    GenerationInput {
         context,
-        template,
-        memory,
-        None,
-        None,
-        WireTools {
-            history: &[],
-            native_history: &[],
-            settings: &super::super::ToolSettings::default(),
-        },
-        None,
-    )
-    .expect("test fixture uses only text messages")
-    .body
+        prompt: None,
+        prepared_knowledge: None,
+        history_window: None,
+        tool_history: Vec::new(),
+        native_tool_history: Vec::new(),
+        tool_settings: Default::default(),
+        assets: None,
+    }
 }
 
 pub(super) struct EncodedRequest {
@@ -130,65 +130,17 @@ pub(super) struct EncodedRequest {
     pub(super) media_present: bool,
 }
 
-pub(super) struct WireTools<'a> {
-    pub(super) history: &'a [PromptMessage],
-    pub(super) native_history: &'a [super::super::provider::NativeToolExchange],
-    pub(super) settings: &'a super::super::ToolSettings,
-}
-
 pub(super) fn encode_observed(
-    context: CharacterContext,
+    input: &GenerationInput,
     template: &GeminiTemplate,
-    memory: &Option<String>,
-    history_window: Option<&HistoryWindow>,
-    prepared: Option<&PreparedPrompt>,
-    tools: WireTools<'_>,
-    assets: Option<&crate::timeline::storage::assets::TimelineAssetStore>,
 ) -> Result<EncodedRequest, GenerationError> {
-    let conversation = LlmConversation::from_context_with_window(&context, memory, history_window);
-    let media = super::super::live_multimodal::LiveMedia::prepare(
-        &conversation,
-        &context.view,
-        assets,
-        super::super::live_multimodal::LiveDialect::Gemini,
-    )?;
-    let availability = super::super::tools::ToolAvailability::for_context(tools.settings, &context);
-    let mut prompt = conversation
-        .system_segments(&context, prepared)
-        .into_iter()
-        .chain(availability.skill_sections())
-        .map(|text| PromptMessage {
-            role: PromptRole::System,
-            text: Arc::from(text),
-        })
-        .collect::<Vec<_>>();
-    let mut origins = vec![None; prompt.len()];
-    origins.extend(conversation.messages.iter().map(|message| message.source));
-    prompt.extend(conversation.messages.iter().map(|message| PromptMessage {
-        role: match message.role {
-            LlmRole::User => PromptRole::User,
-            LlmRole::Assistant => PromptRole::Assistant,
-        },
-        text: Arc::from(message.text.as_str()),
-    }));
-    prompt.extend_from_slice(tools.history);
-    origins.extend(std::iter::repeat_n(None, tools.history.len()));
-    if let Some(instructions) = super::super::tools::advertisement(availability) {
-        origins.insert(0, None);
-        prompt.insert(
-            0,
-            PromptMessage {
-                role: PromptRole::System,
-                text: instructions.into(),
-            },
-        );
-    }
+    let (text, media) = input.provider_prompt(super::super::live_multimodal::LiveDialect::Gemini)?;
     encode_prompt_with_media(
-        prompt,
-        origins,
+        text.messages,
+        text.origins,
         template,
-        tools.native_history,
-        availability.into(),
+        &input.native_tool_history,
+        text.tools.into(),
         media.as_ref(),
     )
 }
@@ -921,8 +873,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn reply_focus_marks_old_target_without_dropping_newer_messages() {
+    fn reply_fixture() -> (CharacterContext, Vec<crate::identity::EventId>) {
         use crate::{
             character::{CharacterState, GenerationFocus},
             identity::{ActorId, CharacterId},
@@ -997,6 +948,48 @@ mod tests {
             game_key: None,
             game_guard: None,
         };
+        (context, ids)
+    }
+
+    #[test]
+    fn text_prompt_preserves_sources_and_tools_before_provider_transforms() {
+        use crate::generation::{PreparedPrompt, live_multimodal::LiveDialect};
+        let (context, ids) = reply_fixture();
+        let mut input = fixture_input(context);
+        input.prompt = Some(PreparedPrompt::new(
+            "fixture".into(), vec!["stable".into()], vec!["dynamic".into()],
+        ));
+        input.prepared_knowledge = Some("selected memory".into());
+        input.tool_settings.enabled = true;
+        input.tool_settings.calculator = true;
+        input.tool_history.push(PromptMessage {
+            role: PromptRole::User,
+            text: "tool result".into(),
+        });
+
+        let before = input.text_prompt();
+        assert_eq!(before[0].role, PromptRole::System);
+        assert!(before[0].text.contains("calculator("));
+        assert_eq!(&*before[1].text, "Mita");
+        assert_eq!(&*before[2].text, "stable");
+        assert_eq!(&*before[3].text, "dynamic");
+        assert_eq!(before.last(), input.tool_history.last());
+        assert!(before.iter().any(|m| m.text.as_ref() == "selected memory"));
+        for dialect in [LiveDialect::Gemini, LiveDialect::OpenAiChat, LiveDialect::OpenAiResponses] {
+            let (prompt, media) = input.provider_prompt(dialect).unwrap();
+            assert!(media.is_none());
+            assert_eq!(prompt.messages, before);
+            assert_eq!(prompt.origins.len(), before.len());
+            assert_eq!(prompt.origins.iter().flatten().copied().collect::<Vec<_>>(), ids);
+            let target = prompt.origins.iter().position(|id| *id == Some(ids[1])).unwrap();
+            assert!(before[target].text.contains("old question"));
+            assert_eq!(prompt.origins.last(), Some(&None));
+        }
+    }
+
+    #[test]
+    fn reply_focus_marks_old_target_without_dropping_newer_messages() {
+        let (context, ids) = reply_fixture();
         let template = GeminiTemplate::google(
             "test-model",
             "test-key",
@@ -1059,20 +1052,12 @@ mod tests {
             Some(ids[1]),
             1,
         );
-        let scoped = encode_observed(
-            context,
-            &template,
-            &None,
-            Some(&window),
-            None,
-            WireTools {
-                history: &[],
-                native_history: &[],
-                settings: &crate::generation::ToolSettings::default(),
-            },
-            None,
-        )
-        .unwrap();
+        let mut input = fixture_input(context);
+        input.history_window = Some(window);
+        let before = input.text_prompt();
+        assert!(!before.iter().any(|m| m.text.contains("Archived moonstone")));
+        assert_eq!(before.iter().filter(|m| m.text.contains("old question")).count(), 1);
+        let scoped = encode_observed(&input, &template).unwrap();
         let scoped_json = serde_json::to_value(scoped.body).unwrap();
         let contents = scoped_json["contents"].as_array().unwrap();
         assert_eq!(contents.len(), 2);
