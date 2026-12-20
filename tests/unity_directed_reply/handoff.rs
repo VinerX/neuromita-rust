@@ -1,6 +1,9 @@
 use super::*;
 use tokio::io::AsyncBufReadExt;
 
+#[path = "cartridges.rs"]
+mod cartridges;
+
 impl Socket {
     async fn read_packet(&mut self) -> Value {
         timeout(Duration::from_secs(8), async {
@@ -287,6 +290,12 @@ mod exact {
                 .timeline(command, json!({"operation_id":op["operation_id"]}))
                 .await;
         }
+        let at = app.at();
+        first
+            .submit(&cartridges::card("probe", "blocked", "Hardcore"), "ABORTED")
+            .await;
+        assert_eq!(app.at(), at);
+        assert!(calls.try_recv().is_err());
         let actor = "kind-1";
         let binding = json!({"session_id":op["target_session_id"],"expected_branch_id":op["target_branch_id"],
             "actor_id":actor,"template_id":"Kind"});
