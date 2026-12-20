@@ -97,6 +97,15 @@ impl MitaView {
         character: CharacterId,
         known: &[KnownEvent],
     ) -> Self {
+        Self::project(branch, through, character, known)
+    }
+
+    pub(super) fn project<'a>(
+        branch: BranchId,
+        through: u64,
+        character: CharacterId,
+        known: impl IntoIterator<Item = &'a KnownEvent>,
+    ) -> Self {
         let mut projection = CharacterMessageProjection::new(character);
         let mut world = CharacterWorldProjection::new();
         for event in known {

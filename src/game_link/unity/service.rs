@@ -54,12 +54,16 @@ pub(super) fn prepare(
         let request = observation_request(api, turn, at, runtime, instruction)?;
         Ok(Job::Observe(Box::new(request), permit))
     } else {
+        let fence = {
+            let mut timeline = api.timeline.lock().map_err(|_| "timeline poisoned")?;
+            if timeline.anchor() != at {
+                return Err("stale Unity flush anchor".into());
+            }
+            task.record_runtime_events(&mut timeline, turn)?
+        };
         let request = InitiateRequest::new(character, instruction, RequestSource::Game(session))
             .with_game_context(runtime)
-            .with_admission_fence(TimelineFence {
-                at,
-                selection: turn.selection,
-            });
+            .with_admission_fence(fence);
         let handle = api.chat.send(request).map_err(|e| e.to_string())?;
         Ok(Job::Request(handle))
     }

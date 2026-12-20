@@ -28,6 +28,7 @@ mod cartridge;
 mod cartridge_link;
 mod cartridge_runtime;
 mod delivery;
+mod runtime_events;
 mod service;
 pub(super) use delivery::{Hub, OutputGuard};
 
@@ -921,14 +922,28 @@ impl Task {
         &self, api: &GameLinkServices, session: Uuid, scope: Option<HardcoreTurnScope>,
         durable: Option<(RequestId, bool)>,
     ) -> Result<RequestHandle, String> {
+        if self.kind == "answer" && self.context.contains_key("runtime_events")
+            && !crate::game_context::unity_prompt::visible_to(&self.data, self.character)
+        {
+            return Err("invalid Unity runtime recipient".into());
+        }
         let mut context = self.game_context(scope)?;
         let source = RequestSource::Game(session);
         let audience = self.audience();
-        {
+        let runtime_turn = {
             let timeline = api.timeline.lock().map_err(|_| "timeline poisoned")?;
             timeline.for_game_scope(self.character, context.hardcore_scope.as_ref()).map_err(|error| error.to_string())?;
             timeline.assert_gameplay_ready().map_err(|error| error.to_string())?;
-        }
+            if self.kind == "answer" && context.executor == GameExecutor::Unity
+                && context.hardcore_scope.is_none() && self.context.contains_key("runtime_events")
+                && !durable.is_some_and(|(_, exists)| exists)
+            {
+                Some(timeline.capture_turn(self.character, None, timeline.anchor())
+                    .map_err(|error| error.to_string())?)
+            } else {
+                None
+            }
+        };
         match self.kind.as_str() {
             "answer" | "easel_drawing" if self.is_player_reply() => {
                 let drawing = self.kind == "easel_drawing";
@@ -951,10 +966,10 @@ impl Task {
                     self.attach_easel_drawing(api, &mut message)?;
                 }
                 let fence = {
-                    let timeline = api.timeline.lock().map_err(|_| "timeline poisoned")?;
-                    TimelineFence {
-                        at: timeline.anchor(),
-                        selection: timeline.selection(),
+                    let mut timeline = api.timeline.lock().map_err(|_| "timeline poisoned")?;
+                    match runtime_turn {
+                        Some(turn) => self.record_runtime_events(&mut timeline, turn)?,
+                        None => TimelineFence { at: timeline.anchor(), selection: timeline.selection() },
                     }
                 };
                 let reply = ReplyRequest::new(self.character, message.id, source)
@@ -972,11 +987,16 @@ impl Task {
                     .and_then(|id| Uuid::parse_str(id).ok())
                     .ok_or("character turn requires the original message id")?;
                 self.attach_turn_observation(api, session, &mut context)?;
-                api.chat.send(
-                    ReplyRequest::new(self.character, EventId(origin), source)
-                        .with_audience(audience)
-                        .with_game_context(context),
-                )
+                let mut reply = ReplyRequest::new(self.character, EventId(origin), source)
+                    .with_audience(audience)
+                    .with_game_context(context);
+                if let Some(turn) = runtime_turn {
+                    let mut timeline = api.timeline.lock().map_err(|_| "timeline poisoned")?;
+                    timeline.reaction_cause_at(self.character, crate::request::TurnIntent::Reply(EventId(origin)), timeline.anchor())
+                        .map_err(|error| error.to_string())?;
+                    reply = reply.with_admission_fence(self.record_runtime_events(&mut timeline, turn)?);
+                }
+                api.chat.send(reply)
             }
             "react" => {
                 let events = self.reaction_events(&audience)?;

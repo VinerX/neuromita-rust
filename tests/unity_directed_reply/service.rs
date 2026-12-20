@@ -115,7 +115,7 @@ fn task(kind: &str, character: &str) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn flush_requires_visible_input_and_only_persists_the_recipients_reply() {
+async fn flush_persists_runtime_events_once_without_replaying_them_in_prompts() {
     let _lock = TEST_LOCK.lock().await;
     let (app, mut game, mut calls) = start().await;
     game.hello().await;
@@ -140,7 +140,7 @@ async fn flush_requires_visible_input_and_only_persists_the_recipients_reply() {
     let Pending(input, reply) = next(&mut calls).await;
     assert_eq!(input.character_id, CharacterId::Kind);
     assert_eq!(input.view.context_entry_count(), 0);
-    assert_eq!(app.at(), at);
+    assert_eq!(app.at().through, at.through + 5);
     let payload = local_gemini_payload(input).await;
     let system = payload["systemInstruction"].to_string();
     let body = payload["contents"].to_string();
@@ -155,7 +155,7 @@ async fn flush_requires_visible_input_and_only_persists_the_recipients_reply() {
     let done = game.status("SUCCESS").await;
     assert_eq!(pending["uid"], done["uid"]);
     assert_eq!(game.submit(&frame, "SUCCESS").await, done);
-    assert_eq!(app.at().through, at.through + 1);
+    assert_eq!(app.at().through, at.through + 6);
     frame["data"] = json!({"message":"InstructionMarker","instruction":"SECRET"});
     game.submit(&frame, "ABORTED").await;
     frame["context"] = json!({});
@@ -183,7 +183,44 @@ async fn flush_requires_visible_input_and_only_persists_the_recipients_reply() {
         reply.send(StructuredResponse::spoken("Another")).unwrap();
         game.status("SUCCESS").await;
     }
-    assert_eq!(app.at().through, at.through + 3);
+    assert_eq!(app.at().through, at.through + 8);
+    drop(game);
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn answer_journals_each_runtime_occurrence_once_before_player_input() {
+    let _lock = TEST_LOCK.lock().await;
+    let (app, mut game, mut calls) = start().await;
+    game.hello().await;
+    let mut frame = task("answer", "Kind");
+    frame["data"] = json!({"message":"Where?"});
+    frame["context"]["runtime_events"] = json!([
+        "FootstepMarker", "FootstepMarker",
+        {"text":"PrivateMarker","observers":["Crazy"]},
+        {"text":"HiddenMarker","observers":[]}
+    ]);
+    let at = app.at().through;
+    let mut hidden = frame.clone();
+    hidden["req_id"] = json!(Uuid::new_v4());
+    hidden["data"]["observers"] = json!(["Crazy"]);
+    game.submit(&hidden, "ABORTED").await;
+    assert_eq!(app.at().through, at);
+    assert!(calls.try_recv().is_err());
+    game.submit(&frame, "PENDING").await;
+    let Pending(input, reply) = next(&mut calls).await;
+    assert_eq!(app.at().through, at + 5);
+    assert_eq!(input.view.messages().last().unwrap().sequence, at + 5);
+    let wire = local_gemini_payload(input).await.to_string();
+    assert_eq!(wire.matches("FootstepMarker").count(), 2);
+    assert!(!wire.contains("PrivateMarker") && !wire.contains("HiddenMarker"));
+    reply.send(StructuredResponse::spoken("Here.")).unwrap();
+    let done = game.status("SUCCESS").await;
+    assert_eq!(game.submit(&frame, "SUCCESS").await, done);
+    frame["context"]["runtime_events"] = json!(["Changed"]);
+    game.submit(&frame, "ABORTED").await;
+    assert_eq!(app.at().through, at + 6);
+    assert!(calls.try_recv().is_err());
     drop(game);
     app.shutdown().await.unwrap();
 }
