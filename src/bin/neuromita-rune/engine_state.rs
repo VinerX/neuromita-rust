@@ -162,6 +162,7 @@ pub(super) fn preview_hardware() -> HardwareView {
             dedicated_memory_bytes: 8 * 1024 * 1024 * 1024,
             luid: [0; 8],
             pci_address: None,
+            physical_device_key: None,
             cuda: Some(CudaDevice {
                 ordinal: 0,
                 major: 8,

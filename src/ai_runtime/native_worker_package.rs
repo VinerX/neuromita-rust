@@ -2593,6 +2593,7 @@ mod tests {
                 dedicated_memory_bytes: 0,
                 luid: [ordinal as u8; 8],
                 pci_address: None,
+                physical_device_key: None,
                 cuda: Some(CudaDevice {
                     ordinal,
                     major,
@@ -2622,7 +2623,7 @@ mod tests {
         fn adapter(ordinal: i32, sm: (i32,i32), memory: u64) -> SystemAdapter {
             SystemAdapter { name: format!("GPU {ordinal}"), vendor_id: 0x10de, device_id: ordinal as u32,
                 dedicated_memory_bytes: memory, luid: [ordinal as u8;8], pci_address: Some(PciAddress {domain:0,bus:ordinal as u8+1,device:0,function:0}),
-                cuda:Some(CudaDevice {ordinal,major:sm.0,minor:sm.1}) }
+                physical_device_key: None, cuda:Some(CudaDevice {ordinal,major:sm.0,minor:sm.1}) }
         }
         let hardware = SystemHardware { adapters:vec![adapter(0,(8,6),24),adapter(1,(8,9),8),adapter(2,(8,9),16)],errors:vec![] };
         let mut plan = synthetic_plan("f5-tts","f5_tts_ru",NativeBackend::Cuda,"tts");
@@ -2750,6 +2751,7 @@ mod tests {
         let hardware = SystemHardware {
             adapters: vec![
                 SystemAdapter {
+                    physical_device_key: None,
                     name: "GPU A".into(),
                     vendor_id: 0x1002,
                     device_id: 1,
@@ -2764,6 +2766,7 @@ mod tests {
                     cuda: None,
                 },
                 SystemAdapter {
+                    physical_device_key: None,
                     name: "GPU B".into(),
                     vendor_id: 0x10de,
                     device_id: 2,

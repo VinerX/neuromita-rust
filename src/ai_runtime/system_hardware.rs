@@ -8,6 +8,8 @@ pub struct SystemAdapter {
     pub dedicated_memory_bytes: u64,
     pub luid: [u8; 8],
     pub pci_address: Option<PciAddress>,
+    /// A single physical adapter's hardware PnP key, when available.
+    pub physical_device_key: Option<String>,
     pub cuda: Option<CudaDevice>,
 }
 
@@ -45,8 +47,10 @@ mod windows {
     use windows_sys::{
         Wdk::Graphics::Direct3D::{
             D3DKMT_ADAPTERADDRESS, D3DKMT_CLOSEADAPTER, D3DKMT_OPENADAPTERFROMLUID,
-            D3DKMT_QUERYADAPTERINFO, D3DKMTCloseAdapter, D3DKMTOpenAdapterFromLuid,
-            D3DKMTQueryAdapterInfo, KMTQAITYPE_ADAPTERADDRESS,
+            D3DKMT_PHYSICAL_ADAPTER_COUNT, D3DKMT_PNP_KEY_HARDWARE,
+            D3DKMT_QUERY_PHYSICAL_ADAPTER_PNP_KEY, D3DKMT_QUERYADAPTERINFO, D3DKMTCloseAdapter,
+            D3DKMTOpenAdapterFromLuid, D3DKMTQueryAdapterInfo, KMTQAITYPE_ADAPTERADDRESS,
+            KMTQAITYPE_PHYSICALADAPTERCOUNT, KMTQAITYPE_PHYSICALADAPTERPNPKEY,
         },
         Win32::Foundation::LUID,
     };
@@ -147,13 +151,15 @@ mod windows {
                     continue;
                 }
                 let length = desc.description.iter().position(|c| *c == 0).unwrap_or(128);
+                let (pci_address, physical_device_key) = adapter_identity(desc.luid);
                 result.adapters.push(SystemAdapter {
                     name: String::from_utf16_lossy(&desc.description[..length]),
                     vendor_id: desc.vendor,
                     device_id: desc.device,
                     dedicated_memory_bytes: desc.video as u64,
                     luid: desc.luid,
-                    pci_address: pci_address(desc.luid),
+                    pci_address,
+                    physical_device_key,
                     cuda: None,
                 });
             }
@@ -162,32 +168,40 @@ mod windows {
         result
     }
 
-    fn pci_address(luid: [u8; 8]) -> Option<PciAddress> {
+    fn adapter_identity(luid: [u8; 8]) -> (Option<PciAddress>, Option<String>) {
         let mut open = D3DKMT_OPENADAPTERFROMLUID {
             AdapterLuid: LUID {
-                LowPart: u32::from_le_bytes(luid[..4].try_into().ok()?),
-                HighPart: i32::from_le_bytes(luid[4..].try_into().ok()?),
+                LowPart: u32::from_le_bytes(luid[..4].try_into().expect("four LUID bytes")),
+                HighPart: i32::from_le_bytes(luid[4..].try_into().expect("four LUID bytes")),
             },
             hAdapter: 0,
         };
-        // The handle is owned here from a successful open through the query.
         if unsafe { D3DKMTOpenAdapterFromLuid(&mut open) } < 0 {
-            return None;
+            return (None, None);
         }
-        let mut address = D3DKMT_ADAPTERADDRESS::default();
-        let mut request = D3DKMT_QUERYADAPTERINFO {
-            hAdapter: open.hAdapter,
-            Type: KMTQAITYPE_ADAPTERADDRESS,
-            pPrivateDriverData: std::ptr::from_mut(&mut address).cast(),
-            PrivateDriverDataSize: std::mem::size_of::<D3DKMT_ADAPTERADDRESS>() as u32,
-        };
-        let status = unsafe { D3DKMTQueryAdapterInfo(&mut request) };
+        let pci = pci_address(open.hAdapter);
+        let physical_device = physical_device_key(open.hAdapter);
         unsafe {
             D3DKMTCloseAdapter(&D3DKMT_CLOSEADAPTER {
                 hAdapter: open.hAdapter,
             })
         };
-        if status < 0
+        (pci, physical_device)
+    }
+
+    fn query_adapter<T>(handle: u32, kind: i32, data: &mut T) -> bool {
+        let mut request = D3DKMT_QUERYADAPTERINFO {
+            hAdapter: handle,
+            Type: kind,
+            pPrivateDriverData: std::ptr::from_mut(data).cast(),
+            PrivateDriverDataSize: std::mem::size_of::<T>() as u32,
+        };
+        unsafe { D3DKMTQueryAdapterInfo(&mut request) >= 0 }
+    }
+
+    fn pci_address(handle: u32) -> Option<PciAddress> {
+        let mut address = D3DKMT_ADAPTERADDRESS::default();
+        if !query_adapter(handle, KMTQAITYPE_ADAPTERADDRESS, &mut address)
             || address.DeviceNumber > 31
             || address.FunctionNumber > 7
             || (
@@ -204,6 +218,26 @@ mod windows {
             device: address.DeviceNumber as u8,
             function: address.FunctionNumber as u8,
         })
+    }
+
+    fn physical_device_key(handle: u32) -> Option<String> {
+        let mut count = D3DKMT_PHYSICAL_ADAPTER_COUNT::default();
+        if !query_adapter(handle, KMTQAITYPE_PHYSICALADAPTERCOUNT, &mut count) || count.Count != 1 {
+            return None;
+        }
+        let mut key = vec![0u16; 1024];
+        let mut length = key.len() as u32;
+        let mut request = D3DKMT_QUERY_PHYSICAL_ADAPTER_PNP_KEY {
+            PhysicalAdapterIndex: 0,
+            PnPKeyType: D3DKMT_PNP_KEY_HARDWARE,
+            pDest: key.as_mut_ptr(),
+            pCchDest: &mut length,
+        };
+        if !query_adapter(handle, KMTQAITYPE_PHYSICALADAPTERPNPKEY, &mut request) {
+            return None;
+        }
+        let end = key.iter().position(|unit| *unit == 0)?;
+        (end > 0).then(|| String::from_utf16_lossy(&key[..end]).to_ascii_lowercase())
     }
 
     unsafe fn attach_cuda(result: &mut SystemHardware) {
