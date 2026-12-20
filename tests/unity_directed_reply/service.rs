@@ -1,4 +1,7 @@
 use super::*;
+
+#[path = "handoff.rs"]
+mod handoff;
 use neuromita::{
     game_link::GameLinkConfig,
     generation::{GenerationInput, StructuredResponse},
@@ -65,7 +68,12 @@ impl Socket {
         let reply = self.status(status).await;
         assert_eq!(reply["body"]["data"]["req_id"], frame["req_id"]);
         assert_eq!(reply["body"]["data"]["event_type"], frame["type"]);
-        assert_eq!(reply["body"]["type"], "chat");
+        let kind = match frame["type"].as_str() {
+            Some("idle_timeout") => "idle",
+            Some("react") => "react",
+            _ => "chat",
+        };
+        assert_eq!(reply["body"]["type"], kind);
         reply
     }
 }
@@ -75,11 +83,20 @@ async fn start() -> (
     Socket,
     mpsc::UnboundedReceiver<Pending>,
 ) {
+    start_with(|_| {}).await
+}
+
+async fn start_with(configure: impl FnOnce(&mut ApplicationConfig)) -> (
+    ApplicationLifecycle,
+    Socket,
+    mpsc::UnboundedReceiver<Pending>,
+) {
     let (sent, calls) = mpsc::unbounded_channel();
     let mut cfg = config(mpsc::unbounded_channel().0);
     let provider: Arc<dyn GenerationProvider> = Arc::new(Fixture(sent));
     cfg.generator = ResponseGenerator::new([provider]).unwrap();
     cfg.game_link = Some(GameLinkConfig::new("127.0.0.1:0".parse().unwrap()));
+    configure(&mut cfg);
     let app = ApplicationLifecycle::start(cfg).await.unwrap();
     let socket = Socket::connect(&app).await;
     (app, socket, calls)
@@ -268,10 +285,9 @@ async fn owner_settings_and_selection_gate_both_service_tasks_and_replay() {
     game.hello().await;
     let mut foreign = Socket::connect(&app).await;
     foreign
-        .send(&json!({"action":"hello","client_role":"game"}))
+        .send(&json!({"action":"hello","client_role":"observer"}))
         .await;
-    let denied = foreign.receive("error").await;
-    assert!(denied.to_string().contains("ownership_denied"));
+    assert_eq!(foreign.receive("hello_ack").await["owns_player_input"], false);
     for frame in [&flush, &observe] {
         foreign.submit(frame, "ABORTED").await;
         let mut stamped = frame.clone();

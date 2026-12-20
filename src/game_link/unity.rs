@@ -1,6 +1,6 @@
 //! Adapter for the Unity consolidated wire format. Core still owns request
 //! admission, response validation, history and the active Timeline.
-use super::{ConnectionLease, GameLinkConfig, GameLinkServices, Receipt, SessionProtocol, error};
+use super::{ConnectionLease, GameLinkConfig, GameLinkServices, SessionProtocol, error};
 use crate::{
     character::{AcceptedResponse, CharacterId},
     game_context::{GameExecutor, GameRuntimeContext, GameSkills, HardcoreTurnScope},
@@ -24,7 +24,9 @@ use std::{io, sync::{Arc, Mutex}};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+mod delivery;
 mod service;
+pub(super) use delivery::{Hub, OutputGuard};
 
 const PROTOCOL_VERSION: u64 = 1;
 // Eight base64 JPEG frames plus the runtime snapshot and wire metadata.
@@ -46,6 +48,7 @@ enum Command {
         client_role: String,
     },
     GetSettings {},
+    GetTaskStatus { task_uid: Uuid },
     GetMusicBeats(super::unity_music::Request),
     Timeline {
         req_id: String,
@@ -66,6 +69,7 @@ struct ActionReceiptData {
 
 #[derive(Debug, Deserialize)]
 struct Task {
+    #[serde(deserialize_with = "request_key")]
     req_id: Uuid,
     #[serde(rename = "type")]
     kind: String,
@@ -81,15 +85,31 @@ struct Task {
     context: Map<String, Value>,
 }
 
+// Python also accepts opaque string request IDs. Keep their wire spelling
+// in the task and use a stable, namespaced key for Timeline event identity.
+fn request_key<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Uuid, D::Error> {
+    let value = String::deserialize(input)?;
+    if value.trim().is_empty() {
+        return Err(serde::de::Error::custom("empty game request ID"));
+    }
+    Ok(Uuid::parse_str(&value).unwrap_or_else(|_| {
+        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        digest.update(b"unity:create_task:");
+        digest.update(value.as_bytes());
+        let mut bytes = [0; 16];
+        bytes.copy_from_slice(&digest.finish().as_ref()[..16]);
+        Uuid::from_bytes(bytes)
+    }))
+}
+
 fn unity_id(id: Uuid) -> String {
     id.simple().to_string()
 }
 
 #[derive(Default)]
 pub(super) struct Connection {
-    observation: Arc<tokio::sync::Mutex<()>>,
+    role: Option<SessionProtocol>,
     speech: super::unity_speech::ManualCapture,
-    speaking: Option<tokio::sync::watch::Sender<bool>>,
 }
 
 impl Connection {
@@ -106,11 +126,16 @@ impl Connection {
             Ok(value) => value,
             Err(error_value) => return send(tx, error(None, "invalid_command", error_value)).await,
         };
-        if wire.get("client_role").is_some_and(|role| role != "game")
-            || wire["context"].get("desktop_mode") == Some(&Value::Bool(true))
+        let hello = wire["action"] == "hello";
+        if wire["context"].get("desktop_mode") == Some(&Value::Bool(true))
+            || wire.get("client_role").is_some_and(|role| {
+                if hello { !matches!(role.as_str(), Some("game" | "observer")) }
+                else { role != self.role_name() }
+            })
         {
-            return send(tx, error(None, "invalid_role", "expected Unity game role")).await;
+            return send(tx, error(None, "invalid_role", "Unity connection role mismatch")).await;
         }
+        let hub = &lease.sessions.2;
         let command = match Command::deserialize(&wire) {
             Ok(command) => command,
             Err(reason) => {
@@ -125,43 +150,46 @@ impl Connection {
         };
         match command {
             Command::Hello { client_role } => {
-                if client_role != "game" {
-                    return send(tx, error(None, "invalid_role", "expected Unity game role")).await;
-                }
                 let session = match lease.session {
                     Some(session) => session,
-                    None => match lease.sessions.create(
-                        lease.connection,
-                        tx.clone(),
-                        lease.stop.clone(),
-                        config.max_sessions,
-                        config.disconnected_session_ttl,
-                        SessionProtocol::Unity,
-                    ) {
-                        Ok((session, _)) => {
-                            lease.session = Some(session);
-                            session
+                    None => {
+                        let protocol = if client_role == "game" { SessionProtocol::Unity } else { SessionProtocol::Observer };
+                        let Ok((session, _)) = lease.sessions.create(
+                            lease.connection, tx.clone(), lease.stop.clone(), config.max_sessions,
+                            config.disconnected_session_ttl, protocol,
+                        ) else {
+                            return send(tx, error(None, "ownership_denied", "game session capacity reached")).await;
+                        };
+                        self.role = Some(protocol);
+                        lease.session = Some(session);
+                        if protocol == SessionProtocol::Unity {
+                            hub.connect(lease, session, tx, api);
                         }
-                        Err(error_value) => {
-                            return send(tx, error(None, "ownership_denied", error_value)).await;
-                        }
-                    },
+                        session
+                    }
                 };
                 send(tx, json!({
                     "type": "hello_ack", "protocol_version": PROTOCOL_VERSION,
-                    "session_id": unity_id(session), "client_role": client_role, "owns_player_input": true,
+                    "session_id": unity_id(session), "client_role": self.role_name(),
+                    "owns_player_input": hub.owns(lease.connection),
                     "novel_protocol_version": crate::game_context::novel::VERSION,
                 })).await?;
-                let snapshot = api.settings.snapshot_all().map_err(io::Error::other)?;
-                send(tx, settings_frame(&snapshot)).await?;
-                if self.speaking.is_none() {
-                    self.speaking = Some(super::unity_speech::supervise_continuous(
-                        api.speech_capture.clone(), tx.clone(), lease.stop.clone(), unity_id(session),
-                    ));
+                if self.role == Some(SessionProtocol::Unity) {
+                    let snapshot = api.settings.snapshot_all().map_err(io::Error::other)?;
+                    send(tx, settings_frame(&snapshot)).await?;
                 }
                 Ok(())
             }
-            Command::GetMusicBeats(request) => super::unity_music::handle(request, beats, lease, tx).await,
+            Command::GetTaskStatus { task_uid } => {
+                let response = hub.status(lease.connection, task_uid, api);
+                send(tx, response).await
+            }
+            Command::GetMusicBeats(request) => {
+                if lease.session.is_some() && !hub.owns(lease.connection) {
+                    return send(tx, error(None, "ownership_denied", "game input owner required")).await;
+                }
+                super::unity_music::handle(request, beats, lease, tx).await
+            }
             Command::GetSettings {} => {
                 let snapshot = api.settings.snapshot_all().map_err(io::Error::other)?;
                 send(tx, settings_frame(&snapshot)).await
@@ -178,10 +206,10 @@ impl Connection {
                         command.as_str(),
                         "catalog" | "hardcore_readiness" | "status"
                     );
-                    if !read_only && lease.session.is_none() {
-                        Err(TimelineError::Invalid("Unity game hello is required"))
-                    } else {
+                    if read_only {
                         timeline_command(api, &command, wire)
+                    } else {
+                        hub.write(lease.connection, || timeline_command(api, &command, wire))
                     }
                 };
                 let response = match result {
@@ -196,168 +224,45 @@ impl Connection {
                 };
                 send(tx, response).await
             }
-            Command::CreateTask(task) => self.create_task(task, wire, lease, api, config, tx).await,
+            Command::CreateTask(task) => {
+                let mut route = TaskRoute::new(wire["req_id"].as_str().expect("decoded task id"),
+                    task.character.as_str(), &task.kind);
+                let result = hub.admit(lease, api, config, task, wire, &mut route);
+                match result {
+                    Ok(()) => Ok(()),
+                    Err(reason) => send(tx, route.rejected(reason)).await,
+                }
+            }
             Command::ActionReceipt { character, data } => {
-                let result = if lease.session.is_some() {
-                    record_action_receipts(api, character, data)
-                } else {
-                    Err(TimelineError::Invalid("Unity game hello is required"))
-                };
+                let result = hub.receipt(lease.connection, api, character, data);
                 send(tx, result.unwrap_or_else(|reason| error(None, "action_receipt_rejected", reason))).await
             }
             Command::AsrPttState { active, session_id, generation, cancelled } => {
+                let Some(input) = hub.input(lease.connection) else {
+                    return send(tx, error(None, "ownership_denied", "game input owner required")).await;
+                };
                 if !lease.session.is_some_and(|session| unity_id(session) == session_id) || (active && cancelled) {
                     return send(tx, error(None, "invalid_capture", "invalid Unity speech session or state")).await;
                 }
-                self.speech.command(&api.speech_capture, tx, &lease.stop, session_id, generation, active, cancelled).await;
+                self.speech.command(&api.speech_capture, tx, &input, session_id, generation, active, cancelled).await;
                 Ok(())
             }
             Command::SpeechState { active, character } => {
-                if let Some(speaking) = &self.speaking {
-                    speaking.send_replace(active);
-                    tracing::trace!(active, %character, "Unity speech state");
+                if !hub.speaking(lease.connection, active) {
+                    return send(tx, error(None, "ownership_denied", "game input owner required")).await;
                 }
+                tracing::trace!(active, %character, "Unity speech state");
                 Ok(())
             }
         }
     }
 
-    async fn create_task(
-        &self,
-        task: Task,
-        wire: Value,
-        lease: &ConnectionLease,
-        api: &Arc<GameLinkServices>,
-        config: &GameLinkConfig,
-        tx: &mpsc::Sender<Value>,
-    ) -> io::Result<()> {
-        let mut route = TaskRoute::new(
-            wire["req_id"].as_str().expect("decoded task id"),
-            task.character.as_str(),
-            &task.kind,
-        );
-        if api.desktop.owns(task.character) {
-            return send(tx, route.rejected("character is on desktop")).await;
+    fn role_name(&self) -> &'static str {
+        match self.role {
+            Some(SessionProtocol::Unity) => "game",
+            Some(SessionProtocol::Observer) => "observer",
+            _ => "",
         }
-        let scope = match task.exact_scope() {
-            Ok(scope) => scope,
-            Err(error) => return send(tx, route.rejected(error)).await,
-        };
-        if scope.is_some() {
-            route.data["hardcore_actor_memory"] = task.context["hardcore_actor_memory"].clone();
-        }
-        let Some(session) = lease.session else {
-            return send(tx, route.rejected("Unity game hello is required")).await;
-        };
-        if !lease.sessions.is_active(session, lease.connection) || lease.stop.is_cancelled() {
-            return send(tx, route.rejected("Unity game no longer owns this connection")).await;
-        }
-        let receipt = lease.sessions.receipt(session, task.req_id);
-        if matches!(task.kind.as_str(), "system_info_flush" | "game_master_observe") {
-            let service = service::Dispatch { api, lease, session, tx, max: config.max_requests_per_session };
-            return service.start(task, route, wire, receipt, &self.observation).await;
-        }
-        if task.character == CharacterId::GameMaster || matches!(receipt, Some((_, Receipt::UnityService(..)))) {
-            return send(tx, route.rejected("invalid service task identity")).await;
-        }
-        let durable = scope.is_none() && task.is_player_reply();
-        if let Some((fingerprint, Receipt::Request(handle))) = receipt {
-            let frame = if wire != fingerprint {
-                route.rejected("task request identity was reused for another turn")
-            } else if durable {
-                match recover_player_task(api, &task, &wire, &route) {
-                    Ok(PlayerRecovery::Terminal(frame)) => refresh_voice_path(frame),
-                    Ok(PlayerRecovery::Running(handle)) => route.update(&handle.snapshot()),
-                    Ok(PlayerRecovery::Submit { .. }) => route.rejected("task recovery has no matching live request"),
-                    Err(error) => route.rejected(error),
-                }
-            } else {
-                let validation = api.timeline.lock().map_err(|_| "timeline poisoned".to_owned()).and_then(|timeline| {
-                    timeline.assert_game_scope(task.character, scope.as_ref()).and_then(|_| timeline.assert_gameplay_ready()).map_err(|error| error.to_string())
-                });
-                match validation {
-                    Ok(()) => route.update(&handle.snapshot()),
-                    Err(error) => route.rejected(error),
-                }
-            };
-            return send(tx, frame).await;
-        }
-        if let Err(reason) = lease
-            .sessions
-            .can_record(session, config.max_requests_per_session)
-        {
-            return send(tx, route.rejected(reason)).await;
-        }
-        let id = RequestId(task.req_id);
-        let delivery_scope = scope.clone();
-        let character = task.character;
-        let handle = if durable {
-            let recovery = recover_player_task(api, &task, &wire, &route);
-            match recovery {
-                Ok(PlayerRecovery::Terminal(frame)) => return send(tx, refresh_voice_path(frame)).await,
-                Ok(PlayerRecovery::Running(handle)) => Ok(handle),
-                Ok(PlayerRecovery::Submit { input_exists }) => {
-                    task.submit(api, session, scope, Some((id, input_exists)))
-                }
-                Err(error) => Err(error),
-            }
-        } else {
-            task.submit(api, session, scope, None)
-        };
-        let handle = match handle {
-            Ok(handle) => handle,
-            Err(error) => return send(tx, route.rejected(error)).await,
-        };
-        if let Err(error) = lease.sessions.record(
-            session,
-            task.req_id,
-            wire,
-            Receipt::Request(handle.clone()),
-            config.max_requests_per_session,
-        ) {
-            handle.cancel();
-            return send(tx, route.rejected(error)).await;
-        }
-        let sessions = Arc::clone(&lease.sessions);
-        let stop = lease.stop.clone();
-        let api = Arc::clone(api);
-        tokio::spawn(async move {
-            let mut observer = handle.observe();
-            loop {
-                tokio::select! {
-                    _ = stop.cancelled(), if !durable => break,
-                    result = observer.next() => match result {
-                        Ok(Some(snapshot)) => {
-                            if let Some(scope) = &delivery_scope {
-                                let valid = api.timeline.lock().map_err(|_| "timeline poisoned".to_owned()).and_then(|timeline| {
-                                    timeline.assert_game_scope(character, Some(scope))
-                                        .and_then(|_| timeline.assert_gameplay_ready())
-                                        .map_err(|error| error.to_string())
-                                });
-                                if let Err(reason) = valid {
-                                    handle.cancel();
-                                    if !stop.is_cancelled() {
-                                        sessions.push(session, route.rejected(reason)).await;
-                                    }
-                                    break;
-                                }
-                            }
-                            let frame = route.update(&snapshot);
-                            if durable && snapshot.is_resolved() {
-                                if let Err(error) = finish_player_task(&api.timeline, id, &frame) {
-                                    tracing::warn!(%id, %error, "Unity delivery receipt could not be persisted");
-                                }
-                            }
-                            if !stop.is_cancelled() {
-                                sessions.push(session, frame).await;
-                            }
-                        }
-                        _ => break,
-                    },
-                }
-            }
-        });
-        Ok(())
     }
 }
 
@@ -1099,6 +1004,7 @@ impl Task {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct TaskRoute {
     data: Value,
     kind: &'static str,

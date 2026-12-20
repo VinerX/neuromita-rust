@@ -177,7 +177,8 @@ impl GameLinkHandle {
 
 impl crate::character::UnityConnectionPresence for GameLinkHandle {
     fn is_connected(&self) -> bool {
-        self.connected_sessions() != 0
+        self.sessions.0.lock().expect("game sessions poisoned").values()
+            .any(|s| s.protocol != SessionProtocol::Observer && s.connection.is_some())
     }
 }
 
@@ -185,6 +186,7 @@ impl crate::character::UnityConnectionPresence for GameLinkHandle {
 enum SessionProtocol {
     GameLink,
     Unity,
+    Observer,
 }
 
 struct Session {
@@ -202,7 +204,6 @@ struct Session {
 #[derive(Clone)]
 enum Receipt {
     Request(RequestHandle),
-    UnityService(crate::timeline::selection::TimelineTurn, tokio::sync::watch::Receiver<Value>),
     Published(EventId),
     CameraObservation(EventId),
     Events(Vec<EventId>),
@@ -231,10 +232,10 @@ struct PttReport {
     cancelled: bool,
 }
 
-struct Sessions(Mutex<HashMap<Uuid, Session>>, watch::Sender<()>);
+struct Sessions(Mutex<HashMap<Uuid, Session>>, watch::Sender<()>, Arc<unity::Hub>);
 impl Default for Sessions {
     fn default() -> Self {
-        Self(Mutex::new(HashMap::new()), watch::channel(()).0)
+        Self(Mutex::new(HashMap::new()), watch::channel(()).0, Arc::default())
     }
 }
 impl Sessions {
@@ -263,13 +264,6 @@ impl Sessions {
         });
         if sessions.len() >= max {
             return Err("game session capacity reached");
-        }
-        if protocol == SessionProtocol::Unity
-            && sessions.values().any(|session| {
-                session.protocol == protocol && session.connection.as_ref().is_some_and(|(_, _, stop)| !stop.is_cancelled())
-            })
-        {
-            return Err("another Unity connection owns player input");
         }
         let id = Uuid::new_v4();
         let token = Uuid::new_v4();
@@ -354,13 +348,14 @@ impl Sessions {
         Ok(())
     }
     fn clear(&self, id: Uuid, connection: Uuid) {
+        self.2.disconnect(connection);
         let mut sessions = self.0.lock().expect("game sessions poisoned");
         let Some(session) = sessions.get_mut(&id) else { return };
         if session.connection.as_ref().is_none_or(|(active, _, _)| *active != connection) {
             return;
         }
         match session.protocol {
-            SessionProtocol::Unity => { sessions.remove(&id); }
+            SessionProtocol::Unity | SessionProtocol::Observer => { sessions.remove(&id); }
             SessionProtocol::GameLink => {
                 session.connection = None;
                 session.disconnected_at = Some(Instant::now());
@@ -369,6 +364,7 @@ impl Sessions {
         self.1.send_replace(());
     }
     fn disconnect_all(&self) {
+        self.2.disconnect_all();
         let now = Instant::now();
         let mut sessions = self.0.lock().expect("game sessions poisoned");
         let mut changed = false;
@@ -498,6 +494,7 @@ impl Sessions {
             let frame = match protocol {
                 SessionProtocol::GameLink => game_settings_frame(settings, None, "game_settings_updated"),
                 SessionProtocol::Unity => unity::settings_frame(settings),
+                SessionProtocol::Observer => continue,
             };
             self.push(session, frame).await;
         }
@@ -922,6 +919,9 @@ impl GameLinkLifecycle {
                     if changed.is_err() { break; }
                     let settings = settings_updates.borrow_and_update().clone();
                     if settings.closed { break; }
+                    if !settings.values.game_link.enabled || settings.values.game_link.ignore_requests {
+                        self.sessions.2.revoke_tasks();
+                    }
                     if settings.values.game_link.enabled {
                         if connection_epoch.is_cancelled() { connection_epoch = self.lifetime.child_token(); }
                         self.sessions.broadcast_settings(&settings).await;
@@ -954,6 +954,7 @@ impl GameLinkLifecycle {
         Ok::<(), io::Error>(())
         }.await;
         self.lifetime.cancel();
+        self.sessions.2.shutdown();
         connections.abort_all();
         while connections.join_next().await.is_some() {}
         self.sessions.disconnect_all();
@@ -986,6 +987,7 @@ async fn write_connection<W: AsyncWrite + Unpin>(
     mut rx: mpsc::Receiver<Value>,
     writer_stop: CancellationToken,
     writer_finish: CancellationToken,
+    unity: Option<unity::OutputGuard>,
 ) -> io::Result<()> {
     let _disconnect = writer_stop.clone().drop_guard();
     loop {
@@ -994,6 +996,13 @@ async fn write_connection<W: AsyncWrite + Unpin>(
             _ = writer_stop.cancelled() => break,
             _ = writer_finish.cancelled(), if !rx.is_closed() => { rx.close(); continue; },
             value = rx.recv() => match value { Some(value) => value, None => break },
+        };
+        let frame = match &unity {
+            Some(guard) => match guard.validate(frame) {
+                Some(frame) => frame,
+                None => continue,
+            },
+            None => frame,
         };
         let mut bytes = serde_json::to_vec(&frame).map_err(io::Error::other)?;
         bytes.push(b'\n');
@@ -1024,7 +1033,8 @@ async fn client(
     let writer_stop = connection_stop.clone();
     let finish = CancellationToken::new();
     let writer_finish = finish.clone();
-    let mut writer = tokio::spawn(write_connection(write, rx, writer_stop, writer_finish));
+    let output_guard = unity::OutputGuard::new(connection, &sessions.2, &api);
+    let mut writer = tokio::spawn(write_connection(write, rx, writer_stop, writer_finish, Some(output_guard.clone())));
     let mut reader = BufReader::new(read);
     let mut camera_upload: Option<camera::Upload> = None;
     let mut unity = None;
@@ -1068,7 +1078,10 @@ async fn client(
                 if unity.is_none() && desktop::requested(&line) {
                     return desktop::serve(&line, &mut reader, &lease, &api, &config, &tx).await;
                 }
-                let unity = unity.get_or_insert_with(unity::Connection::default);
+                let unity = unity.get_or_insert_with(|| {
+                    output_guard.enable();
+                    unity::Connection::default()
+                });
                 unity.handle(&line, &mut lease, &api, &config, beats.as_ref(), &tx).await?;
                 continue;
             }
@@ -1122,7 +1135,6 @@ async fn client(
                             Receipt::CameraObservation(event)=>tx.send(json!({"type":"camera_observation_published","command_id":id,"event_id":event.0,"replayed":true})).await.map_err(io::Error::other)?,
                             Receipt::Events(events)=> tx.send(json!({"type":"events_published","command_id":id,"event_ids":events.iter().map(|e|e.0).collect::<Vec<_>>(),"replayed":true})).await.map_err(io::Error::other)?,
                             Receipt::Request(handle)=> { tx.send(json!({"type":"request_accepted","command_id":id,"request_id":handle.id().0,"replayed":true})).await.map_err(io::Error::other)?; tx.send(request_frame(&handle.snapshot(),session)).await.map_err(io::Error::other)?; },
-                            Receipt::UnityService(..) => return Err(io::Error::other("Unity receipt in a native session")),
                             Receipt::Ack(frame)=>tx.send(frame).await.map_err(io::Error::other)?,
                         }}
                         continue;
@@ -1632,7 +1644,7 @@ mod ownership_linearization_tests {
         let (tx, rx) = mpsc::channel(2);
         let listener = CancellationToken::new();
         let connection = listener.child_token();
-        let task = tokio::spawn(write_connection(writer, rx, connection.clone(), CancellationToken::new()));
+        let task = tokio::spawn(write_connection(writer, rx, connection.clone(), CancellationToken::new(), None));
         tx.send(json!({"payload": "x".repeat(4096)})).await.unwrap();
         let mut bytes = [0; 8];
         tokio::time::timeout(Duration::from_secs(2), reader.read_exact(&mut bytes)).await.unwrap().unwrap();
@@ -1650,7 +1662,7 @@ mod ownership_linearization_tests {
         let finish = CancellationToken::new();
         let frame = json!({"type": "terminal"});
         tx.send(frame.clone()).await.unwrap();
-        let task = tokio::spawn(write_connection(writer, rx, connection.clone(), finish.clone()));
+        let task = tokio::spawn(write_connection(writer, rx, connection.clone(), finish.clone(), None));
         finish.cancel();
         tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap().unwrap();
         let mut bytes = Vec::new();
