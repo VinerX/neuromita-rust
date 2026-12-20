@@ -13,6 +13,55 @@ pub enum GameExecutor {
     Unity,
 }
 
+impl GameExecutor {
+    pub(crate) fn action_guidance(self) -> Option<&'static str> {
+        match self {
+            Self::Native => None,
+            Self::Unity => Some(concat!(
+                "For game actions, follow the Unity scene's intent_rules, runtime_capabilities and documented action commands. ",
+                "Use segment intents for named intents and the specified fields for other commands. ",
+                "Unity's invitation commands hug, patting and carry are executed through the segment animations field, ",
+                "even when the scene calls them interaction commands. The interactions field is for registered world interactions. ",
+                "When you agree to offer an available contact that requires the player's acceptance, include its invitation animation command ",
+                "in the same response and wait for acceptance. The game checks what is currently possible. ",
+                "Do not report outcomes before the world confirms them."
+            )),
+        }
+    }
+
+    pub(crate) fn normalize_response_segments(self, segments: &mut [crate::turn::ResponseSegment]) {
+        if self != Self::Unity {
+            return;
+        }
+        for segment in segments {
+            let mut interactions = Vec::with_capacity(segment.interactions.len());
+            for command in std::mem::take(&mut segment.interactions) {
+                if let Some(invitation) = unity_invitation(&command) {
+                    if !segment
+                        .animations
+                        .iter()
+                        .any(|animation| unity_invitation(animation) == Some(invitation))
+                    {
+                        segment.animations.push(invitation.into());
+                    }
+                } else {
+                    interactions.push(command);
+                }
+            }
+            segment.interactions = interactions;
+        }
+    }
+}
+
+fn unity_invitation(command: &str) -> Option<&'static str> {
+    match command.trim().to_ascii_lowercase().as_str() {
+        "hug" => Some("hug"),
+        "patting" => Some("patting"),
+        "carry" | "carry_mita" | "carrymita" => Some("carry"),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct HardcoreTurnScope {

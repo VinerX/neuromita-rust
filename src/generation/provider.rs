@@ -178,6 +178,7 @@ impl ProposedResponse {
         executor: GameExecutor,
         allow_silent_gameplay: bool,
     ) -> Result<Self, GenerationError> {
+        executor.normalize_response_segments(&mut structured.segments);
         structured.validate_for(allow_silent_gameplay)?;
         structured.normalize_segment_hints()?;
         structured.ensure_supported_effects_for(executor)?;
@@ -473,3 +474,40 @@ impl GenerationObserver for AttemptObserver<'_> {
 struct NoopObserver;
 
 impl GenerationObserver for NoopObserver {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unity_invitation_uses_animation_field_and_preserves_world_interactions() {
+        let mut structured = StructuredResponse::spoken("You may pat my head.");
+        structured.segments[0].animations = vec!["cover_mouth_shy".into(), "hug".into()];
+        structured.segments[0].interactions = [" patting ", "HUG", "sit_nearest", "carry_mita", "CarryMita"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        structured
+            .segments
+            .push(crate::turn::ResponseSegment::spoken("No further contact."));
+
+        let mut native = structured.segments.clone();
+        GameExecutor::Native.normalize_response_segments(&mut native);
+        assert_eq!(native, structured.segments);
+
+        let proposed = ProposedResponse::from_structured_for(
+            structured,
+            ModelMemoryAddPolicy::Ordinary,
+            GameExecutor::Unity,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            proposed.segments()[0].animations,
+            ["cover_mouth_shy", "hug", "patting", "carry"]
+        );
+        assert_eq!(proposed.segments()[0].interactions, ["sit_nearest"]);
+        assert!(proposed.segments()[1].animations.is_empty());
+        assert!(proposed.segments()[1].interactions.is_empty());
+    }
+}

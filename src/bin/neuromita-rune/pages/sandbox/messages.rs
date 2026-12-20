@@ -258,8 +258,30 @@ fn segment_card(index: usize, segment: &ResponseSegment, size: f32) -> El {
     card
 }
 
+fn display_state_value(value: f64) -> f64 {
+    let rounded = (value * 100.0).round() / 100.0;
+    if rounded == 0.0 { 0.0 } else { rounded }
+}
+
+fn structured_json(segments: &[ResponseSegment], details: Option<&AcceptedReplyDetails>) -> String {
+    let mut value = serde_json::Map::new();
+    if !segments.is_empty() {
+        value.insert("segments".into(), serde_json::to_value(segments).expect("accepted segments serialize"));
+    }
+    if let Some(details) = details {
+        let mut displayed = details.clone();
+        if let Some(delta) = displayed.state_change.as_mut() {
+            delta.attitude = display_state_value(delta.attitude);
+            delta.boredom = display_state_value(delta.boredom);
+            delta.stress = display_state_value(delta.stress);
+        }
+        value.insert("accepted".into(), serde_json::to_value(displayed).expect("accepted effects serialize"));
+    }
+    serde_json::to_string_pretty(&value).unwrap_or_default()
+}
+
 fn state_badge(name:&str,value:f64,name_color:&str,size:f32) -> El {
-    let value=(value*100.0).round()/100.0;
+    let value=display_state_value(value);
     let text=if value==0.0 {"±0".into()} else {format!("{value:+.2}").trim_end_matches('0').trim_end_matches('.').to_owned()};
     row().w_fit().min_w(0.0).items_center().gap(4.0).px(8.0).py(2.0).radius(6.0)
         .fill(c("#FFFFFF0D")).border(1.0,c("#FFFFFF1A"))
@@ -292,10 +314,7 @@ fn structured(s: &State, snapshot: &ConversationSnapshot, message: &ProjectedMes
     if expanded {
         let mut detail=col().key(format!("sandbox-structured-body-{key}")).w_full().min_w(0.0).gap(4.0);
         if mode==StructuredDisplayMode::Json {
-            let mut value=serde_json::Map::new();
-            if !segments.is_empty() { value.insert("segments".into(),serde_json::to_value(segments).expect("accepted segments serialize")); }
-            if let Some(details)=details { value.insert("accepted".into(),serde_json::to_value(details).expect("accepted effects serialize")); }
-            detail=detail.child(label(serde_json::to_string_pretty(&value).unwrap_or_default(),size,400.0,"#9CA3AF").wrap_anywhere().selectable(true).padding(8.0).radius(8.0).fill(c("#00000033")).border(1.0,c("#FFFFFF1A")));
+            detail=detail.child(label(structured_json(segments, details),size,400.0,"#9CA3AF").wrap_anywhere().selectable(true).padding(8.0).radius(8.0).fill(c("#00000033")).border(1.0,c("#FFFFFF1A")));
         } else {
             detail=detail.children(segments.iter().enumerate().map(|(i,seg)|segment_card(i,seg,size)));
             if let Some(details)=details { detail=detail.children(structured_effects::cards(id,&details.effects,size)); }
@@ -334,4 +353,26 @@ pub(super) fn image_dialog(s:&State,layer:&mut Vec<El>) {
         .on_close(move |s:&mut State|s.message_image_close(binding))
         .child(col().w_full().padding(8.0).shrink().min_h(0.0).scroll(ScrollSpec::default()).child(body))
         .build(&sk::form_kit(),layer);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use neuromita::character::state::CharacterStateDelta;
+
+    #[test]
+    fn structured_json_displays_state_changes_at_stat_precision() {
+        let details = AcceptedReplyDetails {
+            state_change: Some(CharacterStateDelta {
+                attitude: 0.5,
+                boredom: -0.5,
+                stress: -0.20000000000000018,
+            }),
+            ..Default::default()
+        };
+        let displayed: serde_json::Value = serde_json::from_str(&structured_json(&[], Some(&details))).unwrap();
+        assert_eq!(displayed["accepted"]["state_change"], serde_json::json!({"attitude": 0.5, "boredom": -0.5, "stress": -0.2}));
+        assert_eq!(details.state_change.unwrap().stress, -0.20000000000000018);
+        assert_eq!(display_state_value(-0.000000000000001).to_bits(), 0.0f64.to_bits());
+    }
 }

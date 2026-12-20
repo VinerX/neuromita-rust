@@ -338,8 +338,8 @@ impl LlmConversation {
             }
             None => vec![self.system_instruction.clone()],
         };
-        if uses_unity(context) {
-            segments.push("For game actions, follow the Unity scene's intent_rules, runtime_capabilities and documented action commands. Put chosen intents in the segment's intents field and other documented commands in their specified structured fields. When you agree to offer an available interaction that requires the player's acceptance, include its invitation command in the same response and wait for acceptance. The game checks what is currently possible. Do not report outcomes before the world confirms them.".into());
+        if let Some(guidance) = context.runtime_context.as_ref().and_then(|runtime| runtime.executor.action_guidance()) {
+            segments.push(guidance.into());
         }
         segments
             .into_iter()

@@ -173,6 +173,10 @@ impl Assets {
                 CharacterId::Ghost,
                 &include_bytes!("../../../assets/avatars/ghost.png")[..],
             ),
+            (
+                CharacterId::Creepy,
+                &include_bytes!("../../../assets/avatars/creepy.png")[..],
+            ),
         ]
         .into_iter()
         .map(|(id, bytes)| (id, cache.load(bytes)))
@@ -205,5 +209,21 @@ impl Assets {
     pub fn logo(&self, size: f32) -> El {
         el().size(size, size)
             .pixels_fit(self.logo.pixels(), SurfaceFit::Fit)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use neuromita::character::CharacterId;
+
+    #[test]
+    fn embedded_character_portraits_include_creepy_mita() {
+        let assets = Assets::load();
+        for id in CharacterId::ALL {
+            if id != CharacterId::GameMaster {
+                assert!(assets.portrait(id, 32.0).is_some(), "missing portrait for {id}");
+            }
+        }
     }
 }
