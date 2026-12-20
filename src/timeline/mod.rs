@@ -257,6 +257,26 @@ impl KnowledgeDispatchLease {
     }
 }
 
+/// One atomic read of an exact actor. The private fence travels with the
+/// snapshot so two siblings at the same head and epoch are not interchangeable.
+#[cfg(feature = "sqlite-system")]
+pub struct HardcoreActorSnapshot {
+    scope: crate::game_context::HardcoreTurnScope,
+    selection: TimelineSelection,
+    head: u64,
+    owner: domain::CharacterOwner,
+    known: Vec<domain::KnownEvent>,
+    memories: CharacterMemories,
+}
+
+#[cfg(feature = "sqlite-system")]
+impl HardcoreActorSnapshot {
+    pub fn owner(&self) -> domain::CharacterOwner { self.owner }
+    pub fn known(&self) -> &[domain::KnownEvent] { &self.known }
+    pub fn memories(&self) -> &CharacterMemories { &self.memories }
+    pub fn scope(&self) -> &crate::game_context::HardcoreTurnScope { &self.scope }
+}
+
 pub(crate) struct SessionTimeline {
     session: SessionId,
     branch: BranchId,
@@ -343,7 +363,13 @@ impl SessionTimeline {
     ) -> Result<(), domain::TimelineError> {
         #[cfg(feature = "sqlite-system")]
         if let Some(repository) = &self.selection_repository {
-            return repository.unity_admit_game_scope(character, scope);
+            let owner = repository.unity_admit_game_scope(character, scope)?;
+            // This entry point feeds the template-only CharacterHandler. A second
+            // actor must use its own exact snapshot, never the primary context.
+            if owner.is_some_and(|owner| !owner.is_primary()) {
+                return Err(domain::TimelineError::Invalid("an instance-bound Timeline is required for this actor"));
+            }
+            return Ok(());
         }
         let _ = character;
         if scope.is_some() {
@@ -962,7 +988,7 @@ impl SessionTimeline {
     /// the recovery pager rather than scanning the full event or branch history.
     /// The returned Vec is inherently unbounded; callers needing bounded memory
     /// must use `enumerate_regenerate_admissions_page` directly.
-    /// A concurrent writer or selection A→B→A invalidates the scan.
+    /// A concurrent writer or selection AРІвЂ вЂ™BРІвЂ вЂ™A invalidates the scan.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn enumerate_regenerate_admissions(
         &self,

@@ -35,16 +35,16 @@ pub(super) fn death_receipt(
 
 pub(super) fn check_storage(connection: &Connection) -> Result<(), TimelineError> {
     connection.query(
-        "SELECT a.actor_id,a.template_id,a.epoch,d.death_id,d.receipt_json
+        "SELECT a.actor_id,a.template_id,a.epoch,a.private_head,d.death_id,d.receipt_json,p.first_sequence,p.receipt_json
         FROM timeline_unity_hardcore_actors a JOIN timeline_unity_hardcore_actor_deaths d
-        ON a.session_id=d.session_id LIMIT 0",
+        ON a.session_id=d.session_id JOIN timeline_unity_actor_receipts p ON p.owner_id=a.owner_id LIMIT 0",
         &[],
     )?;
     Ok(())
 }
 
 /// A reset, its receipt and the actor epoch are committed together. Verify the
-/// same invariant on reads, including after a restart. Only visit reset rows.
+/// same invariant on reads, including after a restart and replay of private actor journals.
 pub(super) fn validate(
     connection: &Connection,
     session: SessionId,
@@ -55,28 +55,26 @@ pub(super) fn validate(
         return Err(inconsistent());
     }
     let session_key = session.0.to_string();
-    let bindings = connection.query(
-        "SELECT actor_id,template_id,epoch FROM timeline_unity_hardcore_actors WHERE session_id=?",
-        &[&session_key],
-    )?;
-    let owners = super::super::read_actors(connection, session)?;
-    if CharacterId::ALL.into_iter().any(|id| {
-        !owners
-            .iter()
-            .any(|owner| owner.is_primary() && owner.template() == id)
-    }) {
-        return Err(inconsistent());
-    }
+    let bindings = super::instances::validated_bindings(connection, session)?;
     let mut actors = BTreeMap::new();
-    for row in &bindings {
-        let template = CharacterId::parse(&row[1]).ok_or_else(inconsistent)?;
-        let epoch = super::super::parse_u64(&row[2])?;
-        if !valid_actor(&row[0])
-            || actors
-                .insert(template, (row[0].as_str(), epoch, 0u64))
+    let mut all_resets = Vec::new();
+    for binding in &bindings {
+        if binding.owner.is_primary() {
+            if actors
+                .insert(binding.owner.template(), binding.actor.as_str())
                 .is_some()
-        {
-            return Err(inconsistent());
+            {
+                return Err(inconsistent());
+            }
+        } else {
+            let store = super::instances::load(connection, branch, binding)?;
+            all_resets.extend(
+                store
+                    .world(branch)?
+                    .into_iter()
+                    .filter(|fact| fact.draft.kind == EventKind::CharacterContextReset)
+                    .map(|fact| (binding.actor.as_str(), fact)),
+            );
         }
     }
     // A missing binding is safe only before this template acquired any
@@ -85,7 +83,7 @@ pub(super) fn validate(
         "SELECT 1 FROM timeline_actors owner
          WHERE owner.session_id=?1 AND owner.role='primary'
          AND NOT EXISTS(SELECT 1 FROM timeline_unity_hardcore_actors a
-                        WHERE a.session_id=?1 AND a.template_id=owner.template)
+                        WHERE a.session_id=?1 AND a.owner_id=owner.actor_id)
          AND EXISTS(SELECT 1 FROM timeline_acquisitions k
                     WHERE k.branch_id=?2 AND k.character_id=owner.template) LIMIT 1",
         &[&session_key, &branch.0.to_string()],
@@ -93,27 +91,40 @@ pub(super) fn validate(
     if !orphan.is_empty() {
         return Err(inconsistent());
     }
-    let count = connection.query(
-        "SELECT COUNT(*) FROM timeline_unity_hardcore_actor_deaths WHERE session_id=?",
+    let deaths = connection.query(
+        "SELECT death_id,receipt_json FROM timeline_unity_hardcore_actor_deaths WHERE session_id=?",
         &[&session_key],
     )?;
+    let mut receipts = deaths
+        .iter()
+        .map(|row| (row[0].as_str(), row[1].as_str()))
+        .collect::<BTreeMap<_, _>>();
     let resets = connection.query(
-        "SELECT r.character_id,COALESCE(e.fact_json,''),COALESCE(d.receipt_json,'')
+        "SELECT r.character_id,COALESCE(e.fact_json,''),r.sequence
          FROM timeline_resets r
          LEFT JOIN timeline_events e ON e.branch_id=r.branch_id AND e.sequence=r.sequence
-         LEFT JOIN timeline_unity_hardcore_actor_deaths d ON d.session_id=?1
-             AND d.death_id=json_extract(e.fact_json,'$.draft.payload.hardcore_death_id')
-         WHERE r.branch_id=?2 ORDER BY r.sequence",
-        &[&session_key, &branch.0.to_string()],
+         WHERE r.branch_id=? ORDER BY r.sequence",
+        &[&branch.0.to_string()],
     )?;
-    if super::super::parse_u64(&count[0][0])? != resets.len() as u64 {
-        return Err(inconsistent());
+    let mut observed = BTreeMap::new();
+    for binding in &bindings {
+        observed.insert(
+            binding.actor.as_str(),
+            (binding.owner.template(), binding.epoch, 0u64),
+        );
     }
     for row in resets {
         let template = CharacterId::parse(&row[0]).ok_or_else(inconsistent)?;
-        let (actor, _, seen) = actors.get_mut(&template).ok_or_else(inconsistent)?;
+        let actor = *actors.get(&template).ok_or_else(inconsistent)?;
         let fact: TimelineFact = decode(&row[1])?;
-        let receipt: Value = decode(&row[2])?;
+        if fact.sequence != super::super::parse_u64(&row[2])? {
+            return Err(inconsistent());
+        }
+        all_resets.push((actor, fact));
+    }
+    for (actor, fact) in all_resets {
+        let (template, _, seen) = observed.get_mut(actor).ok_or_else(inconsistent)?;
+        let template = *template;
         let death = fact
             .draft
             .payload
@@ -121,6 +132,11 @@ pub(super) fn validate(
             .and_then(Value::as_str)
             .and_then(|value| uuid::Uuid::parse_str(value).ok())
             .ok_or_else(inconsistent)?;
+        let receipt: Value = decode(
+            receipts
+                .remove(id(death).as_str())
+                .ok_or_else(inconsistent)?,
+        )?;
         let (next, expected) = death_receipt(
             session,
             branch,
@@ -141,7 +157,7 @@ pub(super) fn validate(
         }
         *seen = next;
     }
-    if actors.values().any(|(_, epoch, seen)| epoch != seen) {
+    if !receipts.is_empty() || observed.values().any(|(_, epoch, seen)| epoch != seen) {
         return Err(inconsistent());
     }
     Ok(())

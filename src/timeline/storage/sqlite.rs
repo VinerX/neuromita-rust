@@ -23,6 +23,8 @@ mod backup;
 mod maintenance;
 mod native;
 mod unity_sessions;
+#[cfg(test)]
+mod hardcore_instances_tests;
 pub use backup::{VerifiedTimelineBackup, VerifiedTimelineRestore};
 pub use maintenance::{DerivedIndexDrift, DerivedIndexPreview};
 use native::Connection;
@@ -261,6 +263,7 @@ impl SqliteTimelineRepository {
             }
             conn.exec(SCHEMA)?;
             conn.exec(unity_sessions::SCHEMA)?;
+            unity_sessions::instances::initialize(&conn)?;
             let versions = conn.query("SELECT version FROM timeline_schema", &[])?;
             match versions.as_slice() {
                 [] => conn.write(
@@ -3298,7 +3301,7 @@ mod tests {
         assert!(repo.unity_admit_game_scope(CharacterId::Kind, None).is_err());
         assert!(repo.unity_admit_game_scope(CharacterId::Kind, Some(&scope)).is_ok());
         let mut wrong = request.clone();
-        wrong["actor_id"] = json!("kind_duplicate");
+        wrong["template_id"] = json!("Cappie");
         assert!(repo.unity_session_command("hardcore_actor_bind", wrong).is_err());
         let mut death = request;
         death["operation_id"] = json!(Uuid::new_v4());

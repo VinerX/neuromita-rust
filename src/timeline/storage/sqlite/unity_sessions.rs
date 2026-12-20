@@ -1,5 +1,6 @@
 //! Durable joint Unity transitions. Unity owns its world snapshot bytes;
 //! the Timeline owns its snapshot descriptor, branch and decision receipt.
+pub(super) mod instances;
 mod memory;
 
 use super::{
@@ -45,14 +46,6 @@ CREATE TABLE IF NOT EXISTS timeline_unity_hardcore_runs(
 );
 CREATE UNIQUE INDEX IF NOT EXISTS timeline_one_open_hardcore_run
     ON timeline_unity_hardcore_runs(singleton) WHERE ended_event_id IS NULL;
-CREATE TABLE IF NOT EXISTS timeline_unity_hardcore_actors(
-    session_id TEXT NOT NULL REFERENCES timeline_unity_hardcore_runs(session_id),
-    actor_id TEXT NOT NULL,
-    template_id TEXT NOT NULL,
-    epoch INTEGER NOT NULL CHECK(epoch>=0),
-    PRIMARY KEY(session_id,actor_id),
-    UNIQUE(session_id,template_id)
-);
 CREATE TABLE IF NOT EXISTS timeline_unity_hardcore_actor_deaths(
     session_id TEXT NOT NULL REFERENCES timeline_unity_hardcore_runs(session_id),
     death_id TEXT NOT NULL,
@@ -323,19 +316,6 @@ fn exact_run(
     Ok(())
 }
 
-fn bound_actor(
-    connection: &Connection, session: SessionId, actor: &str,
-) -> Result<Option<(CharacterId, u64)>, TimelineError> {
-    let rows = connection.query(
-        "SELECT template_id,epoch FROM timeline_unity_hardcore_actors WHERE session_id=? AND actor_id=?",
-        &[&session.0.to_string(), actor],
-    )?;
-    rows.first().map(|row| {
-        let template = CharacterId::parse(&row[0]).ok_or_else(|| invalid("invalid stored actor template"))?;
-        Ok((template, super::parse_u64(&row[1])?))
-    }).transpose()
-}
-
 fn actor_wire(session: SessionId, branch: BranchId, actor: &str, template: CharacterId, epoch: u64) -> Value {
     json!({
         "session_id": id(session.0), "branch_id": id(branch.0),
@@ -372,23 +352,8 @@ fn actor_scope(
         }
     }
     exact_run(connection, session, branch)?;
-    let (epoch, inserted) = match bound_actor(connection, session, actor)? {
-        Some((stored, epoch)) if stored == template => (epoch, false),
-        Some(_) => return Err(TimelineError::Conflict),
-        None => {
-            if !connection.query(
-                "SELECT 1 FROM timeline_unity_hardcore_actors WHERE session_id=? AND template_id=?",
-                &[&session.0.to_string(), template.as_str()],
-            )?.is_empty() {
-                return Err(invalid("this run already binds another actor for the template"));
-            }
-            connection.write(
-                "INSERT INTO timeline_unity_hardcore_actors(session_id,actor_id,template_id,epoch) VALUES(?,?,?,0)",
-                &[&session.0.to_string(), actor, template.as_str()],
-            )?;
-            (0, true)
-        }
-    };
+    let (binding, inserted) = instances::bind(connection, session, actor, template)?;
+    let epoch = binding.epoch;
     let Some(death_id) = death_id else {
         return Ok((actor_wire(session, branch, actor, template, epoch), inserted));
     };
@@ -396,11 +361,17 @@ fn actor_scope(
     draft.observers.insert(template);
     draft.payload.insert("hardcore_death_id".into(), json!(id(death_id)));
     let (next, output) = memory::death_receipt(session, branch, actor, template, epoch, death_id, draft.id)?;
-    let previous = branch_info(connection, branch)?;
-    let world = IndexedWorld::new(connection, branch)?;
-    let facts = TimelineStore::validate_batch(previous, previous.head_sequence, &[draft.clone()], &world)?;
-    let receipt = Receipt::new(json!({"type":"hardcore_actor_death", "actor_id":actor}), vec![draft], facts);
-    save_indexed_append(connection, branch, previous.head_sequence, &format!("unity:death:{death_id}"), &receipt)?;
+    let key = format!("unity:death:{death_id}");
+    let command = json!({"type":"hardcore_actor_death", "actor_id":actor});
+    if binding.owner.is_primary() {
+        let previous = branch_info(connection, branch)?;
+        let world = IndexedWorld::new(connection, branch)?;
+        let facts = TimelineStore::validate_batch(previous, previous.head_sequence, &[draft.clone()], &world)?;
+        let receipt = Receipt::new(command, vec![draft], facts);
+        save_indexed_append(connection, branch, previous.head_sequence, &key, &receipt)?;
+    } else {
+        instances::reset(connection, branch, &binding, &key, draft)?;
+    }
     connection.write(
         "UPDATE timeline_unity_hardcore_actors SET epoch=? WHERE session_id=? AND actor_id=?",
         &[&next.to_string(), &session.0.to_string(), actor],
@@ -651,22 +622,13 @@ impl SqliteTimelineRepository {
 
     pub(in crate::timeline) fn unity_admit_game_scope(
         &self, character: CharacterId, scope: Option<&HardcoreTurnScope>,
-    ) -> Result<(), TimelineError> {
+    ) -> Result<Option<super::CharacterOwner>, TimelineError> {
         self.read_snapshot(|connection| {
             let active = branch_info(connection, current_selection(connection)?.branch_id)?;
             match scope {
-                None if hardcore_run(connection, active.session_id)?.is_none() => Ok(()),
+                None if hardcore_run(connection, active.session_id)?.is_none() => Ok(None),
                 None => Err(invalid("Hardcore permits only exact in-game dialogue")),
-                Some(scope) => {
-                    exact_run(connection, scope.session_id, scope.branch_id)?;
-                    if scope.character_id != character
-                        || bound_actor(connection, scope.session_id, &scope.actor_instance_id)?
-                            != Some((character, scope.epoch))
-                    {
-                        return Err(TimelineError::Conflict);
-                    }
-                    Ok(())
-                }
+                Some(scope) => Ok(Some(instances::resolve(connection, character, scope)?.owner)),
             }
         })
     }
@@ -726,10 +688,10 @@ impl SqliteTimelineRepository {
         }
     }
 
-    fn unity_write(
+    fn unity_write<T>(
         &mut self,
-        work: impl FnOnce(&Connection) -> Result<(Value, bool), TimelineError>,
-    ) -> Result<Value, TimelineError> {
+        work: impl FnOnce(&Connection) -> Result<(T, bool), TimelineError>,
+    ) -> Result<T, TimelineError> {
         let connection = self.connection()?;
         connection.exec("BEGIN IMMEDIATE")?;
         let result = work(&connection).and_then(|(value, changed)| {
@@ -772,14 +734,14 @@ fn catalog(connection: &Connection) -> Result<Value, TimelineError> {
         )?;
         let branch_name = names.get(&row[0]).map(String::as_str).unwrap_or_else(|| {
             if branch.parent.is_none() {
-                "Основная ветка"
+                "РћСЃРЅРѕРІРЅР°СЏ РІРµС‚РєР°"
             } else {
-                "Ответвление"
+                "РћС‚РІРµС‚РІР»РµРЅРёРµ"
             }
         });
         let run = hardcore_run(connection, branch.session_id)?;
         let mode = if run.is_some() { "hardcore" } else { "sandbox" };
-        let default_name = if run.is_some() { "Хардкор" } else { "Песочница" };
+        let default_name = if run.is_some() { "РҐР°СЂРґРєРѕСЂ" } else { "РџРµСЃРѕС‡РЅРёС†Р°" };
         let session_name = names
             .get(&branch.session_id.0.to_string())
             .map_or(default_name, String::as_str);
@@ -907,7 +869,7 @@ fn prepare(
     if let Some(name) = request.name.as_deref() {
         validate_name(name)?;
     }
-    let label = request.label.as_deref().unwrap_or("Контрольная точка");
+    let label = request.label.as_deref().unwrap_or("РљРѕРЅС‚СЂРѕР»СЊРЅР°СЏ С‚РѕС‡РєР°");
     let label = validate_name(label)?.to_owned();
     let source = if menu_source == Some("confirmed_menu_archive") {
         let identity = request.source_operation_id.ok_or_else(|| invalid("missing menu archive operation"))?;
@@ -1137,12 +1099,12 @@ fn advance(
                 write_checkpoint(
                     connection,
                     operation.target_branch,
-                    "Начало ветки".into(),
+                    "РќР°С‡Р°Р»Рѕ РІРµС‚РєРё".into(),
                     operation.target.snapshot.clone(),
                     BTreeMap::new(),
                     &format!("unity:target:{identity}"),
                 )?;
-                let name = operation.intent["name"].as_str().unwrap_or("Ответвление");
+                let name = operation.intent["name"].as_str().unwrap_or("РћС‚РІРµС‚РІР»РµРЅРёРµ");
                 set_name(connection, operation.target_branch.0, name)?;
             }
             if matches!(operation.kind, Kind::HardcoreNew | Kind::NewSession) {
@@ -1164,12 +1126,12 @@ fn advance(
                 operation.target = write_checkpoint(
                     connection,
                     operation.target_branch,
-                    if hardcore { "Начало прохождения" } else { "Начало ветки" }.into(),
+                    if hardcore { "РќР°С‡Р°Р»Рѕ РїСЂРѕС…РѕР¶РґРµРЅРёСЏ" } else { "РќР°С‡Р°Р»Рѕ РІРµС‚РєРё" }.into(),
                     operation.target.snapshot.clone(),
                     BTreeMap::new(),
                     &format!("unity:target:{identity}"),
                 )?;
-                let name = operation.intent["name"].as_str().unwrap_or(if hardcore { "Хардкор" } else { "Новая история" });
+                let name = operation.intent["name"].as_str().unwrap_or(if hardcore { "РҐР°СЂРґРєРѕСЂ" } else { "РќРѕРІР°СЏ РёСЃС‚РѕСЂРёСЏ" });
                 set_name(connection, session.0, name)?;
                 set_name(connection, operation.target_branch.0, name)?;
             }

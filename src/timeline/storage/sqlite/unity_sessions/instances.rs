@@ -1,0 +1,404 @@
+//! Exact Unity identity is scoped to a run. Only the explicitly assigned primary
+//! binding uses the existing template index. Other actors replay private receipts
+//! through TimelineStore so no template-indexed reset can erase a sibling.
+use super::super::{insert_actor, parse_u64, read_actors, read_primary_actor};
+use super::{
+    BranchId, CharacterId, Connection, EventDraft, EventKind, HardcoreTurnScope, Receipt,
+    SessionId, SqliteTimelineRepository, TimelineError, TimelineStore, current_selection, decode,
+    encode, exact_run, invalid,
+};
+use crate::timeline::HardcoreActorSnapshot;
+use crate::timeline::domain::{ActorId, ActorKey, CharacterOwner, TimelineFact, character_view};
+use serde_json::json;
+
+const TABLE: &str = "
+CREATE TABLE IF NOT EXISTS timeline_unity_hardcore_actors(
+    session_id TEXT NOT NULL REFERENCES timeline_unity_hardcore_runs(session_id),
+    actor_id TEXT NOT NULL,
+    template_id TEXT NOT NULL,
+    epoch INTEGER NOT NULL CHECK(epoch>=0),
+    owner_id TEXT NOT NULL UNIQUE REFERENCES timeline_actors(actor_id),
+    private_head INTEGER NOT NULL DEFAULT 0 CHECK(private_head>=0),
+    PRIMARY KEY(session_id,actor_id)
+);
+CREATE TABLE IF NOT EXISTS timeline_unity_actor_receipts(
+    owner_id TEXT NOT NULL REFERENCES timeline_unity_hardcore_actors(owner_id),
+    first_sequence INTEGER NOT NULL CHECK(first_sequence>0),
+    operation_key TEXT NOT NULL,
+    receipt_json TEXT NOT NULL,
+    PRIMARY KEY(owner_id,first_sequence),
+    UNIQUE(owner_id,operation_key)
+);";
+
+pub(in crate::timeline::storage::sqlite) fn initialize(
+    db: &Connection,
+) -> Result<(), TimelineError> {
+    let columns = db.query(
+        "SELECT name FROM pragma_table_info('timeline_unity_hardcore_actors')",
+        &[],
+    )?;
+    let names = columns
+        .iter()
+        .map(|row| row[0].as_str())
+        .collect::<Vec<_>>();
+    if names.is_empty()
+        || names
+            == [
+                "session_id",
+                "actor_id",
+                "template_id",
+                "epoch",
+                "owner_id",
+                "private_head",
+            ]
+    {
+        return db.exec(TABLE);
+    }
+    if names != ["session_id", "actor_id", "template_id", "epoch"] {
+        return Err(invalid("unknown Hardcore binding schema"));
+    }
+    // Called inside open's BEGIN IMMEDIATE. The old schema admitted one actor
+    // per template. A missing primary must fail the migration, never drop a row.
+    db.exec("ALTER TABLE timeline_unity_hardcore_actors RENAME TO timeline_unity_single_actors")?;
+    db.exec(TABLE)?;
+    db.exec(
+        "INSERT INTO timeline_unity_hardcore_actors(session_id,actor_id,template_id,epoch,owner_id)
+        SELECT a.session_id,a.actor_id,a.template_id,a.epoch,o.actor_id
+        FROM timeline_unity_single_actors a LEFT JOIN timeline_actors o
+        ON o.session_id=a.session_id AND o.template=a.template_id AND o.role='primary';
+        DROP TABLE timeline_unity_single_actors;",
+    )
+}
+
+pub(super) struct Binding {
+    pub actor: String,
+    pub owner: CharacterOwner,
+    pub epoch: u64,
+    head: u64,
+}
+
+pub(super) fn validated_bindings(
+    db: &Connection,
+    session: SessionId,
+) -> Result<Vec<Binding>, TimelineError> {
+    let owners = read_actors(db, session)?;
+    let bad = || invalid("inconsistent Hardcore actor ownership");
+    if CharacterId::ALL
+        .into_iter()
+        .any(|id| !owners.iter().any(|o| o.is_primary() && o.template() == id))
+    {
+        return Err(bad());
+    }
+    let rows = db.query(
+        "SELECT actor_id,template_id,epoch,owner_id,private_head
+         FROM timeline_unity_hardcore_actors WHERE session_id=?",
+        &[&session.0.to_string()],
+    )?;
+    let mut bindings = Vec::new();
+    for row in rows {
+        let owner = *owners
+            .iter()
+            .find(|o| o.actor().0.to_string() == row[3])
+            .ok_or_else(bad)?;
+        let head = parse_u64(&row[4])?;
+        if !super::memory::valid_actor(&row[0])
+            || owner.template().as_str() != row[1]
+            || (owner.is_primary() && head != 0)
+        {
+            return Err(bad());
+        }
+        bindings.push(Binding {
+            actor: row[0].clone(),
+            owner,
+            epoch: parse_u64(&row[2])?,
+            head,
+        });
+    }
+    if owners
+        .iter()
+        .any(|o| !o.is_primary() && !bindings.iter().any(|b| b.owner == *o))
+        || bindings.iter().any(|b| {
+            !b.owner.is_primary()
+                && !bindings
+                    .iter()
+                    .any(|p| p.owner.is_primary() && p.owner.template() == b.owner.template())
+        })
+    {
+        return Err(bad());
+    }
+    Ok(bindings)
+}
+
+pub(super) fn bind(
+    db: &Connection,
+    session: SessionId,
+    actor: &str,
+    template: CharacterId,
+) -> Result<(Binding, bool), TimelineError> {
+    let bindings = validated_bindings(db, session)?;
+    let secondary = bindings.iter().any(|b| b.owner.template() == template);
+    if let Some(binding) = bindings.into_iter().find(|b| b.actor == actor) {
+        if binding.owner.template() != template {
+            return Err(TimelineError::Conflict);
+        }
+        return Ok((binding, false));
+    }
+    let owner = if secondary {
+        let owner = CharacterOwner::instance(ActorKey::new(session, ActorId::new()), template);
+        insert_actor(db, owner)?;
+        owner
+    } else {
+        read_primary_actor(db, session, template)?.ok_or(TimelineError::NotFound)?
+    };
+    db.write("INSERT INTO timeline_unity_hardcore_actors(session_id,actor_id,template_id,epoch,owner_id) VALUES(?,?,?,0,?)",
+      &[&session.0.to_string(),actor,template.as_str(),&owner.actor().0.to_string()])?;
+    Ok((
+        Binding {
+            actor: actor.to_owned(),
+            owner,
+            epoch: 0,
+            head: 0,
+        },
+        true,
+    ))
+}
+
+pub(super) fn resolve(
+    db: &Connection,
+    character: CharacterId,
+    scope: &HardcoreTurnScope,
+) -> Result<Binding, TimelineError> {
+    exact_run(db, scope.session_id, scope.branch_id)?;
+    validated_bindings(db, scope.session_id)?
+        .into_iter()
+        .find(|b| {
+            b.actor == scope.actor_instance_id
+                && b.epoch == scope.epoch
+                && b.owner.template() == character
+                && scope.character_id == character
+        })
+        .ok_or(TimelineError::Conflict)
+}
+
+fn allowed(draft: &EventDraft, template: CharacterId, reset: bool) -> bool {
+    if draft.observers.len() != 1 || !draft.observers.contains(&template) {
+        return false;
+    }
+    let actor = draft.actor.as_deref();
+    match draft.kind {
+        EventKind::CharacterContextReset => {
+            reset && actor.is_none() && draft.payload.contains_key("hardcore_death_id")
+        }
+        EventKind::PlayerMessage => actor == Some("player"),
+        EventKind::CharacterMemoryChanged => {
+            use crate::timeline::domain::MemoryChange;
+            actor == Some(template.as_str())
+                && matches!(
+                    draft
+                        .payload
+                        .get("change")
+                        .and_then(|v| serde_json::from_value::<MemoryChange>(v.clone()).ok()),
+                    Some(MemoryChange::Upsert(_) | MemoryChange::UpsertRelation(_))
+                )
+        }
+        EventKind::UnityEvent => {
+            actor.is_none()
+                && draft.links.is_empty()
+                && draft.payload.len() == 1
+                && draft.payload.get("text").is_some_and(Value::is_string)
+        }
+        EventKind::CharacterMessage
+        | EventKind::CharacterObservation
+        | EventKind::CharacterStateChanged
+        | EventKind::CharacterVariablesChanged
+        | EventKind::CharacterWorkingStateReplaced => actor == Some(template.as_str()),
+        _ => false,
+    }
+}
+
+fn check_links(
+    store: &TimelineStore,
+    branch: BranchId,
+    template: CharacterId,
+    drafts: &[EventDraft],
+) -> Result<(), TimelineError> {
+    for (index, draft) in drafts.iter().enumerate() {
+        for link in &draft.links {
+            if !drafts[..index]
+                .iter()
+                .any(|prior| prior.id == link.event_id)
+                && !store.knows(branch, template, link.event_id, None)?
+            {
+                return Err(TimelineError::Conflict);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn load(
+    db: &Connection,
+    branch: BranchId,
+    b: &Binding,
+) -> Result<TimelineStore, TimelineError> {
+    let bad = || invalid("invalid private Hardcore actor receipt");
+    let mut store = TimelineStore::load_persisted(vec![super::super::Branch {
+        info: super::super::BranchInfo {
+            id: branch,
+            session_id: b.owner.session(),
+            parent: None,
+            fork_sequence: 0,
+            head_sequence: 0,
+            checkpoint: None,
+        },
+        events: Vec::new(),
+        receipts: Default::default(),
+    }])?;
+    let mut head = 0;
+    let mut epoch = 0u64;
+    let receipts = db.query(
+        "SELECT first_sequence,operation_key,receipt_json
+         FROM timeline_unity_actor_receipts WHERE owner_id=? ORDER BY first_sequence",
+        &[&b.owner.actor().0.to_string()],
+    )?;
+    for row in receipts {
+        let r: Receipt = decode(&row[2])?;
+        if parse_u64(&row[0])? != head + 1
+            || r.command
+                != json!({"actor_id":b.actor,"owner_id":b.owner.actor().0.to_string(),"epoch":epoch})
+            || r.drafts.is_empty()
+            || !r
+                .drafts
+                .iter()
+                .all(|d| allowed(d, b.owner.template(), true))
+        {
+            return Err(bad());
+        }
+        if r.drafts
+            .iter()
+            .any(|d| d.kind == EventKind::CharacterContextReset)
+        {
+            if r.drafts.len() != 1 {
+                return Err(bad());
+            }
+            epoch += 1;
+        }
+        check_links(&store, branch, b.owner.template(), &r.drafts)?;
+        let facts = store.append(branch, head, &row[1], r.command, r.drafts)?;
+        if facts != r.result {
+            return Err(bad());
+        }
+        head = store.branch(branch)?.head_sequence;
+    }
+    if head != b.head || epoch != b.epoch {
+        return Err(bad());
+    }
+    Ok(store)
+}
+
+fn append(
+    db: &Connection,
+    branch: BranchId,
+    b: &Binding,
+    key: &str,
+    drafts: Vec<EventDraft>,
+) -> Result<(Vec<TimelineFact>, bool), TimelineError> {
+    let mut store = load(db, branch, b)?;
+    check_links(&store, branch, b.owner.template(), &drafts)?;
+    let owner = b.owner.actor().0.to_string();
+    let command = json!({"actor_id":b.actor,"owner_id":owner,"epoch":b.epoch});
+    let facts = store.append(branch, b.head, key, command.clone(), drafts.clone())?;
+    let head = store.branch(branch)?.head_sequence;
+    if head == b.head {
+        return Ok((facts, false));
+    }
+    let receipt = Receipt::new(command, drafts, facts.clone());
+    db.write("INSERT INTO timeline_unity_actor_receipts(owner_id,first_sequence,operation_key,receipt_json) VALUES(?,?,?,?)",
+        &[&owner,&(b.head+1).to_string(),key,&encode(&receipt)?])?;
+    db.write(
+        "UPDATE timeline_unity_hardcore_actors SET private_head=? WHERE owner_id=?",
+        &[&head.to_string(), &owner],
+    )?;
+    Ok((facts, true))
+}
+
+pub(super) fn reset(
+    db: &Connection,
+    branch: BranchId,
+    b: &Binding,
+    key: &str,
+    draft: EventDraft,
+) -> Result<(), TimelineError> {
+    append(db, branch, b, key, vec![draft]).map(|_| ())
+}
+
+impl SqliteTimelineRepository {
+    /// Resolve a current exact lease. A primary read is allowed only after
+    /// checking its persisted actor ID, run, template and epoch.
+    pub fn hardcore_actor_view(
+        &self,
+        scope: &HardcoreTurnScope,
+    ) -> Result<HardcoreActorSnapshot, TimelineError> {
+        self.read_snapshot(|db| {
+            let b = resolve(db, scope.character_id, scope)?;
+            let branch = scope.branch_id;
+            let (head, facts) = if b.owner.is_primary() {
+                let info = super::branch_info(db, branch)?;
+                (
+                    info.head_sequence,
+                    super::read_page(
+                        db,
+                        branch,
+                        0,
+                        None,
+                        i64::MAX as usize,
+                        Some(scope.character_id),
+                    )?,
+                )
+            } else {
+                (b.head, load(db, branch, &b)?.world(branch)?)
+            };
+            Ok(HardcoreActorSnapshot {
+                scope: scope.clone(),
+                owner: b.owner,
+                selection: current_selection(db)?,
+                head,
+                memories: crate::timeline::character_projection::character_memories_at(
+                    &facts,
+                    scope.character_id,
+                )?,
+                known: character_view(&facts, scope.character_id),
+            })
+        })
+    }
+
+    /// The caller must carry the exact snapshot fence through generation.
+    /// Primary writes still use the existing guarded gameplay pipeline.
+    pub fn append_hardcore_instance(
+        &mut self,
+        snapshot: &HardcoreActorSnapshot,
+        key: &str,
+        drafts: Vec<EventDraft>,
+    ) -> Result<Vec<TimelineFact>, TimelineError> {
+        self.unity_write(|db| {
+            let scope = &snapshot.scope;
+            let b = resolve(db, scope.character_id, scope)?;
+            if b.owner != snapshot.owner
+                || b.owner.is_primary()
+                || current_selection(db)? != snapshot.selection
+                || b.head != snapshot.head
+            {
+                return Err(TimelineError::ConcurrentWrite);
+            }
+            if key.starts_with("unity:death:")
+                || drafts.is_empty()
+                || drafts
+                    .iter()
+                    .any(|d| !allowed(d, scope.character_id, false))
+            {
+                return Err(invalid("invalid private Hardcore actor event"));
+            }
+            append(db, scope.branch_id, &b, key, drafts)
+        })
+    }
+}
