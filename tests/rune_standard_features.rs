@@ -219,6 +219,33 @@ fn minigame_delta_preserves_current_unrelated_fields_and_checks_availability() {
 }
 
 #[test]
+fn fresh_profiles_enable_memory_search_and_old_profiles_keep_their_tool_policy() {
+    use neuromita::settings::{AppSettings, SettingsTransfer, StoredSettings};
+
+    let mut profile = AppSettings::initial_profile();
+    assert_eq!(profile.tools.available_names(), ["memory_search"]);
+    assert_eq!(profile.tools.max_depth, 2);
+    assert!(profile.reminders.enabled);
+
+    profile.tools.enabled = false;
+    let mut stored = serde_json::to_value(StoredSettings {
+        revision: 1,
+        settings: profile,
+    })
+    .unwrap();
+    let decode = |stored: &serde_json::Value| {
+        SettingsTransfer::decode_store(&serde_json::to_vec(stored).unwrap())
+            .unwrap()
+            .into_stored()
+            .settings
+            .tools
+    };
+    assert!(!decode(&stored).enabled);
+    stored["settings"].as_object_mut().unwrap().remove("tools");
+    assert!(!decode(&stored).enabled);
+}
+
+#[test]
 fn camera_delta_preserves_modes_and_checks_availability() {
     use neuromita::{presentation::StandardSettingsEdit, settings::AppSettings};
     use standard_controls::{Candidate, ControlEdit, GameCameraField};

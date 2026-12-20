@@ -677,7 +677,10 @@ impl AppSettings {
             memory: MemorySettings::default(),
             history_generation: HistoryGenerationSettings::default(),
             document_generation: DocumentGenerationSettings::default(),
-            tools: ToolSettings::default(),
+            tools: ToolSettings {
+                enabled: true,
+                ..ToolSettings::default()
+            },
         }
     }
     pub fn validate(&self) -> Result<(), SettingsError> {
