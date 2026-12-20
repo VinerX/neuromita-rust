@@ -19,7 +19,7 @@ pub(crate) enum CameraMode {
 }
 
 pub(crate) struct CameraFrame {
-    pub captured_at_unix_ms: u64,
+    pub captured_at_unix_ms: Option<u64>,
     pub asset: TimelineAssetRef,
 }
 
@@ -27,7 +27,7 @@ pub(crate) struct CameraObservation {
     pub event_id: EventId,
     pub character: CharacterId,
     pub occurred_at_unix_ms: u64,
-    pub game_session: Uuid,
+    pub game_session: Option<Uuid>,
     pub mode: CameraMode,
     pub frames: Vec<CameraFrame>,
     pub provenance: crate::vision::VisualProvenance,
@@ -43,7 +43,7 @@ impl SessionTimeline {
         let mut parts = vec![TimelineMessagePart::Text {
             text: "[Your eyes (in-game camera)] These frames show your own view of the game world.".into(),
         }];
-        let times = observation.frames.iter().map(|frame| frame.captured_at_unix_ms).collect::<Vec<_>>();
+        let times = observation.frames.iter().map(|frame| frame.captured_at_unix_ms).collect::<Option<Vec<_>>>();
         for frame in observation.frames {
             parts.push(TimelineMessagePart::Image { asset: frame.asset });
         }
@@ -54,12 +54,28 @@ impl SessionTimeline {
         draft.occurred_at_unix_ms = observation.occurred_at_unix_ms;
         let mut provenance = json!(observation.provenance);
         provenance["mode"] = json!(observation.mode);
-        provenance["game_session"] = json!(observation.game_session);
-        provenance["captured_at_unix_ms"] = json!(times);
+        if let Some(session) = observation.game_session {
+            provenance["game_session"] = json!(session);
+        }
+        if let Some(times) = times {
+            provenance["captured_at_unix_ms"] = json!(times);
+        }
         draft.payload.insert("message".into(), json!({
             "content": parts,
             "provenance": provenance
         }));
+        match self.store.event(self.branch, draft.id) {
+            Ok(old) if old.draft.same_intent(&draft) => {
+                let epoch = self.store.context_epoch_at(self.branch, observation.character, Some(old.sequence))?;
+                if epoch != admission.context_epoch {
+                    return Err(TimelineError::ConcurrentWrite);
+                }
+                return Ok(old);
+            }
+            Ok(_) => return Err(TimelineError::Conflict),
+            Err(TimelineError::NotFound) => {}
+            Err(error) => return Err(error),
+        }
         let head = self.anchor().through;
         let facts = self.store.append_guarded(
             self.branch,

@@ -7,6 +7,7 @@ use zune_core::options::DecoderOptions;
 use zune_jpeg::JpegDecoder;
 
 pub(crate) const MAX_CAPTURE_FRAMES: usize = 4;
+pub(crate) const MAX_GAME_CAMERA_FRAMES: usize = 8;
 pub(crate) const MAX_TV_FRAMES: usize = 8;
 pub(crate) const MAX_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
@@ -111,6 +112,7 @@ pub(crate) fn validate_batch(
     let max_frames = match source {
         VisualSource::File | VisualSource::Easel => 1,
         VisualSource::TvObserver => MAX_TV_FRAMES,
+        VisualSource::MitaCamera => MAX_GAME_CAMERA_FRAMES,
         _ => MAX_CAPTURE_FRAMES,
     };
     if frames.is_empty() || frames.len() > max_frames {

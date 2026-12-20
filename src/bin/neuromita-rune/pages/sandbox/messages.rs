@@ -63,6 +63,9 @@ fn character_name(s: &State, id: &str) -> String {
 
 fn sender(s: &State, snapshot: &ConversationSnapshot, message: &ProjectedMessage) -> String {
     if message.fields.contains_key("tv_observation") { return local(s,"Телевизор","TV"); }
+    if message.fields.get("provenance").is_some_and(|p| p["source"] == "mita_camera") {
+        return local(s,"Камера Миты","Mita camera");
+    }
     if message.role == MessageRole::System { return local(s,"ⓘ Система","ⓘ System"); }
     match message.speaker.as_deref() {
         Some("player") => s.t(strings::chat_you()),
@@ -162,6 +165,12 @@ pub(super) fn view(s: &State, snapshot: &ConversationSnapshot, message: &Project
             let subtitles = tv["subtitles"].as_str().unwrap_or_default();
             [title.to_owned(), format!("{author} · {:.1} {}", time, local(s,"с","s")), subtitles.to_owned()]
                 .into_iter().filter(|part| !part.trim().is_empty()).collect::<Vec<_>>().join("\n")
+        } else if let Some(camera) = message.fields.get("provenance").filter(|p| p["source"] == "mita_camera") {
+            if camera["mode"] == "continuous" {
+                local(s,"Кадры непрерывного захвата","Continuous capture frames")
+            } else {
+                local(s,"Снимок по запросу","On-demand capture")
+            }
         } else { message.content.clone() };
         root=root.child(bubble(s,snapshot,message,0,true,name,text));
     }
@@ -229,7 +238,7 @@ pub(super) fn lazy_view(s:&State,snapshot:&ConversationSnapshot,message:&Project
         settings.is_none_or(|v|v.chat_presentation.show_timestamps),s.locale.as_str(),s.message_timezone(),mode as u8);
     let scope=(snapshot.character,snapshot.selection.branch_id.0,snapshot.selection.generation,
         s.origin().map(|o|(o.character,o.selection_revision)),s.navigation_epoch(),s.message_epoch(),(message.role==MessageRole::System).then(||s.system_message_epoch()));
-    let content=(message.role as u8,message.speaker.as_deref(),message.content.as_str(),message.occurred_at_unix_ms,raw.filter(|v|v.is_array()),message.fields.get("tv_observation"),details_source.is_some(),delta,details.as_ref(),expanded,expansion.generation());
+    let content=(message.role as u8,message.speaker.as_deref(),message.content.as_str(),message.occurred_at_unix_ms,raw.filter(|v|v.is_array()),(message.fields.get("tv_observation"),message.fields.get("provenance")),details_source.is_some(),delta,details.as_ref(),expanded,expansion.generation());
     rune::memo(message.event_id.0.to_string(),(style,scope,content),||view(s,snapshot,message))
 }
 

@@ -3552,7 +3552,19 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         scroll(&mut rt,"game-images-enable");
         tap(&mut rt,"game-images-enable");
         wait_for(&mut rt,&rx,|s|s.settings.as_ref().is_some_and(|v|v.values.capture.game_images_allowed && v.persisted_revision==Some(v.revision)) && !s.settings_locked());
-        screenshots.capture_at(&mut rt,"tv-game-image-settings",Some("game-images-enable"));
+        scroll(&mut rt,"game-camera-enable");
+        tap(&mut rt,"game-camera-enable");
+        wait_for(&mut rt,&rx,|s|s.settings.as_ref().is_some_and(|v|v.values.capture.game_camera.enabled && v.persisted_revision==Some(v.revision)) && !s.settings_locked());
+        scroll(&mut rt,"game-camera-continuous");
+        tap(&mut rt,"game-camera-continuous");
+        wait_for(&mut rt,&rx,|s|s.settings.as_ref().is_some_and(|v|v.values.capture.game_camera.continuous && v.persisted_revision==Some(v.revision)) && !s.settings_locked());
+        scroll(&mut rt,"game-camera-on-demand");
+        tap(&mut rt,"game-camera-on-demand");
+        wait_for(&mut rt,&rx,|s|s.settings.as_ref().is_some_and(|v|{
+            let camera=v.values.capture.game_camera;
+            camera.enabled && camera.continuous && !camera.on_demand && v.persisted_revision==Some(v.revision)
+        }) && !s.settings_locked());
+        screenshots.capture_at(&mut rt,"game-camera-continuous-settings",Some("game-camera-continuous"));
 
         let who=rt.state.selection.unwrap().character;
         let store=TimelineAssetStore::new(profile.0.join("TimelineAssets"),2*1024*1024).unwrap();

@@ -10,6 +10,9 @@ impl MinigameField {
     pub fn available(self, value: &MinigameSettings) -> bool { self == Self::Enabled || value.enabled }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GameCameraField { Enabled, Continuous, OnDemand }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ControlEdit {
     Minigame { field: MinigameField, observed: bool },
     IgnoreRequests { observed: bool },
@@ -20,7 +23,7 @@ pub enum ControlEdit {
     Asr { observed: bool },
     GameVoice { observed: bool },
     GameImages { observed: bool },
-    GameCamera { enabled: bool, on_demand: bool },
+    GameCamera { field: GameCameraField, observed: bool },
     Visibility { area: SettingsArea, observed: bool },
     HidePrivate { observed: bool },
     ChatVoice { observed: bool },
@@ -108,13 +111,18 @@ impl ControlEdit {
                 next.game_images_allowed = !observed;
                 StandardSettingsEdit::Capture(next)
             }
-            Self::GameCamera { enabled, on_demand } => {
+            Self::GameCamera { field, observed } => {
                 let mut next = current.capture.clone();
-                if !next.game_images_allowed { return None; }
-                if (next.game_camera.enabled, next.game_camera.on_demand) != (enabled, on_demand) { return None; }
-                let desired = !(enabled && on_demand);
-                next.game_camera.enabled = desired;
-                next.game_camera.on_demand = desired;
+                if !next.game_images_allowed || (field != GameCameraField::Enabled && !next.game_camera.enabled) {
+                    return None;
+                }
+                let value = match field {
+                    GameCameraField::Enabled => &mut next.game_camera.enabled,
+                    GameCameraField::Continuous => &mut next.game_camera.continuous,
+                    GameCameraField::OnDemand => &mut next.game_camera.on_demand,
+                };
+                if *value != observed { return None; }
+                *value = !observed;
                 StandardSettingsEdit::Capture(next)
             }
         };

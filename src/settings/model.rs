@@ -52,19 +52,31 @@ impl Default for CameraCaptureSettings {
 #[serde(default, deny_unknown_fields)]
 pub struct GameCameraSettings {
     pub enabled: bool,
-    #[serde(default, rename = "continuous", skip_serializing, deserialize_with = "discard_retired_capture_flag")]
-    retired_continuous: (),
+    pub continuous: bool,
     pub on_demand: bool,
+    pub interval_ms: u32,
+    pub max_frames: u8,
     pub frames_to_send: u8,
+    pub jpeg_quality: u8,
 }
 
 impl GameCameraSettings {
-    pub const MAX_FRAMES: u8 = crate::vision::MAX_CAPTURE_FRAMES as u8;
+    pub const MAX_FRAMES: u8 = crate::vision::MAX_GAME_CAMERA_FRAMES as u8;
+    pub const MAX_BUFFER_FRAMES: u8 = 32;
+    pub const INTERVAL_MS: std::ops::RangeInclusive<u32> = 500..=60_000;
 }
 
 impl Default for GameCameraSettings {
     fn default() -> Self {
-        Self { enabled: false, retired_continuous: (), on_demand: true, frames_to_send: Self::MAX_FRAMES }
+        Self {
+            enabled: false,
+            continuous: false,
+            on_demand: true,
+            interval_ms: 5000,
+            max_frames: 8,
+            frames_to_send: crate::vision::MAX_CAPTURE_FRAMES as u8,
+            jpeg_quality: 40,
+        }
     }
 }
 
@@ -113,8 +125,13 @@ impl CaptureSettings {
         {
             return Err(SettingsError::Validation("invalid capture interval, JPEG quality, dimensions or camera device".into()));
         }
-        if !(1..=GameCameraSettings::MAX_FRAMES).contains(&self.game_camera.frames_to_send) {
-            return Err(SettingsError::Validation("invalid in-game camera transfer frame limit".into()));
+        let game = self.game_camera;
+        if !GameCameraSettings::INTERVAL_MS.contains(&game.interval_ms)
+            || !(1..=100).contains(&game.jpeg_quality)
+            || !(1..=GameCameraSettings::MAX_BUFFER_FRAMES).contains(&game.max_frames)
+            || !(1..=GameCameraSettings::MAX_FRAMES).contains(&game.frames_to_send)
+        {
+            return Err(SettingsError::Validation("invalid in-game camera capture settings".into()));
         }
         Ok(())
     }
@@ -725,7 +742,8 @@ mod structured_display_tests {
         assert!(rewritten["capture"].get("enabled").is_none());
         assert!(rewritten["capture"].get("auto_attach_screen").is_none());
         assert!(!compat.capture.screen_on_send);
-        assert!(rewritten["capture"]["game_camera"].get("continuous").is_none());
+        assert!(compat.capture.game_camera.continuous);
+        assert_eq!(rewritten["capture"]["game_camera"]["continuous"], true);
         let capture=serialized["capture"].as_object_mut().unwrap();
         capture.remove("screen_size"); capture.remove("camera"); capture.remove("game_camera"); capture.remove("game_images_allowed");
         let mut restored:AppSettings=serde_json::from_value(serialized).unwrap();
@@ -737,7 +755,7 @@ mod structured_display_tests {
         restored.capture.game_camera.enabled=true;
         restored.capture.game_camera.frames_to_send=2;
         restored.capture.validate().unwrap();
-        for invalid in [0,5] {
+        for invalid in [0, GameCameraSettings::MAX_FRAMES + 1] {
             let mut value=restored.capture.clone();value.game_camera.frames_to_send=invalid;assert!(value.validate().is_err());
         }
         assert_eq!(serde_json::from_value::<AppSettings>(serde_json::to_value(&restored).unwrap()).unwrap(),restored);

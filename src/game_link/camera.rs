@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::{
     identity::{CharacterId, EventId},
-    vision::{ImageInput, Perspective, Trigger, VisualSource, MAX_CAPTURE_BYTES, MAX_CAPTURE_FRAMES},
+    vision::{ImageInput, Perspective, Trigger, VisualSource, MAX_CAPTURE_BYTES, MAX_GAME_CAMERA_FRAMES},
     settings::GameCameraSettings,
     timeline::{
         camera_observation::{CameraFrame, CameraMode, CameraObservation},
@@ -47,12 +47,12 @@ impl CameraDescriptor {
             return Err("camera settings revision changed");
         }
         if !settings.enabled || match self.mode {
-            CameraMode::Continuous => true,
+            CameraMode::Continuous => !settings.continuous,
             CameraMode::OnDemand => !settings.on_demand,
         } {
             return Err("in-game camera mode is disabled");
         }
-        if self.frames.is_empty() || self.frames.len() > MAX_CAPTURE_FRAMES.min(settings.frames_to_send.into()) {
+        if self.frames.is_empty() || self.frames.len() > MAX_GAME_CAMERA_FRAMES.min(settings.frames_to_send.min(settings.max_frames).into()) {
             return Err("camera frame count exceeds the configured limit");
         }
         if self.frames.iter().any(|frame| {
@@ -118,17 +118,21 @@ impl Upload {
             }
         }
         let inputs = self.bytes.iter().map(|bytes| ImageInput { media_type: "image/jpeg", bytes }).collect::<Vec<_>>();
-        let prepared = visual_assets::prepare(assets, VisualSource::MitaCamera, Perspective::Character, Trigger::OnDemand, &inputs)
+        let trigger = match self.descriptor.mode {
+            CameraMode::Continuous => Trigger::AutomaticReaction,
+            CameraMode::OnDemand => Trigger::OnDemand,
+        };
+        let prepared = visual_assets::prepare(assets, VisualSource::MitaCamera, Perspective::Character, trigger, &inputs)
             .map_err(|error| error.to_string())?;
         let frames = prepared.assets.into_iter().zip(self.descriptor.frames).map(|(asset, descriptor)| {
-            CameraFrame { captured_at_unix_ms: descriptor.captured_at_unix_ms, asset }
+            CameraFrame { captured_at_unix_ms: Some(descriptor.captured_at_unix_ms), asset }
         }).collect();
         Ok(CameraObservation {
             event_id: EventId(self.descriptor.event_id),
             character: self.descriptor.character,
             occurred_at_unix_ms: self.descriptor.occurred_at_unix_ms,
             mode: self.descriptor.mode,
-            game_session: session,
+            game_session: Some(session),
             frames,
             provenance: prepared.provenance,
         })

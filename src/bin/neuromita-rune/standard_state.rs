@@ -14,7 +14,8 @@ use std::collections::BTreeMap;
 pub(super) enum Number {
     ChatFont, BubbleWidth, ToolDepth, Dedup, Results, Content, Window,
     ScreenQuality, ScreenWidth, ScreenHeight,
-    WebcamQuality, WebcamWidth, WebcamHeight, GameCameraFrames,
+    WebcamQuality, WebcamWidth, WebcamHeight,
+    GameCameraFrames, GameCameraInterval, GameCameraBuffer, GameCameraQuality,
     RagCache, RagRrfK, RagMinMethods, RagRerankWeight, RagRerankLimit,
 }
 
@@ -24,11 +25,12 @@ enum NumericChange {
 }
 
 impl Number {
-    const ALL: [Self; 19] = [
+    const ALL: [Self; 22] = [
         Self::ChatFont, Self::BubbleWidth, Self::ToolDepth, Self::Dedup,
         Self::Results, Self::Content, Self::Window,
         Self::ScreenQuality, Self::ScreenWidth, Self::ScreenHeight,
-        Self::WebcamQuality, Self::WebcamWidth, Self::WebcamHeight, Self::GameCameraFrames,
+        Self::WebcamQuality, Self::WebcamWidth, Self::WebcamHeight,
+        Self::GameCameraFrames, Self::GameCameraInterval, Self::GameCameraBuffer, Self::GameCameraQuality,
         Self::RagCache, Self::RagRrfK, Self::RagMinMethods, Self::RagRerankWeight, Self::RagRerankLimit,
     ];
     pub fn key(self) -> &'static str {
@@ -40,6 +42,9 @@ impl Number {
             Self::ScreenHeight => "screen-height", Self::WebcamQuality => "webcam-quality",
             Self::WebcamWidth => "webcam-width", Self::WebcamHeight => "webcam-height",
             Self::GameCameraFrames => "game-camera-frames",
+            Self::GameCameraInterval => "game-camera-interval",
+            Self::GameCameraBuffer => "game-camera-buffer",
+            Self::GameCameraQuality => "game-camera-quality",
             Self::RagCache => "rag-cache", Self::RagRrfK => "rag-rrf-k",
             Self::RagMinMethods => "rag-min-methods", Self::RagRerankWeight => "rag-reranker-weight",
             Self::RagRerankLimit => "rag-reranker-limit",
@@ -54,7 +59,8 @@ impl Number {
                 | Self::RagMinMethods | Self::RagRerankWeight | Self::RagRerankLimit => StandardSurface::Rag,
             Self::ScreenQuality | Self::ScreenWidth | Self::ScreenHeight => StandardSurface::Screen,
             Self::WebcamQuality | Self::WebcamWidth | Self::WebcamHeight => StandardSurface::Webcam,
-            Self::GameCameraFrames => StandardSurface::GameCamera,
+            Self::GameCameraFrames | Self::GameCameraInterval | Self::GameCameraBuffer
+                | Self::GameCameraQuality => StandardSurface::GameCamera,
         }
     }
     fn bounds(self) -> (u32, u32, u32) {
@@ -62,9 +68,14 @@ impl Number {
             Self::ChatFont => (6, 96, 1), Self::BubbleWidth => (0, 8192, 50),
             Self::ToolDepth => (1, 5, 1), Self::Dedup => (500, 1000, 10),
             Self::Results => (1, 8, 1), Self::Content => (64, 1200, 16), Self::Window => (1, 64, 1),
-            Self::ScreenQuality | Self::WebcamQuality => (1, 100, 5),
+            Self::ScreenQuality | Self::WebcamQuality | Self::GameCameraQuality => (1, 100, 5),
             Self::ScreenWidth | Self::ScreenHeight | Self::WebcamWidth | Self::WebcamHeight => (2, 4096, 16),
             Self::GameCameraFrames => (1, neuromita::settings::GameCameraSettings::MAX_FRAMES.into(), 1),
+            Self::GameCameraBuffer => (1, neuromita::settings::GameCameraSettings::MAX_BUFFER_FRAMES.into(), 1),
+            Self::GameCameraInterval => {
+                let range = neuromita::settings::GameCameraSettings::INTERVAL_MS;
+                (*range.start(), *range.end(), 500)
+            },
             Self::RagCache => (1, 32768, 128),
             Self::RagRrfK => (1, u32::MAX, 1),
             Self::RagMinMethods => (1, 4, 1),
@@ -88,6 +99,9 @@ impl Number {
             Self::WebcamWidth => v.capture.camera.size.width.into(),
             Self::WebcamHeight => v.capture.camera.size.height.into(),
             Self::GameCameraFrames => v.capture.game_camera.frames_to_send.into(),
+            Self::GameCameraInterval => v.capture.game_camera.interval_ms,
+            Self::GameCameraBuffer => v.capture.game_camera.max_frames.into(),
+            Self::GameCameraQuality => v.capture.game_camera.jpeg_quality.into(),
             _ => self.knowledge_value(v.native_knowledge.0.as_ref()).unwrap_or_default(),
         }
     }
@@ -163,6 +177,9 @@ impl Number {
                 Self::WebcamWidth => next.camera.size.width = n as u16,
                 Self::WebcamHeight => next.camera.size.height = n as u16,
                 Self::GameCameraFrames => next.game_camera.frames_to_send = n as u8,
+                Self::GameCameraInterval => next.game_camera.interval_ms = n,
+                Self::GameCameraBuffer => next.game_camera.max_frames = n as u8,
+                Self::GameCameraQuality => next.game_camera.jpeg_quality = n as u8,
                 _ => unreachable!(),
             }
             Section::Capture(next)
@@ -367,7 +384,11 @@ impl State {
             match f {
                 Number::ToolDepth=>v.tools.enabled,
                 Number::Dedup=>v.memory.model_add_dedup_enabled,
-                Number::GameCameraFrames => v.capture.effective_game_camera().enabled && v.capture.game_camera.on_demand,
+                Number::GameCameraInterval => v.capture.effective_game_camera().enabled && v.capture.game_camera.continuous,
+                Number::GameCameraFrames | Number::GameCameraBuffer | Number::GameCameraQuality => {
+                    let camera = v.capture.effective_game_camera();
+                    camera.enabled && (camera.on_demand || camera.continuous)
+                },
                 Number::Results|Number::Content|Number::Window=>v.history_generation.mode!=HistoryGenerationMode::Off,
                 f if f.is_knowledge() => !self.hub.busy() && f.knowledge_value(v.native_knowledge.0.as_ref()).is_some(),
                 _=>true,

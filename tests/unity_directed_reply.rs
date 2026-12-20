@@ -702,3 +702,112 @@ async fn unity_easel_drawing_is_a_player_attachment() {
     app.shutdown().await.unwrap();
     std::fs::remove_dir_all(root).ok();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unity_continuous_camera_frames_follow_the_recipient_and_turn() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use neuromita::settings::{CaptureSettings, SettingsApi};
+    use neuromita::timeline::{domain::parse_message_content, storage::assets::TimelineAssetStore};
+    use tokio::{io::{AsyncWriteExt, BufReader}, net::TcpStream};
+
+    let _lock = TEST_LOCK.lock().await;
+    let (sent, mut calls) = mpsc::unbounded_channel();
+    let root = std::env::temp_dir().join(format!("nm-unity-camera-{}", Uuid::new_v4()));
+    let store = Arc::new(TimelineAssetStore::new(root.join("assets"), 2 * 1024 * 1024).unwrap());
+    let mut config = config(sent);
+    config.timeline_assets = Some(store.clone());
+    config.game_link = Some(neuromita::game_link::GameLinkConfig::new("127.0.0.1:0".parse().unwrap()));
+    let app = ApplicationLifecycle::start(config).await.unwrap();
+    let (read, mut write) = TcpStream::connect(app.game_link().unwrap().address()).await.unwrap().into_split();
+    let mut reader = BufReader::new(read);
+    write.write_all(b"{\"action\":\"hello\",\"client_role\":\"game\"}\n").await.unwrap();
+    receive_unity(&mut reader, "loaded_settings", false).await;
+
+    SettingsApi::edit::<CaptureSettings>(|settings| {
+        settings.game_camera.enabled = true;
+        settings.game_camera.continuous = true;
+        settings.game_camera.on_demand = false;
+        settings.game_camera.interval_ms = 1500;
+        settings.game_camera.max_frames = 3;
+        settings.game_camera.frames_to_send = 2;
+        settings.game_camera.jpeg_quality = 65;
+    }).unwrap();
+    let settings = receive_unity(&mut reader, "loaded_settings", false).await;
+    let wire = &settings["body"];
+    assert_eq!(wire["MITA_CAMERA_ENABLED"], true);
+    assert_eq!(wire["MITA_CAMERA_CONTINUOUS"], true);
+    assert_eq!(wire["MITA_CAMERA_ON_DEMAND"], false);
+    assert_eq!(wire["MITA_CAMERA_INTERVAL"], 1.5);
+    assert_eq!(wire["MITA_CAMERA_MAX_FRAMES"], 3);
+    assert_eq!(wire["MITA_CAMERA_FRAMES_TO_SEND"], 2);
+    assert_eq!(wire["MITA_CAMERA_JPEG_QUALITY"], 65);
+
+    let new = include_bytes!("../assets/launcher_ui/bg.jpg").as_slice();
+    // Distinguish the two JPEG fixtures without requiring a test encoder.
+    let mut previous = new.to_vec();
+    previous.splice(2..2, [0xff, 0xfe, 0, 5, b'o', b'l', b'd']);
+    let old = previous.as_slice();
+    let mut task = json!({
+        "action":"create_task","req_id":Uuid::new_v4(),"type":"answer","character":"Kind","sender":"Player",
+        "participants":["Kind","Crazy"],"data":{"message":"What do you see?"},
+        "context":{"image_source":"mita_camera","image_base64_list":[STANDARD.encode(new), STANDARD.encode(old)]}
+    });
+    write.write_all(format!("{task}\n").as_bytes()).await.unwrap();
+    let call = tokio::select! {
+        call = timeout(Duration::from_secs(10), calls.recv()) => call.unwrap().unwrap(),
+        reply = receive_unity(&mut reader, "task_update", true) => panic!("camera turn finished before generation: {reply}"),
+    };
+    let event = call.context.runtime_context.as_ref().unwrap().current_observation.unwrap();
+    let message = call.context.view.messages().into_iter().find(|row| row.event_id == event).unwrap();
+    assert_eq!(message.kind, EventKind::CharacterObservation);
+    assert_eq!(message.fields["provenance"]["mode"], "continuous");
+    assert_eq!(message.fields["provenance"]["source"], "mita_camera");
+    assert_eq!(message.fields["provenance"]["trigger"], "player_turn");
+    assert!(message.fields["provenance"].get("captured_at_unix_ms").is_none());
+    let parts = parse_message_content(&message.fields["content"]).unwrap();
+    let images = parts.iter().filter_map(|part| part.asset()).map(|asset| {
+        store.read_visible(&call.context.view, event, asset).unwrap()
+    }).collect::<Vec<_>>();
+    assert_eq!(images, vec![old, new]);
+    let other = app.character(CharacterId::Crazy).unwrap().get_context(app.at()).await.unwrap();
+    assert!(other.view.messages().iter().all(|message| message.event_id != event));
+    call.reply.send(Arc::from("I see the room.")).unwrap();
+    assert_eq!(receive_unity(&mut reader, "task_update", true).await["status"], "SUCCESS");
+    let head = app.at().through;
+    write.write_all(format!("{task}\n").as_bytes()).await.unwrap();
+    assert_eq!(receive_unity(&mut reader, "task_update", true).await["status"], "SUCCESS");
+    assert_eq!(app.at().through, head);
+    assert!(calls.try_recv().is_err());
+
+    for (kind, data) in [
+        ("react", json!({"reason":"React to the room"})),
+        ("idle_timeout", json!({"instruction":"Describe the room after the pause"})),
+    ] {
+        task["req_id"] = json!(Uuid::new_v4());
+        task["type"] = json!(kind);
+        task["data"] = data;
+        write.write_all(format!("{task}\n").as_bytes()).await.unwrap();
+        let call = timeout(Duration::from_secs(10), calls.recv()).await.unwrap().unwrap();
+        let id = call.context.runtime_context.as_ref().unwrap().current_observation.unwrap();
+        assert_ne!(id, event);
+        let observation = call.context.view.messages().into_iter().find(|row| row.event_id == id).unwrap();
+        assert_eq!(observation.fields["provenance"]["trigger"], "automatic_reaction");
+        call.reply.send(Arc::from("I am looking around.")).unwrap();
+        assert_eq!(receive_unity(&mut reader, "task_update", true).await["status"], "SUCCESS");
+    }
+
+    SettingsApi::edit::<CaptureSettings>(|settings| settings.game_images_allowed = false).unwrap();
+    let settings = receive_unity(&mut reader, "loaded_settings", false).await;
+    assert_eq!(settings["body"]["MITA_CAMERA_CONTINUOUS"], false);
+    task["req_id"] = json!(Uuid::new_v4());
+    task["type"] = json!("answer");
+    task["data"] = json!({"message":"Can you hear me?"});
+    write.write_all(format!("{task}\n").as_bytes()).await.unwrap();
+    let call = timeout(Duration::from_secs(10), calls.recv()).await.unwrap().unwrap();
+    assert!(call.context.runtime_context.as_ref().unwrap().current_observation.is_none());
+    call.reply.send(Arc::from("Yes.")).unwrap();
+    assert_eq!(receive_unity(&mut reader, "task_update", true).await["status"], "SUCCESS");
+
+    app.shutdown().await.unwrap();
+    std::fs::remove_dir_all(root).ok();
+}

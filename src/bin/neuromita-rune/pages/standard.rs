@@ -231,8 +231,9 @@ pub fn images(s:&State,v:&AppSettings,layer:&mut Vec<El>)->El{
     let cap=s.capture_view();let ready=s.camera_controls_ready();
     let epoch=s.navigation_epoch();
     let mount=s.camera_surface_epoch();
+    use super::super::features::standard_controls::GameCameraField;
     let camera_policy=v.capture.game_camera;
-    let allow_game_camera = camera_policy.enabled && camera_policy.on_demand;
+    let camera_enabled = v.capture.effective_game_camera().enabled;
     let screen = col().gap(8.0)
         .child(control_toggle(s,"images-screen-allowed",local(s,"Разрешить снимки экрана","Allow screenshots"),None,v.capture.screen_allowed,true,StandardSurface::Screen,ControlEdit::Screen{observed:v.capture.screen_allowed}))
         .child(control_toggle(s, "images-screen-on-send", local(s, "Прикладывать снимок экрана к сообщению", "Attach a screenshot when sending"),
@@ -251,8 +252,13 @@ pub fn images(s:&State,v:&AppSettings,layer:&mut Vec<El>)->El{
         .children(cap.filter(|v|!v.status.is_empty()).map(|v|sk::hint(&v.status)));
     let game_camera=col().gap(8.0)
         .child(control_toggle(s,"game-images-enable",local(s,"Разрешить игровые изображения","Allow game images"),None,v.capture.game_images_allowed,true,StandardSurface::GameCamera,ControlEdit::GameImages{observed:v.capture.game_images_allowed}))
-        .child(control_toggle(s,"game-camera-enable",local(s,"Разрешить снимки по запросу","Allow on-demand snapshots"),None,allow_game_camera,v.capture.game_images_allowed,StandardSurface::GameCamera,ControlEdit::GameCamera{enabled:camera_policy.enabled,on_demand:camera_policy.on_demand}))
-        .child(number(s, Number::GameCameraFrames, local(s, "Макс. кадров на запрос", "Maximum frames per request")));
+        .child(control_toggle(s,"game-camera-enable",local(s,"Камера Миты","Mita camera"),None,camera_policy.enabled,v.capture.game_images_allowed,StandardSurface::GameCamera,ControlEdit::GameCamera{field:GameCameraField::Enabled,observed:camera_policy.enabled}))
+        .child(control_toggle(s,"game-camera-continuous",local(s,"Непрерывный захват","Continuous capture"),None,camera_policy.continuous,camera_enabled,StandardSurface::GameCamera,ControlEdit::GameCamera{field:GameCameraField::Continuous,observed:camera_policy.continuous}))
+        .child(control_toggle(s,"game-camera-on-demand",local(s,"Снимки по запросу","On-demand snapshots"),None,camera_policy.on_demand,camera_enabled,StandardSurface::GameCamera,ControlEdit::GameCamera{field:GameCameraField::OnDemand,observed:camera_policy.on_demand}))
+        .child(number(s, Number::GameCameraInterval, local(s, "Интервал захвата (мс)", "Capture interval (ms)")))
+        .child(number(s, Number::GameCameraBuffer, local(s, "Макс. кадров в буфере", "Maximum buffered frames")))
+        .child(number(s, Number::GameCameraFrames, local(s, "Макс. кадров на запрос", "Maximum frames per request")))
+        .child(number(s, Number::GameCameraQuality, local(s, "Качество JPEG (%)", "JPEG quality (%)")));
     col().w_full().gap(12.0)
         .child(section(s,"images-screen",local(s,"Экран","Screen"),local(s,"Параметры снимков экрана в Песочнице.","Screenshot options in Sandbox."),'\u{f108}',true,screen))
         .child(section(s,"images-camera",local(s,"Веб-камера","Webcam"),local(s,"Устройство для ручного кадра в Песочнице.","Device for manual snapshots in Sandbox."),'\u{f030}',true,camera))

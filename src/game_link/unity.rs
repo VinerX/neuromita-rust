@@ -437,7 +437,7 @@ async fn send(tx: &mpsc::Sender<Value>, frame: Value) -> io::Result<()> {
 
 pub(super) fn settings_frame(snapshot: &SettingsSnapshot) -> Value {
     let camera = snapshot.values.capture.effective_game_camera();
-    let enabled = camera.enabled && camera.on_demand;
+    let enabled = camera.enabled && !snapshot.values.game_link.ignore_requests;
     let asr = &snapshot.values.speech.asr;
     json!({
         "type": "loaded_settings",
@@ -445,10 +445,13 @@ pub(super) fn settings_frame(snapshot: &SettingsSnapshot) -> Value {
             "settings_revision": snapshot.revision,
             "IGNORE_GAME_REQUESTS": snapshot.values.game_link.ignore_requests,
             "ENABLE_IMAGE_ANALYSIS": snapshot.values.capture.game_images_allowed,
-            "MITA_CAMERA_ENABLED": enabled,
-            "MITA_CAMERA_ON_DEMAND": enabled,
-            "MITA_CAMERA_CONTINUOUS": false,
-            "MITA_CAMERA_FRAMES_TO_SEND": camera.frames_to_send,
+            "MITA_CAMERA_ENABLED": enabled && (camera.on_demand || camera.continuous),
+            "MITA_CAMERA_ON_DEMAND": enabled && camera.on_demand,
+            "MITA_CAMERA_CONTINUOUS": enabled && camera.continuous,
+            "MITA_CAMERA_INTERVAL": f64::from(camera.interval_ms) / 1000.0,
+            "MITA_CAMERA_MAX_FRAMES": camera.max_frames,
+            "MITA_CAMERA_FRAMES_TO_SEND": camera.frames_to_send.min(camera.max_frames),
+            "MITA_CAMERA_JPEG_QUALITY": camera.jpeg_quality,
             "MITA_CAMERA_USE_FILE_TRANSFER": false,
             "IMAGE_TRANSPORT_MODE": "socket",
             "MIC_ACTIVE": asr.enabled,
@@ -644,16 +647,51 @@ impl Task {
         Ok(())
     }
 
-    fn publish_camera_snapshot(&self, api: &GameLinkServices, session: Uuid) -> Result<(), String> {
+    fn attach_turn_observation(
+        &self,
+        api: &GameLinkServices,
+        session: Uuid,
+        context: &mut Arc<GameRuntimeContext>,
+    ) -> Result<(), String> {
+        self.attach_tv_observation(api, context)?;
+        if self.context.get("image_source").and_then(Value::as_str) == Some("mita_camera") {
+            if let Some(event) = self.publish_camera_frames(api, session, CameraMode::Continuous)? {
+                Arc::make_mut(context).current_observation = Some(event);
+            }
+        }
+        Ok(())
+    }
+
+    fn publish_camera_frames(
+        &self,
+        api: &GameLinkServices,
+        session: Uuid,
+        mode: CameraMode,
+    ) -> Result<Option<EventId>, String> {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
-        use crate::{timeline::visual_assets, vision::{ImageInput, Perspective, Trigger, VisualSource, MAX_CAPTURE_FRAMES, MAX_CAPTURE_BYTES}};
+        use crate::{
+            timeline::visual_assets,
+            vision::{ImageInput, MAX_CAPTURE_BYTES, MAX_GAME_CAMERA_FRAMES, Perspective, Trigger, VisualSource},
+        };
+
         let settings = api.settings.snapshot_all().map_err(|error| error.to_string())?;
         let camera = settings.values.capture.effective_game_camera();
-        if !camera.enabled || !camera.on_demand || settings.values.game_link.ignore_requests {
-            return Err("in-game camera snapshots are disabled".into());
+        let enabled = camera.enabled && !settings.values.game_link.ignore_requests && match mode {
+            CameraMode::Continuous => camera.continuous,
+            CameraMode::OnDemand => camera.on_demand,
+        };
+        if !enabled {
+            return match mode {
+                CameraMode::Continuous => Ok(None),
+                CameraMode::OnDemand => Err("in-game camera snapshots are disabled".into()),
+            };
         }
-        let encoded = self.context.get("image_base64_list").and_then(Value::as_array).ok_or("camera snapshot contains no frames")?;
-        if encoded.is_empty() || encoded.len() > MAX_CAPTURE_FRAMES.min(camera.frames_to_send.into()) {
+        if self.context.get("image_manifest_path").is_some_and(|path| !path.is_null()) {
+            return Err("in-game camera requires socket transfer".into());
+        }
+        let encoded = self.context.get("image_base64_list").and_then(Value::as_array)
+            .ok_or("camera observation contains no frames")?;
+        if encoded.is_empty() || encoded.len() > MAX_GAME_CAMERA_FRAMES.min(camera.frames_to_send.min(camera.max_frames).into()) {
             return Err("invalid camera frame count".into());
         }
         let admission = {
@@ -661,7 +699,8 @@ impl Task {
             timeline.assert_sandbox_write().map_err(|error| error.to_string())?;
             timeline.admission(self.character, timeline.selection()).map_err(|error| error.to_string())?
         };
-        let bytes = encoded.iter().map(|value| {
+        // Unity sends newest first. Timeline and providers present visual sequences chronologically.
+        let bytes = encoded.iter().rev().map(|value| {
             let encoded = value.as_str().ok_or("camera frame is not base64")?;
             if encoded.len() > MAX_CAPTURE_BYTES.div_ceil(3) * 4 {
                 return Err("camera frame exceeds its size limit");
@@ -670,20 +709,41 @@ impl Task {
         }).collect::<Result<Vec<_>, _>>()?;
         let assets = api.timeline_assets.as_ref().ok_or("Timeline asset owner unavailable")?;
         let inputs = bytes.iter().map(|bytes| ImageInput { media_type: "image/jpeg", bytes }).collect::<Vec<_>>();
-        let prepared = visual_assets::prepare(assets, VisualSource::MitaCamera, Perspective::Character, Trigger::OnDemand, &inputs)
+        let trigger = if mode == CameraMode::OnDemand {
+            Trigger::OnDemand
+        } else if self.kind == "answer" {
+            Trigger::PlayerTurn
+        } else {
+            Trigger::AutomaticReaction
+        };
+        let prepared = visual_assets::prepare(assets, VisualSource::MitaCamera, Perspective::Character, trigger, &inputs)
             .map_err(|error| error.to_string())?;
-        if api.settings.snapshot_all().map_err(|error| error.to_string())?.revision != settings.revision {
+        let current = api.settings.snapshot_all().map_err(|error| error.to_string())?;
+        if current.values.capture.effective_game_camera() != camera || current.values.game_link.ignore_requests {
             return Err("camera settings changed during capture".into());
         }
+        let event_id = if mode == CameraMode::OnDemand {
+            EventId(self.req_id)
+        } else {
+            let key = format!("unity:continuous-camera:{}:{}", self.req_id, self.character);
+            let digest = ring::digest::digest(&ring::digest::SHA256, key.as_bytes());
+            let mut id = [0; 16];
+            id.copy_from_slice(&digest.as_ref()[..16]);
+            EventId(Uuid::from_bytes(id))
+        };
         let time = crate::timeline::domain::EventDraft::new(EventKind::CharacterObservation).occurred_at_unix_ms;
         let observation = CameraObservation {
-            event_id: EventId(self.req_id), character: self.character, occurred_at_unix_ms: time,
-            game_session: session, mode: CameraMode::OnDemand, provenance: prepared.provenance,
-            frames: prepared.assets.into_iter().map(|asset| CameraFrame { captured_at_unix_ms: time, asset }).collect(),
+            event_id,
+            character: self.character,
+            occurred_at_unix_ms: time,
+            game_session: (mode == CameraMode::OnDemand).then_some(session),
+            mode,
+            provenance: prepared.provenance,
+            frames: prepared.assets.into_iter().map(|asset| CameraFrame { captured_at_unix_ms: None, asset }).collect(),
         };
         api.timeline.lock().map_err(|_| "timeline poisoned")?.publish_camera_observation(admission, observation)
             .map_err(|error| error.to_string())?;
-        Ok(())
+        Ok(Some(event_id))
     }
 
     fn attach_tv_observation(&self, api: &GameLinkServices, context: &mut Arc<GameRuntimeContext>) -> Result<(), String> {
@@ -767,7 +827,7 @@ impl Task {
                     ""
                 } else {
                     let text = self.text(&["message"]).ok_or("player message is empty")?;
-                    self.attach_tv_observation(api, &mut context)?;
+                    self.attach_turn_observation(api, session, &mut context)?;
                     text
                 };
                 let mut message = ConversationMessage::new(
@@ -802,6 +862,7 @@ impl Task {
                     .as_deref()
                     .and_then(|id| Uuid::parse_str(id).ok())
                     .ok_or("character turn requires the original message id")?;
+                self.attach_turn_observation(api, session, &mut context)?;
                 api.chat.send(
                     ReplyRequest::new(self.character, EventId(origin), source)
                         .with_audience(audience)
@@ -812,7 +873,7 @@ impl Task {
                 let reason = self
                     .text(&["reason_content", "reason"])
                     .ok_or("reaction has no visible reason")?;
-                self.attach_tv_observation(api, &mut context)?;
+                self.attach_turn_observation(api, session, &mut context)?;
                 let mut event =
                     SemanticEvent::new(EventKind::UnityEvent, audience.seen_by.iter().copied());
                 event.id = EventId(self.req_id);
@@ -836,13 +897,16 @@ impl Task {
                 )
             }
             "camera_snapshot_result" => {
-                self.publish_camera_snapshot(api, session)?;
-                Arc::make_mut(&mut context).current_observation = Some(EventId(self.req_id));
+                Arc::make_mut(&mut context).current_observation =
+                    self.publish_camera_frames(api, session, CameraMode::OnDemand)?;
                 api.chat.send(InitiateRequest::new(self.character,
                     "A snapshot from your own eyes has arrived. Respond based on the received image; do not request another snapshot in this turn.", source)
                     .with_audience(audience).with_game_context(context))
             }
             "continue" | "idle_timeout" => {
+                if self.kind == "idle_timeout" {
+                    self.attach_turn_observation(api, session, &mut context)?;
+                }
                 let instruction = self.text(&["message", "instruction"]).unwrap_or_else(|| {
                     if self.kind == "continue" {
                         "Continue your current thought naturally."
