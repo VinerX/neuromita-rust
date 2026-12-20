@@ -338,7 +338,7 @@ impl ServerHandler for NeuroMita {
                         "draft":{"type":"object","additionalProperties":false,"required":["id","version","name","locale","authors","license","characters"],"properties":{
                             "id":{"type":"string"},"version":{"type":"string"},"name":{"type":"string"},"locale":{"type":"string"},"authors":{"type":"array","items":{"type":"string"}},"license":{"type":"string"},
                             "characters":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["character"],"properties":{
-                                "character":{"type":"string","enum":["Crazy","Kind","Cappie","ShortHair","Mila","Sleepy","Ghost","Creepy","GameMaster"]},
+                                "character":{"type":"string","enum":crate::identity::CharacterId::ALL.into_iter().filter(|id| id.runtime_profile().voice_enabled).collect::<Vec<_>>()},
                                 "short_reference":{"type":["object","null"],"additionalProperties":false,"required":["audio","transcript"],"properties":{"audio":{"type":"string"},"transcript":{"type":"string"}}},
                                 "long_reference":{"type":["object","null"],"additionalProperties":false,"required":["audio","transcript"],"properties":{"audio":{"type":"string"},"transcript":{"type":"string"}}},
                                 "rvc_v2":{"type":["object","null"],"additionalProperties":false,"required":["checkpoint"],"properties":{"checkpoint":{"type":"string"},"index":{"type":["string","null"]}}}

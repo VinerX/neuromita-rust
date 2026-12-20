@@ -177,6 +177,10 @@ impl Assets {
                 CharacterId::Creepy,
                 &include_bytes!("../../../assets/avatars/creepy.png")[..],
             ),
+            (
+                CharacterId::TwoD,
+                &include_bytes!("../../../assets/avatars/twod.png")[..],
+            ),
         ]
         .into_iter()
         .map(|(id, bytes)| (id, cache.load(bytes)))
@@ -218,7 +222,7 @@ mod tests {
     use neuromita::character::CharacterId;
 
     #[test]
-    fn embedded_character_portraits_include_creepy_mita() {
+    fn embedded_character_portraits_cover_the_catalog() {
         let assets = Assets::load();
         for id in CharacterId::ALL {
             if id != CharacterId::GameMaster {

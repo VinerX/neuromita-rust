@@ -17,7 +17,7 @@ pub(crate) use handler::{ReminderBridge, GameStartGate, UnityConnectionPresence}
 pub use handler::{AcceptedResponse, CharacterError, CharacterHandle};
 pub(crate) use crate::timeline::CharacterConversationView;
 pub use model::{
-    CharacterContext, CharacterDefinition, CharacterView, GenerationFocus,
+    CharacterContext, CharacterDefinition, CharacterRuntimeProfile, CharacterView, GenerationFocus,
     ReactionCause, character_catalog, character_definition,
 };
 

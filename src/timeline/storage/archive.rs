@@ -31,7 +31,7 @@ mod cleanup;
 pub use cleanup::{ImageCleanupPlan, ImageCleanupReceipt, PinnedTimelineBackup, inspect_profile_images, cleanup_profile_images};
 
 const FORMAT: &str = "neuromita.timeline.session";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const MAX_ARCHIVE_BYTES: usize = 96 * 1024 * 1024;
 const MAX_ASSETS: usize = 256;
 const MAX_BRANCHES: usize = 256;
@@ -352,7 +352,7 @@ fn validate_receipts(branch: &ArchivedBranch) -> Result<(), SessionArchiveError>
 fn validate_envelope(
     envelope: &Envelope,
 ) -> Result<(Vec<Branch>, ArchiveBinaries, Vec<CharacterOwner>), SessionArchiveError> {
-    if envelope.format != FORMAT || envelope.version != VERSION {
+    if envelope.format != FORMAT || !matches!(envelope.version, 2 | VERSION) {
         return Err(SessionArchiveError::Invalid(
             "unknown archive format or version",
         ));
@@ -529,7 +529,7 @@ fn validate_envelope(
 }
 
 /// Every session owns exactly one primary instance per template, so an archive
-/// must carry that complete identity instead of letting an import mint keys.
+/// must carry that complete identity. Version two predates the TwoD template.
 fn archive_owners(envelope: &Envelope) -> Result<Vec<CharacterOwner>, SessionArchiveError> {
     let mut seen = HashSet::new();
     let mut primaries = HashSet::new();
@@ -542,6 +542,11 @@ fn archive_owners(envelope: &Envelope) -> Result<Vec<CharacterOwner>, SessionArc
             return Err(SessionArchiveError::Invalid("duplicate primary actor"));
         }
         owners.push(actor.to_owner(envelope.session_id));
+    }
+    if envelope.version == 2 && !primaries.contains(&CharacterId::TwoD) {
+        let key = ActorKey::new(envelope.session_id, ActorId::new());
+        owners.push(CharacterOwner::primary(key, CharacterId::TwoD));
+        primaries.insert(CharacterId::TwoD);
     }
     if CharacterId::ALL
         .into_iter()

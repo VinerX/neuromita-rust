@@ -82,6 +82,13 @@ pub fn character_definition(id: CharacterId) -> CharacterDefinition {
             description: "Жуткая Мита — собеседница игрока.",
             prompt: "Отвечай от лица Жуткой Миты. Учитывай только предоставленные тебе сведения и историю.",
         },
+        CharacterId::TwoD => CharacterDefinition {
+            id,
+            name: i18n("character.twod", "2D Мита"),
+            conversation_name: i18n("character.twod.with", "2D Митой"),
+            description: "2D Мита живёт в доме визуальной новеллы.",
+            prompt: "Отвечай от лица 2D Миты. Используй только предоставленные сведения о доме визуальной новеллы и её истории.",
+        },
         CharacterId::GameMaster => CharacterDefinition {
             id,
             name: i18n("character.gamemaster", "Мастер игры"),
@@ -89,6 +96,36 @@ pub fn character_definition(id: CharacterId) -> CharacterDefinition {
             description: "Мастер игры — ведущий разговора.",
             prompt: "Отвечай от лица Мастера игры. Учитывай только предоставленные тебе сведения и историю.",
         },
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CharacterRuntimeProfile {
+    pub voice_enabled: bool,
+    pub knowledge_enabled: bool,
+    pub tools_enabled: bool,
+    pub history_message_limit: Option<usize>,
+    pub visual_novel: bool,
+}
+
+impl CharacterId {
+    pub const fn runtime_profile(self) -> CharacterRuntimeProfile {
+        match self {
+            Self::TwoD => CharacterRuntimeProfile {
+                voice_enabled: false,
+                knowledge_enabled: false,
+                tools_enabled: false,
+                history_message_limit: Some(40),
+                visual_novel: true,
+            },
+            _ => CharacterRuntimeProfile {
+                voice_enabled: true,
+                knowledge_enabled: true,
+                tools_enabled: true,
+                history_message_limit: None,
+                visual_novel: false,
+            },
+        }
     }
 }
 

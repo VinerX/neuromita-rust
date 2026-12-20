@@ -524,6 +524,14 @@
     "source": "Жуткой Митой",
     "translation": "Creepy Mita"
   },
+  "character.twod": {
+    "source": "2D Мита",
+    "translation": "2D Mita"
+  },
+  "character.twod.with": {
+    "source": "2D Митой",
+    "translation": "2D Mita"
+  },
   "character.gamemaster": {
     "source": "Мастер игры",
     "translation": "Game Master"

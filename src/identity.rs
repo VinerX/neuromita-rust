@@ -14,10 +14,11 @@ pub enum CharacterId {
     Ghost,
     Creepy,
     GameMaster,
+    TwoD,
 }
 
 impl CharacterId {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Crazy,
         Self::Kind,
         Self::Cappie,
@@ -27,6 +28,7 @@ impl CharacterId {
         Self::Ghost,
         Self::Creepy,
         Self::GameMaster,
+        Self::TwoD,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -40,6 +42,7 @@ impl CharacterId {
             Self::Ghost => "Ghost",
             Self::Creepy => "Creepy",
             Self::GameMaster => "GameMaster",
+            Self::TwoD => "TwoD",
         }
     }
 

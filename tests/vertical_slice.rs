@@ -184,7 +184,7 @@ async fn every_builtin_character_has_an_owner_and_independent_context() {
     ))
     .await
     .unwrap();
-    assert_eq!(app.presenter().conversation.characters().len(), 9);
+    assert_eq!(app.presenter().conversation.characters().len(), CharacterId::ALL.len());
     for id in CharacterId::ALL {
         let view = app
             .character(id)

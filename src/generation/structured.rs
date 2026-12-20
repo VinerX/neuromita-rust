@@ -471,7 +471,7 @@ impl StructuredResponse {
         }
         match executor {
             GameExecutor::Native => { self.game_actions()?; }
-            GameExecutor::Unity => {
+            GameExecutor::Unity | GameExecutor::Novel => {
                 if self.segments.len() > 64
                     || self.segments.iter().any(|segment| {
                         segment.intents.len() > 24

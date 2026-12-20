@@ -80,8 +80,8 @@ impl Migration<LegacyModelsRequest> for LegacyModelsMigration {
     }
 }
 
-fn legacy_name(character: CharacterId) -> &'static str {
-    match character {
+fn legacy_name(character: CharacterId) -> Option<&'static str> {
+    Some(match character {
         CharacterId::Crazy => "CrazyMita",
         CharacterId::Kind => "MitaKind",
         CharacterId::Cappie => "CappieMita",
@@ -90,7 +90,8 @@ fn legacy_name(character: CharacterId) -> &'static str {
         CharacterId::Sleepy => "SleepyMita",
         CharacterId::Ghost | CharacterId::Creepy => "GhostMita",
         CharacterId::GameMaster => "PhoneMita",
-    }
+        CharacterId::TwoD => return None,
+    })
 }
 
 struct Scanner<'a> {
@@ -190,7 +191,7 @@ impl Scanner<'_> {
     }
 
     fn character(&mut self, character: CharacterId) -> Result<CharacterVoiceDraft, MigrationError> {
-        let name = legacy_name(character);
+        let name = legacy_name(character).ok_or_else(|| invalid("Character has no legacy voice profile"))?;
         if self.present(&format!("{name}.onnx"))?.is_some() {
             self.diagnostics.push(format!(
                 "Unsupported RVC ONNX checkpoint skipped: {name}.onnx"
@@ -235,7 +236,7 @@ impl LegacyModelsMigration {
         };
         let mut characters = Vec::new();
         let mut missing_characters = Vec::new();
-        for character in CharacterId::ALL {
+        for character in CharacterId::ALL.into_iter().filter(|id| id.runtime_profile().voice_enabled) {
             let entry = scanner.character(character)?;
             if entry.short_reference.is_none()
                 && entry.long_reference.is_none()

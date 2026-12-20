@@ -135,6 +135,26 @@ fn memory_archive_roundtrip_preserves_actor_identity() {
 }
 
 #[test]
+fn version_two_archive_adds_twod_and_preserves_every_previous_actor() {
+    let temp = TestDir::new();
+    let assets = TimelineAssetStore::new(temp.path().join("assets"), 1024).unwrap();
+    let mut origin = TimelineStore::new();
+    let (session, ..) = build_session(&mut origin, &assets);
+    let previous: Vec<_> = origin.owners(session).unwrap().into_iter()
+        .filter(|owner| owner.template() != CharacterId::TwoD).collect();
+    let archive = export_memory(&origin, session, &assets).unwrap();
+    let legacy = bytes_with_change(&archive, |value| {
+        value["version"] = serde_json::json!(2);
+        value["actors"].as_array_mut().unwrap().retain(|actor| actor["template"] != "TwoD");
+    });
+    let mut target = TimelineStore::new();
+    import_memory(&mut target, &legacy, &assets).unwrap();
+    let owners = target.owners(session).unwrap();
+    assert!(previous.iter().all(|owner| owners.contains(owner)));
+    assert!(owners.iter().any(|owner| owner.template() == CharacterId::TwoD && owner.is_primary()));
+}
+
+#[test]
 fn archive_rejects_duplicate_or_missing_primary_actors() {
     let temp = TestDir::new();
     let assets = TimelineAssetStore::new(temp.path().join("assets"), 1024).unwrap();

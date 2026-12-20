@@ -855,3 +855,82 @@ async fn unity_dialogue_settings_reach_the_game_and_preserve_direct_replies() {
     assert_eq!(receive_unity(&mut reader, "task_update", true).await["status"], "SUCCESS");
     app.shutdown().await.unwrap();
 }
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unity_novel_negotiates_protocol_and_preserves_visual_dialogue() {
+    use neuromita::settings::{HistoryGenerationMode, HistoryGenerationSettings, SettingsApi, VoiceSettings};
+    use tokio::{io::{AsyncWriteExt, BufReader}, net::TcpStream};
+
+    struct NovelProvider(mpsc::UnboundedSender<neuromita::generation::GenerationInput>);
+    impl GenerationProvider for NovelProvider {
+        fn kind(&self) -> ProviderKind { ProviderKind::Gemini }
+        fn generate(&self, context: neuromita::generation::GenerationInput, _template: ProviderTemplate) -> ProviderFuture<'_> {
+            Box::pin(async move {
+                self.0.send(context).map_err(|_| GenerationError::Transport("test receiver stopped".into()))?;
+                neuromita::generation::StructuredResponse::parse(&json!({"segments":[{
+                    "text":"Look at my ring!", "emotions":["happy"], "animations":["patting"],
+                    "intents":[{"type":"novel.pose","payload":{"pose":"ring"}},{"type":"novel.move","payload":{"room":"kitchen"}},{"type":"inventory.collect","payload":{"item":"ring"}}]
+                }],"attitude_change":4,"memory_add":["high|Not a novel effect"]}).to_string())
+            })
+        }
+    }
+
+    let _lock = TEST_LOCK.lock().await;
+    let (unused, _) = mpsc::unbounded_channel();
+    let (sent, mut calls) = mpsc::unbounded_channel();
+    let mut config = config(unused);
+    config.generator = ResponseGenerator::new([Arc::new(NovelProvider(sent)) as Arc<dyn GenerationProvider>]).unwrap();
+    config.game_link = Some(neuromita::game_link::GameLinkConfig::new("127.0.0.1:0".parse().unwrap()));
+    config.prompts = Some(Arc::new(neuromita::prompts::PromptCatalog::new(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Prompts"))));
+    let app = ApplicationLifecycle::start(config).await.unwrap();
+    SettingsApi::edit::<HistoryGenerationSettings>(|settings| settings.mode = HistoryGenerationMode::Keyword).unwrap();
+    SettingsApi::edit::<VoiceSettings>(|settings| settings.in_game = true).unwrap();
+
+    let mut old = None;
+    for index in 0..44 {
+        let msg = ConversationMessage::new(format!("novel-history-{index}"), ConversationSpeaker::Player, json!(format!("Line {index}")), [CharacterId::TwoD]);
+        if old.is_none() { old = Some(msg.id); }
+        app.publish_conversation_message(app.timeline_selection(), msg).unwrap();
+    }
+    let (read, mut write) = TcpStream::connect(app.game_link().unwrap().address()).await.unwrap().into_split();
+    let mut reader = BufReader::new(read);
+    write.write_all(b"{\"action\":\"hello\",\"client_role\":\"game\"}\n").await.unwrap();
+    assert_eq!(receive_unity(&mut reader, "hello_ack", false).await["novel_protocol_version"], 1);
+    receive_unity(&mut reader, "loaded_settings", false).await;
+    let mut task = json!({"action":"create_task","req_id":Uuid::new_v4(),"type":"answer","character":"TwoD","sender":"Player",
+        "participants":["Player","TwoD"],"data":{"message":"Show me your ring"},"context":{"novel":{"version":2,"session":"test","player_room":"hall","mita_room":"hall","pose":"neutral"}}});
+    write.write_all(format!("{task}\n").as_bytes()).await.unwrap();
+    assert_eq!(receive_unity(&mut reader, "task_update", true).await["status"], "ABORTED");
+    assert!(calls.try_recv().is_err());
+
+    task["req_id"] = json!(Uuid::new_v4());
+    task["context"]["novel"]["version"] = json!(1);
+    write.write_all(format!("{task}\n").as_bytes()).await.unwrap();
+    let call = timeout(Duration::from_secs(10),calls.recv()).await.unwrap().unwrap();
+    assert_eq!(call.character_id, CharacterId::TwoD);
+    let runtime = call.runtime_context.as_ref().unwrap();
+    assert_eq!(runtime.executor,neuromita::game_context::GameExecutor::Novel);
+    assert!(runtime.render().contains("hall"));
+    assert!(!runtime.render().contains("session"));
+    assert!(call.prepared_knowledge.is_none());
+    assert!(!call.tool_settings.enabled);
+    assert_eq!(call.tool_settings.max_depth,0);
+    assert!(call.history_window.as_ref().unwrap().is_archived(old.unwrap()));
+    assert_eq!(call.history_window.as_ref().unwrap().archived_count(),5);
+    let prompt = call.prompt.as_ref().unwrap();
+    assert!(prompt.stable.iter().chain(prompt.dynamic.iter()).any(|segment| segment.contains("novel.transform")));
+    let frame = receive_unity(&mut reader,"task_update",true).await;
+    assert_eq!(frame["status"], "SUCCESS", "{frame}");
+    let result = &frame["body"]["result"];
+    assert!(result.get("voiceover_path").is_none());
+    let segment = &result["segments"][0];
+    assert_eq!(segment["intents"].as_array().unwrap().len(),2);
+    assert_eq!(segment["intents"][0]["type"],"novel.pose");
+    assert_eq!(segment["intents"][1]["type"],"novel.move");
+    assert!(segment.get("animations").is_none());
+    let view = app.character(CharacterId::TwoD).unwrap().get_context(app.at()).await.unwrap();
+    assert_eq!(view.view.messages().len(),46);
+    assert_eq!(app.character(CharacterId::Kind).unwrap().get_context(app.at()).await.unwrap().view.messages().len(),0);
+    app.shutdown().await.unwrap();
+}

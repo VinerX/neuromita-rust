@@ -300,6 +300,7 @@ impl Release {
             VoiceSet::open_manifest(root, &self.identity).map_err(|e| e.to_string())?;
         }
         let missing_characters = CharacterId::ALL.into_iter()
+            .filter(|character| character.runtime_profile().voice_enabled)
             .filter(|character| !self.manifest.characters.iter().any(|entry| entry.character == *character))
             .collect();
         let files = self.manifest.files();

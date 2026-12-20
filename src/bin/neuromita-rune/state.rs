@@ -4638,6 +4638,26 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
     }
 
     #[test]
+    fn character_portraits_render_in_library() {
+        let _exclusive=crate::CORE_TEST_MUTEX.blocking_lock();
+        use neuromita::character::CharacterId;
+        let profile=Profile(std::env::temp_dir().join(format!("rune-character-portraits-{}",uuid::Uuid::new_v4())));
+        std::fs::create_dir(&profile.0).unwrap();
+        let (mut rt,rx)=open(&profile);
+        wait_for(&mut rt,&rx,|s|s.selection.is_some() && s.characters_ui.profile().ready());
+        tap(&mut rt,"settings-tab-characters");
+        let mut screenshots=Screenshots::new();
+        for (id,key,name) in [(CharacterId::Creepy,"characters-select-Creepy","creepy-portrait"),(CharacterId::TwoD,"characters-select-TwoD","twod-portrait")] {
+            rt.update_if(|_,tx|{tx.scroll_into_view(key);true});
+            rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+            tap(&mut rt,key);
+            assert_eq!(rt.state.characters_ui.profile().selected(),id);
+            wait_for(&mut rt,&rx,|s|s.characters_ui.profile().ready());
+            screenshots.capture_at(&mut rt,name,Some(key));
+        }
+    }
+
+    #[test]
     fn character_workspace_saves_independent_profile_and_refreshes_prompt_inventory() {
         let _exclusive=crate::CORE_TEST_MUTEX.blocking_lock();
         use neuromita::{character::CharacterId,settings::PresetSelection};

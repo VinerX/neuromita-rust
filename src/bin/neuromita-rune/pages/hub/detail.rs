@@ -382,6 +382,7 @@ fn inference(s: &State, p: &Package, m: &Model, layer: &mut Vec<El>) -> Option<E
             Some(s.hub.browser().voice_character().as_str()),
             CharacterId::ALL
                 .into_iter()
+                .filter(|id| id.runtime_profile().voice_enabled)
                 .map(|id| OptionRow::new(id.as_str(), s.t(character_definition(id).name)))
                 .collect(),
             220.0,

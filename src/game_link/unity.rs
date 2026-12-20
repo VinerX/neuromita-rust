@@ -140,6 +140,7 @@ impl Connection {
                 send(tx, json!({
                     "type": "hello_ack", "protocol_version": PROTOCOL_VERSION,
                     "session_id": unity_id(session), "client_role": client_role, "owns_player_input": true,
+                    "novel_protocol_version": crate::game_context::novel::VERSION,
                 })).await?;
                 let snapshot = api.settings.snapshot_all().map_err(io::Error::other)?;
                 send(tx, settings_frame(&snapshot)).await?;
@@ -523,6 +524,19 @@ impl Task {
     }
 
     fn game_context(&self, scope: Option<HardcoreTurnScope>) -> Result<Arc<GameRuntimeContext>, String> {
+        if self.character.runtime_profile().visual_novel {
+            let novel = crate::game_context::novel::scene_state(self.context.get("novel")).map_err(str::to_owned)?;
+            let context = GameRuntimeContext {
+                revision: 1,
+                scene: Some("TwoDHouse".into()),
+                world: Map::from_iter([("novel".into(), novel)]),
+                executor: GameExecutor::Novel,
+                hardcore_scope: scope,
+                ..GameRuntimeContext::default()
+            };
+            context.validate().map_err(str::to_owned)?;
+            return Ok(Arc::new(context));
+        }
         let scene = self
             .context
             .get("worldMita")

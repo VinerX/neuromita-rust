@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::sync::Arc;
 
+pub(crate) mod novel;
 mod skills;
 pub use skills::GameSkills;
 
@@ -11,12 +12,21 @@ pub enum GameExecutor {
     #[default]
     Native,
     Unity,
+    Novel,
 }
 
 impl GameExecutor {
+    pub(crate) fn for_context(context: &crate::character::CharacterContext) -> Self {
+        if context.character_id.runtime_profile().visual_novel {
+            return Self::Novel;
+        }
+        context.runtime_context.as_ref().map_or(Self::Native, |runtime| runtime.executor)
+    }
+
     pub(crate) fn action_guidance(self) -> Option<&'static str> {
         match self {
             Self::Native => None,
+            Self::Novel => Some("Use only the visual novel's documented poses, emotions and novel.* intents. Unity owns the room, placement and appearance; never invent player movement."),
             Self::Unity => Some(concat!(
                 "For game actions, follow the Unity scene's intent_rules, runtime_capabilities and documented action commands. ",
                 "Use segment intents for named intents and the specified fields for other commands. ",
@@ -93,7 +103,7 @@ pub struct GameRuntimeContext {
 impl GameRuntimeContext {
     pub fn validate(&self) -> Result<(), &'static str> {
         let world_limit = match self.executor {
-            GameExecutor::Native => 32 * 1024,
+            GameExecutor::Native | GameExecutor::Novel => 32 * 1024,
             GameExecutor::Unity => 512 * 1024,
         };
         if self.scene.as_ref().is_some_and(|s| s.len() > 256)
@@ -112,6 +122,9 @@ impl GameRuntimeContext {
     }
 
     pub fn render(&self) -> Arc<str> {
+        if self.executor == GameExecutor::Novel {
+            return Arc::from(self.world.get("novel").map(Value::to_string).unwrap_or_default());
+        }
         if self.hardcore_scope.is_some()
             && let Some(prompt) = self.world.get("exact_gameplay_context").and_then(Value::as_str)
         {

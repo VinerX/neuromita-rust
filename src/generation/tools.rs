@@ -25,7 +25,7 @@ impl<'a> ToolAvailability<'a> {
         Self {
             settings,
             skills: runtime.map(|runtime| &runtime.skills),
-            executor: runtime.map_or(GameExecutor::Native, |runtime| runtime.executor),
+            executor: GameExecutor::for_context(context),
         }
     }
 
@@ -35,6 +35,7 @@ impl<'a> ToolAvailability<'a> {
     }
 
     pub(crate) fn supports(self, name: &str) -> bool {
+        if self.executor == GameExecutor::Novel { return false; }
         if name == "load_skill" {
             return self.settings.max_depth > 0 && self.skills.is_some_and(|skills| !skills.is_empty());
         }
@@ -42,6 +43,7 @@ impl<'a> ToolAvailability<'a> {
     }
 
     fn available_names(self) -> Vec<&'static str> {
+        if self.executor == GameExecutor::Novel { return Vec::new(); }
         let mut names = self.settings.available_names();
         if self.supports("load_skill") {
             names.push("load_skill");
@@ -51,6 +53,18 @@ impl<'a> ToolAvailability<'a> {
 }
 
 pub(crate) fn response_schema(settings: ToolAvailability<'_>) -> Value {
+    if settings.executor == GameExecutor::Novel {
+        return serde_json::json!({"type":"object","required":["segments"],"properties":{
+            "segments":{"type":"array","items":{"type":"object","required":["text"],"properties":{
+                "text":{"type":"string"},
+                "emotions":{"type":"array","items":{"type":"string","enum":["neutral","happy","sad","angry","surprised","ring"]}},
+                "intents":{"type":"array","items":{"type":"object","required":["type","payload"],"properties":{
+                    "type":{"type":"string","enum":["novel.pose","novel.move","novel.transform","novel.tint","novel.shake","novel.effect"]},
+                    "payload":{"type":"string","description":"JSON-encoded object of arguments for this novel intent"}
+                }}}
+            }}}
+        }});
+    }
     let mut schema = super::structured::gemini_message_schema();
     let mut names = vec![Value::String("reminder".into())];
     names.extend(

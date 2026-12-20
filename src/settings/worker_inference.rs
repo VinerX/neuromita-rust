@@ -79,6 +79,7 @@ impl WorkerInferenceOptions {
                     CharacterId::Kind | CharacterId::Ghost => "baya",
                     CharacterId::ShortHair | CharacterId::Sleepy => "kseniya",
                     CharacterId::GameMaster => "eugene",
+                    CharacterId::TwoD => "",
                     CharacterId::Mila | CharacterId::Cappie => "xenia",
                 }
                 .into(),

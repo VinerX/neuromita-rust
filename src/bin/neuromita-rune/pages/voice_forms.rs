@@ -296,7 +296,7 @@ fn portrait_scope_active(s: &State, scope: Option<CloudScope>) -> bool {
 fn character_tabs(s: &State, read: &CloudVoiceRead<'_>, enabled: bool, animate: bool) -> El {
     use rune_kit::headless::{aria_tab, aria_tab_list, RovingFocus, RovingOutcome};
     let characters: Vec<_> = std::iter::once(None)
-        .chain(character_catalog().map(|d| Some(d.id)))
+        .chain(character_catalog().filter(|d| d.id.runtime_profile().voice_enabled).map(|d| Some(d.id)))
         .collect();
     let count = characters.len();
     let slots = read.portraits.slots.unwrap_or_else(|| portrait_slots(INITIAL_VOICE_WIDTH, count));

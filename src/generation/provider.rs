@@ -178,6 +178,9 @@ impl ProposedResponse {
         executor: GameExecutor,
         allow_silent_gameplay: bool,
     ) -> Result<Self, GenerationError> {
+        if executor == GameExecutor::Novel {
+            structured = crate::game_context::novel::sanitize_response(structured);
+        }
         executor.normalize_response_segments(&mut structured.segments);
         structured.validate_for(allow_silent_gameplay)?;
         structured.normalize_segment_hints()?;
@@ -190,7 +193,7 @@ impl ProposedResponse {
                 .iter()
                 .map(crate::turn::ResponseSegment::sanitized_for_persistence)
                 .collect(),
-            GameExecutor::Unity => structured.segments,
+            GameExecutor::Unity | GameExecutor::Novel => structured.segments,
         };
         Ok(Self::validated(text, segments, effects))
     }
@@ -322,6 +325,9 @@ impl ResponseGenerator {
                     return Err(error);
                 }
             };
+            if GameExecutor::for_context(&input.context) == GameExecutor::Novel {
+                break crate::game_context::novel::sanitize_response(output);
+            }
             let Some(tool_call) = output.tool_call.clone() else {
                 break output;
             };
@@ -434,11 +440,7 @@ impl ResponseGenerator {
         };
         let mut variables = prompt_variables;
         variables.extend(post_variables);
-        let executor = input
-            .context
-            .runtime_context
-            .as_ref()
-            .map_or(GameExecutor::Native, |runtime| runtime.executor);
+        let executor = GameExecutor::for_context(&input.context);
         match ProposedResponse::from_structured_for(
             structured,
             model_memory_policy,

@@ -33,7 +33,7 @@ enum ForkAnchor<'a> {
     Regenerate(&'a RegenerateAdmissionReceipt),
 }
 
-const SCHEMA_VERSION: &str = "3";
+const SCHEMA_VERSION: &str = "4";
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS timeline_schema(version INTEGER NOT NULL);
@@ -271,6 +271,10 @@ impl SqliteTimelineRepository {
                 [version] if version[0] == SCHEMA_VERSION => {
                     Err(storage("timeline_actors is missing from an actor-aware database"))
                 }
+                [version] if version[0] == "3" && had_actors => {
+                    migrate_twod_primary_actors(&conn)?;
+                    conn.write("UPDATE timeline_schema SET version=?", &[SCHEMA_VERSION])
+                }
                 [version] if matches!(version[0].as_str(), "1" | "2") => {
                     if version[0] == "1" {
                         for row in conn.query(
@@ -282,6 +286,8 @@ impl SqliteTimelineRepository {
                     }
                     if !had_actors {
                         migrate_template_sessions_to_actors(&conn)?;
+                    } else {
+                        migrate_twod_primary_actors(&conn)?;
                     }
                     conn.write("UPDATE timeline_schema SET version=?", &[SCHEMA_VERSION])
                 }
@@ -846,6 +852,20 @@ fn migrate_template_sessions_to_actors(connection: &Connection) -> Result<(), Ti
             let key = ActorKey::new(session, ActorId::new());
             insert_actor(connection, CharacterOwner::primary(key, template))?;
         }
+    }
+    Ok(())
+}
+
+fn migrate_twod_primary_actors(connection: &Connection) -> Result<(), TimelineError> {
+    for row in connection.query(
+        "SELECT b.session_id FROM timeline_branches b WHERE b.parent_id IS NULL
+         AND NOT EXISTS (SELECT 1 FROM timeline_actors a
+             WHERE a.session_id=b.session_id AND a.template=? AND a.role='primary')",
+        &[CharacterId::TwoD.as_str()],
+    )? {
+        let session = SessionId(parse_uuid(&row[0])?);
+        let key = ActorKey::new(session, ActorId::new());
+        insert_actor(connection, CharacterOwner::primary(key, CharacterId::TwoD))?;
     }
     Ok(())
 }
@@ -3426,6 +3446,33 @@ mod tests {
 
         let reopened = SqliteTimelineRepository::open(&db.0).unwrap();
         assert_eq!(reopened.owners(session).unwrap(), owners);
+    }
+
+    #[test]
+    fn version_three_adds_twod_without_changing_existing_actors_or_facts() {
+        let db = TestDb::new();
+        let mut repo = SqliteTimelineRepository::open(&db.0).unwrap();
+        let (session, root) = repo.open_or_create_session().unwrap();
+        let selection = repo.select_branch(root, None).unwrap();
+        let facts = repo.append(root, 0, "legacy", json!({}), vec![EventDraft::new(EventKind::UnityEvent)]).unwrap();
+        let existing: Vec<_> = repo.owners(session).unwrap().into_iter()
+            .filter(|owner| owner.template() != CharacterId::TwoD).collect();
+        let previous_revision = revision(&Connection::open(&db.0).unwrap()).unwrap();
+        drop(repo);
+        Connection::open(&db.0).unwrap().exec(
+            "BEGIN; DELETE FROM timeline_actors WHERE template='TwoD'; UPDATE timeline_schema SET version=3; COMMIT;",
+        ).unwrap();
+
+        let repo = SqliteTimelineRepository::open(&db.0).unwrap();
+        let owners = repo.owners(session).unwrap();
+        assert_eq!(owners.len(), CharacterId::ALL.len());
+        assert!(existing.iter().all(|owner| owners.contains(owner)));
+        assert!(owners.iter().any(|owner| owner.template() == CharacterId::TwoD && owner.is_primary()));
+        assert_eq!(repo.world(root).unwrap(), facts);
+        assert_eq!(repo.selection().unwrap(), Some(selection));
+        assert_eq!(revision(&Connection::open(&db.0).unwrap()).unwrap(), previous_revision);
+        drop(repo);
+        assert_eq!(SqliteTimelineRepository::open(&db.0).unwrap().owners(session).unwrap(), owners);
     }
 
     #[test]
