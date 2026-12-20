@@ -1,9 +1,11 @@
+use std::{collections::{BTreeMap, HashMap}, fmt::Write};
+
 use serde_json::{Map, Value};
 
 use crate::{
     character::CharacterContext,
     generation::PreparedPrompt,
-    identity::{CharacterId, EventId},
+    identity::{CharacterId, EventId, RequestId},
     interaction::TurnIntent,
     knowledge::history_window::HistoryWindow,
     settings::{HistoryQueryRole, HistoryQueryTail},
@@ -149,8 +151,13 @@ pub(crate) fn project_history_window(
     window: Option<&HistoryWindow>,
     current_observation: Option<EventId>,
 ) -> (Vec<LlmMessage>, bool) {
-    let entries = view.context_entries();
+    let context_entries = view.context_entries();
     let target_id = target.map(|(id, _)| id);
+    let feedback = collect_action_feedback(&context_entries);
+    let entries = context_entries.iter().filter(|entry| {
+        !matches!(entry, ContextEntry::Message(message)
+            if message.unity_action_receipt().is_some() && Some(message.event_id) != target_id)
+    }).collect::<Vec<_>>();
     let position = entries.iter().position(|entry| match entry {
         ContextEntry::Message(message) => Some(message.event_id) == target_id,
         ContextEntry::World(event) => Some(event.event_id) == target_id,
@@ -162,7 +169,7 @@ pub(crate) fn project_history_window(
     let mut messages = Vec::with_capacity(entries.len());
     let mut target_present = false;
     for entry in entries {
-        if let (Some(window), ContextEntry::Message(message)) = (window, &entry)
+        if let (Some(window), ContextEntry::Message(message)) = (window, entry)
             && Some(message.event_id) != current_observation
             && !window.is_active(message.event_id)
         {
@@ -178,7 +185,7 @@ pub(crate) fn project_history_window(
                 } else {
                     LlmRole::User
                 };
-                let text = if message.role == MessageRole::System {
+                let mut text = if message.role == MessageRole::System {
                     format!("Сведения сессии:\n{text}")
                 } else {
                     format!(
@@ -192,6 +199,11 @@ pub(crate) fn project_history_window(
                         text
                     )
                 };
+                if message.role == MessageRole::Assistant
+                    && let Some(receipts) = message.diagnostic_request().and_then(|id| feedback.get(&id))
+                {
+                    append_action_feedback(&mut text, receipts);
+                }
                 let has_media = message
                     .fields
                     .get("content")
@@ -249,6 +261,56 @@ pub(crate) fn project_history_window(
         messages.push(LlmMessage { role, text, source });
     }
     (messages, target_present)
+}
+
+#[derive(Clone, Copy)]
+struct ActionResult<'a> {
+    seq: u64,
+    status: &'a str,
+    detail: &'a str,
+}
+
+type TurnActionResults<'a> = BTreeMap<(u64, &'a str, u64), ActionResult<'a>>;
+
+fn collect_action_feedback(entries: &[ContextEntry]) -> HashMap<RequestId, TurnActionResults<'_>> {
+    let mut turns = HashMap::<_, TurnActionResults<'_>>::new();
+    for entry in entries {
+        let ContextEntry::Message(message) = entry else { continue };
+        let Some(receipt) = message.unity_action_receipt() else { continue };
+        let (Some(turn), Some(segment), Some(field), Some(index), Some(seq), Some(status)) = (
+            receipt["turn_uid"].as_str().and_then(|id| uuid::Uuid::parse_str(id).ok()),
+            receipt["segment"].as_u64(),
+            receipt["field"].as_str(),
+            receipt["index"].as_u64(),
+            receipt["seq"].as_u64(),
+            receipt["status"].as_str(),
+        ) else { continue };
+        let slot = (segment, field, index);
+        let results = turns.entry(RequestId(turn)).or_default();
+        if results.get(&slot).is_none_or(|previous| previous.seq < seq) {
+            results.insert(slot, ActionResult {
+                seq,
+                status,
+                detail: receipt["detail"].as_str().unwrap_or_default(),
+            });
+        }
+    }
+    turns
+}
+
+fn append_action_feedback(text: &mut String, receipts: &TurnActionResults<'_>) {
+    text.push_str("\n\n[UNITY ACTION RESULTS]\n");
+    for (&(segment, field, index), result) in receipts {
+        let _ = write!(text, "- Segment {}, {field}[{index}]: {}", segment.saturating_add(1), result.status);
+        if matches!(result.status, "rejected" | "failed" | "cancelled" | "skipped")
+            && !result.detail.trim().is_empty()
+        {
+            let detail = result.detail.split_whitespace().collect::<Vec<_>>().join(" ");
+            let _ = write!(text, " ({detail})");
+        }
+        text.push('\n');
+    }
+    text.push_str("[/UNITY ACTION RESULTS]");
 }
 
 fn uses_unity(context: &CharacterContext) -> bool {
@@ -606,6 +668,60 @@ mod tests {
             b_messages[0].text,
             "[Собеседник: Crazy -> Kind; другие участники: player] Привет!"
         );
+    }
+
+    #[test]
+    fn unity_receipt_uses_latest_sequence_on_the_original_reply_and_stays_private() {
+        use crate::timeline::domain::{EventDraft, EventKind, TimelineFact};
+
+        let session = SessionId::new();
+        let branch = BranchId::new();
+        let actor = CharacterId::Kind;
+        let witness = CharacterId::Crazy;
+        let request = RequestId::new();
+        let mut reply = EventDraft::new(EventKind::CharacterMessage);
+        reply.actor = Some(actor.to_string());
+        reply.observers.extend([actor, witness]);
+        reply.payload.insert("request_id".into(), json!(request));
+        reply.payload.insert("content".into(), json!("An answer in the room"));
+        let reply_id = reply.id;
+        let receipt = |seq, status, detail| {
+            let mut receipt = EventDraft::new(EventKind::CharacterObservation);
+            receipt.actor = Some(actor.to_string());
+            receipt.observers.insert(actor);
+            receipt.payload.insert("content".into(), json!("Unity action execution receipt"));
+            receipt.payload.insert("unity_action_receipt".into(), json!({
+                "turn_uid": request, "segment": 0, "field": "interactions", "index": 0,
+                "seq": seq, "status": status, "detail": detail,
+            }));
+            receipt
+        };
+        let latest = receipt(3, "rejected", "no available seat");
+        let receipt_id = latest.id;
+        let facts = [reply, latest, receipt(1, "queued", ""), receipt(2, "started", "")]
+            .into_iter().enumerate().map(|(index, draft)| TimelineFact {
+                session_id: session, branch_id: branch, sequence: index as u64 + 1, draft,
+            }).collect::<Vec<_>>();
+        let owner = MitaView::from_facts(branch, 4, actor, &facts);
+        let window = HistoryWindow::capture(&owner, None, 1);
+        assert!(window.is_active(reply_id));
+        assert!(!window.is_active(receipt_id));
+        assert!(!window.is_archived(receipt_id));
+        assert!(owner.message_by_event(receipt_id).unwrap().unity_action_receipt().is_some());
+
+        let (messages, _) = project_history_window(&owner, actor, None, Some(&window), None);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].role, LlmRole::Assistant);
+        assert_eq!(messages[0].source, Some(reply_id));
+        assert!(messages[0].text.contains("interactions[0]: rejected (no available seat)"));
+        assert!(!messages[0].text.contains("queued"));
+        assert!(!messages[0].text.contains("started"));
+
+        let other = MitaView::from_facts(branch, 4, witness, &facts);
+        let (messages, _) = project_history(&other, witness, None);
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].text.contains("An answer in the room"));
+        assert!(!messages[0].text.contains("no available seat"));
     }
 
     #[test]

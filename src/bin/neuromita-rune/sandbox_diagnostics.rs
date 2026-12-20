@@ -203,7 +203,10 @@ fn classify(role: &str, text: &str, current_input: bool) -> (Group, Option<Strin
     if current_input || text.starts_with("Текущая задача —") {
         return (Group::Input,None,YELLOW,'\u{f007}',"user input");
     }
-    if text.starts_with("Известное событие мира/игры") || text.starts_with("Unity action execution receipt") {
+    if text.starts_with("Unity action execution receipt") {
+        return (Group::Context,None,BLUE,'\u{f46c}',"Unity runtime");
+    }
+    if text.starts_with("Известное событие мира/игры") {
         return (Group::History,Some("World".into()),GREEN,'\u{f0e7}',"history");
     }
     if role=="assistant" {
@@ -249,6 +252,7 @@ fn messages(s:&State, view:&DiagnosticView)->Vec<MessageBlock> {
     ordered.into_iter().map(|(index,role,value)| {
         let (group, name, mut color, mut icon, section)=classify(role,&value.text,input_index==Some(index));
         let title=name.unwrap_or_else(|| match role {
+            _ if value.text.starts_with("Unity action execution receipt") => local(s,"Квитанция Unity","Unity action receipt"),
             "system" => instruction_title(s,&value.text),
             "assistant" => s.t(character_definition(view.request.character).name),
             _ => {
@@ -589,6 +593,7 @@ mod tests {
         assert_eq!(instruction_title(&state,"# Time awareness\nBody"),"Time awareness");
         assert_eq!(speaker(&state,"[Собеседник: Kind -> player] Привет").unwrap().0,state.t(character_definition(CharacterId::Kind).name));
         assert_eq!(classify("user","[Event] Door",false).0,Group::History);
+        assert_eq!(classify("user","Unity action execution receipt: {}",false).0,Group::Context);
         assert_eq!(classify("user","hello",true).0,Group::Input);
         assert_eq!(classify("user","hello",false).0,Group::History);
     }

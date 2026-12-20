@@ -33,7 +33,10 @@ impl HistoryWindow {
         });
         let eligible = messages
             .iter()
-            .filter(|message| matches!(message.role, MessageRole::User | MessageRole::Assistant))
+            .filter(|message| {
+                matches!(message.role, MessageRole::User | MessageRole::Assistant)
+                    && message.unity_action_receipt().is_none()
+            })
             .collect::<Vec<_>>();
         let mut active = eligible
             .iter()

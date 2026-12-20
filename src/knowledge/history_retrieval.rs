@@ -113,7 +113,10 @@ pub(crate) fn validate(
 fn candidates(view: &MitaView, max_content_chars: usize) -> Vec<ProjectedMessage> {
     view.messages()
         .into_iter()
-        .filter(|message| matches!(message.role, MessageRole::User | MessageRole::Assistant))
+        .filter(|message| {
+            matches!(message.role, MessageRole::User | MessageRole::Assistant)
+                && message.unity_action_receipt().is_none()
+        })
         .filter_map(|mut message| {
             message.content = message.content.chars().take(max_content_chars).collect();
             (!message.content.trim().is_empty()).then_some(message)

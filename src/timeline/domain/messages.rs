@@ -40,6 +40,12 @@ impl ProjectedMessage {
     pub fn diagnostic_request(&self) -> Option<RequestId> {
         self.diagnostic_request_id.or(self.request_id)
     }
+
+    pub(crate) fn unity_action_receipt(&self) -> Option<&Value> {
+        (self.kind == EventKind::CharacterObservation)
+            .then(|| self.fields.get("unity_action_receipt"))
+            .flatten()
+    }
 }
 
 fn projected_text(content: &Value) -> String {
@@ -117,6 +123,11 @@ impl MessagePayload for ProjectedMessage {
             .unwrap_or_default();
         if let Some(content) = draft.payload.get("content") {
             fields.insert("content".into(), content.clone());
+        }
+        if draft.kind == EventKind::CharacterObservation
+            && let Some(receipt) = draft.payload.get("unity_action_receipt")
+        {
+            fields.insert("unity_action_receipt".into(), receipt.clone());
         }
         let message_id = draft
             .payload
