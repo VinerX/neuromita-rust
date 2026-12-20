@@ -286,9 +286,11 @@ impl State {
     }
 
     pub fn sandbox_diagnostics(&mut self) {
+        let browsing = self.game_history_read_only() || self.all_mitas_history();
         let request = self.chat().conversation().snapshot().and_then(|snapshot| {
             snapshot.messages.iter().rev()
                 .filter(|message| message.role == MessageRole::Assistant)
+                .filter(|message| !browsing || self.hidden_chat_through().is_none_or(|through| message.sequence > through))
                 .find_map(|message| message.diagnostic_request())
         });
         self.open_request_diagnostics(request, super::sandbox_diagnostics::Section::Prompt);
@@ -302,10 +304,12 @@ impl State {
         if !self.sandbox_connected() { return; }
         let origin = self.origin().expect("connected sandbox");
         let ticket = Uuid::new_v4();
-        if self.dispatch(Command::DiagnosticView(origin, ticket, request)) {
+        let missing = request.is_none() && (self.game_history_read_only() || self.all_mitas_history());
+        if missing || self.dispatch(Command::DiagnosticView(origin, ticket, request)) {
             self.sandbox_ui.set_inspector_tab(InspectorTab::Debug);
             self.sandbox_ui.set_inspector_open(false);
             self.sandbox_ui.diagnostics.begin_at(ticket, section);
+            if missing { self.sandbox_ui.diagnostics.observe(ticket, None); }
         }
     }
 

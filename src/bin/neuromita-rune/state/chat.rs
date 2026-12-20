@@ -279,7 +279,7 @@ impl State {
         let ticket = Uuid::new_v4();
         if self.dispatch(Command::PreviewAt(ticket, origin, fence, operation)) {
             self.sandbox_ui.set_inspector_open(false);
-            self.chat.operations_mut().begin_change(ticket, origin, kind);
+            self.chat.operations_mut().begin_change(ticket, origin, fence, kind);
         }
     }
 
@@ -300,13 +300,22 @@ impl State {
         let ticket = Uuid::new_v4();
         if self.dispatch(Command::PreviewAt(ticket, origin, fence, operation)) {
             self.sandbox_ui.set_inspector_open(false);
-            self.chat.operations_mut().begin_change(ticket, origin, kind);
+            self.chat.operations_mut().begin_change(ticket, origin, fence, kind);
             true
         } else { false }
     }
 
+    pub(in crate::desktop) fn can_confirm_change(&self, flow: ChangeFlow) -> bool {
+        self.sandbox_live() && self.origin() == Some(flow.origin)
+            && self.chat.operations().can_decide(flow, true)
+            && self.chat.conversation().snapshot().is_some_and(|snapshot| {
+                snapshot.at == flow.fence.at && snapshot.selection == flow.fence.selection
+            })
+    }
+
     pub fn sandbox_decide_change(&mut self, confirm: bool) {
         let Some(flow) = self.chat.operations().change() else { return; };
+        if confirm && !self.can_confirm_change(flow) { return; }
         if self.origin() != Some(flow.origin) || !self.chat.operations().can_decide(flow, confirm) { return; }
         let cmd = Command::DecideChangeAt(flow.ticket, flow.origin, confirm);
         if self.dispatch(cmd) {

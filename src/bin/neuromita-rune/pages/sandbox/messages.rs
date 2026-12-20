@@ -193,6 +193,13 @@ pub(super) fn view(s: &State, snapshot: &ConversationSnapshot, message: &Project
 /// The lazy row only owns the trigger. The one active context menu belongs to
 /// the window's overlay layer, outside the clipped virtual scrollport.
 pub(super) fn menu_overlay(s: &State, layer: &mut Vec<El>) {
+    if let Some((binding, branch, message)) = s.message_record_read() {
+        Dialog::new("sandbox-record", local(s, "Запись Timeline", "Timeline record"))
+            .open(true).width(820.0).height(560.0)
+            .on_close(move |s: &mut State| s.message_record_close(binding))
+            .child(crate::desktop::timeline_record::detail(s, branch, message).grow(1.0).min_h(0.0))
+            .build(&sk::form_kit(), layer);
+    }
     let Some(read)=s.message_menu_read() else { return; };
     let binding=read.binding;
     let menu_key=format!("sandbox-message-menu-{}-{}",read.event.0,read.index);
@@ -201,19 +208,25 @@ pub(super) fn menu_overlay(s: &State, layer: &mut Vec<El>) {
         .item(MenuItem::new(local(s,"Копировать всё","Copy all")).key("sandbox-message-copy").on_select_tx(move |s:&mut State,tx| {
             if let Some(text)=s.message_menu_intent(binding,MessageMenuIntent::Copy(read.copy_text.clone())) {tx.copy(text);}
         }));
+    menu = menu.item(MenuItem::new(local(s,"Запись Timeline","Timeline record")).key("sandbox-message-record")
+        .on_select(move |s:&mut State| {s.message_menu_intent(binding,MessageMenuIntent::Record);}));
     if let Some(request) = read.diagnostic_request {
         use crate::desktop::sandbox_diagnostics::Section;
         menu = menu
             .item(MenuItem::new(local(s,"Контекст запроса","Request context")).key("sandbox-message-context")
                 .on_select(move |s:&mut State| {s.message_menu_intent(binding,MessageMenuIntent::Diagnostics(request, Section::Prompt));}))
             .item(MenuItem::new(local(s,"Контекст ответа","Response context")).key("sandbox-message-response")
-                .on_select(move |s:&mut State| {s.message_menu_intent(binding,MessageMenuIntent::Diagnostics(request, Section::Response));}));
+                .on_select(move |s:&mut State| {s.message_menu_intent(binding,MessageMenuIntent::Diagnostics(request, Section::Response));}))
+            .item(MenuItem::new(local(s,"Расход токенов","Token usage")).key("sandbox-message-usage")
+                .on_select(move |s:&mut State| {s.message_menu_intent(binding,MessageMenuIntent::Diagnostics(request, Section::Usage));}))
+            .item(MenuItem::new(local(s,"RAG и память","RAG and memory")).key("sandbox-message-retrieval")
+                .on_select(move |s:&mut State| {s.message_menu_intent(binding,MessageMenuIntent::Diagnostics(request, Section::Retrieval));}));
     }
     if read.can_edit {
         menu=menu.item(MenuItem::new(local(s,"Редактировать","Edit")).key("sandbox-message-edit").on_select(move |s:&mut State| {s.message_menu_intent(binding,MessageMenuIntent::Edit);}));
     }
     if read.can_hide {
-        menu=menu.item(MenuItem::new(local(s,"Удалить","Delete")).key("sandbox-message-delete").on_select(move |s:&mut State| {s.message_menu_intent(binding,MessageMenuIntent::Hide);}));
+        menu=menu.item(MenuItem::new(local(s,"Скрыть из истории","Hide from history")).key("sandbox-message-delete").on_select(move |s:&mut State| {s.message_menu_intent(binding,MessageMenuIntent::Hide);}));
     }
     menu.build_overlay(&sk::form_kit(),layer);
 }

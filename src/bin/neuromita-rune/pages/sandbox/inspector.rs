@@ -358,10 +358,10 @@ fn actions(s: &State) -> El {
     col().w_full().gap(6.0)
         .child(action(s,"sandbox-history",local(s,"История диалога","Conversation history"),Some('\u{f1c0}'),s.sandbox_connected() && !s.group_mode(),InspectorIntent::History))
         .child(action(s,"sandbox-refresh",local(s,"Обновить диалог","Refresh conversation"),Some('\u{f021}'),s.sandbox_connected(),InspectorIntent::Refresh))
-        .child(action(s,"sandbox-last-request",local(s,"Последний запрос","Last request"),Some('\u{f188}'),live,InspectorIntent::Diagnostics))
+        .child(action(s,"sandbox-last-request",local(s,"Последний запрос","Last request"),Some('\u{f188}'),s.sandbox_connected(),InspectorIntent::Diagnostics))
         .child(action(s,"sandbox-header-guide",s.t(super::super::super::strings::ref_sandbox_header_guide()),Some('\u{f05a}'),live && !s.guide_pending(),InspectorIntent::Guide))
         .child(divider())
-        .child(action(s,"sandbox-clear",local(s,"Убрать сообщения с экрана","Clear messages from the screen"),Some('\u{f1f8}'),s.chat().conversation().snapshot().is_some_and(|snapshot| !snapshot.messages.is_empty()),InspectorIntent::ClearDisplay))
+        .child(action(s,"sandbox-clear",local(s,"Скрыть с экрана без изменения истории","Clear screen and keep history"),Some('\u{f1f8}'),s.chat().conversation().snapshot().is_some_and(|snapshot| !snapshot.messages.is_empty()),InspectorIntent::ClearDisplay))
         .child(action(s,"sandbox-reset-character",local(s,"Сбросить контекст","Reset context"),Some('\u{f0e2}'),can_change&&!s.group_mode(),InspectorIntent::Change(ChangeKind::Reset)))
 }
 
@@ -392,6 +392,13 @@ fn debug(s: &State) -> El {
     let selection = s.selection.map(|v|v.revision.to_string()).unwrap_or_else(||"—".into());
     let anchor = s.chat().conversation().snapshot().map(|v|v.at.through.to_string()).unwrap_or_else(||"—".into());
     let revision = s.settings.as_ref().map(|v|v.revision.to_string()).unwrap_or_else(||"—".into());
+    let snapshot = s.chat().conversation().snapshot();
+    let access = match snapshot {
+        None => "—".into(),
+        Some(v) if v.read_only => local(s, "Игровая история · только чтение", "Game history · read only"),
+        Some(_) if s.all_mitas_history() => local(s, "Все Миты · только просмотр", "All Mitas · view only"),
+        Some(_) => local(s, "Песочница", "Sandbox"),
+    };
     let diagnostics = [
         action(s,"sandbox-debug-request", local(s,"Посмотреть последний запрос","View last request"),
             Some(''), s.sandbox_connected(), InspectorIntent::Diagnostics),
@@ -409,6 +416,8 @@ fn debug(s: &State) -> El {
     col().w_full().gap(16.0)
         .child(strip(local(s,"Контекст сессии","Session context"),'\u{f0ae}',"sandbox-debug-session",col().w_full().gap(6.0)
             .child(field(s,"Персонаж","Character",character)).child(field(s,"Промпты","Prompts",prompt_name(s))).child(field(s,"Модель","Model",model_name(s)))
+            .child(field(s,"История","History",access))
+            .children(snapshot.map(|v| field(s,"Ветка","Branch",v.at.branch_id.to_string())))
             .child(field(s,"Ревизия выбора","Selection revision",selection)).child(field(s,"Позиция Timeline","Timeline position",anchor)).child(field(s,"Ревизия настроек","Settings revision",revision))))
         .children(display)
         .children(action_group("sandbox-debug-actions", vec![

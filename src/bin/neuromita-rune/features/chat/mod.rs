@@ -156,7 +156,13 @@ mod tests {
         let mut chat = ChatFeature::default();
         let ticket = Uuid::new_v4();
         let event = EventId(Uuid::new_v4());
-        chat.operations_mut().begin_change(ticket, origin(1), ChangeKind::Revise(event));
+        use neuromita::timeline::{ContextAnchor, domain::BranchId, selection::TimelineSelection};
+        let branch_id = Uuid::new_v4();
+        let fence = neuromita::request::TimelineFence {
+            at: ContextAnchor { branch_id, through: 1 },
+            selection: TimelineSelection { branch_id: BranchId(branch_id), generation: 1 },
+        };
+        chat.operations_mut().begin_change(ticket, origin(1), fence, ChangeKind::Revise(event));
         let preview = chat.operations().change().unwrap();
         assert!(!chat.operations().can_decide(preview, true));
         assert!(chat.operations().can_decide(preview, false));
@@ -172,7 +178,7 @@ mod tests {
         assert!(chat.operations_mut().finish_change(ticket, origin(1), Ok(())).is_none());
 
         let second = Uuid::new_v4();
-        chat.operations_mut().begin_change(second, origin(1), ChangeKind::Reset);
+        chat.operations_mut().begin_change(second, origin(1), fence, ChangeKind::Reset);
         let flow = chat.operations().change().unwrap();
         chat.operations_mut().record_decision(flow, false);
         assert!(chat.operations_mut().finish_preview(second, origin(1), Ok((ConversationChange::ResetContext, 2))).is_none());

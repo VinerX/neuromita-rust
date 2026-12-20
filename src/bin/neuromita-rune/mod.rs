@@ -35,6 +35,7 @@ mod page_registry;
 mod settings_kit;
 mod settings_state;
 mod sandbox_messages;
+mod timeline_record;
 mod sandbox_thumbnails;
 mod sandbox_state;
 mod sandbox_diagnostics;

@@ -51,6 +51,8 @@ pub struct HistoryEditor {
     generation: u64,
     page: Option<Box<ConversationHistoryPage>>,
     draft: Option<EditDraft>,
+    pub filter: TextEdit,
+    pub detailed: bool,
     preview: Option<Box<ConversationChangePreview>>,
     exported: bool,
     pending: Option<HistoryRequest>,
@@ -60,7 +62,7 @@ pub struct HistoryEditor {
 impl HistoryEditor {
     pub fn new(character: CharacterId) -> Self {
         Self { character, session: Uuid::new_v4(), generation: 0, page: None,
-            draft: None, preview: None, exported: false, pending: None, export_picker: Default::default(), error: None }
+            draft: None, filter: TextEdit::default(), detailed: false, preview: None, exported: false, pending: None, export_picker: Default::default(), error: None }
     }
     pub fn character(&self) -> CharacterId { self.character }
     pub fn epoch(&self) -> HistoryEpoch { HistoryEpoch(self.session, self.generation) }
@@ -71,9 +73,16 @@ impl HistoryEditor {
     pub fn error(&self) -> Option<&str> { self.error.as_deref() }
     pub fn dirty(&self) -> bool { self.draft.as_ref().is_some_and(EditDraft::dirty) }
     pub fn browse(&self) -> bool { self.pending.is_none() && self.preview.is_none() && !self.dirty() }
+    pub fn toggle_details(&mut self) {
+        if !self.browse() { return; }
+        self.detailed = !self.detailed;
+        self.filter = TextEdit::default();
+        self.draft = None;
+        self.retire_actions();
+    }
     pub fn selected(&self, id: EventId) -> bool { self.draft.as_ref().is_some_and(|d| d.id == id) }
     pub fn content(&self) -> Option<&TextEdit> { self.draft.as_ref().map(|d| &d.content) }
-    pub fn can_revise(&self) -> bool { self.pending.is_none() && self.preview.is_none() && self.draft.as_ref().is_some_and(|d| d.can_revise) }
+    pub fn can_revise(&self) -> bool { !self.detailed && self.pending.is_none() && self.preview.is_none() && self.draft.as_ref().is_some_and(|d| d.can_revise) }
     pub fn content_mut(&mut self, epoch: HistoryEpoch) -> Option<&mut TextEdit> {
         if self.epoch() != epoch || !self.can_revise() { return None; }
         self.draft.as_mut().map(|d| &mut d.content)
@@ -101,11 +110,11 @@ impl HistoryEditor {
         Some(HistoryIntent::Preview(self.fence()?, ConversationChange::ReviseMessage(d.id, d.content.text.clone())))
     }
     pub fn hide_intent(&self) -> Option<HistoryIntent> {
-        if !self.browse() { return None; }
+        if self.detailed || !self.browse() { return None; }
         Some(HistoryIntent::Preview(self.fence()?, ConversationChange::HideMessage(self.draft.as_ref()?.id)))
     }
     pub fn clear_intent(&self) -> Option<HistoryIntent> {
-        if !self.browse() || self.page()?.total == 0 { return None; }
+        if self.detailed || !self.browse() || self.page()?.total == 0 { return None; }
         Some(HistoryIntent::Preview(self.fence()?, ConversationChange::ClearMessages))
     }
     pub fn confirm_intent(&mut self) -> Option<HistoryIntent> {

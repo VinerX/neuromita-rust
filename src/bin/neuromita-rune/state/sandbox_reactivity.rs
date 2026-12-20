@@ -57,6 +57,9 @@ fn frame(rt: &mut Runtime<State>) {
     for _ in 0..4 { rt.frame(0.016); }
 }
 
+#[path = "sandbox_reactivity/history_inspection.rs"]
+mod history_inspection;
+
 #[test]
 fn sandbox_read_only_request_context_follows_the_visible_assistant_reply() {
     let (mut state, mut commands) = State::fixture_with_command_channel();
@@ -770,7 +773,9 @@ fn rune_reactivity_confirmation_admits_only_matching_visible_transition() {
     state.selection=Some(ChatSelection{character:CharacterId::Crazy,revision:1});
     let origin=state.origin().unwrap();
     let ticket=uuid::Uuid::new_v4();
-    state.chat.operations_mut().begin_change(ticket,origin,ChangeKind::Reset);
+    let current = snapshot(1, 0, vec![], vec![]);
+    let fence = neuromita::request::TimelineFence { at: current.at, selection: current.selection };
+    state.chat.operations_mut().begin_change(ticket, origin, fence, ChangeKind::Reset);
     let mut rt=Runtime::new(state,crate::desktop::view,(1440.0,900.0),Env::new(true,1.0));
     rt.add_font(include_bytes!("../../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
     rt.settle_all();frame(&mut rt);

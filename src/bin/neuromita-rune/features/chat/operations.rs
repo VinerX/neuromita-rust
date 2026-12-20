@@ -57,6 +57,7 @@ pub(in crate::desktop) enum ChangePhase {
 pub(in crate::desktop) struct ChangeFlow {
     pub ticket: Uuid,
     pub origin: ChatOrigin,
+    pub fence: neuromita::request::TimelineFence,
     pub kind: ChangeKind,
     pub phase: ChangePhase,
 }
@@ -107,9 +108,9 @@ impl ChatOperations {
         self.roster_pending = None;
         true
     }
-    pub fn begin_change(&mut self, ticket: Uuid, origin: ChatOrigin, kind: ChangeKind) {
+    pub fn begin_change(&mut self, ticket: Uuid, origin: ChatOrigin, fence: neuromita::request::TimelineFence, kind: ChangeKind) {
         debug_assert!(self.change.is_none());
-        self.change = Some(ChangeFlow { ticket, origin, kind, phase: ChangePhase::Preview });
+        self.change = Some(ChangeFlow { ticket, origin, fence, kind, phase: ChangePhase::Preview });
     }
     pub fn can_decide(&self, flow: ChangeFlow, confirm: bool) -> bool {
         self.change == Some(flow) && !matches!(flow.phase, ChangePhase::Finishing { .. })

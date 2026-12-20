@@ -57,6 +57,11 @@ impl State {
                 self.sandbox_ui.messages.menu.close(binding.dialog.ticket);
                 (expected==read.copy_text).then_some(read.copy_text)
             }
+            MessageMenuIntent::Record if read.binding.fence == binding.fence => {
+                self.sandbox_ui.messages.menu.close(binding.dialog.ticket);
+                self.sandbox_ui.messages.record.open(Uuid::new_v4(), read.event);
+                None
+            }
             MessageMenuIntent::Diagnostics(request, section) if read.diagnostic_request == Some(request) => {
                 self.sandbox_ui.messages.menu.close(binding.dialog.ticket);
                 self.open_request_diagnostics(Some(request), section);
@@ -75,18 +80,27 @@ impl State {
             _ => None,
         }
     }
+    pub(in crate::desktop) fn message_record_read(&self) -> Option<(MessageDialogBinding, Uuid, &neuromita::timeline::domain::ProjectedMessage)> {
+        let (ticket, &event) = self.sandbox_ui.messages.record.read()?;
+        let snapshot = self.chat().conversation().snapshot()?;
+        let scope = MessageScope::new(self, snapshot);
+        Some((MessageDialogBinding { scope, ticket }, snapshot.at.branch_id, scope.message(self, event)?))
+    }
+    pub(in crate::desktop) fn message_record_close(&mut self, binding: MessageDialogBinding) {
+        if binding.scope.current(self) { self.sandbox_ui.messages.record.close(binding.ticket); }
+    }
     pub(in crate::desktop) fn message_edit_read(&self) -> Option<MessageEditRead<'_>> {
         if self.chat().operations().change().is_some() { return None; }
         let (ticket,edit) = self.sandbox_ui.messages.edit.read()?;
         let scope = MessageScope::new(self,self.chat().conversation().snapshot()?);
         scope.message(self,edit.event)?;
-        Some(MessageEditRead { binding:MessageDialogBinding { scope,ticket }, text:&edit.text, can_save: !edit.text.text.trim().is_empty() && edit.original!=edit.text.text })
+        Some(MessageEditRead { binding:MessageDialogBinding { scope,ticket }, text:&edit.text, can_save: self.sandbox_live() && !edit.text.text.trim().is_empty() && edit.original!=edit.text.text })
     }
     fn message_edit_current(&self, binding: MessageDialogBinding) -> bool {
         self.chat().operations().change().is_none() && self.sandbox_ui.messages.edit.at(binding.ticket).is_some_and(|e|binding.scope.message(self,e.event).is_some())
     }
     pub(in crate::desktop) fn message_edit_at(&mut self, binding: MessageDialogBinding) -> Option<&mut TextEdit> {
-        if !self.message_edit_current(binding) { return None; }
+        if !self.sandbox_live() || !self.message_edit_current(binding) { return None; }
         self.sandbox_ui.messages.edit.at_mut(binding.ticket).map(|edit|&mut edit.text)
     }
     pub(in crate::desktop) fn message_edit_close(&mut self, binding: MessageDialogBinding) {

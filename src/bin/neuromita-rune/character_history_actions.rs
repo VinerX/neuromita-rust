@@ -25,8 +25,14 @@ impl State {
     pub(super) fn character_history_select_at(&mut self, scope: HistoryScope, id: EventId) {
         if let Some(h) = self.history_at(scope) { h.select(id); }
     }
+    pub(super) fn history_writable(&self) -> bool {
+        let Some(page) = self.character_history_read().filter(|h| !h.detailed).and_then(HistoryEditor::page) else { return false; };
+        self.sandbox_live() && self.chat().conversation().snapshot().is_some_and(|snapshot| {
+            snapshot.selection == page.selection && snapshot.at.branch_id == page.at.branch_id
+        })
+    }
     fn character_history_request(&mut self, intent: HistoryIntent) {
-        if !self.characters_live() || (self.game_history_read_only() && !matches!(&intent, HistoryIntent::Export(..))) { return; }
+        if !self.characters_live() || (!self.history_writable() && !matches!(&intent, HistoryIntent::Export(..))) { return; }
         let Some(h) = self.characters_ui.data.history().filter(|h| h.pending().is_none() && h.character() == self.characters_ui.profile().selected()) else { return; };
         let character = h.character();
         let ticket = self.next_history_ticket();
@@ -46,6 +52,7 @@ impl State {
         if let Some(intent) = self.history_at(scope).and_then(|h| h.hide_intent()) { self.character_history_request(intent); }
     }
     fn history_confirm(&mut self, scope: HistoryScope) {
+        if !self.history_writable() { return; }
         if let Some(intent) = self.history_at(scope).and_then(HistoryEditor::confirm_intent) { self.character_history_request(intent); }
     }
     fn history_export(&mut self, scope: HistoryScope, tx: &mut rune::Tx) {
@@ -78,9 +85,9 @@ pub(super) fn view(s: &State) -> El {
     let scope = s.history_scope().expect("history view scope");
     let idle = h.pending().is_none() && s.characters_live();
     let browse = idle && h.browse();
-    let writable = !s.game_history_read_only();
+    let writable = s.history_writable();
     let mut body = col().key("characters-history-actions").w_full().gap(8.0);
-    if let Some(content) = h.content() {
+    if !h.detailed && let Some(content) = h.content() {
         let revision = content.content_revision();
         body = body
             .child(sk::ink(s.t(tr::history_edit())).key("history-edit-label"))
@@ -104,7 +111,10 @@ pub(super) fn view(s: &State) -> El {
                             .color(c(TEXT))
                             .focusable(writable && idle && h.can_revise() && h.preview().is_none())
                             .disabled(!writable || !idle || !h.can_revise() || h.preview().is_some())
-                            .on_edit_opt(move |s: &mut State| s.history_at(scope)?.content_mut(scope.epoch)),
+                            .on_edit_opt(move |s: &mut State| {
+                                if !s.history_writable() { return None; }
+                                s.history_at(scope)?.content_mut(scope.epoch)
+                            }),
                     ),
             )
             .child(
@@ -166,7 +176,7 @@ pub(super) fn view(s: &State) -> El {
                                 )),
                                 None,
                                 true,
-                                idle, std::convert::identity)
+                                writable && idle, std::convert::identity)
                             .on_press(move |s: &mut State| s.history_confirm(scope)).build(),
                         )
                         .child(
@@ -194,14 +204,14 @@ pub(super) fn view(s: &State) -> El {
                     browse && !h.export_picker_pending(), std::convert::identity)
                 .on_press(move |s: &mut State, tx: &mut rune::Tx| s.history_export(scope, tx)).build(),
             )
-            .child(
+            .children((!h.detailed).then(||
                 sk::button_enabled(
                     "history-clear",
                     s.t(tr::history_clear()),
                     None,
                     false,
                     writable && browse && h.page().is_some_and(|p| p.total > 0), std::convert::identity)
-                .on_press(move |s: &mut State| { if let Some(intent) = s.history_at(scope).and_then(|h| h.clear_intent()) { s.character_history_request(intent); } }).build(),
+                .on_press(move |s: &mut State| { if let Some(intent) = s.history_at(scope).and_then(|h| h.clear_intent()) { s.character_history_request(intent); } }).build()),
             ),
     );
     if h.exported() {

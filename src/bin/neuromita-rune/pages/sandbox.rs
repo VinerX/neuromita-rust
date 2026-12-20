@@ -186,9 +186,10 @@ fn composer(s: &State) -> El {
 fn confirmation(s: &State) -> Option<El> {
     let binding = s.chat_change_read()?;
     let flow = binding.flow;
-    let title=match flow.kind {ChangeKind::Reset=>local(s,"Сбросить контекст персонажа?","Reset character context?"),ChangeKind::Hide(_)=>local(s,"Удалить сообщение?","Delete message?"),ChangeKind::Revise(_)=>local(s,"Сохранить изменения сообщения?","Save message changes?")};
+    let title=match flow.kind {ChangeKind::Reset=>local(s,"Сбросить контекст персонажа?","Reset character context?"),ChangeKind::Hide(_)=>local(s,"Скрыть сообщение?","Hide message?"),ChangeKind::Revise(_)=>local(s,"Сохранить изменения сообщения?","Save message changes?")};
     let detail=match flow.phase {
         ChangePhase::Preview=>local(s,"Подготовка операции…","Preparing operation…"),
+        ChangePhase::Confirm(_) if !s.can_confirm_change(flow) => local(s,"Диалог или права изменились. Отмените операцию и проверьте историю.","Conversation or permissions changed. Cancel and review the history."),
         ChangePhase::Confirm(count)=>format!("{}: {count}",local(s,"Сообщений в предварительном просмотре","Messages in preview")),
         ChangePhase::Finishing{..}=>local(s,"Ожидание результата…","Waiting for the result…"),
     };
@@ -197,7 +198,7 @@ fn confirmation(s: &State) -> Option<El> {
         .children(matches!(flow.kind,ChangeKind::Hide(_)).then(||sk::hint(if s.group_mode(){local(s,"Сообщение скрывается для участников текущего диалога. Исходное событие сохраняется.","The message is hidden for current participants. The original event is retained.")}else{local(s,"Сообщение скрывается только для выбранного персонажа. Исходное событие сохраняется.","The message is hidden only for the selected character. The original event is retained.")})))
         .child(row().gap(8.0).child(spacer())
             .child(sk::button_enabled("sandbox-change-abort",local(s,"Отмена","Cancel"),None,false,!matches!(flow.phase,ChangePhase::Finishing{..}), |visual| visual.h(32.0)).on_press(move |s: &mut State|s.chat_decide_change_at(binding, false)).build())
-            .child(sk::button_enabled("sandbox-change-confirm",local(s,"Подтвердить","Confirm"),None,true,matches!(flow.phase,ChangePhase::Confirm(_)), |visual| visual.h(32.0)).on_press(move |s: &mut State|s.chat_decide_change_at(binding, true)).build())))
+            .child(sk::button_enabled("sandbox-change-confirm",local(s,"Подтвердить","Confirm"),None,true,s.can_confirm_change(flow), |visual| visual.h(32.0)).on_press(move |s: &mut State|s.chat_decide_change_at(binding, true)).build())))
 }
 
 pub fn view(s: &State) -> El {
@@ -209,7 +210,7 @@ pub fn view(s: &State) -> El {
         .child(chat_history(s,empty,centered))
         .children(confirmation(s))
         .child(sk::operation_feedback("sandbox-operation-feedback", s.group_action_error().or_else(|| error_message(s)).map(|error| (error.to_owned(), DANGER))))
-        .children(s.game_history_read_only().then(|| label(local(s,"Игровая история — только просмотр","Game history — read only"), 12.0, 500.0, MUTED)))
+        .children(s.game_history_read_only().then(|| label(local(s,"Игровая история доступна только для чтения. Режим задаёт Unity. Выбор персонажа меняет только просмотр.","Game history is read-only. Unity sets the mode. Selecting a character only changes the view."), 12.0, 500.0, MUTED).wrap()))
         .children((!s.all_mitas_history() && !s.game_history_read_only()).then(|| composer(s)))
         .children(centered.then(||el().key("sandbox-empty-bottom-space").grow(1.0).min_h(0.0)));
     attachments(s,&mut layer);

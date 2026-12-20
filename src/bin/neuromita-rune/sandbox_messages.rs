@@ -54,6 +54,7 @@ pub(super) struct MessageUi {
     expanded_series: RowDisclosures,
     pub thumbnails: super::sandbox_thumbnails::Thumbnails,
     pub menu: SessionSlot<(EventId, usize, PointerPress)>,
+    pub record: SessionSlot<EventId>,
     pub edit: SessionSlot<MessageEdit>,
     pub image: SessionSlot<MessageImage>,
 }
@@ -99,7 +100,7 @@ impl MessageUi {
         self.hidden_through = through;
     }
 
-    pub fn clear_dialogs(&mut self) { self.menu.clear(); self.edit.clear(); self.image.clear(); }
+    pub fn clear_dialogs(&mut self) { self.menu.clear(); self.record.clear(); self.edit.clear(); self.image.clear(); }
 
     pub fn epoch(&self) -> u64 { self.epoch }
     pub fn system_epoch(&self) -> u64 { self.system_epoch }
@@ -107,6 +108,7 @@ impl MessageUi {
     pub fn observe_system_visibility(&mut self, show: bool, is_system: impl Fn(EventId) -> bool) {
         self.system_epoch = self.system_epoch.checked_add(1).expect("system message filter epoch exhausted");
         if !show {
+            self.record.retain(|id| !is_system(*id));
             self.menu.retain(|(id,..)| !is_system(*id));
             self.image.retain(|image| !is_system(image.event));
             self.thumbnails.hide_events(is_system);
@@ -147,6 +149,7 @@ impl MessageUi {
         self.expanded.retain(|id|lookup(id).is_some());
         self.expanded_series.retain(|id|lookup(id).is_some());
         self.menu.retain(|(id,index,_)|lookup(*id).is_some_and(|m|bubble_text(m,*index).is_some()));
+        self.record.retain(|id|lookup(*id).is_some());
         self.edit.retain(|edit|lookup(edit.event).is_some());
         self.image.retain(|image|lookup(image.event).and_then(|m|image_reference(m,image.part)).as_ref()==Some(&image.asset));
     }
@@ -178,6 +181,7 @@ pub(super) struct MessageMenuRead {
 pub(super) enum MessageMenuIntent {
     Close,
     Copy(String),
+    Record,
     Edit,
     Hide,
     Diagnostics(neuromita::request::RequestId, super::sandbox_diagnostics::Section),

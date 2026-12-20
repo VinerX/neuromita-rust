@@ -52,7 +52,7 @@ impl ConversationUi {
             // The launcher history and accepted effects are immutable at a ContextAnchor.
             // Actionability is scoped by character/roster at that same anchor. Neither
             // settings nor diagnostics are rendered from the conversation's ChatModel.
-            old.character != next.character || !same_group(old, &next)
+            old.read_only != next.read_only || old.character != next.character || !same_group(old, &next)
                 || old.state != next.state || old.preset_name != next.preset_name
                 || old.model.as_ref().ok() != next.model.as_ref().ok()
                 || old.preset_setup_required != next.preset_setup_required

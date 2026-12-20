@@ -452,7 +452,37 @@ fn history_dialog(s: &State, layer: &mut Vec<El>) {
         .or_else(|| busy.then(|| (s.t(strings::characters_history_loading()), MUTED)));
     content = content.child(sk::operation_feedback("characters-history-feedback", feedback));
     if let Some(page) = history.page() {
+        use crate::desktop::timeline_record::{detail, local, matches};
         let messages = &page.messages;
+        let query = history.filter.text.trim().to_lowercase();
+        let detailed = history.detailed;
+        let toggle = sk::button_enabled("history-details", local(s, "Поля и связи", "Fields and links"),
+            None, detailed, browse, std::convert::identity)
+            .on_press(move |s: &mut State| {
+                if let Some(h) = s.history_at(scope) { h.toggle_details(); }
+            }).build();
+        let mut tools = row().w_full().items_center().gap(8.0).child(toggle);
+        if detailed {
+            let title = local(s, "Фильтр этой страницы по ID, полям и тексту", "Filter this page by ID, fields and text");
+            tools = tools.child(rune::text_input(&history.filter, TextStyle::new(13.0, 400.0))
+                .key("history-filter").single_line().label(title.clone()).placeholder(title, c(MUTED))
+                .grow(1.0).min_w(0.0).padding(7.0).fill(c(SETTINGS_FIELD)).color(c(TEXT))
+                .on_edit_opt(move |s: &mut State| {
+                    let h = s.history_at(scope)?;
+                    h.detailed.then_some(&mut h.filter)
+                }));
+        }
+        content = content.child(tools);
+        if !s.history_writable() {
+            let note = if detailed {
+                local(s, "Только просмотр. Выберите строку для просмотра полей. Экспорт охватывает всю видимую историю персонажа.", "Read only. Select a row to inspect fields. Export includes all visible history for this character.")
+            } else if s.game_history_read_only() {
+                local(s, "Игровая история доступна только для чтения. Режим задаёт Unity.", "Game history is read-only. Unity sets the mode.")
+            } else {
+                local(s, "Для этой ветки сейчас доступен только просмотр.", "This branch is currently read-only.")
+            };
+            content = content.child(sk::hint(note).wrap());
+        }
         let start = page.total.saturating_sub(page.offset + messages.len());
         let end = page.total.saturating_sub(page.offset);
         content = content.child(sk::hint(format!(
@@ -465,7 +495,20 @@ fn history_dialog(s: &State, layer: &mut Vec<El>) {
         if messages.is_empty() {
             rows = rows.child(sk::hint(s.t(strings::characters_history_empty())).key("characters-history-empty"));
         }
+        let mut selected = None;
+        let mut count = 0;
+        if detailed {
+            rows = rows.child(row().w_full().px(8.0).gap(10.0)
+                .child(sk::hint("seq").w(55.0))
+                .child(sk::hint(local(s, "Автор", "Speaker")).w(112.0))
+                .child(sk::hint("event_id").w(110.0))
+                .child(sk::hint("request_id").w(110.0))
+                .child(sk::hint(local(s, "Текст", "Content"))));
+        }
         for (i, m) in messages.iter().enumerate() {
+            if detailed && !matches(m, &query) { continue; }
+            count += 1;
+            if history.selected(m.event_id) { selected = Some(m); }
             let role = match m.role {
                 MessageRole::User => s.t(strings::characters_history_user()),
                 MessageRole::Assistant => s.t(strings::characters_history_assistant()),
@@ -496,7 +539,10 @@ fn history_dialog(s: &State, layer: &mut Vec<El>) {
                             .w(112.0)
                             .wrap(),
                     )
-                    .child(sk::ink(&m.content).grow(1.0).min_w(0.0).wrap()))
+                    .children(detailed.then(|| sk::ink(m.event_id.0.to_string()).w(110.0).truncate()))
+                    .children(detailed.then(|| sk::ink(m.request_id.map(|id| id.0.to_string()).unwrap_or_default()).w(110.0).truncate()))
+                    .child(if detailed { sk::ink(&m.content).grow(1.0).min_w(0.0).truncate() }
+                        else { sk::ink(&m.content).grow(1.0).min_w(0.0).wrap() }))
                     .label(&m.content).disabled(!browse)
                     .on_press(move|s:&mut State|{
                         s.character_history_select_at(scope, id);
@@ -515,6 +561,20 @@ fn history_dialog(s: &State, layer: &mut Vec<El>) {
                 .scroll(ScrollSpec::default())
                 .child(rows),
         );
+        if detailed {
+            content = content.child(sk::hint(format!("{} {count} / {}", local(s, "На странице", "On page"), messages.len())));
+            if let Some(m) = selected {
+                content = content.child(detail(s, page.at.branch_id, m).h(240.0));
+                if let Some(request) = m.request_id {
+                    content = content.child(sk::button("history-related", local(s, "Показать записи этого запроса на странице", "Show records for this request on the page"), None, false, std::convert::identity)
+                        .on_press(move |s: &mut State| {
+                            if let Some(h) = s.history_at(scope) && h.detailed {
+                                h.filter.replace_text(&format!("request_id={}", request.0));
+                            }
+                        }).build());
+                }
+            }
+        }
         let older = page.offset.saturating_add(messages.len());
         let newer = page.offset.saturating_sub(200);
         content = content.child(

@@ -602,10 +602,14 @@ impl State {
                 return false;
             }
             Update::Snapshot(origin,snapshot)=>{
+                let history_access = self.character_history_read().map(|_| (self.history_writable(), self.game_history_read_only()));
                 let Some(observation)=self.observe_conversation(origin,snapshot) else {return false;};
                 self.queue_thumbnail();
                 self.reconcile_camera_picker_scope();
-                if self.mount().page() != Some(Page::Sandbox) { return camera_ready_before.is_some_and(|before| before != self.camera_controls_ready()); }
+                if self.mount().page() != Some(Page::Sandbox) {
+                    return camera_ready_before.is_some_and(|before| before != self.camera_controls_ready())
+                        || history_access.is_some_and(|before| before != (self.history_writable(), self.game_history_read_only()));
+                }
                 if !observation.changed { return false; }
                 if observation.animate {tx.animated();}
                 if observation.stream_text_only && let Some(token) = self.sandbox_ui.stream_region.mount_token() {
@@ -2343,10 +2347,15 @@ mod api_acceptance {
     fn cloud_portrait_native_roving_reveals_unmounted_tabs_without_selecting() {
         let mut rt = cloud_portrait_runtime();
         let settle = |rt: &mut Runtime<State>| { rt.frame(0.016); rt.settle_all(); rt.frame(0.016); };
-        let last = neuromita::character::character_catalog().last().unwrap().id;
+        let voices: Vec<_> = neuromita::character::character_catalog()
+            .map(|definition| definition.id)
+            .filter(|id| id.runtime_profile().voice_enabled)
+            .collect();
+        let last = *voices.last().expect("cloud voice needs an eligible character");
         let key = format!("settings-cloud-character-{}", last.as_str());
         let slots = rt.state.cloud_voice_ui.portrait_fixture().slots.unwrap();
-        assert!(slots < neuromita::character::character_catalog().count() + 1);
+        let tab_count = 1 + voices.len(); // The first tab applies to all voices.
+        assert!(slots > 0 && slots < tab_count);
         rt.update_if(|_, tx| { tx.scroll_into_view("settings-cloud-characters"); tx.focus("settings-cloud-character-all", true); false });
         settle(&mut rt);
         assert_eq!(rt.presented_focus_key(), Some("settings-cloud-character-all"));
@@ -2356,7 +2365,12 @@ mod api_acceptance {
         };
         press(&mut rt, rune::Key::End);
         assert_eq!(rt.presented_focus_key(), Some(key.as_str()));
-        assert!(rt.state.cloud_voice_ui.portrait_fixture().offset > 0);
+        assert_eq!(rt.state.cloud_voice_ui.portrait_fixture().offset, tab_count - slots);
+        let visible: Vec<_> = neuromita::character::character_catalog()
+            .map(|definition| definition.id)
+            .filter(|id| rt.find(&format!("settings-cloud-character-{}", id.as_str())).is_some())
+            .collect();
+        assert_eq!(visible, voices[voices.len() - slots..]);
         assert_eq!(rt.state.cloud_voice_ui.editor().character(), None);
         assert!(rt.find("settings-cloud-character-all").is_none());
         press(&mut rt, rune::Key::Enter);
@@ -6380,6 +6394,24 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         assert_eq!(record.routing.as_ref(),Some(&expected));
     }
 
+    fn accept_probe_stream(listener: &TcpListener) -> std::net::TcpStream {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let socket = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("fixture accept: {e}"),
+            }
+        };
+        // On Windows the accepted socket can inherit the listener's nonblocking mode.
+        socket.set_nonblocking(false).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        socket
+    }
+
     #[test]
     fn click_check_and_save_reopens_persisted_draft() {
         let _exclusive = crate::CORE_TEST_MUTEX.blocking_lock();
@@ -6388,13 +6420,8 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         std::fs::create_dir(&profile.0).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap().to_string();
-        listener.set_nonblocking(true).unwrap();
         let server = std::thread::spawn(move || {
-            let deadline = Instant::now()+Duration::from_secs(30);
-            let mut socket = loop {
-                match listener.accept() { Ok((socket,_)) => break socket, Err(e) if e.kind()==std::io::ErrorKind::WouldBlock && Instant::now()<deadline => std::thread::sleep(Duration::from_millis(10)), Err(e) => panic!("fixture accept: {e}") }
-            };
-            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut socket = accept_probe_stream(&listener);
             let mut req=Vec::new();
             while !req.ends_with(b"\r\n\r\n") { let mut byte=[0]; socket.read_exact(&mut byte).unwrap(); req.push(byte[0]); }
             assert!(String::from_utf8_lossy(&req).starts_with("GET /v1/models HTTP/1.1"));

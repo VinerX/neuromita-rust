@@ -20,7 +20,11 @@ pub(super) enum Section {
     #[default]
     Prompt,
     Response,
+    Usage,
+    Retrieval,
 }
+
+mod retrieval;
 
 #[derive(Default)]
 pub(super) struct DiagnosticsUi {
@@ -191,7 +195,7 @@ fn section_style(name: &str, role: &str) -> Option<(Group, &'static str, char, &
         "Unity Scene Mechanics" => (Group::Prompt, "scene mechanics", '\u{f12e}', "#C084FC"),
         "SKILLS" | "GAME SKILLS" => (Group::Prompt, "skills catalog", '\u{f12e}', "#C084FC"),
         "Available Tools" => (Group::Prompt, "tools", '\u{f0ad}', BLUE),
-        "Unity Runtime Rules" | "Unity Intent Contract" | "Unity Static Catalog" | "Unity Scene Mechanics" => (Group::Prompt, "Unity contract", '\u{f11b}', "#8B5CF6"),
+        "Unity Runtime Rules" | "Unity Intent Contract" | "Unity Static Catalog" => (Group::Prompt, "Unity contract", '\u{f11b}', "#8B5CF6"),
         "WORKING STATE PROTOCOL" => (Group::Prompt, "working state protocol", '\u{f017}', "#22D3EE"),
         "LOADED SKILLS" => (if role == "system" { Group::Prompt } else { Group::History }, "loaded skills", '\u{f12e}', "#C084FC"),
         "Event" => (Group::History, "history", '\u{f0e7}', GREEN),
@@ -396,6 +400,7 @@ fn usage_summary(s:&State,v:&DiagnosticView)->El {
     col().gap(2.0).w_full().max_w(440.0)
         .child(entry(local(s,"Факт. input (провайдер)","Actual input (provider)"),usage_value(actual.and_then(|u|u.input_tokens)),TEXT))
         .child(entry(local(s,"Выходные токены (провайдер)","Output tokens (provider)"),usage_value(actual.and_then(|u|u.output_tokens)),TEXT))
+        .child(entry(local(s,"Всего токенов (провайдер)","Total tokens (provider)"),usage_value(actual.and_then(|u|u.total_tokens)),TEXT))
         .child(entry(local(s,"Из кэша (провайдер)","Cached input (provider)"),actual.and_then(|u|u.cached_input_tokens).map(|count|format!("{} ({})",number(count),fraction(count,actual.and_then(|u|u.input_tokens).unwrap_or_default()))).unwrap_or_else(||"—".into()),BLUE))
         .child(entry(local(s,"Оценка input (локально)","Estimated input (local)"),if estimate.method.is_empty(){"—".into()}else{format!("~{}",number(estimate.input_tokens))},BLUE))
         .children(actual.and_then(|u|u.input_tokens).filter(|_|!estimate.method.is_empty()).map(|count|entry(local(s,"Расхождение","Difference"),format!("{:+}",i128::from(count)-i128::from(estimate.input_tokens)),MUTED)))
@@ -552,8 +557,19 @@ fn viewer(s:&State,ui:&DiagnosticsUi,v:&DiagnosticView,binding:DiagnosticBinding
             .on_press(move|s:&mut State,tx:&mut rune::Tx|if let Some(view)=DiagnosticsUi::at(s,binding).and_then(|ui|ui.view.as_deref()){tx.copy(contents(view));}).build();
     col().w_full().grow(1.0).min_h(0.0).gap(7.0)
         .child(header(s,v))
-        .child(row().w_full().items_center().gap(5.0).child(tab(s,ui,binding,Section::Prompt,"request","Запрос","Request")).child(tab(s,ui,binding,Section::Response,"response","Ответ","Response")))
-        .child(if ui.section==Section::Prompt{request_view(s,ui,v,binding)}else{response_view(s,ui,v,binding)})
+        .child(row().w_full().items_center().gap(5.0).child(tab(s,ui,binding,Section::Prompt,"request","Запрос","Request")).child(tab(s,ui,binding,Section::Response,"response","Ответ","Response"))
+            .child(tab(s,ui,binding,Section::Usage,"usage","Токены","Tokens"))
+            .child(tab(s,ui,binding,Section::Retrieval,"retrieval","RAG и память","RAG and memory")))
+        .child(match ui.section {
+            Section::Prompt => request_view(s,ui,v,binding),
+            Section::Response => response_view(s,ui,v,binding),
+            Section::Retrieval => retrieval::view(s,v,binding),
+            Section::Usage => col().key("diagnostic-usage").w_full().grow(1.0).min_h(0.0).gap(10.0)
+                .padding(12.0).scroll(ScrollSpec::default())
+                .child(usage_summary(s,v))
+                .child(group_chart(s,v,&messages(s,v)))
+                .child(code(&json(&v.usage),"",false)),
+        })
         .child(row().w_full().items_center().gap(6.0)
             .child(sk::button("diagnostic-expand",if ui.wide{local(s,"Обычный размер","Restore size")}else{local(s,"Развернуть","Expand")},None,false,|visual|visual.h(33.0).radius(5.0)).on_press(move|s:&mut State|if let Some(ui)=DiagnosticsUi::at(s,binding){ui.wide=!ui.wide;ui.changed();}).build())
             .child(spacer())
@@ -569,7 +585,7 @@ fn viewer(s:&State,ui:&DiagnosticsUi,v:&DiagnosticView,binding:DiagnosticBinding
 pub(super) fn overlay(s:&State,layer:&mut Vec<El>) {
     let ui=&s.sandbox_ui.diagnostics;
     let Some(binding)=ui.binding(s) else {return;};
-    let body=if let Some(v)=&ui.view{viewer(s,ui,v,binding)}else{sk::hint(if ui.ready(){local(s,"Трасса этого запроса отсутствует в текущем запуске.","This request trace is unavailable in the current run.")}else{local(s,"Чтение диагностики…","Reading diagnostics…")})};
+    let body=if let Some(v)=&ui.view{viewer(s,ui,v,binding)}else{sk::hint(if ui.ready(){local(s,"Сохранённая трасса запроса недоступна.","The saved request trace is unavailable.")}else{local(s,"Чтение диагностики…","Reading diagnostics…")})};
     Dialog::new("sandbox-diagnostics",local(s,"Просмотр контекста запроса и ответа","Request / response context viewer")).open(true)
         .width(if ui.wide{1600.0}else{1150.0}).height(if ui.wide{1000.0}else{720.0})
         .click_outside(false).body_padded(true)
