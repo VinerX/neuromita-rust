@@ -234,3 +234,107 @@ async fn terminal_poll_rechecks_branch_settings_and_desktop_lease() {
     drop(game);
     app.shutdown().await.unwrap();
 }
+
+#[cfg(feature = "sqlite-system")]
+mod exact {
+    use super::*;
+
+    struct TempRoot(std::path::PathBuf);
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn id() -> String {
+        Uuid::new_v4().simple().to_string()
+    }
+
+    impl Socket {
+        async fn timeline(&mut self, command: &str, mut fields: Value) -> Value {
+            fields["action"] = json!("timeline");
+            fields["command"] = json!(command);
+            fields["req_id"] = json!(id());
+            fields["protocol_version"] = json!(1);
+            let result = self.exchange(&fields).await;
+            assert_eq!(result["type"], "timeline_result", "{result}");
+            assert_eq!(result["req_id"], fields["req_id"]);
+            assert_eq!(result["ok"], true, "{result}");
+            result["body"].clone()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn death_invalidates_cached_and_pending_task_even_after_exact_handoff() {
+        let _lock = TEST_LOCK.lock().await;
+        let path = std::env::temp_dir().join(format!("nm-uid-{}", id()));
+        std::fs::create_dir(&path).unwrap();
+        let db = TempRoot(path);
+        let (app, mut first, mut calls) = start_with(|cfg| {
+            cfg.timeline = TimelineConfig::Persistent {
+                database: db.0.join("timeline.sqlite"),
+            }
+        })
+        .await;
+        first.hello().await;
+        let ready = first.timeline("hardcore_readiness", json!({})).await;
+        let snapshot = |scene: &str, hex: &str| json!({"snapshot_id":id(),"version":1,"sha256":hex.repeat(64),"scene":scene});
+        let op=first.timeline("prepare",json!({"operation_id":id(),"expected_branch_id":ready["active_branch_id"],
+            "kind":"hardcore_new","snapshot":snapshot("KindHouse","a"),"initial_world":snapshot("CappieHouse","b")})).await;
+        for command in ["commit", "ack"] {
+            first
+                .timeline(command, json!({"operation_id":op["operation_id"]}))
+                .await;
+        }
+        let actor = "kind-1";
+        let binding = json!({"session_id":op["target_session_id"],"expected_branch_id":op["target_branch_id"],
+            "actor_id":actor,"template_id":"Kind"});
+        assert_eq!(
+            first.timeline("hardcore_actor_bind", binding.clone()).await["epoch"],
+            0
+        );
+        let turn = json!({"action":"create_task","req_id":id(),"type":"answer","sender":"Player","character":"Kind",
+            "participants":[],"data":{"message":"synthetic turn"},
+            "context":{"exact_gameplay_context":"synthetic room",
+                "hardcore_actor_memory":{"session_id":binding["session_id"],"branch_id":binding["expected_branch_id"],
+                    "actor_instance_id":actor,"character_id":"Kind","epoch":0},
+                "dialogue":{"speaker_actor_id":"Player","responder_actor_id":actor,
+                    "participants":[{"actor_id":actor,"character_id":"Kind"}]}}});
+        let uid = first.submit(&turn, "PENDING").await["uid"].clone();
+        let Pending(_, reply) = next(&mut calls).await;
+        let mut game = Socket::connect(&app).await;
+        game.hello().await;
+        game.poll(&uid, "error").await;
+        let mut wrong = turn.clone();
+        wrong["context"]["hardcore_actor_memory"]["epoch"] = json!(1);
+        game.submit(&wrong, "ABORTED").await;
+        game.poll(&uid, "error").await;
+        assert_eq!(game.submit(&turn, "PENDING").await["uid"], uid);
+        assert_eq!(
+            game.poll(&uid, "PENDING").await["data"]["hardcore_actor_memory"],
+            turn["context"]["hardcore_actor_memory"]
+        );
+        reply.send(StructuredResponse::spoken("Temporary")).unwrap();
+        let done = game.status("SUCCESS").await;
+        assert_eq!(game.poll(&uid, "SUCCESS").await, done["body"]);
+        assert!(done["body"]["data"].get("client_id").is_none());
+        first.poll(&uid, "error").await;
+
+        let mut delayed = turn.clone();
+        delayed["req_id"] = json!(id());
+        let next_uid = game.submit(&delayed, "PENDING").await["uid"].clone();
+        let Pending(_, late) = next(&mut calls).await;
+        crate::hardcore::death_while_pending(&mut game.0, &mut game.1, binding, &next_uid, || {
+            let _ = late.send(StructuredResponse::spoken("Expired"));
+        })
+        .await;
+        for (request, id) in [(&turn, &uid), (&delayed, &next_uid)] {
+            game.poll(id, "error").await;
+            game.submit(request, "ABORTED").await;
+        }
+        assert!(calls.try_recv().is_err());
+        drop((first, game));
+        app.shutdown().await.unwrap();
+    }
+}

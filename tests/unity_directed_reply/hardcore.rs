@@ -12,6 +12,10 @@ use tokio::{
 };
 use uuid::Uuid;
 
+#[path = "instances.rs"]
+mod instances;
+pub(super) use instances::death_while_pending;
+
 struct Database(PathBuf);
 
 impl Database {
@@ -434,7 +438,7 @@ impl Game {
         assert_eq!(self.app.at(), before);
         assert!(self.calls.try_recv().is_err());
     }
-    async fn accepted(&mut self, frame: &Value) -> Value {
+    async fn begin(&mut self, frame: &Value) -> (Value, LlmCall) {
         self.send(frame.clone()).await;
         let pending = receive_unity(&mut self.read, "task_update", false).await;
         assert_eq!(pending["status"], "PENDING", "{pending}");
@@ -442,10 +446,20 @@ impl Game {
             .await
             .unwrap()
             .unwrap();
+        assert_eq!(pending["body"]["data"]["req_id"], frame["req_id"]);
+        assert_eq!(
+            pending["body"]["data"]["hardcore_actor_memory"],
+            frame["context"]["hardcore_actor_memory"]
+        );
+        (pending["uid"].clone(), call)
+    }
+    async fn accepted(&mut self, frame: &Value) -> Value {
+        let (id, call) = self.begin(frame).await;
         call.reply
             .send(std::sync::Arc::from("synthetic response"))
             .unwrap();
         let reply = receive_unity(&mut self.read, "task_update", true).await;
+        assert_eq!(reply["uid"], id);
         assert_eq!(reply["status"], "SUCCESS", "{reply}");
         assert_eq!(
             reply["body"]["data"]["hardcore_actor_memory"],
@@ -465,21 +479,30 @@ async fn death_is_atomic_and_foreign_or_expired_actors_never_reach_generation() 
         "expected_source_session_id":sandbox["active_session_id"],"source_kind":"unopened_sandbox",
         "kind":"hardcore_new","snapshot":snapshot("SceneMenu","a"),"initial_world":snapshot("KindHouse","b")})).await;
     let owner = binding(&run, "kind-1");
-    let foreign = binding(&run, "kind-2");
+    let sibling = binding(&run, "kind-2");
+    let foreign = binding(&run, "kind-3");
     let mut neighbour = binding(&run, "cappie-1");
     neighbour["template_id"] = json!("Cappie");
     game.blocked(turn(&owner, 0)).await;
-    for actor in [&owner, &neighbour] {
+    for actor in [&owner, &sibling, &neighbour] {
         assert_eq!(
             game.ok("hardcore_actor_bind", actor.clone()).await["epoch"],
             0
         );
     }
-    game.reject("hardcore_actor_bind", foreign.clone()).await;
+    let mut conflicting = owner.clone();
+    conflicting["template_id"] = neighbour["template_id"].clone();
+    game.reject("hardcore_actor_bind", conflicting).await;
+    let mut wrong_run = foreign.clone();
+    wrong_run["session_id"] = json!(uid());
+    game.reject("hardcore_actor_bind", wrong_run).await;
     game.blocked(turn(&foreign, 0)).await;
     let mut wrong = turn(&owner, 0);
     wrong["context"]["dialogue"]["responder_actor_id"] = foreign["actor_id"].clone();
     game.blocked(wrong).await;
+    let mut swapped = turn(&owner, 0);
+    swapped["context"]["dialogue"]["responder_actor_id"] = sibling["actor_id"].clone();
+    game.blocked(swapped).await;
     let mut unscoped = turn(&owner, 0);
     unscoped["context"] = json!({});
     game.blocked(unscoped).await;
@@ -536,7 +559,15 @@ async fn death_is_atomic_and_foreign_or_expired_actors_never_reach_generation() 
     forged["actor_id"] = foreign["actor_id"].clone();
     game.reject("hardcore_actor_death", forged.clone()).await;
     forged["operation_id"] = json!(uid());
+    // An explicit template permits death before first dialogue, even without a prior bind.
+    let mut unbound = forged.clone();
+    unbound.as_object_mut().unwrap().remove("template_id");
+    game.reject("hardcore_actor_death", unbound).await;
+    forged["expected_branch_id"] = json!(uid());
     game.reject("hardcore_actor_death", forged).await;
+    game.blocked(turn(&foreign, 0)).await;
+    game.blocked(turn(&foreign, 1)).await;
+    assert_eq!(game.ok("hardcore_actor_bind", sibling).await["epoch"], 0);
     assert_eq!(game.ok("hardcore_actor_bind", neighbour).await["epoch"], 0);
     assert_eq!(
         game.ok("hardcore_actor_bind", owner.clone()).await["epoch"],
@@ -544,7 +575,6 @@ async fn death_is_atomic_and_foreign_or_expired_actors_never_reach_generation() 
     );
     assert_eq!(game.app.at().through, head.through + 1);
     game.blocked(original).await;
-    game.blocked(turn(&foreign, 1)).await;
     game.accepted(&turn(&owner, 1)).await;
     let count: i64 = db
         .sql()
