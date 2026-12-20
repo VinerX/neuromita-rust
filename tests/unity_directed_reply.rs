@@ -538,3 +538,84 @@ async fn unity_tcp_publishes_message_and_chooses_reply_react_or_initiate() {
     assert_eq!(app.at().through, 5);
     app.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unity_tv_observation_routes_socket_frames_and_subtitles() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use neuromita::settings::{CaptureSettings, SettingsApi};
+    use neuromita::timeline::{domain::parse_message_content, storage::assets::TimelineAssetStore};
+    use tokio::{io::{AsyncBufReadExt, AsyncWriteExt, BufReader}, net::TcpStream};
+
+    let _lock = TEST_LOCK.lock().await;
+    let (sent, mut calls) = mpsc::unbounded_channel();
+    let root = std::env::temp_dir().join(format!("nm-unity-tv-{}", Uuid::new_v4()));
+    let assets = Arc::new(TimelineAssetStore::new(root.join("assets"), 2 * 1024 * 1024).unwrap());
+    let mut config = config(sent);
+    config.timeline_assets = Some(assets);
+    config.game_link = Some(neuromita::game_link::GameLinkConfig::new("127.0.0.1:0".parse().unwrap()));
+    let app = ApplicationLifecycle::start(config).await.unwrap();
+    let (read, mut write) = TcpStream::connect(app.game_link().unwrap().address()).await.unwrap().into_split();
+    let mut reader = BufReader::new(read);
+    async fn receive(reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>, wanted: &str, terminal: bool) -> serde_json::Value {
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).await.unwrap() > 0);
+                let frame: serde_json::Value = serde_json::from_str(&line).unwrap();
+                if frame["type"] == wanted && (!terminal || matches!(frame["status"].as_str(), Some("SUCCESS" | "FAILED_ON_VOICEOVER" | "FAILED_ON_GENERATION" | "ABORTED" | "CANCELLED"))) { return frame; }
+            }
+        }).await.expect("Unity response timeout")
+    }
+    write.write_all(b"{\"action\":\"hello\",\"client_role\":\"game\"}\n").await.unwrap();
+    receive(&mut reader, "hello_ack", false).await;
+    let settings = receive(&mut reader, "loaded_settings", false).await;
+    assert_eq!(settings["body"]["ENABLE_IMAGE_ANALYSIS"], true);
+    assert_eq!(settings["body"]["MITA_CAMERA_ENABLED"], false);
+    assert_eq!(settings["body"]["IMAGE_TRANSPORT_MODE"], "socket");
+    let jpeg = include_bytes!("../assets/launcher_ui/bg.jpg");
+    let frame = STANDARD.encode(jpeg);
+    let mut task = json!({
+        "action":"create_task","req_id":Uuid::new_v4(),"type":"answer","character":"Kind","sender":"Player",
+        "participants":["Kind","Crazy"],"data":{"message":"What do you think about the video?"},
+        "context":{
+            "image_source":"tv_observer","image_base64_list":vec![frame; 8],
+            "tv_observation":{"source":"youtube","title":"Test video","author":"Test channel",
+                "time_seconds":18.0,"frame_count":8,"frame_order":"oldest_first","frame_spacing_seconds":1.0,
+                "frame_times_seconds":[11,12,13,14,15,16,17,18],"subtitles":"Dialogue on television"}
+        }
+    });
+    write.write_all(format!("{task}\n").as_bytes()).await.unwrap();
+    let call = timeout(Duration::from_secs(10), calls.recv()).await.unwrap().unwrap();
+    let observation = call.context.view.messages().into_iter().find(|m| m.kind == EventKind::CharacterObservation).unwrap();
+    assert_eq!(call.context.runtime_context.as_ref().unwrap().current_observation, Some(observation.event_id));
+    let parts = parse_message_content(&observation.fields["content"]).unwrap();
+    assert_eq!(parts.iter().filter(|part| part.asset().is_some()).count(), 8);
+    assert!(observation.content.contains("Dialogue on television"));
+    assert_eq!(observation.fields["tv_observation"]["frame_count"], 8);
+    call.reply.send(Arc::from("I liked the video.")).unwrap();
+    assert_eq!(receive(&mut reader, "task_update", true).await["status"], "SUCCESS");
+    let head = app.at().through;
+    write.write_all(format!("{task}\n").as_bytes()).await.unwrap();
+    assert_eq!(receive(&mut reader, "task_update", true).await["status"], "SUCCESS");
+    assert_eq!(app.at().through, head);
+    assert!(calls.try_recv().is_err());
+
+    SettingsApi::edit::<CaptureSettings>(|settings| settings.game_images_allowed = false).unwrap();
+    let updated = receive(&mut reader, "loaded_settings", false).await;
+    assert_eq!(updated["body"]["ENABLE_IMAGE_ANALYSIS"], false);
+    task["req_id"] = json!(Uuid::new_v4());
+    task["type"] = json!("react");
+    task["data"] = json!({"reason":"React to the TV"});
+    task["context"]["tv_observation"]["subtitles"] = json!("Another line");
+    write.write_all(format!("{task}\n").as_bytes()).await.unwrap();
+    let call = timeout(Duration::from_secs(10), calls.recv()).await.unwrap().unwrap();
+    let current = call.context.runtime_context.as_ref().unwrap().current_observation.unwrap();
+    let observation = call.context.view.messages().into_iter().find(|m| m.event_id == current).unwrap();
+    assert_eq!(observation.fields["tv_observation"]["frame_count"], 0);
+    assert!(observation.content.contains("Another line"));
+    assert!(parse_message_content(&observation.fields["content"]).unwrap().iter().all(|part| part.asset().is_none()));
+    call.reply.send(Arc::from("I heard that.")).unwrap();
+    assert_eq!(receive(&mut reader, "task_update", true).await["status"], "SUCCESS");
+    app.shutdown().await.unwrap();
+    std::fs::remove_dir_all(root).ok();
+}

@@ -75,6 +75,8 @@ pub struct CaptureSettings {
     pub screen_allowed: bool,
     #[serde(default = "allow_existing_capability")]
     pub webcam_allowed: bool,
+    #[serde(default = "allow_existing_capability")]
+    pub game_images_allowed: bool,
     #[serde(default)]
     pub screen_on_send: bool,
     // Legacy values are readable without retaining any automatic behavior.
@@ -96,6 +98,13 @@ fn discard_retired_capture_flag<'de, D: serde::Deserializer<'de>>(deserializer: 
 }
 
 impl CaptureSettings {
+    pub fn effective_game_camera(&self) -> GameCameraSettings {
+        GameCameraSettings {
+            enabled: self.game_images_allowed && self.game_camera.enabled,
+            ..self.game_camera
+        }
+    }
+
     pub fn validate(&self) -> Result<(), SettingsError> {
         if !(100..=60_000).contains(&self.interval_ms) || !(100..=60_000).contains(&self.camera.interval_ms)
             || !(1..=100).contains(&self.jpeg_quality) || !(1..=100).contains(&self.camera.jpeg_quality)
@@ -578,6 +587,7 @@ impl AppSettings {
             capture: CaptureSettings {
                 screen_allowed: true,
                 webcam_allowed: true,
+                game_images_allowed: true,
                 screen_on_send: false,
                 retired_enabled: (),
                 retired_auto_attach: (),
@@ -717,7 +727,7 @@ mod structured_display_tests {
         assert!(!compat.capture.screen_on_send);
         assert!(rewritten["capture"]["game_camera"].get("continuous").is_none());
         let capture=serialized["capture"].as_object_mut().unwrap();
-        capture.remove("screen_size"); capture.remove("camera"); capture.remove("game_camera");
+        capture.remove("screen_size"); capture.remove("camera"); capture.remove("game_camera"); capture.remove("game_images_allowed");
         let mut restored:AppSettings=serde_json::from_value(serialized).unwrap();
         assert_eq!(restored.capture,initial.capture);
         restored.capture.camera.device_id=Some("@device_pnp_second".into());

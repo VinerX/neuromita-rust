@@ -36,6 +36,9 @@ pub struct GameRuntimeContext {
     pub executor: GameExecutor,
     #[serde(skip)]
     pub hardcore_scope: Option<HardcoreTurnScope>,
+    #[serde(skip)]
+    /// Internally admitted observation required by this turn.
+    pub current_observation: Option<crate::identity::EventId>,
 }
 
 impl GameRuntimeContext {

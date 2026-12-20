@@ -14,6 +14,7 @@ use crate::{
         camera_observation::{CameraFrame, CameraMode, CameraObservation},
         conversation::{ConversationAudience, ConversationMessage, ConversationSpeaker},
         domain::{EventKind, RequestEvidence, TimelineError},
+        tv_observation::TvObservation,
         ingress::{SemanticBatch, SemanticEvent},
     },
 };
@@ -24,7 +25,8 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 const PROTOCOL_VERSION: u64 = 1;
-pub(super) const MAX_COMMAND_BYTES: usize = 8 * 1024 * 1024;
+// Eight base64 JPEG frames plus the runtime snapshot and wire metadata.
+pub(super) const MAX_COMMAND_BYTES: usize = 24 * 1024 * 1024;
 
 #[derive(Deserialize)]
 struct Header<'a> {
@@ -433,7 +435,7 @@ async fn send(tx: &mpsc::Sender<Value>, frame: Value) -> io::Result<()> {
 }
 
 pub(super) fn settings_frame(snapshot: &SettingsSnapshot) -> Value {
-    let camera = snapshot.values.capture.game_camera;
+    let camera = snapshot.values.capture.effective_game_camera();
     let enabled = camera.enabled && camera.on_demand;
     let asr = &snapshot.values.speech.asr;
     json!({
@@ -441,12 +443,13 @@ pub(super) fn settings_frame(snapshot: &SettingsSnapshot) -> Value {
         "body": {
             "settings_revision": snapshot.revision,
             "IGNORE_GAME_REQUESTS": snapshot.values.game_link.ignore_requests,
-            "ENABLE_IMAGE_ANALYSIS": enabled,
+            "ENABLE_IMAGE_ANALYSIS": snapshot.values.capture.game_images_allowed,
             "MITA_CAMERA_ENABLED": enabled,
             "MITA_CAMERA_ON_DEMAND": enabled,
             "MITA_CAMERA_CONTINUOUS": false,
             "MITA_CAMERA_FRAMES_TO_SEND": camera.frames_to_send,
             "MITA_CAMERA_USE_FILE_TRANSFER": false,
+            "IMAGE_TRANSPORT_MODE": "socket",
             "MIC_ACTIVE": asr.enabled,
             "MIC_INSTANT_SENT": asr.instant_send,
             "MIC_MUTE_WHILE_SPEAKING": asr.pause_while_speaking,
@@ -546,6 +549,7 @@ impl Task {
             capabilities: Vec::new(),
             executor: GameExecutor::Unity,
             hardcore_scope: scope,
+            current_observation: None,
             skills: self
                 .context
                 .get("skills_catalog")
@@ -572,7 +576,7 @@ impl Task {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
         use crate::{timeline::visual_assets, vision::{ImageInput, Perspective, Trigger, VisualSource, MAX_CAPTURE_FRAMES, MAX_CAPTURE_BYTES}};
         let settings = api.settings.snapshot_all().map_err(|error| error.to_string())?;
-        let camera = settings.values.capture.game_camera;
+        let camera = settings.values.capture.effective_game_camera();
         if !camera.enabled || !camera.on_demand || settings.values.game_link.ignore_requests {
             return Err("in-game camera snapshots are disabled".into());
         }
@@ -610,11 +614,73 @@ impl Task {
         Ok(())
     }
 
+    fn attach_tv_observation(&self, api: &GameLinkServices, context: &mut Arc<GameRuntimeContext>) -> Result<(), String> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use crate::{timeline::visual_assets, vision::{ImageInput, Perspective, Trigger, VisualSource, MAX_TV_FRAMES, MAX_CAPTURE_BYTES}};
+
+        let tv_images = self.context.get("image_source").and_then(Value::as_str) == Some("tv_observer");
+        let Some(metadata) = self.context.get("tv_observation") else {
+            return if tv_images { Err("TV frames require observation metadata".into()) } else { Ok(()) };
+        };
+        if context.hardcore_scope.is_some() {
+            return Err("TV observations require the Sandbox task route".into());
+        }
+        let settings = api.settings.snapshot_all().map_err(|error| error.to_string())?;
+        if settings.values.game_link.ignore_requests {
+            return Err("Blocked by settings".into());
+        }
+        let automatic = self.kind == "react";
+        let admission = {
+            let timeline = api.timeline.lock().map_err(|_| "timeline poisoned")?;
+            timeline.assert_sandbox_write().map_err(|error| error.to_string())?;
+            timeline.admission(self.character, timeline.selection()).map_err(|error| error.to_string())?
+        };
+        let mut frames = Vec::new();
+        let observation = if tv_images && settings.values.capture.game_images_allowed {
+            if self.context.get("image_manifest_path").is_some_and(|path| !path.is_null()) {
+                return Err("TV images require socket transfer".into());
+            }
+            let encoded = match self.context.get("image_base64_list") {
+                None | Some(Value::Null) => &[][..],
+                Some(value) => value.as_array().ok_or("invalid TV frame list")?.as_slice(),
+            };
+            if encoded.len() > MAX_TV_FRAMES || metadata["frame_count"].as_u64() != Some(encoded.len() as u64) {
+                return Err("TV observation does not match the attached frames".into());
+            }
+            let observation = TvObservation::from_wire(metadata, encoded.len(), automatic)?;
+            let bytes = encoded.iter().map(|value| {
+                let frame = value.as_str().ok_or("TV frame is not base64")?;
+                if frame.len() > MAX_CAPTURE_BYTES.div_ceil(3) * 4 {
+                    return Err("TV frame exceeds its size limit");
+                }
+                STANDARD.decode(frame).map_err(|_| "invalid TV frame base64")
+            }).collect::<Result<Vec<_>, _>>()?;
+            if !bytes.is_empty() {
+                let assets = api.timeline_assets.as_ref().ok_or("Timeline asset owner unavailable")?;
+                let inputs = bytes.iter().map(|bytes| ImageInput { media_type: "image/jpeg", bytes }).collect::<Vec<_>>();
+                let trigger = if automatic { Trigger::AutomaticReaction } else { Trigger::PlayerTurn };
+                frames = visual_assets::prepare(assets, VisualSource::TvObserver, Perspective::Character, trigger, &inputs)
+                    .map_err(|error| error.to_string())?.assets;
+            }
+            observation
+        } else {
+            TvObservation::from_wire(metadata, 0, automatic)?
+        };
+        if api.settings.snapshot_all().map_err(|error| error.to_string())?.revision != settings.revision {
+            return Err("settings changed during TV observation".into());
+        }
+        let fact = api.timeline.lock().map_err(|_| "timeline poisoned")?
+            .publish_tv_observation(admission, self.character, RequestId(self.req_id), observation, frames)
+            .map_err(|error| error.to_string())?;
+        Arc::make_mut(context).current_observation = Some(fact.draft.id);
+        Ok(())
+    }
+
     fn submit(
         &self, api: &GameLinkServices, session: Uuid, scope: Option<HardcoreTurnScope>,
         durable: Option<(RequestId, bool)>,
     ) -> Result<RequestHandle, String> {
-        let context = self.game_context(scope)?;
+        let mut context = self.game_context(scope)?;
         let source = RequestSource::Game(session);
         let audience = self.audience();
         {
@@ -625,6 +691,7 @@ impl Task {
         match self.kind.as_str() {
             "answer" if self.sender.eq_ignore_ascii_case("Player") => {
                 let text = self.text(&["message"]).ok_or("player message is empty")?;
+                self.attach_tv_observation(api, &mut context)?;
                 let mut message = ConversationMessage::new(
                     unity_id(self.req_id),
                     ConversationSpeaker::Player,
@@ -664,6 +731,7 @@ impl Task {
                 let reason = self
                     .text(&["reason_content", "reason"])
                     .ok_or("reaction has no visible reason")?;
+                self.attach_tv_observation(api, &mut context)?;
                 let mut event =
                     SemanticEvent::new(EventKind::UnityEvent, audience.seen_by.iter().copied());
                 event.id = EventId(self.req_id);
@@ -688,6 +756,7 @@ impl Task {
             }
             "camera_snapshot_result" => {
                 self.publish_camera_snapshot(api, session)?;
+                Arc::make_mut(&mut context).current_observation = Some(EventId(self.req_id));
                 api.chat.send(InitiateRequest::new(self.character,
                     "A snapshot from your own eyes has arrived. Respond based on the received image; do not request another snapshot in this turn.", source)
                     .with_audience(audience).with_game_context(context))

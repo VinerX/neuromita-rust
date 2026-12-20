@@ -19,6 +19,7 @@ pub enum ControlEdit {
     Webcam { observed: bool },
     Asr { observed: bool },
     GameVoice { observed: bool },
+    GameImages { observed: bool },
     GameCamera { enabled: bool, on_demand: bool },
     Visibility { area: SettingsArea, observed: bool },
     HidePrivate { observed: bool },
@@ -101,8 +102,15 @@ impl ControlEdit {
                 next.show_system_messages = !observed;
                 StandardSettingsEdit::ChatPresentation(next)
             }
+            Self::GameImages { observed } => {
+                let mut next = current.capture.clone();
+                if next.game_images_allowed != observed { return None; }
+                next.game_images_allowed = !observed;
+                StandardSettingsEdit::Capture(next)
+            }
             Self::GameCamera { enabled, on_demand } => {
                 let mut next = current.capture.clone();
+                if !next.game_images_allowed { return None; }
                 if (next.game_camera.enabled, next.game_camera.on_demand) != (enabled, on_demand) { return None; }
                 let desired = !(enabled && on_demand);
                 next.game_camera.enabled = desired;

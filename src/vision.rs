@@ -7,6 +7,7 @@ use zune_core::options::DecoderOptions;
 use zune_jpeg::JpegDecoder;
 
 pub(crate) const MAX_CAPTURE_FRAMES: usize = 4;
+pub(crate) const MAX_TV_FRAMES: usize = 8;
 pub(crate) const MAX_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CAPTURE_PIXELS: u64 = 4096 * 2048;
@@ -19,6 +20,7 @@ pub(crate) enum VisualSource {
     Screen,
     Webcam,
     MitaCamera,
+    TvObserver,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -33,11 +35,14 @@ pub(crate) enum Perspective {
 pub(crate) enum Trigger {
     ExplicitSend,
     OnDemand,
+    PlayerTurn,
+    AutomaticReaction,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Representation {
+    Text,
     Frame,
     Sequence,
 }
@@ -60,10 +65,10 @@ impl VisualProvenance {
         Self {
             source,
             perspective,
-            representation: if count == 1 {
-                Representation::Frame
-            } else {
-                Representation::Sequence
+            representation: match count {
+                0 => Representation::Text,
+                1 => Representation::Frame,
+                _ => Representation::Sequence,
             },
             trigger,
         }
@@ -102,10 +107,12 @@ pub(crate) fn validate_batch(
     max_asset_bytes: u64,
     frames: &[ImageInput<'_>],
 ) -> Result<(), VisualValidationError> {
-    if frames.is_empty()
-        || frames.len() > MAX_CAPTURE_FRAMES
-        || (source == VisualSource::File && frames.len() != 1)
-    {
+    let max_frames = match source {
+        VisualSource::File => 1,
+        VisualSource::TvObserver => MAX_TV_FRAMES,
+        _ => MAX_CAPTURE_FRAMES,
+    };
+    if frames.is_empty() || frames.len() > max_frames {
         return Err(VisualValidationError::Invalid("invalid frame count".into()));
     }
     for frame in frames {

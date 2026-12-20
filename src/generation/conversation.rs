@@ -30,6 +30,7 @@ pub(crate) struct LlmConversation {
     pub source_observer: CharacterId,
     pub source_anchor: ContextAnchor,
     pub target: Option<EventId>,
+    pub current_observation: Option<EventId>,
     pub system_instruction: String,
     pub messages: Vec<LlmMessage>,
 }
@@ -137,7 +138,7 @@ pub(crate) fn project_history(
     listener: CharacterId,
     target: Option<(EventId, TurnIntent)>,
 ) -> (Vec<LlmMessage>, bool) {
-    project_history_window(view, listener, target, None)
+    project_history_window(view, listener, target, None, None)
 }
 
 pub(crate) fn project_history_window(
@@ -145,6 +146,7 @@ pub(crate) fn project_history_window(
     listener: CharacterId,
     target: Option<(EventId, TurnIntent)>,
     window: Option<&HistoryWindow>,
+    current_observation: Option<EventId>,
 ) -> (Vec<LlmMessage>, bool) {
     let entries = view.context_entries();
     let target_id = target.map(|(id, _)| id);
@@ -160,6 +162,7 @@ pub(crate) fn project_history_window(
     let mut target_present = false;
     for entry in entries {
         if let (Some(window), ContextEntry::Message(message)) = (window, &entry)
+            && Some(message.event_id) != current_observation
             && !window.is_active(message.event_id)
         {
             continue;
@@ -352,8 +355,9 @@ impl LlmConversation {
             TurnIntent::Reply(id) | TurnIntent::React(id) => Some((id, context.focus.intent)),
             TurnIntent::Initiate => None,
         };
+        let current_observation = context.runtime_context.as_ref().and_then(|runtime| runtime.current_observation);
         let (mut messages, target_present) =
-            project_history_window(&context.view, context.character_id, focus, window);
+            project_history_window(&context.view, context.character_id, focus, window, current_observation);
         if !context.working_state.is_empty() {
             let state = &context.working_state;
             let mut handoff = vec![
@@ -473,6 +477,7 @@ impl LlmConversation {
         Self {
             source_observer: context.character_id,
             target: focus.map(|(id, _)| id),
+            current_observation,
             source_anchor: ContextAnchor {
                 branch_id: context.view.branch.0,
                 through: context.view.through,
@@ -660,7 +665,7 @@ mod tests {
         let view =
             TimelineMessageQueries::capture(&store, branch, CharacterId::Crazy, None).unwrap();
         let window = HistoryWindow::capture(&view, None, 1);
-        let (active, _) = project_history_window(&view, CharacterId::Crazy, None, Some(&window));
+        let (active, _) = project_history_window(&view, CharacterId::Crazy, None, Some(&window), None);
         assert_eq!(active.len(), 1);
         assert!(active[0].text.contains("Current topic"));
         assert!(!active.iter().any(|m| m.text.contains("moonstone")));
@@ -675,6 +680,7 @@ mod tests {
             CharacterId::Crazy,
             Some((old, TurnIntent::Reply(old))),
             Some(&targeted),
+            None,
         );
         assert!(target_present);
         assert_eq!(reply.len(), 2);

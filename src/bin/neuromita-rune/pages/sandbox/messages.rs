@@ -62,6 +62,7 @@ fn character_name(s: &State, id: &str) -> String {
 }
 
 fn sender(s: &State, snapshot: &ConversationSnapshot, message: &ProjectedMessage) -> String {
+    if message.fields.contains_key("tv_observation") { return local(s,"Телевизор","TV"); }
     if message.role == MessageRole::System { return local(s,"ⓘ Система","ⓘ System"); }
     match message.speaker.as_deref() {
         Some("player") => s.t(strings::chat_you()),
@@ -128,8 +129,9 @@ fn bubble(s: &State, snapshot: &ConversationSnapshot, message: &ProjectedMessage
     }
     let scope = MessageScope::new(s,snapshot);
     let menu_key = format!("sandbox-message-menu-{key}-{index}");
+    let menu_text = if message.fields.contains_key("tv_observation") { message.content.clone() } else { text };
     card = card.focusable(true).on_secondary_press(move |s: &mut State,point,_| {
-        s.message_menu_open(scope,id,index,point,&text,last);
+        s.message_menu_open(scope,id,index,point,&menu_text,last);
     });
     let card=bubble_limit(s,context_menu(menu_key,card,None).build_trigger(&sk::form_kit()).shrink().min_w(0.0),0.0);
     let mut line=row().w_full().gap(8.0).items_end().py(4.0);
@@ -153,7 +155,15 @@ pub(super) fn view(s: &State, snapshot: &ConversationSnapshot, message: &Project
             root=root.child(bubble(s,snapshot,message,i,i+1==groups.len(),speaker,group.text.clone()));
         }
     } else {
-        root=root.child(bubble(s,snapshot,message,0,true,name,message.content.clone()));
+        let text = if let Some(tv) = message.fields.get("tv_observation") {
+            let time = tv["time_seconds"].as_f64().unwrap_or_default();
+            let title = tv["title"].as_str().unwrap_or_default();
+            let author = tv["author"].as_str().unwrap_or_default();
+            let subtitles = tv["subtitles"].as_str().unwrap_or_default();
+            [title.to_owned(), format!("{author} · {:.1} {}", time, local(s,"с","s")), subtitles.to_owned()]
+                .into_iter().filter(|part| !part.trim().is_empty()).collect::<Vec<_>>().join("\n")
+        } else { message.content.clone() };
+        root=root.child(bubble(s,snapshot,message,0,true,name,text));
     }
     let images=message_media::images(message);
     if images.len()>1 && (groups.len()>1 || !message.content.is_empty() || !attachments(s,message).is_empty()) {
@@ -219,7 +229,7 @@ pub(super) fn lazy_view(s:&State,snapshot:&ConversationSnapshot,message:&Project
         settings.is_none_or(|v|v.chat_presentation.show_timestamps),s.locale.as_str(),s.message_timezone(),mode as u8);
     let scope=(snapshot.character,snapshot.selection.branch_id.0,snapshot.selection.generation,
         s.origin().map(|o|(o.character,o.selection_revision)),s.navigation_epoch(),s.message_epoch(),(message.role==MessageRole::System).then(||s.system_message_epoch()));
-    let content=(message.role as u8,message.speaker.as_deref(),message.content.as_str(),message.occurred_at_unix_ms,raw.filter(|v|v.is_array()),details_source.is_some(),delta,details.as_ref(),expanded,expansion.generation());
+    let content=(message.role as u8,message.speaker.as_deref(),message.content.as_str(),message.occurred_at_unix_ms,raw.filter(|v|v.is_array()),message.fields.get("tv_observation"),details_source.is_some(),delta,details.as_ref(),expanded,expansion.generation());
     rune::memo(message.event_id.0.to_string(),(style,scope,content),||view(s,snapshot,message))
 }
 

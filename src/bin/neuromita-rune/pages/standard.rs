@@ -250,12 +250,13 @@ pub fn images(s:&State,v:&AppSettings,layer:&mut Vec<El>)->El{
         .child(button(s,"images-refresh-cameras",local(s,"Обновить список","Refresh list"),ready,move|s|s.refresh_cameras_at(epoch,mount)))
         .children(cap.filter(|v|!v.status.is_empty()).map(|v|sk::hint(&v.status)));
     let game_camera=col().gap(8.0)
-        .child(control_toggle(s,"game-camera-enable",local(s,"Разрешить снимки по запросу","Allow on-demand snapshots"),None,allow_game_camera,true,StandardSurface::GameCamera,ControlEdit::GameCamera{enabled:camera_policy.enabled,on_demand:camera_policy.on_demand}))
+        .child(control_toggle(s,"game-images-enable",local(s,"Разрешить игровые изображения","Allow game images"),None,v.capture.game_images_allowed,true,StandardSurface::GameCamera,ControlEdit::GameImages{observed:v.capture.game_images_allowed}))
+        .child(control_toggle(s,"game-camera-enable",local(s,"Разрешить снимки по запросу","Allow on-demand snapshots"),None,allow_game_camera,v.capture.game_images_allowed,StandardSurface::GameCamera,ControlEdit::GameCamera{enabled:camera_policy.enabled,on_demand:camera_policy.on_demand}))
         .child(number(s, Number::GameCameraFrames, local(s, "Макс. кадров на запрос", "Maximum frames per request")));
     col().w_full().gap(12.0)
         .child(section(s,"images-screen",local(s,"Экран","Screen"),local(s,"Параметры снимков экрана в Песочнице.","Screenshot options in Sandbox."),'\u{f108}',true,screen))
         .child(section(s,"images-camera",local(s,"Веб-камера","Webcam"),local(s,"Устройство для ручного кадра в Песочнице.","Device for manual snapshots in Sandbox."),'\u{f030}',true,camera))
-        .child(section(s,"images-mita",local(s,"Камера Миты","Mita camera"),local(s,"Игровой источник, отдельный от веб-камеры.","A game source, independent of the webcam."),'\u{f03d}',false,game_camera))
+        .child(section(s,"images-mita",local(s,"Игровые изображения","Game images"),local(s,"Кадры телевизора и камера Миты.","TV frames and Mita camera."),'\u{f03d}',false,game_camera))
 }
 fn update_status(s:&State,r:&Result<U,String>)->String{match r{Ok(U::NotPublished)=>local(s,"Обновление пока не опубликовано.","No update has been published."),Ok(U::UnsupportedPlatform)=>local(s,"Платформа не поддерживается.","Unsupported platform."),Ok(U::NoCompatibleArtifact{tag})=>format!("{tag}: {}",local(s,"нет проверяемого пакета для этой платформы","no verifiable package for this platform")),Ok(U::UncomparableVersion{tag})=>format!("{tag}: {}",local(s,"версия несопоставима","version cannot be compared")),Ok(U::Current{tag})=>format!("{tag}: {}",local(s,"версия актуальна","up to date")),Ok(U::OlderPublished{tag})=>format!("{tag}: {}",local(s,"релиз старее установленного","published release is older")),Ok(U::Available{tag,asset_name})=>format!("{tag} · {asset_name}"),Err(e)=>e.clone()}}
 pub fn updates(s:&State)->El{

@@ -367,7 +367,7 @@ impl State {
             match f {
                 Number::ToolDepth=>v.tools.enabled,
                 Number::Dedup=>v.memory.model_add_dedup_enabled,
-                Number::GameCameraFrames => v.capture.game_camera.enabled && v.capture.game_camera.on_demand,
+                Number::GameCameraFrames => v.capture.effective_game_camera().enabled && v.capture.game_camera.on_demand,
                 Number::Results|Number::Content|Number::Window=>v.history_generation.mode!=HistoryGenerationMode::Off,
                 f if f.is_knowledge() => !self.hub.busy() && f.knowledge_value(v.native_knowledge.0.as_ref()).is_some(),
                 _=>true,
@@ -699,7 +699,7 @@ impl State {
             ControlEdit::Screen { .. } | ControlEdit::ScreenOnSend { .. } => stamp.surface == StandardSurface::Screen,
             ControlEdit::Webcam { .. } => stamp.surface == StandardSurface::Webcam,
             ControlEdit::GameVoice { .. } => matches!(stamp.surface, StandardSurface::GameMod | StandardSurface::Chat),
-            ControlEdit::GameCamera { .. } => stamp.surface == StandardSurface::GameCamera,
+            ControlEdit::GameImages { .. } | ControlEdit::GameCamera { .. } => stamp.surface == StandardSurface::GameCamera,
             ControlEdit::Visibility { .. } => stamp.surface == StandardSurface::Visibility,
             ControlEdit::HidePrivate { .. } => stamp.surface == StandardSurface::Privacy,
             ControlEdit::ChatVoice { .. } | ControlEdit::ChatTimestamps { .. } | ControlEdit::ChatSystem { .. } | ControlEdit::Structured { .. }

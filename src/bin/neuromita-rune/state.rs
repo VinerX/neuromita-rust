@@ -3519,6 +3519,89 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
     }
 
     #[test]
+    fn tv_observation_settings_and_chat_render() {
+        let _exclusive=crate::CORE_TEST_MUTEX.blocking_lock();
+        use neuromita::{
+            api::ChatApi,
+            settings::SettingsArea,
+            timeline::{
+                conversation::{ConversationMessage, ConversationSpeaker},
+                domain::{EventKind, TimelineMessagePart},
+                storage::assets::TimelineAssetStore,
+            },
+        };
+        use super::super::features::chat::media::ThumbnailKey;
+        let profile=Profile(std::env::temp_dir().join(format!("rune-tv-observation-{}",uuid::Uuid::new_v4())));
+        std::fs::create_dir(&profile.0).unwrap();
+        let (mut rt,rx)=open(&profile);
+        wait_for(&mut rt,&rx,|s|s.selection.is_some() && s.settings.is_some() && s.chat.conversation().snapshot().is_some());
+        rt.update_if(|s,_|{
+            s.select_settings_tab(super::super::settings_state::Tab::Section(SettingsArea::Images));
+            s.set_settings_section_open("images-mita",true);
+            true
+        });
+        let mut screenshots=Screenshots::new();
+        let scroll = |rt:&mut Runtime<State>,key:&str| {
+            let key=key.to_owned();
+            rt.update_if(move|_,tx|{tx.scroll_into_view(&key);true});
+            rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        };
+        scroll(&mut rt,"game-images-enable");
+        tap(&mut rt,"game-images-enable");
+        wait_for(&mut rt,&rx,|s|s.settings.as_ref().is_some_and(|v|!v.values.capture.game_images_allowed && v.persisted_revision==Some(v.revision)) && !s.settings_locked());
+        scroll(&mut rt,"game-images-enable");
+        tap(&mut rt,"game-images-enable");
+        wait_for(&mut rt,&rx,|s|s.settings.as_ref().is_some_and(|v|v.values.capture.game_images_allowed && v.persisted_revision==Some(v.revision)) && !s.settings_locked());
+        screenshots.capture_at(&mut rt,"tv-game-image-settings",Some("game-images-enable"));
+
+        let who=rt.state.selection.unwrap().character;
+        let store=TimelineAssetStore::new(profile.0.join("TimelineAssets"),2*1024*1024).unwrap();
+        let jpeg=include_bytes!("../../../assets/launcher_ui/bg.jpg");
+        let asset=store.import("image/jpeg",jpeg.as_slice()).unwrap();
+        let mut parts=vec![TimelineMessagePart::Text {text:"[TV observation] Heard on TV: Пример субтитров.".into()}];
+        parts.extend((0..3).map(|_|TimelineMessagePart::Image{asset:asset.clone()}));
+        let message=ConversationMessage::new("tv-render-fixture",ConversationSpeaker::Player,serde_json::to_value(parts).unwrap(),[who]);
+        let event=ChatApi::publish_conversation_message(message).unwrap();
+        rt.update_if(|s,_|{s.navigate(Page::Sandbox);s.dispatch(Command::Refresh);true});
+        wait_for(&mut rt,&rx,|s|s.chat.conversation().snapshot().is_some_and(|v|v.messages.iter().any(|m|m.event_id==event)));
+        let toggle=format!("sandbox-image-series-toggle-{}",event.0);
+        scroll(&mut rt,&toggle);
+        tap(&mut rt,&toggle);
+        for part in 1..=3 {
+            wait_thumbnail(&mut rt,&rx,&ThumbnailKey{event,part,asset:asset.clone()});
+        }
+        rt.update_if(|s,tx|{
+            s.chat.conversation_fixture().edit_snapshot(|snapshot|{
+                snapshot.messages=Arc::new(snapshot.messages.iter().map(|message|{
+                    if message.event_id!=event {return Arc::clone(message);}
+                    let mut tv=message.as_ref().clone();
+                    tv.kind=EventKind::CharacterObservation;
+                    tv.speaker=Some("World".into());
+                    tv.fields.insert("tv_observation".into(),serde_json::json!({
+                        "source":"youtube","title":"Пример видео","author":"Тестовый канал",
+                        "time_seconds":18.0,"subtitles":"Пример субтитров.",
+                        "frame_count":3,"frame_times_seconds":[14.0,16.0,18.0],
+                    }));
+                    Arc::new(tv)
+                }).collect());
+            });
+            tx.scroll_to_bottom_instant("chat-scroll");
+            true
+        });
+        rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        let labels=rt.elements().into_iter().filter_map(|element|element.text).collect::<Vec<_>>().join("\n");
+        assert!(labels.contains("Телевизор") && labels.contains("Пример видео") && labels.contains("Пример субтитров."));
+        assert!(labels.contains("14.0 с"));
+        screenshots.capture_at(&mut rt,"tv-observation-chat",Some(&toggle));
+        let bubble=format!("sandbox-bubble-{}-0",event.0);
+        scroll(&mut rt,&bubble);
+        let (x,y)=rt.find(&bubble).unwrap();
+        rt.secondary_down(x,y);rt.secondary_up(x,y);rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        assert!(rt.find("sandbox-message-copy").is_some());
+        drop(rt);drop(rx);
+    }
+
+    #[test]
     fn sandbox_image_series_loads_visible_parts_and_fences_hidden_or_foreign_receipts() {
         let _exclusive=crate::CORE_TEST_MUTEX.blocking_lock();
         use neuromita::{api::ChatApi,character::CharacterId,timeline::{conversation::{ConversationAudience,ConversationMessage,ConversationSpeaker},domain::TimelineMessagePart,storage::assets::TimelineAssetStore}};

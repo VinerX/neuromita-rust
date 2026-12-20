@@ -80,6 +80,11 @@ impl LiveMedia {
                 "generation history and media view have different Timeline anchors".into(),
             ));
         }
+        if conversation.current_observation.is_some_and(|id| {
+            !conversation.messages.iter().any(|message| message.source == Some(id))
+        }) {
+            return Err(GenerationError::Response("current game observation is not visible in the generation snapshot".into()));
+        }
         let known = view
             .messages()
             .into_iter()
@@ -130,7 +135,7 @@ impl LiveMedia {
                 let mut image_count = 0;
                 let mut bytes = 0u64;
                 let mut valid_sizes = true;
-                let mut required = conversation.target == Some(id);
+                let mut required = conversation.target == Some(id) || conversation.current_observation == Some(id);
                 for part in &parts {
                     if let Some(asset) = part.asset() {
                         bytes = bytes.saturating_add(asset.size);
@@ -401,6 +406,7 @@ mod tests {
         LlmConversation {
             source_observer: view.observer(),
             target: messages.last().and_then(|message| message.source),
+            current_observation: None,
             source_anchor: crate::timeline::ContextAnchor {
                 branch_id: view.branch.0,
                 through: view.through,
@@ -435,6 +441,55 @@ mod tests {
             )
         }))
         .collect()
+    }
+
+    #[test]
+    fn current_tv_observation_preserves_all_frames_through_a_short_history_window() {
+        use crate::knowledge::history_window::HistoryWindow;
+        let root = std::env::temp_dir().join(format!("nm-tv-media-{}", Uuid::new_v4()));
+        let assets = TimelineAssetStore::new(root.join("assets"), 1024).unwrap();
+        let mut repo = TimelineStore::new();
+        let branch = BranchId::new();
+        repo.create_session(SessionId::new(), branch).unwrap();
+        let mut observation = EventDraft::new(EventKind::CharacterObservation);
+        observation.actor = Some("Crazy".into());
+        observation.observers.insert(CharacterId::Crazy);
+        let mut parts = vec![json!({"type":"text", "text":"[TV observation] Heard on TV: hello"})];
+        for index in 0..8 {
+            let frame = assets.import("image/jpeg", Cursor::new([index])).unwrap();
+            parts.push(json!({"type":"image", "asset":frame}));
+        }
+        observation.payload.insert("message".into(), json!({"content":parts}));
+        let observation_id = observation.id;
+        let mut input = EventDraft::new(EventKind::PlayerMessage);
+        input.actor = Some("player".into());
+        input.observers.extend([CharacterId::Crazy, CharacterId::Kind]);
+        input.payload.insert("content".into(), json!("What do you think?"));
+        let target = input.id;
+        repo.append(branch, 0, "tv-turn", json!({}), vec![observation,input]).unwrap();
+        let view = TimelineMessageQueries::capture(&repo, branch, CharacterId::Crazy, None).unwrap();
+        let other = TimelineMessageQueries::capture(&repo, branch, CharacterId::Kind, None).unwrap();
+        assert_eq!(other.messages().len(), 1);
+        let window = HistoryWindow::capture(&view, Some(target), 1);
+        assert!(window.is_archived(observation_id));
+        let (messages, _) = super::super::conversation::project_history_window(
+            &view, CharacterId::Crazy, Some((target, crate::interaction::TurnIntent::Reply(target))),
+            Some(&window), Some(observation_id),
+        );
+        let mut c = conversation(&view);
+        c.messages = messages;
+        c.current_observation = Some(observation_id);
+        c.target = Some(target);
+        assert_eq!(c.messages.len(), 2);
+        for dialect in [LiveDialect::Gemini, LiveDialect::OpenAiChat, LiveDialect::OpenAiResponses] {
+            let media = LiveMedia::prepare(&c, &view, Some(&assets), dialect).unwrap().unwrap();
+            let entry = &media.entries[&observation_id];
+            assert_eq!(entry.parts.len(), 9);
+            assert!(!entry.parts.iter().any(|part| part.to_string().contains("Earlier image not included")));
+        }
+        c.messages.retain(|message| message.source != Some(observation_id));
+        assert!(LiveMedia::prepare(&c, &view, Some(&assets), LiveDialect::Gemini).is_err());
+        fs::remove_dir_all(root).ok();
     }
 
     #[test]

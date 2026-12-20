@@ -72,8 +72,12 @@ pub(super) fn series_card(s:&State,snapshot:&ConversationSnapshot,message:&Proje
     let mut card=if expanded {super::messages::bubble_limit(s,card,0.0)} else {let width=s.settings.as_ref().map_or(600,|v|v.values.interface.chat_presentation.max_bubble_width);card.max_w(if width==0{250.0}else{f32::from(width.min(250))})};
     if expanded {
         let frames=row().gap(8.0).children(keys.into_iter().enumerate().map(|(i,key)|{
+            let caption = message.fields.get("tv_observation")
+                .and_then(|tv| tv["frame_times_seconds"].get(i))
+                .and_then(serde_json::Value::as_f64)
+                .map_or_else(|| (i+1).to_string(), |time| format!("{time:.1} {}",local(s,"с","s")));
             col().w(128.0).gap(4.0).items_center().child(tile(s,snapshot,key,true))
-                .child(label((i+1).to_string(),11.0,500.0,"#e4dce9"))
+                .child(label(caption,11.0,500.0,"#e4dce9"))
         }));
         card=card.child(col().key(format!("sandbox-image-series-strip-{}",id.0)).w_full().min_w(0.0).h(110.0).scroll_x().child(frames));
     }

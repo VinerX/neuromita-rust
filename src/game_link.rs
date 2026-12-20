@@ -671,7 +671,7 @@ fn game_settings_frame(
     kind: &str,
 ) -> Value {
     let voice = &snapshot.values.voice;
-    json!({"type":kind,"command_id":command_id,"revision":snapshot.revision,"voice":{"enabled":voice.in_game,"volume":voice.volume,"profile":voice.voice},"game_camera":snapshot.values.capture.game_camera,"requests":{"ignore_requests":snapshot.values.game_link.ignore_requests}})
+    json!({"type":kind,"command_id":command_id,"revision":snapshot.revision,"voice":{"enabled":voice.in_game,"volume":voice.volume,"profile":voice.voice},"game_camera":snapshot.values.capture.effective_game_camera(),"requests":{"ignore_requests":snapshot.values.game_link.ignore_requests}})
 }
 
 fn error(command_id: Option<Uuid>, code: &str, reason: impl std::fmt::Display) -> Value {
@@ -1124,7 +1124,7 @@ async fn client(
                                 if api.timeline_assets.is_none() { return Err("Timeline asset owner unavailable".into()); }
                                 sessions.can_record(session,config.max_requests_per_session)?;
                                 let settings = api.settings.snapshot_all().map_err(|e| e.to_string())?;
-                                descriptor.validate(settings.values.capture.game_camera, settings.revision)?;
+                                descriptor.validate(settings.values.capture.effective_game_camera(), settings.revision)?;
                                 let timeline = api.timeline.lock().map_err(|_| "timeline poisoned")?;
                                 let admission = timeline.admission(descriptor.character, timeline.selection()).map_err(|e| e.to_string())?;
                                 if let Some(upload) = &camera_upload {
@@ -1166,7 +1166,7 @@ async fn client(
                                 let upload = camera_upload.as_ref().filter(|upload|upload.id==upload_id).ok_or("unknown camera upload")?;
                                 if !upload.complete() { return Err("camera upload incomplete".into()); }
                                 let settings = api.settings.snapshot_all().map_err(|e|e.to_string())?;
-                                upload.descriptor.validate(settings.values.capture.game_camera,settings.revision)?;
+                                upload.descriptor.validate(settings.values.capture.effective_game_camera(),settings.revision)?;
                                 let admission = upload.admission;
                                 let descriptor = upload.descriptor.clone();
                                 api.timeline.lock().map_err(|_|"timeline poisoned")?.assert_admission(descriptor.character,admission).map_err(|e|e.to_string())?;
@@ -1178,7 +1178,7 @@ async fn client(
                                 if tokio::time::Instant::now() >= deadline { return Err("camera upload expired".into()); }
                                 if connection_stop.is_cancelled() { return Err("game connection closed".into()); }
                                 let settings = api.settings.snapshot_all().map_err(|e|e.to_string())?;
-                                descriptor.validate(settings.values.capture.game_camera,settings.revision)?;
+                                descriptor.validate(settings.values.capture.effective_game_camera(),settings.revision)?;
                                 let mut timeline = api.timeline.lock().map_err(|_|"timeline poisoned")?;
                                 let head = timeline.anchor().through;
                                 let fact = timeline.publish_camera_observation(admission,observation).map_err(|e|e.to_string())?;
