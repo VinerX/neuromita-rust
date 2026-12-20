@@ -199,7 +199,7 @@ impl Assets {
         self.portraits.get(&id).map(|p| {
             el().size(size, size)
                 .clip_rounded(size / 2.0)
-                .pixels_fit(p.pixels(), SurfaceFit::Fit)
+                .pixels_fit(p.pixels(), SurfaceFit::Fill)
         })
     }
     pub fn logo(&self, size: f32) -> El {

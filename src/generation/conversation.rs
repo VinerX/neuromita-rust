@@ -339,7 +339,7 @@ impl LlmConversation {
             None => vec![self.system_instruction.clone()],
         };
         if uses_unity(context) {
-            segments.push("For game actions, use the Unity scene's intent_rules and runtime_capabilities. Include each chosen action as a structured segment intent. The game checks what is currently possible. Do not report outcomes before the world confirms them.".into());
+            segments.push("For game actions, follow the Unity scene's intent_rules, runtime_capabilities and documented action commands. Put chosen intents in the segment's intents field and other documented commands in their specified structured fields. When you agree to offer an available interaction that requires the player's acceptance, include its invitation command in the same response and wait for acceptance. The game checks what is currently possible. Do not report outcomes before the world confirms them.".into());
         }
         segments
             .into_iter()
