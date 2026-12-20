@@ -29,6 +29,25 @@ pub(super) fn number(s:&State,f:Number,title:String)->El{
     row().w_full().min_h(40.0).gap(10.0).items_center().child(sk::ink(title.clone()).grow(1.0).wrap())
         .child(sk::spinbox_scoped(read.editor,f.key(),&title,read.enabled,move|s:&mut State|s.standard_number_editor_at(stamp,f),move|s:&mut State,step|s.standard_number_at(stamp,f,step)))
 }
+fn dialogue_limit(s: &State, values: &AppSettings, field: Number, ru: &str, en: &str) -> El {
+    let (min, max, _) = field.bounds();
+    let title = format!("{} ({min}–{max})", local(s, ru, en));
+    let control = col().w_full().child(number(s, field, title));
+    let Some(read) = s.number_read(field) else { return control; };
+    if !s.standard_editable() || !field.has_dialogue_draft(&read.editor.text, values) {
+        return control;
+    }
+    let current = field.value(values);
+    let hint = if read.enabled {
+        local(s, &format!("Сейчас в настройках {current}. Нажмите Enter, чтобы применить ввод."),
+            &format!("Current setting is {current}. Press Enter to apply your edit."))
+    } else {
+        local(s, &format!("В настройках осталось {current}. Ввод не применён."),
+            &format!("The setting remains {current}. Your edit has not been applied."))
+    };
+    control.child(sk::hint(hint))
+}
+
 pub fn game(s:&State,v:&AppSettings)->El{
     let policy = v.minigames;
     let mut games = col().w_full().gap(8.0);
@@ -53,10 +72,13 @@ pub fn game(s:&State,v:&AppSettings)->El{
         .child(section(s,"game-mod",local(s,"Настройки мода","Mod settings"),local(s,"Внутриигровые меню мода и обработка запросов из игры.","In-game menus and game request handling."),'\u{f0b0}',true,col().gap(8.0).child(control_toggle(s,"game-voice",s.t(strings::settings_game_voice()),None,v.voice.in_game,true,StandardSurface::GameMod,ControlEdit::GameVoice{observed:v.voice.in_game})).child(control_toggle(s,"game-ignore-requests",local(s,"Игнорировать запросы из игры","Ignore game requests"),None,v.game_link.ignore_requests,true,StandardSurface::GameMod,ControlEdit::IgnoreRequests{observed:v.game_link.ignore_requests})).child(note(s,"Блокирует новые Reply, React и Initiate из GameLink. Сообщения, события, контекст и соединение сохраняются; уже принятые запросы не отменяются.","Blocks new Reply, React and Initiate from GameLink. Messages, events, context and connection remain active; admitted requests are not cancelled."))))
         .child(section(s,"game-dialogues",local(s,"Диалоги","Dialogues"),local(s,"Автоматические разговоры персонажей и продолжения.","Automatic character dialogue and continuations."),'\u{f086}',false,col().gap(8.0)
             .child(control_toggle(s,"dialogue-automatic",local(s,"Автодиалоги между персонажами","Automatic dialogues between characters"),Some(local(s,"Разрешать Unity планировать следующие ходы после ответа Миты.","Allow Unity to schedule follow-up turns after a Mita reply.")),v.dialogue.automatic,true,StandardSurface::Dialogue,ControlEdit::AutomaticDialogue{observed:v.dialogue.automatic}))
-            .child(number(s,Number::DialogueRounds,local(s,"Минимум кругов разговора (1–24)","Minimum conversation rounds (1–24)")))
-            .child(number(s,Number::DialogueChainTurns,local(s,"Предельное число ходов в цепочке (1–200)","Maximum turns in chain (1–200)")))
-            .child(number(s,Number::DialogueContinuations,local(s,"Максимум продолжений одной Миты (0–12)","Maximum continuations by one Mita (0–12)")))
-            .child(note(s,"0 отключает продолжения той же Миты. Прямые обращения игрока доступны независимо от автодиалогов.","0 disables same-Mita continuations. Direct player requests remain available independently of automatic dialogues."))))
+            .child(dialogue_limit(s, v, Number::DialogueRounds, "Минимум кругов разговора", "Minimum conversation rounds"))
+            .child(dialogue_limit(s, v, Number::DialogueChainTurns, "Предельное число ходов в цепочке", "Maximum turns in chain"))
+            .child(note(s, "Круг задаёт по одному ходу каждой активной Мите. Прямые обращения между Митами могут добавить ходы. Общий предел включает первый ответ и завершает цепочку даже посреди круга. При 1 следующего автоматического хода нет.",
+                "Each round aims for one turn per active Mita. Direct addresses can add turns. The chain limit includes the first reply and can end a round early. At 1, no automatic turn follows."))
+            .child(dialogue_limit(s, v, Number::DialogueContinuations, "Продолжения одной Миты подряд", "Consecutive continuations by one Mita"))
+            .child(note(s, "В Sandbox продолжения одной реплики считаются отдельно от ходов. 0 отключает продолжения, но другие Миты по-прежнему могут ответить. Выключение автодиалогов не запрещает продолжения.",
+                "In Sandbox, continuations of a reply are counted separately from turns. At 0, other Mitas can still reply. Disabling automatic dialogue does not disable continuations."))))
         .child(section(s,"game-minigames",local(s,"Игры","Games"),local(s,"Включение и выбор доступных мини-игр с Митой.","Enable and choose available minigames with Mita."),'\u{f11b}',true,games))
         .child(section(s,"game-beat",local(s,"Бит-синхронизация","Beat synchronization"),local(s,"Синхронизация покачивания головы Миты с битами музыки.","Synchronize Mita's head movement with music beats."),'\u{f001}',false,beats::view(s,&v.beats)))
 }

@@ -70,7 +70,7 @@ impl Number {
                 | Self::GameCameraQuality => StandardSurface::GameCamera,
         }
     }
-    fn bounds(self) -> (u32, u32, u32) {
+    pub(super) fn bounds(self) -> (u32, u32, u32) {
         match self {
             Self::ChatFont => (6, 96, 1), Self::BubbleWidth => (0, 8192, 50),
             Self::ToolDepth => (1, 5, 1), Self::Dedup => (500, 1000, 10),
@@ -102,7 +102,7 @@ impl Number {
             Self::RagRerankLimit => (1, 32, 1),
         }
     }
-    fn value(self, v: &AppSettings) -> u32 {
+    pub(super) fn value(self, v: &AppSettings) -> u32 {
         match self {
             Self::ChatFont => v.interface.font_size.into(),
             Self::BubbleWidth => v.interface.chat_presentation.max_bubble_width.into(),
@@ -172,6 +172,21 @@ impl Number {
         if whole.is_empty()||!whole.bytes().all(|b|b.is_ascii_digit())||frac.len()>3||!frac.bytes().all(|b|b.is_ascii_digit()) {return None;}
         super::numeric_policy::parse_decimal(t,3,false,false)
     }
+    pub(super) fn has_dialogue_draft(self, text: &str, values: &AppSettings) -> bool {
+        self.surface() == StandardSurface::Dialogue && self.parse(text) != Some(self.value(values))
+    }
+
+    fn input_value(self, text: &str, observed: u32, step: i32) -> Option<u32> {
+        let (min, max, increment) = self.bounds();
+        let base = if step == 0 || self.surface() == StandardSurface::Dialogue {
+            self.parse(text).filter(|n| (min..=max).contains(n))?
+        } else {
+            observed
+        };
+        let next = i64::from(base) + i64::from(step) * i64::from(increment);
+        Some(next.clamp(i64::from(min), i64::from(max)) as u32)
+    }
+
     fn edit(self, v: &AppSettings, n: u32) -> Option<NumericChange> {
         if self.is_knowledge() {
             return self.knowledge_edit(v.native_knowledge.0.clone()?, n).map(NumericChange::Knowledge);
@@ -485,9 +500,12 @@ impl State {
     pub(super) fn standard_number(&mut self,f:Number,step:i32){
         if !self.standard_number_enabled(f){return;}
         let Some(v)=self.settings.as_ref().map(|s|&s.values)else{return;};
-        let Some(edit)=self.numeric_ui.get_mut(f)else{return;};let (min,max,inc)=f.bounds();let old=f.value(v);
-        let n=if step==0{f.parse(&edit.text).filter(|n|(min..=max).contains(n))}else{Some((i64::from(old)+i64::from(step)*i64::from(inc)).clamp(i64::from(min),i64::from(max)) as u32)};
-        let Some(n)=n else{self.error=Some(format!("{}: {}–{}",f.key(),f.display(min),f.display(max)));return;};
+        let Some(edit) = self.numeric_ui.get(f) else { return; };
+        let Some(n) = f.input_value(&edit.text, f.value(v), step) else {
+            let (min, max, _) = f.bounds();
+            self.error = Some(format!("{}: {}–{}", f.key(), f.display(min), f.display(max)));
+            return;
+        };
         match f.edit(v, n) {
             Some(NumericChange::Standard(action)) => {
                 self.save_standard(action);
@@ -855,6 +873,57 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dialogue_arrows_use_visible_input_and_reject_invalid_drafts() {
+        for (field, observed, text, step, expected) in [
+            (Number::DialogueRounds, 1, " 5 ", 1, 6),
+            (Number::DialogueChainTurns, 24, "5", 1, 6),
+            (Number::DialogueChainTurns, 24, "200", 1, 200),
+            (Number::DialogueContinuations, 3, "1", -1, 0),
+            (Number::DialogueContinuations, 3, "0", -1, 0),
+        ] {
+            assert_eq!(field.input_value(text, observed, step), Some(expected));
+        }
+        for (field, invalid) in [
+            (Number::DialogueRounds, "0"),
+            (Number::DialogueChainTurns, "201"),
+            (Number::DialogueContinuations, "13"),
+            (Number::DialogueContinuations, ""),
+        ] {
+            for step in [-1, 0, 1] {
+                assert_eq!(field.input_value(invalid, 3, step), None);
+            }
+        }
+        assert_eq!(Number::ScreenQuality.input_value("50", 80, 1), Some(85));
+    }
+
+    #[test]
+    fn dialogue_draft_is_separate_from_applied_policy_until_confirmed() {
+        let mut settings = AppSettings::initial_profile();
+        let mut drafts = NumberDrafts::default();
+        drafts.observe(&settings);
+        let field = Number::DialogueChainTurns;
+        drafts.get_mut(field).unwrap().replace_text("5".to_owned());
+        settings.dialogue.maximum_continuations = 0;
+        drafts.observe(&settings);
+        let text = &drafts.get(field).unwrap().text;
+        assert_eq!(text, "5");
+        assert!(field.has_dialogue_draft(text, &settings));
+        let next = field.input_value(text, field.value(&settings), 0).unwrap();
+        let Some(NumericChange::Standard(Section::Dialogue(policy))) = field.edit(&settings, next)
+        else { panic!("expected dialogue settings") };
+        assert_eq!(policy, neuromita::settings::DialogueSettings {
+            maximum_chain_turns: 5, ..settings.dialogue
+        });
+        drafts.submit(field, next, true);
+        drafts.reject();
+        assert!(!field.has_dialogue_draft(&drafts.get(field).unwrap().text, &settings));
+        settings.dialogue = policy;
+        drafts.observe(&settings);
+        assert_eq!(drafts.get(field).unwrap().text, "5");
+        assert!(!field.has_dialogue_draft(&drafts.get(field).unwrap().text, &settings));
+    }
+
     #[test]
     fn capture_numeric_settings_update_only_the_selected_source() {
         let baseline = AppSettings::initial_profile();
