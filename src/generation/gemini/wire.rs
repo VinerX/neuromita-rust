@@ -188,7 +188,7 @@ pub(super) fn encode_observed(
         origins,
         template,
         tools.native_history,
-        availability,
+        availability.into(),
         media.as_ref(),
     )
 }
@@ -205,10 +205,24 @@ fn encode_prompt(
         vec![None; prompt.len()],
         template,
         native_history,
-        super::super::tools::ToolAvailability::for_settings(tools),
+        super::super::tools::ToolAvailability::for_settings(tools).into(),
         None,
     )
     .expect("text-only Gemini serialization cannot fail")
+}
+
+pub(super) fn encode_virtual(
+    messages: &[PromptMessage],
+    template: &GeminiTemplate,
+) -> Result<EncodedRequest, GenerationError> {
+    encode_prompt_with_media(
+        messages.to_vec(),
+        vec![None; messages.len()],
+        template,
+        &[],
+        super::super::provider::ResponseContract::TextOnly,
+        None,
+    )
 }
 
 fn encode_prompt_with_media(
@@ -216,12 +230,12 @@ fn encode_prompt_with_media(
     mut origins: Vec<Option<crate::identity::EventId>>,
     template: &GeminiTemplate,
     native_history: &[super::super::provider::NativeToolExchange],
-    tools: super::super::tools::ToolAvailability<'_>,
+    contract: super::super::provider::ResponseContract<'_>,
     media: Option<&super::super::live_multimodal::LiveMedia>,
 ) -> Result<EncodedRequest, GenerationError> {
     let parameters = template.options().parameters.as_ref();
     let structured = template.options().structured_output && parameters.is_none_or(|p|p.structured());
-    let declarations = if parameters.is_none_or(|p|p.native_tools()) { super::super::tools::native_definitions(tools) } else { Vec::new() };
+    let declarations = if parameters.is_none_or(|p|p.native_tools()) { contract.definitions() } else { Vec::new() };
     let native_tools = !declarations.is_empty();
     if !structured || native_tools {
         let index = prompt
@@ -235,7 +249,7 @@ fn encode_prompt_with_media(
                 role: PromptRole::System,
                 text: format!(
                     "Return only JSON conforming to this response schema:\n{}",
-                    super::super::tools::response_schema(tools)
+                    contract.schema()
                 )
                 .into(),
             },
@@ -365,7 +379,7 @@ fn encode_prompt_with_media(
             response_mime_type: (structured && !native_tools)
                 .then(|| "application/json".into()),
             response_schema: (structured && !native_tools)
-                .then(|| super::super::tools::response_schema(tools)),
+                .then(|| contract.schema()),
         }).expect("validated Gemini configuration"),
         tools: native_tools.then(|| {
             json!([{"functionDeclarations": declarations.into_iter().map(|def| {
@@ -743,6 +757,27 @@ mod tests {
     use super::*;
     use crate::interaction::TurnIntent;
     use serde_json::json;
+
+    #[test]
+    fn virtual_prompt_omits_tools_and_actor_schema() {
+        for structured_output in [true, false] {
+            let settings = super::super::GenerationSettings::new(
+                0.2, 128, std::time::Duration::from_secs(1),
+            ).unwrap();
+            let template = GeminiTemplate::google("fixture", "fixture-key", settings).unwrap()
+                .with_options(super::super::GeminiRequestOptions {
+                    structured_output, stream: true, ..Default::default()
+                }).unwrap();
+            let input = [PromptMessage { role: PromptRole::User, text: "hello".into() }];
+            let request = encode_virtual(&input, &template).unwrap();
+            assert!(!request.media_present);
+            let body = serde_json::to_string(&request.body).unwrap();
+            assert!(body.contains("hello") && body.contains("segments") && body.contains("target"));
+            for key in ["tools", "toolConfig", "tool_call", "memory_add", "intents", "reminder", "animations"] {
+                assert!(!body.contains(key), "{key} in {body}");
+            }
+        }
+    }
 
     #[test]
     fn native_function_calls_fail_closed_in_stream_and_nonstream_codecs() {

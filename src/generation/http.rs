@@ -72,6 +72,7 @@ fn provider_request_error(error: reqwest::Error) -> GenerationError {
 async fn send_with_retry(
     request: reqwest::RequestBuilder,
     retries: u8,
+    permission: Option<super::VirtualPrompt<'_>>,
 ) -> Result<reqwest::Response, GenerationError> {
     if retries > MAX_RETRIES {
         return Err(GenerationError::Response("invalid retry count".into()));
@@ -81,6 +82,9 @@ async fn send_with_retry(
         let next = original.try_clone().ok_or_else(|| {
             GenerationError::Transport("provider request cannot be replayed".into())
         })?;
+        if let Some(permission) = permission {
+            permission.authorize()?;
+        }
         match next.send().await {
             Ok(response) => {
                 let status = response.status();
@@ -111,13 +115,14 @@ async fn send_with_retry(
 }
 
 pub(crate) async fn send_json(
+    permission: Option<super::VirtualPrompt<'_>>,
     request: reqwest::RequestBuilder,
     retries: u8,
     observer: &mut dyn GenerationObserver,
     metadata: impl Fn(&[u8]) -> ResponseMetadata,
 ) -> Result<Vec<u8>, GenerationError> {
     let started = Instant::now();
-    let mut response = match send_with_retry(request, retries).await {
+    let mut response = match send_with_retry(request, retries, permission).await {
         Ok(response) => response,
         Err(error) => {
             observer.failed(&error);
@@ -239,7 +244,7 @@ pub(crate) async fn send_sse(
     requires_done: bool,
 ) -> Result<StreamResult, GenerationError> {
     let started = Instant::now();
-    let mut response = match send_with_retry(request, retries).await {
+    let mut response = match send_with_retry(request, retries, None).await {
         Ok(response) => response,
         Err(error) => {
             observer.failed(&error);

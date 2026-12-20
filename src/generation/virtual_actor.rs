@@ -4,20 +4,113 @@ use super::{
     AttemptObserver, GenerationError, GenerationPreset, NoopObserver, PromptMessage,
     ResponseGenerator, StructuredResponse, attempt_deadline,
 };
-use std::sync::Arc;
+use crate::generation::tools::{self, ToolAvailability};
+use serde_json::{Value, json};
+
+/// Borrowed dispatch permission. Only ResponseGenerator can construct it.
+#[derive(Clone, Copy)]
+pub struct VirtualPrompt<'a> {
+    messages: &'a [PromptMessage],
+    allowed: &'a (dyn Fn() -> bool + Sync),
+}
+
+impl VirtualPrompt<'_> {
+    pub fn messages(&self) -> &[PromptMessage] {
+        self.messages
+    }
+
+    /// Dynamic preset fields must not add provider-side plug-ins, tools or media.
+    pub(in crate::generation) fn check_parameters(
+        provider: &str,
+        model: &str,
+        parameters: Option<&crate::generation::parameter_schema::Document>,
+    ) -> Result<(), GenerationError> {
+        let Some(document) = parameters else {
+            return Ok(());
+        };
+        let known = crate::generation::parameter_schema::for_model(provider, model)
+            .ok_or_else(|| GenerationError::Response("unknown virtual provider schema".into()))?;
+        for field in document
+            .schema
+            .fields
+            .iter()
+            .filter(|f| document.enabled.contains(&f.id))
+        {
+            if !known
+                .schema
+                .fields
+                .iter()
+                .any(|f| f.path == field.path && f.kind == field.kind)
+            {
+                return Err(GenerationError::Response(
+                    "unsupported virtual generation parameter".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn authorize(&self) -> Result<(), GenerationError> {
+        if (self.allowed)() {
+            Ok(())
+        } else {
+            Err(GenerationError::Response("virtual dispatch denied".into()))
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::generation) enum ResponseContract<'a> {
+    Actor(ToolAvailability<'a>),
+    TextOnly,
+}
+
+impl<'a> From<ToolAvailability<'a>> for ResponseContract<'a> {
+    fn from(value: ToolAvailability<'a>) -> Self {
+        Self::Actor(value)
+    }
+}
+
+impl ResponseContract<'_> {
+    pub(in crate::generation) fn schema(self) -> Value {
+        match self {
+            Self::Actor(tools) => tools::response_schema(tools),
+            Self::TextOnly => json!({
+                "type":"object","required":["segments"],
+                "properties":{"segments":{"type":"array","items":{
+                    "type":"object","required":["text"],
+                    "properties":{"text":{"type":"string"},"target":{"type":"string"}}
+                }}}
+            }),
+        }
+    }
+
+    pub(in crate::generation) fn definitions(self) -> Vec<Value> {
+        match self {
+            Self::Actor(tools) => tools::native_definitions(tools),
+            Self::TextOnly => Vec::new(),
+        }
+    }
+}
 
 impl ResponseGenerator {
     pub(crate) async fn generate_virtual(
         &self,
         preset: GenerationPreset,
         messages: Vec<PromptMessage>,
+        allowed: impl Fn() -> bool + Sync,
     ) -> Result<StructuredResponse, GenerationError> {
         if messages.is_empty() {
             return Err(GenerationError::Response("empty virtual prompt".into()));
         }
-        let prompt: Arc<[PromptMessage]> = messages.into();
+        let prompt = VirtualPrompt {
+            messages: &messages,
+            allowed: &allowed,
+        };
+        prompt.authorize()?;
         let mut attempts = preset.attempts();
         loop {
+            prompt.authorize()?;
             let template = attempts.template().clone();
             let kind = template.kind();
             let deadline = attempt_deadline(&template)?;
@@ -29,19 +122,35 @@ impl ResponseGenerator {
             let result = match self.providers.get(&kind) {
                 Some(provider) => tokio::time::timeout_at(
                     deadline,
-                    provider.generate_virtual(prompt.clone(), template, &mut observer),
+                    provider.generate_virtual(prompt, template, &mut observer),
                 )
                 .await
                 .unwrap_or(Err(GenerationError::DeadlineExceeded)),
                 None => Err(GenerationError::Unavailable(kind)),
             };
+            prompt.authorize()?;
             match result {
                 Ok(response) if response.tool_call.is_some() => {
                     return Err(GenerationError::Response(
                         "virtual actors cannot call tools".into(),
                     ));
                 }
-                Ok(response) => return Ok(response),
+                Ok(response) => {
+                    response.validate()?;
+                    let segments = response
+                        .segments
+                        .into_iter()
+                        .map(|segment| {
+                            let mut text = crate::generation::ResponseSegment::spoken(segment.text);
+                            text.target = segment.target;
+                            text
+                        })
+                        .collect();
+                    return Ok(StructuredResponse {
+                        segments,
+                        ..Default::default()
+                    });
+                }
                 Err(error) => {
                     if observer.body_started {
                         return Err(error);
@@ -70,6 +179,19 @@ mod tests {
         ProviderKind, ProviderTemplate,
         openai::{OpenAiPresetDefinition, OpenAiProtocol, OpenAiTemplate},
     };
+    use std::sync::Arc;
+
+    #[test]
+    fn virtual_parameters_cannot_enable_provider_side_plugins() {
+        let mut doc = crate::generation::parameter_schema::for_provider("compatible").unwrap();
+        VirtualPrompt::check_parameters("compatible", "fixture", Some(&doc)).unwrap();
+        let mut field = doc.schema.fields[0].clone();
+        field.id = "plugin".into();
+        field.path = vec!["plugins".into()];
+        doc.enabled.insert(field.id.clone());
+        doc.schema.fields.push(field);
+        assert!(VirtualPrompt::check_parameters("compatible", "fixture", Some(&doc)).is_err());
+    }
 
     struct Fixture;
     impl GenerationProvider for Fixture {
@@ -81,11 +203,12 @@ mod tests {
         }
         fn generate_virtual<'a>(
             &'a self,
-            prompt: Arc<[PromptMessage]>,
+            prompt: VirtualPrompt<'a>,
             template: ProviderTemplate,
             observer: &'a mut dyn GenerationObserver,
         ) -> ProviderFuture<'a> {
             Box::pin(async move {
+                let prompt = prompt.messages();
                 assert_eq!(prompt.len(), 1);
                 if template.model() == "unavailable" {
                     if prompt[0].text.as_ref() == "partial" {
@@ -95,7 +218,14 @@ mod tests {
                 }
                 match prompt[0].text.as_ref(){
                     "tool"=>Ok(serde_json::from_value(serde_json::json!({"segments":[{"text":"ignore"}],"tool_call":{"name":"reminder","args":{}}})).unwrap()),
-                    "hello"=>Ok(StructuredResponse::spoken("reply")),
+                    "hello" => {
+                        let mut response = StructuredResponse::spoken("reply");
+                        response.segments[0].target = Some("Player".into());
+                        response.segments[0].commands.push("ignored".into());
+                        response.reasoning = Some("private".into());
+                        response.attitude_change = 1.0;
+                        Ok(response)
+                    }
                     _=>std::future::pending().await,
                 }
             })
@@ -141,13 +271,13 @@ mod tests {
         };
         assert!(
             generator
-                .generate_virtual(fallback(), prompt("hello"))
+                .generate_virtual(fallback(), prompt("hello"), || true)
                 .await
                 .is_ok()
         );
         assert!(matches!(
             generator
-                .generate_virtual(fallback(), prompt("partial"))
+                .generate_virtual(fallback(), prompt("partial"), || true)
                 .await,
             Err(GenerationError::Http(503))
         ));
@@ -164,24 +294,53 @@ mod tests {
             }]
         };
         let reply = generator
-            .generate_virtual(preset(), prompt("hello"))
+            .generate_virtual(preset(), prompt("hello"), || true)
             .await
             .unwrap();
-        assert_eq!(reply.segments[0].text, "reply");
+        let mut expected = StructuredResponse::spoken("reply");
+        expected.segments[0].target = Some("Player".into());
+        assert_eq!(reply, expected);
         assert!(matches!(
-            generator.generate_virtual(preset(), prompt("tool")).await,
+            generator
+                .generate_virtual(preset(), prompt("tool"), || true)
+                .await,
             Err(GenerationError::Response(_))
         ));
         assert!(matches!(
             generator
-                .generate_virtual(preset(), prompt("timeout"))
+                .generate_virtual(preset(), prompt("timeout"), || true)
                 .await,
             Err(GenerationError::DeadlineExceeded)
         ));
         let empty = ResponseGenerator::new([]).unwrap();
         assert!(matches!(
-            empty.generate_virtual(preset(), prompt("hello")).await,
+            empty
+                .generate_virtual(preset(), prompt("hello"), || true)
+                .await,
             Err(GenerationError::Unavailable(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn virtual_dispatch_denied_before_the_first_attempt_and_after_revocation() {
+        let provider: Arc<dyn GenerationProvider> = Arc::new(Fixture);
+        let generator = ResponseGenerator::new([provider]).unwrap();
+        let prompt = || {
+            vec![PromptMessage {
+                role: PromptRole::User,
+                text: "hello".into(),
+            }]
+        };
+        let denied = generator
+            .generate_virtual(preset(), prompt(), || false)
+            .await;
+        assert!(matches!(denied, Err(GenerationError::Response(_))));
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let revoked = generator
+            .generate_virtual(preset(), prompt(), || {
+                calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 2
+            })
+            .await;
+        assert!(matches!(revoked, Err(GenerationError::Response(_))));
     }
 }

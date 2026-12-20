@@ -47,6 +47,17 @@ impl GeminiProvider {
             },
             context.assets.as_deref(),
         )?;
+        self.send_encoded(encoded, template, mode, None, observer).await
+    }
+
+    async fn send_encoded(
+        &self,
+        encoded: wire::EncodedRequest,
+        template: GeminiTemplate,
+        mode: ResponseMode,
+        permission: Option<super::VirtualPrompt<'_>>,
+        observer: &mut dyn GenerationObserver,
+    ) -> Result<super::StructuredResponse, GenerationError> {
         let payload_json = serde_json::to_string(&encoded.body).map_err(|error| {
             GenerationError::Response(format!("cannot encode provider request: {error}"))
         })?;
@@ -70,7 +81,7 @@ impl GeminiProvider {
             captured_at: SystemTime::now(),
         });
         match tokio::time::timeout(template.settings().timeout(), async {
-            let result = if mode != ResponseMode::GameMasterObservation && template.options().stream && template.options().parameters.as_ref().is_none_or(|p|p.streaming()) {
+            let result = if permission.is_none() && mode != ResponseMode::GameMasterObservation && template.options().stream && template.options().parameters.as_ref().is_none_or(|p|p.streaming()) {
                 let mut parser = wire::StreamParser::default();
                 let streamed = super::http::send_sse(
                     self.client
@@ -95,6 +106,7 @@ impl GeminiProvider {
                 }
             } else {
                 let bytes = super::http::send_json(
+                    permission,
                     self.client
                         .post(template.request_url())
                         .timeout(template.settings().timeout())
@@ -129,6 +141,25 @@ impl GeminiProvider {
 }
 
 impl GenerationProvider for GeminiProvider {
+    fn generate_virtual<'a>(
+        &'a self,
+        prompt: super::VirtualPrompt<'a>,
+        template: ProviderTemplate,
+        observer: &'a mut dyn GenerationObserver,
+    ) -> ProviderFuture<'a> {
+        Box::pin(async move {
+            prompt.authorize()?;
+            let ProviderTemplate::Gemini(template) = template else {
+                return Err(GenerationError::Unavailable(template.kind()));
+            };
+            super::VirtualPrompt::check_parameters(
+                "gemini", template.model(), template.options().parameters.as_ref(),
+            )?;
+            let encoded = wire::encode_virtual(prompt.messages(), &template)?;
+            self.send_encoded(encoded, template, ResponseMode::Speech, Some(prompt), observer).await
+        })
+    }
+
     fn kind(&self) -> ProviderKind {
         ProviderKind::Gemini
     }

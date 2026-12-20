@@ -213,7 +213,22 @@ impl ProposedResponse {
 pub type ProviderFuture<'a> =
     Pin<Box<dyn Future<Output = Result<StructuredResponse, GenerationError>> + Send + 'a>>;
 
+#[path = "virtual_actor.rs"]
+mod virtual_actor;
+pub use virtual_actor::VirtualPrompt;
+pub(super) use virtual_actor::ResponseContract;
+
 pub trait GenerationProvider: Send + Sync {
+    fn generate_virtual<'a>(
+        &'a self,
+        _prompt: VirtualPrompt<'a>,
+        _template: ProviderTemplate,
+        _observer: &'a mut dyn GenerationObserver,
+    ) -> ProviderFuture<'a> {
+        let kind = self.kind();
+        Box::pin(async move { Err(GenerationError::Unavailable(kind)) })
+    }
+
     fn kind(&self) -> ProviderKind;
     fn generate(&self, context: GenerationInput, template: ProviderTemplate) -> ProviderFuture<'_>;
 

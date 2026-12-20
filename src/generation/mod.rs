@@ -40,7 +40,7 @@ pub use web_tools::WebToolSettings;
 pub use provider::{
     GenerationError, GenerationInput, GenerationObserver, GenerationProvider, GenerationRequest,
     PreparedPrompt, PreparedRequest, PromptMessage, PromptRole, ProposedResponse, ProviderFuture,
-    ProviderReply, ProviderUsage, ResponseGenerator,
+    ProviderReply, ProviderUsage, ResponseGenerator, VirtualPrompt,
 };
 
 pub use crate::generation_contract::ProviderKind;
