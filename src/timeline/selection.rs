@@ -139,7 +139,7 @@ impl SessionWorkspace {
             selection,
             context_head,
             character,
-            owner: Self::primary_actor(store, selection.branch_id, character)?,
+            owner: Self::turn_actor(store, selection.branch_id, character)?,
             context_epoch: store.context_epoch_at(
                 selection.branch_id,
                 character,
@@ -149,14 +149,17 @@ impl SessionWorkspace {
         })
     }
 
-    /// A turn belongs to the primary instance of its template. Sessions created
-    /// without one are rejected at open, so this never invents a key.
-    fn primary_actor(
+    fn turn_actor(
         store: &dyn TimelineRepository,
         branch: BranchId,
         character: CharacterId,
     ) -> Result<ActorKey, TimelineError> {
         let session = store.branch(branch)?.session_id;
+        if let Some((owner, _, _)) = store.instance_binding() {
+            return (owner.session() == session && owner.template() == character)
+                .then_some(owner.key())
+                .ok_or(TimelineError::Conflict);
+        }
         store
             .owners(session)?
             .into_iter()
@@ -173,6 +176,9 @@ impl SessionWorkspace {
         turn: TimelineTurn,
     ) -> Result<(), TimelineError> {
         if self.selected != Some(turn.selection)
+            || Self::turn_actor(store, turn.selection.branch_id, turn.character)? != turn.owner
+            || (store.instance_binding().is_some()
+                && store.branch(turn.selection.branch_id)?.head_sequence != turn.context_head)
             || Self::context_epoch(store, turn.selection.branch_id, turn.character)?
                 != turn.context_epoch
         {

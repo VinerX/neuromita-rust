@@ -11,6 +11,11 @@ use super::{
 /// Semantic timeline operations; SQLite and future CFMD must obey identical laws.
 /// Database revisions must never substitute for explicit branch heads.
 pub trait TimelineRepository {
+    /// Only a repository restricted to one exact instance may supply this binding.
+    fn instance_binding(&self) -> Option<(CharacterOwner, &str, u64)> {
+        None
+    }
+
     fn create_session(
         &mut self,
         session: SessionId,

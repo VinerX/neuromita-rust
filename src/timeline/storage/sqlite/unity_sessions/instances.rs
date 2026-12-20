@@ -9,7 +9,9 @@ use super::{
 };
 use crate::timeline::HardcoreActorSnapshot;
 use crate::timeline::domain::{ActorId, ActorKey, CharacterOwner, TimelineFact, character_view};
-use serde_json::json;
+use serde_json::{Value, json};
+
+mod scoped;
 
 const TABLE: &str = "
 CREATE TABLE IF NOT EXISTS timeline_unity_hardcore_actors(
@@ -263,8 +265,15 @@ pub(super) fn load(
     )?;
     for row in receipts {
         let r: Receipt = decode(&row[2])?;
+        let mut identity = r.command.clone();
+        if let Some(fields) = identity.as_object_mut()
+            && let Some(command) = fields.remove("operation")
+            && !command.is_object()
+        {
+            return Err(bad());
+        }
         if parse_u64(&row[0])? != head + 1
-            || r.command
+            || identity
                 != json!({"actor_id":b.actor,"owner_id":b.owner.actor().0.to_string(),"epoch":epoch})
             || r.drafts.is_empty()
             || !r
@@ -309,17 +318,34 @@ fn append(
     let command = json!({"actor_id":b.actor,"owner_id":owner,"epoch":b.epoch});
     let facts = store.append(branch, b.head, key, command.clone(), drafts.clone())?;
     let head = store.branch(branch)?.head_sequence;
+    persist(
+        db,
+        b,
+        key,
+        Receipt::new(command, drafts, facts.clone()),
+        head,
+    )?;
+    Ok((facts, head != b.head))
+}
+
+fn persist(
+    db: &Connection,
+    b: &Binding,
+    key: &str,
+    receipt: Receipt,
+    head: u64,
+) -> Result<(), TimelineError> {
+    let owner = b.owner.actor().0.to_string();
     if head == b.head {
-        return Ok((facts, false));
+        return Ok(());
     }
-    let receipt = Receipt::new(command, drafts, facts.clone());
     db.write("INSERT INTO timeline_unity_actor_receipts(owner_id,first_sequence,operation_key,receipt_json) VALUES(?,?,?,?)",
         &[&owner,&(b.head+1).to_string(),key,&encode(&receipt)?])?;
     db.write(
         "UPDATE timeline_unity_hardcore_actors SET private_head=? WHERE owner_id=?",
         &[&head.to_string(), &owner],
     )?;
-    Ok((facts, true))
+    Ok(())
 }
 
 pub(super) fn reset(

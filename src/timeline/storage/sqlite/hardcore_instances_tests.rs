@@ -320,3 +320,228 @@ fn legacy_single_owner_migrates_with_epoch_and_receipt_before_second_bind() {
     );
     assert!(repo.hardcore_actor_view(&run.b).unwrap().known().is_empty());
 }
+
+use crate::identity::RequestId;
+use crate::interaction::TurnIntent;
+use crate::timeline::{
+    ContextPosition, GeneratedReply, SessionTimeline, TimelineConfig,
+    conversation::{ConversationAudience, ConversationMessage, ConversationSpeaker},
+    ingress::{SemanticBatch, SemanticEvent},
+};
+
+fn open_session(run: &Run) -> SessionTimeline {
+    SessionTimeline::from_config(TimelineConfig::Sqlite {
+        database: run.path.clone(),
+        session: run.a.session_id,
+        root: run.a.branch_id,
+    })
+    .unwrap()
+}
+
+#[test]
+fn scoped_ingress_capture_commit_and_reopen() {
+    let (run, mut repo) = start();
+    bind(&mut repo, &run.a);
+    bind(&mut repo, &run.b);
+    let id = CharacterId::Kind;
+    let mut main = open_session(&run);
+    assert!(main.for_game_scope(id, Some(&run.a)).unwrap().is_none());
+    assert!(main.for_game_scope(id, None).is_err());
+    assert!(main.assert_game_scope(id, Some(&run.b)).is_err());
+    let other = EventId::new();
+    main.publish_player_message(id, other, "primary only".into())
+        .unwrap();
+    let primary_head = main.anchor().through;
+    let (owner, mut private) = main.for_game_scope(id, Some(&run.b)).unwrap().unwrap();
+    assert!(!owner.is_primary());
+    assert_eq!(private.session(), main.session());
+    assert_eq!(private.selection(), main.selection());
+    private.assert_game_scope(id, Some(&run.b)).unwrap();
+    assert!(private.assert_game_scope(id, Some(&run.a)).is_err());
+    assert!(private.assert_sandbox_write().is_err());
+    assert_eq!(private.anchor().through, 0);
+    assert!(
+        private
+            .capture_turn(id, Some(other), private.anchor())
+            .is_err()
+    );
+    let selection = private.selection();
+    let mut event = SemanticEvent::new(EventKind::UnityEvent, [id]);
+    event.payload.insert("text".into(), json!("private reason"));
+    let batch = SemanticBatch::new("source", vec![event]);
+    let facts = private
+        .ingest_semantic_events(selection, batch.clone())
+        .unwrap();
+    assert_eq!(
+        facts,
+        private.ingest_semantic_events(selection, batch).unwrap()
+    );
+    let message = ConversationMessage::new(
+        "player-1",
+        ConversationSpeaker::Player,
+        json!("private question"),
+        [id],
+    );
+    let trigger = private
+        .publish_conversation_message(selection, message)
+        .unwrap()
+        .draft
+        .id;
+    let admission = private.admission(id, selection).unwrap();
+    private.assert_admission(id, admission).unwrap();
+    assert!(private.capture_context(id, ContextPosition::Latest).is_ok());
+    let turn = private
+        .capture_turn(id, Some(trigger), private.anchor())
+        .unwrap();
+    assert_eq!(turn.owner, owner.key());
+    assert_eq!(turn.context_head, 2);
+    private.assert_turn(turn).unwrap();
+    assert!(main.assert_turn(turn).is_err());
+    let request = RequestId::new();
+    let rejected = private.append_reply(GeneratedReply {
+        request,
+        intent: TurnIntent::Reply(trigger),
+        turn,
+        expected_revision: 1,
+        content: json!("wrong revision"),
+        audience: ConversationAudience::private_to(id),
+        effects: vec![],
+    });
+    assert!(matches!(rejected, Err(TimelineError::ConcurrentWrite)));
+    assert_eq!(private.anchor().through, 2);
+    let answer = private
+        .append_reply(GeneratedReply {
+            request,
+            intent: TurnIntent::Reply(trigger),
+            turn,
+            expected_revision: 0,
+            content: json!("private answer"),
+            audience: ConversationAudience::private_to(id),
+            effects: vec![],
+        })
+        .unwrap();
+    assert!(private.assert_turn(turn).is_err());
+    drop(private);
+    let (again, fresh) = open_session(&run)
+        .for_game_scope(id, Some(&run.b))
+        .unwrap()
+        .unwrap();
+    assert_eq!(again, owner);
+    assert_eq!(fresh.anchor().through, 3);
+    fresh
+        .capture_turn(id, Some(answer), fresh.anchor())
+        .unwrap();
+    assert!(main.capture_turn(id, Some(answer), main.anchor()).is_err());
+    assert_eq!(main.anchor().through, primary_head);
+
+    repo.unity_session_command("hardcore_actor_death", death(&run.b, Uuid::new_v4()))
+        .unwrap();
+    let reborn = HardcoreTurnScope {
+        epoch: 1,
+        ..run.b.clone()
+    };
+    let (_, mut next) = main.for_game_scope(id, Some(&reborn)).unwrap().unwrap();
+    let trigger = EventId::new();
+    next.publish_player_message(id, trigger, "new life".into())
+        .unwrap();
+    let captured = next
+        .capture_context(id, ContextPosition::Latest)
+        .ok()
+        .unwrap();
+    let turn = next.capture_turn(id, Some(trigger), next.anchor()).unwrap();
+    assert_eq!(turn.context_epoch, 4);
+    assert_eq!(
+        next.admission(id, selection).unwrap().context_epoch,
+        turn.context_epoch
+    );
+    assert!(next.capture_turn(id, Some(answer), next.anchor()).is_err());
+    let reply = next
+        .append_reply(GeneratedReply {
+            request: RequestId::new(),
+            intent: TurnIntent::Reply(trigger),
+            turn,
+            expected_revision: captured.state.revision,
+            content: json!("new answer"),
+            audience: ConversationAudience::private_to(id),
+            effects: vec![],
+        })
+        .unwrap();
+    let (_, restored) = open_session(&run)
+        .for_game_scope(id, Some(&reborn))
+        .unwrap()
+        .unwrap();
+    restored
+        .capture_turn(id, Some(reply), restored.anchor())
+        .unwrap();
+    assert_eq!(restored.anchor().through, 6);
+}
+
+#[test]
+fn scoped_head_death_and_selection_fences() {
+    let (mut run, mut repo) = start();
+    bind(&mut repo, &run.a);
+    bind(&mut repo, &run.b);
+    let main = open_session(&run);
+    let id = CharacterId::Kind;
+    let open = |s: &HardcoreTurnScope| main.for_game_scope(id, Some(s)).unwrap().unwrap().1;
+    let mut old = open(&run.b);
+    let sel = old.selection();
+    let admission = old.admission(id, sel).unwrap();
+    let turn = old.capture_turn(id, None, old.anchor()).unwrap();
+    let mut sibling = run.b.clone();
+    sibling.actor_instance_id = Uuid::new_v4().to_string();
+    bind(&mut repo, &sibling);
+    let sibling_session = open(&sibling);
+    assert_eq!(sibling_session.anchor().through, turn.context_head);
+    assert!(sibling_session.assert_turn(turn).is_err());
+    assert!(old.assert_game_scope(id, Some(&sibling)).is_err());
+    assert!(old.admission(CharacterId::Crazy, sel).is_err());
+    let mut writer = open(&run.b);
+    writer
+        .publish_player_message(id, EventId::new(), "new".into())
+        .unwrap();
+    assert!(old.assert_turn(turn).is_err());
+    assert!(old.assert_admission(id, admission).is_err());
+    assert!(
+        old.publish_player_message(id, EventId::new(), "stale".into())
+            .is_err()
+    );
+    let turn = writer.capture_turn(id, None, writer.anchor()).unwrap();
+    repo.unity_session_command("hardcore_actor_death", death(&run.b, Uuid::new_v4()))
+        .unwrap();
+    assert!(writer.assert_turn(turn).is_err());
+    assert!(writer.assert_admission(id, admission).is_err());
+    assert!(
+        writer
+            .publish_player_message(id, EventId::new(), "late".into())
+            .is_err()
+    );
+    assert!(main.for_game_scope(id, Some(&run.b)).is_err());
+    run.b.epoch += 1;
+    let mut fresh = open(&run.b);
+    assert_eq!(fresh.admission(id, sel).unwrap().context_epoch, 2);
+    assert!(fresh.assert_admission(id, admission).is_err());
+    assert_eq!(fresh.anchor().through, 2);
+    fresh
+        .publish_player_message(id, EventId::new(), "reborn".into())
+        .unwrap();
+    assert_eq!(open(&run.b).anchor().through, 3);
+    let admitted = fresh.admission(id, sel).unwrap();
+    transition(
+        &mut repo,
+        "reconnect",
+        json!({"kind":"resume","expected_branch_id":run.a.branch_id.0,"snapshot":run.checkpoint}),
+    );
+    assert!(fresh.assert_admission(id, admitted).is_err());
+    assert!(
+        fresh
+            .publish_player_message(id, EventId::new(), "old selection".into())
+            .is_err()
+    );
+    let (_, resumed) = open_session(&run)
+        .for_game_scope(id, Some(&run.b))
+        .unwrap()
+        .unwrap();
+    assert_ne!(resumed.selection(), sel);
+    assert_eq!(resumed.anchor().through, 3);
+}
