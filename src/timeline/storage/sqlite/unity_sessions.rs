@@ -1,5 +1,7 @@
 //! Durable joint Unity transitions. Unity owns its world snapshot bytes;
 //! the Timeline owns its snapshot descriptor, branch and decision receipt.
+mod memory;
+
 use super::{
     BranchId, Connection, EventDraft, EventId, EventKind, IndexedWorld, Receipt, SessionId,
     SqliteTimelineRepository, TimelineError, TimelineSelection, TimelineStore, Uuid,
@@ -146,7 +148,27 @@ struct Operation {
     source_head: u64,
     target_head: u64,
 }
+fn append_receipt(connection: &Connection, branch: BranchId, key: &str) -> Result<Option<Receipt>, TimelineError> {
+    let rows = connection.query(
+        "SELECT receipt_json FROM timeline_receipts WHERE branch_id=? AND operation_key=?",
+        &[&branch.0.to_string(), key],
+    )?;
+    rows.first().map(|row| decode(&row[0])).transpose()
+}
+
 impl Operation {
+    fn confirms(&self, connection: &Connection, checkpoint: &Checkpoint) -> Result<bool, TimelineError> {
+        if self.kind != Kind::Fork {
+            return Ok(self.target.event == checkpoint.event);
+        }
+        // Unity retains the parent checkpoint in the fork response. The child
+        // checkpoint is identified by the canonical append receipt instead.
+        let key = format!("unity:target:{}", self.operation_id);
+        let receipt = append_receipt(connection, self.target_branch, &key)?;
+        Ok(receipt.as_ref().and_then(|r| r.result().last())
+            .is_some_and(|fact| fact.draft.id == checkpoint.event))
+    }
+
     fn wire(&self) -> Value {
         let mut value = json!({
             "operation_id": id(self.operation_id), "kind": self.kind, "state": self.state,
@@ -258,8 +280,11 @@ pub(super) fn guard_gameplay(connection: &Connection) -> Result<(), TimelineErro
     ensure_ready(connection)?;
     let selection = current_selection(connection)?;
     let branch = branch_info(connection, selection.branch_id)?;
-    if hardcore_run(connection, branch.session_id)?.is_some_and(|run| run.ended.is_some()) {
-        return Err(invalid("the Ironman run has ended"));
+    if let Some(run) = hardcore_run(connection, branch.session_id)? {
+        if run.ended.is_some() || run.branch != branch.id {
+            return Err(invalid("the Ironman run has ended or the branch does not match"));
+        }
+        memory::validate(connection, branch.session_id, branch.id)?;
     }
     Ok(())
 }
@@ -323,10 +348,8 @@ fn actor_scope(
 ) -> Result<(Value, bool), TimelineError> {
     let session = SessionId(input_id(intent, "session_id")?);
     let branch = BranchId(input_id(intent, "expected_branch_id")?);
-    let actor = intent["actor_id"].as_str().filter(|actor| {
-        !actor.is_empty() && *actor != "Player" && *actor == actor.trim() && actor.len() <= 192
-            && !actor.chars().any(char::is_control)
-    }).ok_or_else(|| invalid("invalid Unity actor identity"))?;
+    let actor = intent["actor_id"].as_str().filter(|actor| memory::valid_actor(actor))
+        .ok_or_else(|| invalid("invalid Unity actor identity"))?;
     let template = intent["template_id"].as_str().and_then(CharacterId::parse)
         .ok_or_else(|| invalid("invalid Unity actor template"))?;
     let death_id = if death { Some(input_id(intent, "operation_id")?) } else { None };
@@ -337,6 +360,8 @@ fn actor_scope(
         )?;
         if let Some(row) = rows.first() {
             let receipt: Value = decode(&row[0])?;
+            let run = hardcore_run(connection, session)?.ok_or(TimelineError::NotFound)?;
+            memory::validate(connection, session, run.branch)?;
             return if receipt["actor_id"] == actor && receipt["branch_id"] == id(branch.0)
                 && receipt["template_id"] == template.as_str()
             {
@@ -367,12 +392,10 @@ fn actor_scope(
     let Some(death_id) = death_id else {
         return Ok((actor_wire(session, branch, actor, template, epoch), inserted));
     };
-    let next = epoch.checked_add(1).filter(|next| *next <= i64::MAX as u64)
-        .ok_or_else(|| invalid("Hardcore actor epoch overflow"))?;
     let mut draft = EventDraft::new(EventKind::CharacterContextReset);
     draft.observers.insert(template);
     draft.payload.insert("hardcore_death_id".into(), json!(id(death_id)));
-    let fact_id = draft.id;
+    let (next, output) = memory::death_receipt(session, branch, actor, template, epoch, death_id, draft.id)?;
     let previous = branch_info(connection, branch)?;
     let world = IndexedWorld::new(connection, branch)?;
     let facts = TimelineStore::validate_batch(previous, previous.head_sequence, &[draft.clone()], &world)?;
@@ -382,10 +405,6 @@ fn actor_scope(
         "UPDATE timeline_unity_hardcore_actors SET epoch=? WHERE session_id=? AND actor_id=?",
         &[&next.to_string(), &session.0.to_string(), actor],
     )?;
-    let mut output = actor_wire(session, branch, actor, template, next);
-    output["previous_epoch"] = json!(epoch);
-    output["death_id"] = json!(id(death_id));
-    output["reset_event_id"] = json!(id(fact_id.0));
     connection.write(
         "INSERT INTO timeline_unity_hardcore_actor_deaths(session_id,death_id,receipt_json) VALUES(?,?,?)",
         &[&session.0.to_string(), &id(death_id), &encode(&output)?],
@@ -789,6 +808,10 @@ fn catalog(connection: &Connection) -> Result<Value, TimelineError> {
 fn readiness(connection: &Connection) -> Result<Value, TimelineError> {
     let active = branch_info(connection, current_selection(connection)?.branch_id)?;
     let run = hardcore_run(connection, active.session_id)?;
+    let memory_ready = match &run {
+        Some(run) => run.branch == active.id && memory::validate(connection, active.session_id, active.id).is_ok(),
+        None => memory::check_storage(connection).is_ok(),
+    };
     Ok(json!({
         "contract_version": 1, "active_session_id": id(active.session_id.0), "active_branch_id": id(active.id.0),
         "active_mode": if run.is_some() { "hardcore" } else { "sandbox" },
@@ -799,7 +822,7 @@ fn readiness(connection: &Connection) -> Result<Value, TimelineError> {
             "exact_player_gameplay": true, "exact_single_owner_text_preview": true,
             "exact_dialogue": false, "exact_rag": false, "exact_tts": false,
         },
-        "memory_state": "ready",
+        "memory_state": if memory_ready { "ready" } else { "unknown" },
     }))
 }
 
@@ -836,6 +859,7 @@ fn prepare(
         return Err(invalid("a new Sandbox story starts from the current joint checkpoint"));
     }
     let initial_world = if request.kind == Kind::HardcoreNew {
+        memory::check_storage(connection)?;
         if reconnect || request.target_branch_id.is_some() || request.checkpoint_id.is_some()
             || !connection.query(
                 "SELECT 1 FROM timeline_unity_hardcore_runs WHERE ended_event_id IS NULL",
@@ -891,7 +915,7 @@ fn prepare(
         let checkpoint = newest_checkpoint(connection, active.id)?;
         if archive.state != State::Complete || archive.target_branch != active.id
             || archive.target_session != active.session_id.0 || archive.target.snapshot != request.snapshot
-            || checkpoint.snapshot != request.snapshot
+            || checkpoint.snapshot != request.snapshot || !archive.confirms(connection, &checkpoint)?
         {
             return Err(TimelineError::Conflict);
         }
@@ -986,10 +1010,12 @@ fn prepare(
     let target_head = branch_info(connection, target.branch)?.head_sequence;
     let source_head = branch_info(connection, active.id)?.head_sequence;
     let target_hardcore = hardcore_run(connection, selected.session_id)?.is_some();
-    if request.kind == Kind::Resume && target_hardcore
-        && newest_checkpoint(connection, target.branch)?.event != target.event
-    {
-        return Err(invalid("Ironman can only continue from its latest joint checkpoint"));
+    if request.kind == Kind::Resume && target_hardcore {
+        memory::validate(connection, selected.session_id, selected.id)?;
+        if newest_checkpoint(connection, target.branch)?.event != target.event {
+            return Err(invalid("Ironman can only continue from its latest joint checkpoint"));
+        }
+        memory::validate_resume(connection, &target)?;
     }
     if request.kind == Kind::Resume && !target_hardcore
         && read_page(
@@ -1146,6 +1172,13 @@ fn advance(
                 let name = operation.intent["name"].as_str().unwrap_or(if hardcore { "Хардкор" } else { "Новая история" });
                 set_name(connection, session.0, name)?;
                 set_name(connection, operation.target_branch.0, name)?;
+            }
+            let target_session = SessionId(operation.target_session);
+            if let Some(run) = hardcore_run(connection, target_session)? {
+                if run.ended.is_some() || run.branch != operation.target_branch {
+                    return Err(TimelineError::Conflict);
+                }
+                memory::validate(connection, target_session, operation.target_branch)?;
             }
             select_branch_in_transaction(connection, operation.target_branch, Some(expected))?;
             operation.state = State::Committed;

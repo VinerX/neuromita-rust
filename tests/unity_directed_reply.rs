@@ -31,6 +31,10 @@ use uuid::Uuid;
 #[path = "unity_directed_reply/desktop.rs"]
 mod desktop;
 
+#[cfg(feature = "sqlite-system")]
+#[path = "unity_directed_reply/hardcore.rs"]
+mod hardcore;
+
 static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 use tokio::{
     sync::{mpsc, oneshot},

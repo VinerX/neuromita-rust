@@ -484,10 +484,20 @@ fn timeline_command(
     command: &str,
     intent: Value,
 ) -> Result<Value, TimelineError> {
-    api.timeline
+    let mut result = api.timeline
         .lock()
         .map_err(|_| TimelineError::Storage("timeline poisoned".into()))?
-        .unity_session_command(command, intent)
+        .unity_session_command(command, intent)?;
+    if command == "hardcore_readiness" {
+        let enabled = api.settings.snapshot_all().is_ok_and(|settings| {
+            settings.values.game_link.enabled && !settings.values.game_link.ignore_requests
+        });
+        if !enabled {
+            result["capabilities"]["exact_player_gameplay"] = json!(false);
+            result["capabilities"]["exact_single_owner_text_preview"] = json!(false);
+        }
+    }
+    Ok(result)
 }
 
 impl Task {
