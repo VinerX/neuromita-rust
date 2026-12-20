@@ -116,6 +116,50 @@ fn resolve(value: &mut Value, vars: &BTreeMap<String, Value>) -> Result<(), Stri
     Ok(())
 }
 
+// Wire correlates each dispatch with the task on this peer. VirtualPrompt has
+// no identity, so require a consistent, acknowledged task before naming it.
+fn virtual_owner(row: &Value, request: &Value) -> Result<Value, &'static str> {
+    let packet = &row["packet"];
+    if request.as_str().is_none_or(str::is_empty) || request != &packet["req_id"] {
+        return Err("unbound virtual request");
+    }
+    let updates = row["frames"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|frame| frame["type"] == "task_update");
+    let pending = updates
+        .clone()
+        .find(|frame| &frame["body"]["data"]["req_id"] == request)
+        .ok_or("missing virtual task update")?;
+    let owner = &pending["body"]["data"]["character"];
+    let uid = &pending["uid"];
+    if pending["status"] != "PENDING"
+        || uid.as_str().is_none_or(str::is_empty)
+        || owner.as_str().is_none_or(str::is_empty)
+        || owner != &packet["character"]
+    {
+        return Err("invalid virtual task identity");
+    }
+    for frame in updates {
+        let body = &frame["body"];
+        let same_request = &body["data"]["req_id"] == request;
+        if !same_request && &frame["uid"] != uid && &body["uid"] != uid {
+            continue;
+        }
+        if !same_request
+            || &frame["uid"] != uid
+            || &body["uid"] != uid
+            || frame["status"] != body["status"]
+            || &body["data"]["character"] != owner
+            || body["data"]["event_type"] != packet["type"]
+        {
+            return Err("inconsistent virtual task update");
+        }
+    }
+    Ok(owner.clone())
+}
+
 async fn capture(
     plan: &Value,
     app: &ApplicationLifecycle,
@@ -153,6 +197,16 @@ async fn capture(
         .await
         .map_err(|_| format!("{name}: no protocol boundary before deadline"))?;
 
+        for i in 0..row["calls"].as_array().unwrap().len() {
+            let call = &row["calls"][i];
+            if call["owner_source"] == provider::VIRTUAL_OWNER_SOURCE {
+                let owner = virtual_owner(&row, &call["request"]).map_err(|error| {
+                    writeln!(journal, "{row}").unwrap();
+                    format!("{name}: {error}")
+                })?;
+                row["calls"][i]["owner"] = owner;
+            }
+        }
         history.capture(branch(), &mut row);
         writeln!(journal, "{row}").unwrap();
         eprintln!(
@@ -185,6 +239,36 @@ async fn capture(
     Ok(json!({"engine":"rust","manifest":plan,"sandbox":sandbox,"rows":rows}))
 }
 
+async fn run_plan(plan: &Value, journal: File, checkout: &Value) -> Result<Value, String> {
+    let id = Uuid::new_v4();
+    let root = env::temp_dir().join(format!("nm-gamelink-{id}"));
+    fs::create_dir(&root).unwrap();
+    let temp = Temp(root);
+    let db = temp.0.join("timeline.sqlite");
+    let (send, calls) = mpsc::unbounded_channel();
+    let app = timeout(
+        Duration::from_secs(30),
+        ApplicationLifecycle::start(provider::config(plan, &db, send)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let result = capture(
+        plan,
+        &app,
+        tcp::Wire::new(calls),
+        history::History::open(&db),
+        journal,
+        checkout,
+    )
+    .await;
+    timeout(Duration::from_secs(15), app.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+    result
+}
+
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "explicit offline GameLink parity capture"]
 async fn gamelink_parity_tcp() {
@@ -202,31 +286,7 @@ async fn gamelink_parity_tcp() {
     let log = dir.join(format!("rust-{id}.jsonl"));
     let journal = File::create_new(&log).unwrap();
     eprintln!("Raw evidence: {}", log.display());
-    let root = env::temp_dir().join(format!("nm-gamelink-{id}"));
-    fs::create_dir(&root).unwrap();
-    let temp = Temp(root);
-    let db = temp.0.join("timeline.sqlite");
-    let (send, calls) = mpsc::unbounded_channel();
-    let app = timeout(
-        Duration::from_secs(30),
-        ApplicationLifecycle::start(provider::config(&plan, &db, send)),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    let result = capture(
-        &plan,
-        &app,
-        tcp::Wire::new(calls),
-        history::History::open(&db),
-        journal,
-        &actual,
-    )
-    .await;
-    timeout(Duration::from_secs(15), app.shutdown())
-        .await
-        .unwrap()
-        .unwrap();
+    let result = run_plan(&plan, journal, &actual).await;
     let trace = result.unwrap_or_else(|e| panic!("{e}. Partial evidence: {}", log.display()));
     assert_eq!(revision(&pinned), actual, "sources changed during capture");
     assert_eq!(actual, pinned, "source mismatch: use matching capture");
@@ -237,4 +297,102 @@ async fn gamelink_parity_tcp() {
         .write_all(&bytes)
         .unwrap();
     eprintln!("Compare {}", output.display());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn virtual_capture_records_prompt_transforms_and_spoken_reply_over_tcp() {
+    use neuromita::generation::{MessageTransformKind, RESPONSE_PROTOCOL_VERSION};
+
+    let card = json!({
+        "action":"create_task","req_id":Uuid::new_v4(),"type":"answer","sender":"Player",
+        "character":"Cartridge_echo","participants":["Kind","Player"],"data":{"message":"Ask me"},
+        "context":{"runtime_events":["not for a cartridge"],"cartridge":{
+            "version":1,"id":"echo","session":"inserted","ai_enabled":true,"group_dialogue":true,
+            "catalog":{"version":1,"cartridges":[
+                {"id":"echo","title":"Echo","record":"Record","prompt":"Speak softly."}
+            ]}
+        }}
+    });
+    let mut follow_up = card.clone();
+    follow_up["req_id"] = json!(Uuid::new_v4());
+    follow_up["data"]["message"] = json!("Again");
+    let plan = json!({
+        "steps":[
+            {"name":"hello","client":"game","packet":{"action":"hello","client_role":"game"}},
+            {"name":"card","client":"game","packet":card},
+            {"name":"replay","client":"game","packet":card},
+            {"name":"next","client":"game","packet":follow_up}
+        ],
+        "transforms":[{"id":MessageTransformKind::NormalizeSystemMessages.id()}],
+        "stub":{"response":"Quiet reply"},"delayed":[],"bindings":{}
+    });
+    let root = env::temp_dir().join(format!("nm-parity-{}", Uuid::new_v4()));
+    fs::create_dir(&root).unwrap();
+    let temp = Temp(root);
+    let log = File::create_new(temp.0.join("journal.jsonl")).unwrap();
+    let trace = run_plan(&plan, log, &Value::Null).await.unwrap();
+    let row = &trace["rows"][1];
+    let replay = &trace["rows"][2];
+    assert_eq!(row["calls"].as_array().unwrap().len(), 1);
+    let call = &row["calls"][0];
+    assert_eq!(call["owner_source"], "task_update.data.character");
+    assert_eq!(call["owner"], card["character"]);
+    assert_eq!(call["request"], card["req_id"]);
+    let before = &call["before"];
+    assert_eq!(before.as_array().unwrap().len(), 3);
+    assert_eq!(before[0]["role"], "system");
+    let instruction = before[0]["content"].as_str().unwrap();
+    assert!(
+        instruction.starts_with("Speak softly.\n") && instruction.contains("text segments only")
+    );
+    assert_eq!(
+        before[1],
+        json!({"role":"system","content":"Present speakers: Kind, Player"})
+    );
+    assert_eq!(before[2], json!({"role":"user","content":"Ask me"}));
+    assert_eq!(
+        call["messages"],
+        json!([
+            {"role":"system","content":format!("{instruction}\n\nPresent speakers: Kind, Player")},
+            before[2]
+        ])
+    );
+    let frames = row["frames"].as_array().unwrap();
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0]["status"], "PENDING");
+    assert_eq!(frames[1]["status"], "SUCCESS");
+    assert_eq!(
+        frames[1]["body"]["result"],
+        json!({
+            "response":"Quiet reply","segments":[{"text":"Quiet reply"}],
+            "response_protocol_version":RESPONSE_PROTOCOL_VERSION
+        })
+    );
+    assert_eq!(replay["calls"], json!([]));
+    assert_eq!(replay["frames"], json!([frames[1]]));
+    assert_eq!(row["history"], json!([]));
+    assert_eq!(replay["history"], json!([]));
+    let next = &trace["rows"][3];
+    assert_eq!(next["calls"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        next["calls"][0]["before"],
+        json!([
+            before[0], before[1], before[2],
+            {"role":"assistant","content":"Quiet reply"},
+            {"role":"user","content":"Again"}
+        ])
+    );
+    assert_eq!(next["frames"][1]["status"], "SUCCESS");
+    assert_eq!(next["history"], json!([]));
+
+    for path in [
+        "/frames/0/body/data/character",
+        "/frames/0/body/data/req_id",
+        "/frames/1/uid",
+        "/frames/1/body/data/req_id",
+    ] {
+        let mut bad = row.clone();
+        *bad.pointer_mut(path).unwrap() = json!("foreign");
+        assert!(virtual_owner(&bad, &call["request"]).is_err(), "{path}");
+    }
 }
