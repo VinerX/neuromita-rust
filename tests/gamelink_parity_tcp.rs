@@ -137,7 +137,14 @@ async fn capture(
     for step in plan["steps"].as_array().unwrap() {
         let name = step["name"].as_str().unwrap();
         let mut input = step.clone();
-        resolve(&mut input["packet"], &vars).map_err(|e| format!("{name}: {e}"))?;
+        if let Err(error) = resolve(&mut input["packet"], &vars) {
+            let previous = wire
+                .check()
+                .err()
+                .map(|e| format!("; {e}"))
+                .unwrap_or_default();
+            return Err(format!("{name}: {error}{previous}"));
+        }
         let delayed = plan["delayed"].as_array().unwrap().contains(&step["name"]);
         let mut row = timeout(
             Duration::from_secs(15),
@@ -174,6 +181,7 @@ async fn capture(
         }
         rows.push(row);
     }
+    wire.check()?;
     Ok(json!({"engine":"rust","manifest":plan,"sandbox":sandbox,"rows":rows}))
 }
 
