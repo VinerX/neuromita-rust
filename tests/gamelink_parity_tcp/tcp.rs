@@ -20,10 +20,76 @@ impl Drop for Client {
     }
 }
 
+enum Progress {
+    Waiting(oneshot::Sender<()>),
+    Released,
+    Cancelled,
+    Finished,
+    Failed,
+}
+
 struct Pending {
-    release: oneshot::Sender<()>,
+    peer: String,
     uid: Value,
     request: Value,
+    progress: Progress,
+}
+
+impl Pending {
+    fn complete(&mut self, peer: &str) -> Result<(), String> {
+        if self.peer != peer {
+            return Err(format!("wrong completion peer for {}", self.uid));
+        }
+        // A cancellation can precede the control step. Its only evidence is
+        // the original TCP frame, which stays in the row where it arrived.
+        match std::mem::replace(&mut self.progress, Progress::Released) {
+            Progress::Waiting(release) => release
+                .send(())
+                .map_err(|_| "provider channel already closed".to_owned())?,
+            observed => self.progress = observed,
+        }
+        Ok(())
+    }
+
+    fn observe(&mut self, peer: &str, frame: &Value) -> Result<(), String> {
+        let request = &frame["body"]["data"]["req_id"];
+        let uid_matches = same_id(&self.uid, &frame["uid"]);
+        let request_matches = same_id(&self.request, request);
+        if !uid_matches && !request_matches && !same_id(&self.uid, &frame["body"]["uid"]) {
+            return Ok(());
+        }
+        if peer != self.peer || !uid_matches || !request_matches || !consistent_update(frame) {
+            return Err(format!(
+                "inconsistent terminal update for uid={} req_id={} from {peer}: uid={} req_id={} status={}",
+                self.uid, self.request, frame["uid"], request, frame["status"]
+            ));
+        }
+        self.progress = match (&self.progress, frame["status"].as_str()) {
+            (_, Some("ABORTED")) => return Err(format!("task {} was ABORTED", self.uid)),
+            (Progress::Waiting(_) | Progress::Released, Some("CANCELLED"))
+                if frame["body"]["result"]
+                    .as_object()
+                    .is_some_and(|result| result.is_empty()) =>
+            {
+                Progress::Cancelled
+            }
+            (Progress::Released, Some("SUCCESS")) => Progress::Finished,
+            _ => {
+                return Err(format!(
+                    "unexpected terminal {} for {}",
+                    frame["status"], self.uid
+                ));
+            }
+        };
+        Ok(())
+    }
+
+    fn done(&self) -> bool {
+        matches!(
+            self.progress,
+            Progress::Cancelled | Progress::Finished | Progress::Failed
+        )
+    }
 }
 
 type Incoming = (String, Option<Value>);
@@ -89,8 +155,12 @@ impl Wire {
             _ => {}
         }
         if terminal(frame) {
-            self.pending
-                .retain(|_, task| !same_id(&task.uid, &frame["uid"]));
+            for (source, task) in &mut self.pending {
+                if let Err(reason) = task.observe(peer, frame) {
+                    self.failures.push(format!("{source}: {reason}"));
+                    task.progress = Progress::Failed;
+                }
+            }
         }
     }
 
@@ -134,22 +204,16 @@ impl Wire {
         let label = row["client"].as_str().unwrap().to_owned();
         let packet = &row["packet"];
         let mut done = packet["control"] == "disconnect";
-        let mut released = None;
-        if packet["control"] == "complete" {
-            let source = packet["source"].as_str().unwrap();
-            match self.pending.remove(source) {
+        let completing =
+            (packet["control"] == "complete").then(|| packet["source"].as_str().unwrap());
+        if let Some(source) = completing {
+            match self.pending.get_mut(source) {
                 Some(task) => {
-                    let Pending {
-                        release,
-                        uid,
-                        request,
-                    } = task;
-                    if release.send(()).is_err() {
-                        self.failures
-                            .push(format!("{name}: {source} provider channel already closed"));
-                        done = true;
+                    if let Err(reason) = task.complete(&label) {
+                        self.failures.push(format!("{name}: {source} {reason}"));
+                        task.progress = Progress::Failed;
                     }
-                    released = Some((uid, request));
+                    done = task.done();
                 }
                 None => {
                     self.failures
@@ -196,23 +260,34 @@ impl Wire {
                     let frame =
                         frame.unwrap_or_else(|| panic!("{peer}: unexpected EOF or invalid JSON"));
                     self.observe(&peer, &frame);
+                    if let Some(source) = completing {
+                        done |= self.pending.get(source).is_some_and(Pending::done);
+                    }
                     if peer != label {
                         others.entry(peer).or_default().push(frame);
                         continue;
                     }
                     match frame["type"].as_str() {
-                        Some("error" | "timeline_result") => done = true,
+                        Some("error" | "timeline_result") => {
+                            if completing.is_some() {
+                                self.failures.push(format!(
+                                    "{name}: unexpected response during complete: {frame}"
+                                ));
+                            }
+                            done = true;
+                        }
                         Some("hello_ack") if packet["action"] == "hello" => done = true,
                         Some("task_update")
                             if frame["status"] == "ABORTED"
                                 && frame["body"]["data"]["req_id"].is_null()
-                                && (delayed || released.is_some()) =>
+                                && (delayed || completing.is_some()) =>
                         {
                             self.failures
                                 .push(format!("{name}: ABORTED without request identity"));
                             done = true;
                         }
-                        _ => done |= finishes_step(packet, released.as_ref(), &frame),
+                        _ if completing.is_none() => done |= finishes_step(packet, &frame),
+                        _ => {}
                     }
                     frames.push(frame);
                 }
@@ -237,12 +312,13 @@ impl Wire {
                 ));
             } else if let (Some(release), Some(frame)) = (waiting, update)
                 && frame["status"] == "PENDING"
-                && frame["uid"].is_string()
+                && consistent_update(frame)
             {
                 self.pending.insert(
                     name.clone(),
                     Pending {
-                        release,
+                        peer: label.clone(),
+                        progress: Progress::Waiting(release),
                         uid: frame["uid"].clone(),
                         request: packet["req_id"].clone(),
                     },
@@ -252,20 +328,12 @@ impl Wire {
                     .push(format!("{name}: missing provider call or PENDING update"));
             }
         }
-        if let Some((uid, _)) = &released {
-            if !frames
-                .iter()
-                .any(|f| terminal(f) && same_id(uid, &f["uid"]))
-            {
-                self.failures
-                    .push(format!("{name}: no terminal update for {uid}"));
-            } else if frames
-                .iter()
-                .any(|f| same_id(uid, &f["uid"]) && f["status"] == "ABORTED")
-            {
-                self.failures
-                    .push(format!("{name}: released task {uid} was ABORTED"));
-            }
+        if let Some(source) = completing
+            && let Some(task) = self.pending.remove(source)
+            && !task.done()
+        {
+            self.failures
+                .push(format!("{name}: no terminal update for {}", task.uid));
         }
         if let Some(frame) = update {
             for call in &mut calls {
@@ -305,34 +373,31 @@ fn terminal(frame: &Value) -> bool {
     frame["type"] == "task_update" && frame["status"].as_str().is_some_and(|s| s != "PENDING")
 }
 
-fn finishes_step(packet: &Value, released: Option<&(Value, Value)>, frame: &Value) -> bool {
+fn consistent_update(frame: &Value) -> bool {
+    same_id(&frame["uid"], &frame["body"]["uid"]) && frame["status"] == frame["body"]["status"]
+}
+
+fn finishes_step(packet: &Value, frame: &Value) -> bool {
     if packet["action"] == "get_task_status" {
         // A poll returns a task dictionary. A push wraps the same task in task_update.
         return frame["status"].is_string() && same_id(&packet["task_uid"], &frame["uid"]);
     }
-    terminal(frame)
-        && match released {
-            Some((uid, request)) => {
-                same_id(uid, &frame["uid"]) || same_id(request, &frame["body"]["data"]["req_id"])
-            }
-            None => correlated(packet, frame),
-        }
+    terminal(frame) && correlated(packet, frame)
 }
 
 #[test]
 fn poll_matches_original_task_even_when_still_pending() {
     let packet = json!({"action":"get_task_status","task_uid":"original","req_id":"poll"});
     let mut frame = json!({"type":"task_update","uid":"original","status":"PENDING","body":{"data":{"req_id":"create"}}});
-    assert!(finishes_step(&packet, None, &frame));
+    assert!(finishes_step(&packet, &frame));
     assert!(!finishes_step(
         &json!({"action":"create_task","req_id":"create"}),
-        None,
         &frame
     ));
     frame["status"] = json!("SUCCESS");
-    assert!(finishes_step(&packet, None, &frame));
+    assert!(finishes_step(&packet, &frame));
     frame["uid"] = json!("other");
-    assert!(!finishes_step(&packet, None, &frame));
+    assert!(!finishes_step(&packet, &frame));
 }
 
 #[cfg(test)]
@@ -349,7 +414,21 @@ mod tests {
 
     fn update(status: &str) -> Value {
         json!({"type":"task_update","status":status,"uid":"uid-b",
-               "body":{"data":{"req_id":"req-b"},"status":status}})
+               "body":{"uid":"uid-b","data":{"req_id":"req-b"},"status":status,"result":{}}})
+    }
+
+    fn hold_b(wire: &mut Wire) -> oneshot::Receiver<()> {
+        let (release, receive) = oneshot::channel();
+        wire.pending.insert(
+            "personal-b".into(),
+            Pending {
+                peer: "game".into(),
+                progress: Progress::Waiting(release),
+                uid: json!("uid-b"),
+                request: json!("req-b"),
+            },
+        );
+        receive
     }
 
     async fn collect(wire: &mut Wire, row: Value, delayed: bool) -> Value {
@@ -433,16 +512,7 @@ mod tests {
     async fn closed_provider_does_not_wait_for_an_ack() {
         let (_tx, rx) = mpsc::unbounded_channel();
         let mut wire = Wire::new(rx);
-        let (release, receive) = oneshot::channel();
-        drop(receive);
-        wire.pending.insert(
-            "personal-b".into(),
-            Pending {
-                release,
-                uid: json!("uid-b"),
-                request: json!("req-b"),
-            },
-        );
+        drop(hold_b(&mut wire));
         let row = collect(&mut wire, complete(), false).await;
         assert_eq!(row["frames"], json!([]));
         assert!(wire.check().unwrap_err().contains("already closed"));
@@ -492,28 +562,144 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn early_terminal_stays_on_original_step_without_replay() {
-        let (_tx, rx) = mpsc::unbounded_channel();
+    async fn early_cancellation_stays_on_death_and_only_satisfies_its_own_complete_once() {
+        let (tx, rx) = mpsc::unbounded_channel();
         let mut wire = Wire::new(rx);
-        let (release, _receive) = oneshot::channel();
-        wire.pending.insert(
-            "personal-b".into(),
-            Pending {
+        let (release_a, mut receive_a) = oneshot::channel();
+        let (release_b, receive_b) = oneshot::channel();
+        let mut a = source();
+        a["name"] = json!("personal-a");
+        a["packet"]["req_id"] = json!("req-a");
+        let mut pending_a = update("PENDING");
+        pending_a["uid"] = json!("uid-a");
+        pending_a["body"]["uid"] = json!("uid-a");
+        pending_a["body"]["data"]["req_id"] = json!("req-a");
+        for (row, frame, release) in [
+            (a, pending_a.clone(), release_a),
+            (source(), update("PENDING"), release_b),
+        ] {
+            tx.send(Call {
                 release,
-                uid: json!("uid-b"),
-                request: json!("req-b"),
-            },
-        );
-        let death = json!({"name":"death","client":"game","packet":{"action":"timeline"}});
-        let result = json!({"type":"timeline_result","ok":true});
-        wire.tx
-            .send(("game".into(), Some(update("CANCELLED"))))
+                evidence: json!({"owner":"Kind"}),
+            })
             .unwrap();
-        wire.tx.send(("game".into(), Some(result.clone()))).unwrap();
+            wire.tx.send(("game".into(), Some(frame.clone()))).unwrap();
+            assert_eq!(
+                collect(&mut wire, row, true).await["frames"],
+                json!([frame])
+            );
+        }
+        let mut cancelled = pending_a;
+        cancelled["status"] = json!("CANCELLED");
+        cancelled["body"]["status"] = json!("CANCELLED");
+        let death = json!({"name":"death","client":"game","packet":{"action":"timeline","command":"hardcore_actor_death"}});
+        let result = json!({"type":"timeline_result","ok":true});
+        for frame in [&result, &cancelled] {
+            wire.tx.send(("game".into(), Some(frame.clone()))).unwrap();
+        }
         let actual = collect(&mut wire, death, false).await;
-        assert_eq!(actual["frames"], json!([update("CANCELLED"), result]));
-        let later = collect(&mut wire, complete(), false).await;
+        assert_eq!(actual["frames"], json!([result, cancelled]));
+        assert_eq!(
+            receive_a.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
+        let late = json!({"name":"late","client":"game","packet":{"control":"complete","source":"personal-a"}});
+        let later = collect(&mut wire, late.clone(), false).await;
         assert_eq!(later["frames"], json!([]));
+        assert_eq!(later["other_frames"], json!({}));
+        assert_eq!(later["calls"], json!([]));
+        assert!(wire.check().unwrap_err().contains("personal-b"));
+
+        let frames = wire.tx.clone();
+        let provider = tokio::spawn(async move {
+            receive_b.await.unwrap();
+            frames
+                .send(("game".into(), Some(update("SUCCESS"))))
+                .unwrap();
+        });
+        let sibling = collect(&mut wire, complete(), false).await;
+        provider.await.unwrap();
+        assert_eq!(sibling["frames"], json!([update("SUCCESS")]));
+        wire.check().unwrap();
+        let repeated = collect(&mut wire, late, false).await;
+        assert_eq!(repeated["frames"], json!([]));
         assert!(wire.check().unwrap_err().contains("no pending generation"));
+    }
+
+    #[tokio::test]
+    async fn early_terminal_requires_the_whole_cancellation_identity_and_no_result() {
+        for case in [
+            "peer",
+            "uid",
+            "body_uid",
+            "request",
+            "missing",
+            "status",
+            "result",
+            "ABORTED",
+            "SUCCESS",
+            "FAILED_ON_GENERATION",
+            "ABORTED-after-cancel",
+        ] {
+            let (_tx, rx) = mpsc::unbounded_channel();
+            let mut wire = Wire::new(rx);
+            let _receive = hold_b(&mut wire);
+            let mut frame = update("CANCELLED");
+            match case {
+                "uid" => {
+                    frame["uid"] = json!("uid-a");
+                    frame["body"]["uid"] = json!("uid-a");
+                }
+                "body_uid" => frame["body"]["uid"] = json!("uid-a"),
+                "request" => frame["body"]["data"]["req_id"] = json!("req-a"),
+                "missing" => frame["body"]["data"]["req_id"] = Value::Null,
+                "status" => frame["body"]["status"] = json!("ABORTED"),
+                "result" => frame["body"]["result"] = json!({"response":"not cancelled"}),
+                "peer" => {}
+                "ABORTED-after-cancel" => {
+                    wire.observe("game", &frame);
+                    frame = update("ABORTED");
+                }
+                status => frame = update(status),
+            }
+            wire.observe(if case == "peer" { "other" } else { "game" }, &frame);
+            let actual = collect(&mut wire, complete(), false).await;
+            assert_eq!(actual["frames"], json!([]));
+            let failure = wire.check().unwrap_err();
+            assert!(
+                failure.contains("personal-b") && !failure.contains("no pending generation"),
+                "{case}: {failure}"
+            );
+            if case.starts_with("ABORTED") {
+                assert!(failure.contains("ABORTED"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn released_task_also_requires_both_ids_and_cannot_be_aborted() {
+        for case in ["CANCELLED", "ABORTED", "wrong-request", "wrong-uid"] {
+            let (_tx, rx) = mpsc::unbounded_channel();
+            let mut wire = Wire::new(rx);
+            let receive = hold_b(&mut wire);
+            let mut frame = update("CANCELLED");
+            match case {
+                "wrong-request" => frame["body"]["data"]["req_id"] = json!("req-a"),
+                "wrong-uid" => {
+                    frame["uid"] = json!("uid-a");
+                    frame["body"]["uid"] = json!("uid-a");
+                }
+                status => frame = update(status),
+            }
+            wire.tx.send(("game".into(), Some(frame.clone()))).unwrap();
+            let actual = collect(&mut wire, complete(), false).await;
+            receive.await.unwrap();
+            assert_eq!(actual["frames"], json!([frame]));
+            match case {
+                "CANCELLED" => wire.check().unwrap(),
+                "ABORTED" => assert!(wire.check().unwrap_err().contains("ABORTED")),
+                _ => assert!(wire.check().unwrap_err().contains("inconsistent")),
+            }
+        }
     }
 }
