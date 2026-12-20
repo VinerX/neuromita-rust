@@ -3,9 +3,9 @@ use std::collections::BTreeSet;
 use serde_json::{Map, Value};
 
 use crate::{
-    character::CharacterContext,
+    character::{CharacterContext, CharacterId},
     game_context::{GameExecutor, GameRuntimeContext},
-    memory::{MemoryKind, MemoryState},
+    memory::{MemoryKind, MemoryRecord, MemoryState},
 };
 
 use super::GenerationError;
@@ -18,29 +18,48 @@ pub(crate) struct ToolAvailability<'a> {
     settings: &'a ToolSettings,
     skill_runtime: Option<&'a GameRuntimeContext>,
     executor: GameExecutor,
+    allows_memory_search: bool,
 }
 
 impl<'a> ToolAvailability<'a> {
     pub(crate) fn for_context(settings: &'a ToolSettings, context: &'a CharacterContext) -> Self {
-        let runtime = context.runtime_context.as_ref();
+        Self::for_turn(
+            settings,
+            context.character_id,
+            GameExecutor::for_context(context),
+            context.runtime_context.as_deref(),
+        )
+    }
+
+    fn for_turn(
+        settings: &'a ToolSettings,
+        character: CharacterId,
+        executor: GameExecutor,
+        runtime: Option<&'a GameRuntimeContext>,
+    ) -> Self {
         Self {
             settings,
-            skill_runtime: runtime.map(AsRef::as_ref).filter(|runtime| {
+            executor,
+            allows_memory_search: character != CharacterId::GameMaster
+                && runtime.is_none_or(|runtime| runtime.hardcore_scope.is_none()),
+            skill_runtime: runtime.filter(|runtime| {
                 runtime.executor == GameExecutor::Unity
                     && !(runtime.hardcore_scope.is_some()
                         && runtime.world.get("exact_gameplay_context").is_some_and(Value::is_string))
             }),
-            executor: GameExecutor::for_context(context),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn for_settings(settings: &'a ToolSettings) -> Self {
-        Self { settings, skill_runtime: None, executor: GameExecutor::Native }
+        Self::for_turn(settings, CharacterId::Kind, GameExecutor::Native, None)
     }
 
     pub(crate) fn supports(self, name: &str) -> bool {
         if self.executor == GameExecutor::Novel { return false; }
+        if name == "memory_search" && !self.allows_memory_search {
+            return false;
+        }
         if name == "load_skill" {
             return self.settings.supports(name)
                 && self.skill_runtime.is_some_and(|runtime| !runtime.skills.is_empty());
@@ -67,8 +86,8 @@ impl<'a> ToolAvailability<'a> {
     }
 
     fn available_names(self) -> Vec<&'static str> {
-        if self.executor == GameExecutor::Novel { return Vec::new(); }
         let mut names = self.settings.available_names();
+        names.retain(|name| self.supports(name));
         if self.supports("load_skill") {
             names.push("load_skill");
         }
@@ -236,31 +255,34 @@ pub(crate) async fn execute(
             let value = evaluate(expression).map_err(invalid)?;
             Ok(format!("{value}"))
         }
-        "memory_search" => {
-            if args.keys().any(|key| key != "query" && key != "limit") {
-                return Err(invalid("unknown argument"));
-            }
-            let query = args
-                .get("query")
-                .and_then(Value::as_str)
-                .ok_or_else(|| invalid("query must be a string"))?;
-            if query.trim().is_empty() || query.len() > 256 {
-                return Err(invalid("query length must be 1-256 bytes"));
-            }
-            let limit = args
-                .get("limit")
-                .map(Value::as_u64)
-                .unwrap_or(Some(5))
-                .filter(|limit| (1..=10).contains(limit))
-                .ok_or_else(|| invalid("limit must be an integer between 1 and 10"))?
-                as usize;
-            Ok(search_memory(context, query, limit))
-        }
+        "memory_search" => memory_search(&context.memories, args),
         _ => Err(invalid("unsupported tool")),
     }
 }
 
-fn search_memory(context: &CharacterContext, query: &str, limit: usize) -> String {
+fn memory_search(
+    memories: &[MemoryRecord],
+    args: &Map<String, Value>,
+) -> Result<String, GenerationError> {
+    let invalid = |reason: &str| GenerationError::Response(format!("tool memory_search: {reason}"));
+    if args.keys().any(|key| key != "query" && key != "limit") {
+        return Err(invalid("unknown argument"));
+    }
+    let query = args
+        .get("query")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("query must be a string"))?;
+    if query.trim().is_empty() || query.len() > 256 {
+        return Err(invalid("query length must be 1-256 bytes"));
+    }
+    let limit = args
+        .get("limit")
+        .map(Value::as_u64)
+        .unwrap_or(Some(10))
+        .filter(|limit| (1..=10).contains(limit))
+        .ok_or_else(|| invalid("limit must be an integer between 1 and 10"))?
+        as usize;
+
     let tokens = |text: &str| -> BTreeSet<String> {
         text.split(|ch: char| !ch.is_alphanumeric())
             .filter(|term| term.chars().count() >= 2)
@@ -268,8 +290,7 @@ fn search_memory(context: &CharacterContext, query: &str, limit: usize) -> Strin
             .collect()
     };
     let terms = tokens(query);
-    let mut ranked = context
-        .memories
+    let mut ranked = memories
         .iter()
         .filter(|record| record.kind == MemoryKind::Fact && record.state == MemoryState::Active)
         .filter_map(|record| {
@@ -295,11 +316,11 @@ fn search_memory(context: &CharacterContext, query: &str, limit: usize) -> Strin
         answer.push_str(&line);
         count += 1;
     }
-    if count == 0 {
+    Ok(if count == 0 {
         "No matching memories".into()
     } else {
         answer
-    }
+    })
 }
 
 fn evaluate(expression: &str) -> Result<f64, &'static str> {
@@ -476,10 +497,8 @@ mod tests {
         assert!(settings.memory_search);
         assert!(!settings.load_skill);
 
-        let availability = |settings| ToolAvailability {
-            settings,
-            executor: GameExecutor::Unity,
-            skill_runtime: Some(&runtime),
+        let availability = |settings| {
+            ToolAvailability::for_turn(settings, CharacterId::Kind, GameExecutor::Unity, Some(&runtime))
         };
         let fallback = availability(&settings).skill_sections().join("\n");
         assert!(fallback.contains("Payload tv.power"));
@@ -506,6 +525,66 @@ mod tests {
         assert!(eager.starts_with("[LOADED SKILLS]"));
         assert_eq!(eager.matches("Payload tv.power").count(), 1);
         assert!(ToolAvailability::for_settings(&settings).skill_sections().is_empty());
+    }
+
+    #[test]
+    fn memory_search_defaults_to_ten_active_results_and_respects_explicit_limits() {
+        let mut records: Vec<MemoryRecord> = (0..12)
+            .map(|i| serde_json::from_value(serde_json::json!({
+                "id": format!("00000000-0000-0000-0000-{i:012}"),
+                "priority": "high",
+                "content": format!("Cherry tea {i}"),
+            })).unwrap())
+            .collect();
+        records[0].state = MemoryState::Deleted;
+        records[1].state = MemoryState::Forgotten;
+        let mut args = serde_json::json!({"query":"cherry"});
+        let result = memory_search(&records, args.as_object().unwrap()).unwrap();
+        assert_eq!(result.matches("Cherry tea").count(), 10);
+        assert!(!result.contains("Cherry tea 0\n"));
+        assert!(!result.contains("Cherry tea 1\n"));
+        args["limit"] = Value::from(1);
+        let result = memory_search(&records, args.as_object().unwrap()).unwrap();
+        assert_eq!(result.matches("Cherry tea").count(), 1);
+        args["limit"] = Value::from(0);
+        assert!(memory_search(&records, args.as_object().unwrap()).is_err());
+    }
+
+    #[test]
+    fn memory_search_policy_matches_every_advertisement_and_call_admission() {
+        use crate::game_context::HardcoreTurnScope;
+        use crate::identity::{BranchId, SessionId};
+
+        let mut settings = crate::settings::AppSettings::initial_profile().tools;
+        let mut runtime = GameRuntimeContext {
+            executor: GameExecutor::Unity,
+            ..Default::default()
+        };
+        let check = |settings: &ToolSettings, actor, runtime: &GameRuntimeContext, expected| {
+            let tools = ToolAvailability::for_turn(settings, actor, runtime.executor, Some(runtime));
+            assert_eq!(tools.supports("memory_search"), expected);
+            assert_eq!(native_definitions(tools).iter().any(|d| d["name"] == "memory_search"), expected);
+            assert_eq!(advertisement(tools).is_some_and(|s| s.contains("memory_search")), expected);
+            let schema = response_schema(tools);
+            let names = &schema["properties"]["tool_call"]["properties"]["name"]["enum"];
+            assert_eq!(names.as_array().is_some_and(|v| v.iter().any(|n| n == "memory_search")), expected);
+        };
+        check(&settings, CharacterId::Kind, &runtime, true);
+        check(&settings, CharacterId::GameMaster, &runtime, false);
+        runtime.hardcore_scope = Some(HardcoreTurnScope {
+            session_id: SessionId::new(),
+            branch_id: BranchId::new(),
+            actor_instance_id: "fixture".into(),
+            character_id: CharacterId::Kind,
+            epoch: 1,
+        });
+        check(&settings, CharacterId::Kind, &runtime, false);
+        runtime.hardcore_scope = None;
+        check(&settings, CharacterId::Kind, &runtime, true);
+        settings.memory_search = false;
+        settings.calculator = true;
+        check(&settings, CharacterId::Kind, &runtime, false);
+        assert!(settings.supports("calculator"));
     }
 
     #[test]

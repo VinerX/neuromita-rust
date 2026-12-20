@@ -211,10 +211,6 @@ async fn disabled_and_intermediate_effects_fail_without_followup() {
 async fn memory_search_reads_only_captured_character_facts() {
     let _serial = SERIAL.lock().await;
     let (app, mut rx) = start().await;
-    SettingsApi::edit::<ToolSettings>(|tools| {
-        tools.enabled = true;
-    })
-    .unwrap();
     let presenter = &app.presenter().characters;
     presenter
         .edit_memories(
@@ -239,8 +235,9 @@ async fn memory_search_reads_only_captured_character_facts() {
         .await
         .unwrap();
     let request = reply();
-    receive(&mut rx)
-        .await
+    let first = receive(&mut rx).await;
+    assert!(first.input.tool_settings.supports("memory_search"));
+    first
         .respond
         .send(call(
             "memory_search",
@@ -259,6 +256,31 @@ async fn memory_search_reads_only_captured_character_facts() {
         finished(&request).await.state,
         RequestState::Finished(RequestOutcome::Success(_))
     ));
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn refused_memory_search_cannot_start_a_continuation() {
+    let _serial = SERIAL.lock().await;
+    let (app, mut rx) = start().await;
+    SettingsApi::edit::<ToolSettings>(|tools| {
+        tools.memory_search = false;
+        tools.calculator = true;
+    })
+    .unwrap();
+    let request = reply();
+    let first = receive(&mut rx).await;
+    assert!(first.input.tool_settings.supports("calculator"));
+    assert!(!first.input.tool_settings.supports("memory_search"));
+    first
+        .respond
+        .send(call("memory_search", serde_json::json!({"query":"tea"})))
+        .unwrap();
+    assert!(matches!(
+        finished(&request).await.state,
+        RequestState::Finished(RequestOutcome::TextGenerationFailed(_))
+    ));
+    assert!(rx.try_recv().is_err());
     app.shutdown().await.unwrap();
 }
 

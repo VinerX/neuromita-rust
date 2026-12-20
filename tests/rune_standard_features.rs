@@ -241,6 +241,17 @@ fn fresh_profiles_enable_memory_search_and_old_profiles_keep_their_tool_policy()
             .tools
     };
     assert!(!decode(&stored).enabled);
+    stored["settings"]["tools"] = serde_json::json!({"enabled": true, "memory_search": false});
+    let opted_out = decode(&stored);
+    assert!(opted_out.enabled);
+    assert!(!opted_out.memory_search);
+    assert!(!opted_out.supports("memory_search"));
+    stored["settings"]["tools"] = serde_json::to_value(&opted_out).unwrap();
+    assert_eq!(decode(&stored), opted_out);
+    stored["settings"]["tools"] = serde_json::json!({"enabled": true});
+    assert!(decode(&stored).supports("memory_search"));
+    stored["settings"]["tools"]["max_depth"] = serde_json::json!(0);
+    assert!(!decode(&stored).supports("memory_search"));
     stored["settings"].as_object_mut().unwrap().remove("tools");
     assert!(!decode(&stored).enabled);
 }
