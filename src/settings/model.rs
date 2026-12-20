@@ -348,6 +348,40 @@ pub struct HistoryGenerationSettings {
     pub max_content_chars: u16,
     /// Recent conversational messages retained verbatim when History RAG is enabled.
     pub active_messages: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query_tail: Option<HistoryQueryTail>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryQueryRole {
+    Player,
+    #[default]
+    Conversation,
+    Assistant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HistoryQueryTail {
+    pub messages: u8,
+    pub role: HistoryQueryRole,
+    pub max_chars_per_message: u16,
+}
+
+impl HistoryQueryTail {
+    pub const MAX_MESSAGES: u8 = 3;
+    pub const MAX_CHARS_PER_MESSAGE: u16 = 1200;
+}
+
+impl Default for HistoryQueryTail {
+    fn default() -> Self {
+        Self {
+            messages: 2,
+            role: HistoryQueryRole::Conversation,
+            max_chars_per_message: Self::MAX_CHARS_PER_MESSAGE,
+        }
+    }
 }
 
 impl Default for HistoryGenerationSettings {
@@ -357,6 +391,7 @@ impl Default for HistoryGenerationSettings {
             max_results: 4,
             max_content_chars: 600,
             active_messages: 8,
+            query_tail: None,
         }
     }
 }
@@ -370,6 +405,17 @@ impl HistoryGenerationSettings {
             return Err(SettingsError::Validation(
                 "history generation requires 1..=8 results, 64..=1200 characters and 1..=64 active messages".into(),
             ));
+        }
+        if let Some(tail) = self.query_tail
+            && (tail.messages > HistoryQueryTail::MAX_MESSAGES
+                || !(1..=HistoryQueryTail::MAX_CHARS_PER_MESSAGE)
+                    .contains(&tail.max_chars_per_message))
+        {
+            return Err(SettingsError::Validation(format!(
+                "history query tail requires 0..={} messages and 1..={} characters per message",
+                HistoryQueryTail::MAX_MESSAGES,
+                HistoryQueryTail::MAX_CHARS_PER_MESSAGE,
+            )));
         }
         Ok(())
     }

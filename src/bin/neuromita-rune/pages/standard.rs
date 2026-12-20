@@ -1,6 +1,6 @@
 //! Standard settings pages; all writable controls address the existing Core owners.
 use super::super::{settings_kit as sk, standard_state::{Number, ModelsEdit, StandardSurface, McpIntent}, features::standard_controls::{ControlEdit, MinigameField}, state::{Page,State}, strings, theme::*};
-use neuromita::{localization::i18n, presentation::{ReleaseLoadState}, settings::{AppSettings,HistoryGenerationMode}, updater::check::{NativeUpdateResult as U,NativeDownloadResult as D}};
+use neuromita::{localization::i18n, presentation::{ReleaseLoadState}, settings::{AppSettings,HistoryGenerationMode,HistoryQueryRole}, updater::check::{NativeUpdateResult as U,NativeDownloadResult as D}};
 use rune::{El,col,row};
 mod reminders;
 mod beats;
@@ -175,12 +175,51 @@ fn knowledge_policy(s: &State, selection: &neuromita::settings::NativeKnowledgeS
     body
 }
 
+fn history_query_tail(s: &State, v: &AppSettings) -> El {
+    let history = v.history_generation;
+    let enabled = history.mode != HistoryGenerationMode::Off;
+    let configured = history.query_tail.is_some();
+    let mut body = col().w_full().gap(8.0).child(models_toggle(
+        s,
+        "rag-tail-enabled",
+        local(s, "Настраивать хвост запроса RAG", "Customize the RAG query tail"),
+        configured,
+        enabled,
+        ModelsEdit::QueryTailEnabled { observed: configured },
+    ));
+    if let Some(tail) = history.query_tail {
+        let options = [
+            (HistoryQueryRole::Player, "player", "Игрок", "Player"),
+            (HistoryQueryRole::Conversation, "conversation", "Игрок и Мита", "Player and Mita"),
+            (HistoryQueryRole::Assistant, "assistant", "Мита", "Mita"),
+        ];
+        body = body
+            .child(number(s, Number::RagTailMessages, local(s, "Недавние реплики в запросе", "Recent messages in query")))
+            .child(number(s, Number::RagTailChars, local(s, "Символов на реплику", "Characters per message")))
+            .child(sk::ink(local(s, "Чьи реплики добавлять", "Which messages to include")))
+            .child(row().w_full().gap(6.0).children(options.into_iter().map(|(role, key, ru, en)| {
+                let stamp = s.standard_stamp(StandardSurface::Rag);
+                let selected = role == tail.role;
+                let edit = ModelsEdit::QueryTailRole { observed: tail.role, next: role };
+                sk::button_enabled(
+                    &format!("rag-tail-{key}"), local(s, ru, en), None, selected,
+                    enabled && s.standard_editable() && tail.messages > 0 && !selected,
+                    std::convert::identity,
+                )
+                .on_press(move |s: &mut State| s.models_edit_at(stamp, edit))
+                .build()
+            })));
+    }
+    body
+}
+
 pub fn models(s:&State,v:&AppSettings,layer:&mut Vec<El>)->El{
     let history=v.history_generation;let stamp=s.standard_stamp(StandardSurface::Rag);let modes=[(HistoryGenerationMode::Off,"Off"),(HistoryGenerationMode::Keyword,"Keyword"),(HistoryGenerationMode::Fts,"FTS"),(HistoryGenerationMode::Vector,"Vector"),(HistoryGenerationMode::Fusion,"Fusion")];
     let rag=col().gap(8.0).child(sk::ink(local(s,"Режим поиска по истории","History retrieval mode"))).child(row().gap(6.0).children(modes.into_iter().map(|(mode,title)|{let available=s.standard_editable()&&super::super::features::knowledge::KnowledgeFeature::mode_available(mode,history.mode,v.native_knowledge.0.is_some());sk::button_enabled(&format!("models-rag-{title}"),title.into(),None,mode==history.mode,available, std::convert::identity).on_press(move|s:&mut State|if available{s.knowledge_mode_at(stamp,history.mode,mode);}).build()})))
         .child(number(s,Number::Results,local(s,"Макс. результатов RAG","Maximum RAG results")))
         .child(number(s,Number::Content,local(s,"Символов на результат","Characters per result")))
         .child(number(s,Number::Window,local(s,"Активные сообщения","Active messages")))
+        .child(history_query_tail(s, v))
         .child(knowledge_model(s, v, neuromita::ai_runtime::AiService::Embedding, layer))
         .child(knowledge_model(s, v, neuromita::ai_runtime::AiService::Reranker, layer))
         .child(v.native_knowledge.0.as_ref().map(|selection| knowledge_policy(s, selection)).unwrap_or_else(rune::el))

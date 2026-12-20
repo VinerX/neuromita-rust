@@ -219,21 +219,35 @@ fn minigame_delta_preserves_current_unrelated_fields_and_checks_availability() {
 }
 
 #[test]
-fn camera_delta_preserves_other_capture_values_and_checks_both_flags() {
+fn camera_delta_preserves_modes_and_checks_availability() {
     use neuromita::{presentation::StandardSettingsEdit, settings::AppSettings};
-    use standard_controls::{Candidate, ControlEdit};
+    use standard_controls::{Candidate, ControlEdit, GameCameraField};
     let mut current = AppSettings::initial_profile();
     current.capture.game_camera.enabled = true;
     current.capture.game_camera.on_demand = true;
+    current.capture.game_camera.continuous = true;
     current.capture.game_camera.frames_to_send = 7;
-    let edit = ControlEdit::GameCamera { enabled: true, on_demand: true };
-    let Some(Candidate::Standard(StandardSettingsEdit::Capture(next))) = edit.candidate(&current) else { panic!("expected capture delta") };
+
+    let master = ControlEdit::GameCamera { field: GameCameraField::Enabled, observed: true };
+    let Some(Candidate::Standard(StandardSettingsEdit::Capture(next))) = master.candidate(&current) else {
+        panic!("expected capture delta");
+    };
     let mut expected = current.capture.clone();
     expected.game_camera.enabled = false;
+    assert_eq!(next, expected);
+
+    let on_demand = ControlEdit::GameCamera { field: GameCameraField::OnDemand, observed: true };
+    let Some(Candidate::Standard(StandardSettingsEdit::Capture(next))) = on_demand.candidate(&current) else {
+        panic!("expected capture delta");
+    };
+    let mut expected = current.capture.clone();
     expected.game_camera.on_demand = false;
     assert_eq!(next, expected);
-    current.capture.game_camera.on_demand = false;
-    assert!(edit.candidate(&current).is_none());
+    current.capture = next;
+    assert!(on_demand.candidate(&current).is_none());
+    current.capture.game_camera.on_demand = true;
+    current.capture.game_camera.enabled = false;
+    assert!(on_demand.candidate(&current).is_none());
 }
 
 #[test]

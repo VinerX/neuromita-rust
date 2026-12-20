@@ -13,7 +13,10 @@ use neuromita::{
     request::{
         InitiateRequest, ReplyRequest, RequestOutcome, RequestSource, RequestState, UserInput,
     },
-    settings::{HistoryGenerationMode, HistoryGenerationSettings, SettingsApi},
+    settings::{
+        HistoryGenerationMode, HistoryGenerationSettings, HistoryQueryRole, HistoryQueryTail,
+        SettingsApi,
+    },
 };
 use tokio::{
     sync::{mpsc, oneshot},
@@ -198,6 +201,62 @@ async fn generation_history_is_opt_in_captured_at_admission_and_scoped_to_live_c
         result.state,
         RequestState::Finished(RequestOutcome::Success(_))
     ));
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn configured_query_tail_selects_archived_evidence_from_active_dialogue_roles() {
+    let _lock = ONE_APP.lock().await;
+    let (tx, mut calls) = mpsc::unbounded_channel();
+    let app = ApplicationLifecycle::start(config(tx)).await.unwrap();
+    let character = CharacterId::Crazy;
+
+    for text in [
+        "Aquamarine was hidden under the bench",
+        "Cardamom was stored in the cupboard",
+        "The sun is setting",
+        "Time for a short break",
+        "Look over there",
+        "Back in a minute",
+        "Almost ready",
+        "Let's continue",
+    ] {
+        ChatApi::publish_message(character, UserInput::new(text.into()).unwrap()).unwrap();
+    }
+    let cue = ChatApi::publish_message(
+        character,
+        UserInput::new("Aquamarine".into()).unwrap(),
+    )
+    .unwrap();
+    let request = ChatApi::reply(ReplyRequest::new(character, cue, RequestSource::Presenter))
+        .unwrap();
+    next_call(&mut calls).await.reply.send("Cardamom".into()).unwrap();
+    let finished = timeout(Duration::from_secs(5), request.wait()).await.unwrap().unwrap();
+    assert!(matches!(finished.state, RequestState::Finished(RequestOutcome::Success(_))));
+
+    for (role, messages, max_chars, finds_player, finds_mita) in [
+        (HistoryQueryRole::Player, 1, 1200, true, false),
+        (HistoryQueryRole::Player, 1, 5, false, false),
+        (HistoryQueryRole::Assistant, 3, 1200, false, true),
+        (HistoryQueryRole::Conversation, 0, 1200, false, false),
+    ] {
+        let settings = SettingsApi::snapshot::<HistoryGenerationSettings>().unwrap();
+        SettingsApi::replace(settings.revision, HistoryGenerationSettings {
+            mode: HistoryGenerationMode::Keyword,
+            query_tail: Some(HistoryQueryTail { role, messages, max_chars_per_message: max_chars }),
+            ..settings.value
+        }).unwrap();
+        let request = ChatApi::initiate(InitiateRequest::new(
+            character, "Remind me", RequestSource::Presenter,
+        )).unwrap();
+        let call = next_call(&mut calls).await;
+        let evidence = call.input.prepared_knowledge.as_deref().unwrap_or("");
+        assert_eq!(evidence.contains("hidden under the bench"), finds_player, "{role:?}: {evidence}");
+        assert_eq!(evidence.contains("stored in the cupboard"), finds_mita, "{role:?}: {evidence}");
+        call.reply.send("Understood".into()).unwrap();
+        let finished = timeout(Duration::from_secs(5), request.wait()).await.unwrap().unwrap();
+        assert!(matches!(finished.state, RequestState::Finished(RequestOutcome::Success(_))));
+    }
     app.shutdown().await.unwrap();
 }
 

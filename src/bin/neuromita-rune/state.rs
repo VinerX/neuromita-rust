@@ -3519,6 +3519,47 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
     }
 
     #[test]
+    fn rag_query_tail_controls_save_to_the_profile() {
+        use neuromita::settings::{HistoryGenerationMode, HistoryQueryRole, SettingsArea};
+
+        let _exclusive = crate::CORE_TEST_MUTEX.blocking_lock();
+        let profile = Profile(std::env::temp_dir().join(format!("rune-rag-tail-{}", uuid::Uuid::new_v4())));
+        std::fs::create_dir(&profile.0).unwrap();
+        let (mut rt, rx) = open(&profile);
+        wait_for(&mut rt, &rx, |s| s.selection.is_some() && s.settings.is_some());
+        rt.update_if(|s, _| {
+            s.select_settings_tab(super::super::settings_state::Tab::Section(SettingsArea::Models));
+            s.set_settings_section_open("models-rag", true);
+            true
+        });
+        tap_select_option(&mut rt, "models-rag-Keyword");
+        wait_for(&mut rt, &rx, |s| s.settings.as_ref().is_some_and(|v| {
+            v.values.history_generation.mode == HistoryGenerationMode::Keyword
+                && v.persisted_revision == Some(v.revision)
+        }) && !s.settings_locked());
+        tap_select_option(&mut rt, "rag-tail-enabled");
+        wait_for(&mut rt, &rx, |s| s.settings.as_ref().is_some_and(|v| {
+            v.values.history_generation.query_tail.is_some()
+                && v.persisted_revision == Some(v.revision)
+        }) && !s.settings_locked());
+        tap_select_option(&mut rt, "rag-tail-assistant");
+        wait_for(&mut rt, &rx, |s| s.settings.as_ref().is_some_and(|v| {
+            v.values.history_generation.query_tail.is_some_and(|tail| tail.role == HistoryQueryRole::Assistant)
+                && v.persisted_revision == Some(v.revision)
+        }) && !s.settings_locked());
+        Screenshots::new().capture_at(&mut rt, "rag-query-tail", Some("rag-tail-assistant"));
+
+        drop(rt);
+        drop(rx);
+        let (mut rt, rx) = open(&profile);
+        wait_for(&mut rt, &rx, |s| s.settings.as_ref().is_some_and(|v| {
+            v.values.history_generation.query_tail.is_some_and(|tail| {
+                tail.role == HistoryQueryRole::Assistant && tail.messages == 2
+            })
+        }));
+    }
+
+    #[test]
     fn tv_observation_settings_and_chat_render() {
         let _exclusive=crate::CORE_TEST_MUTEX.blocking_lock();
         use neuromita::{

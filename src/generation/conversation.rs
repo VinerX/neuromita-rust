@@ -6,6 +6,7 @@ use crate::{
     identity::{CharacterId, EventId},
     interaction::TurnIntent,
     knowledge::history_window::HistoryWindow,
+    settings::{HistoryQueryRole, HistoryQueryTail},
     timeline::{
         ContextAnchor,
         domain::MessageRole,
@@ -290,10 +291,53 @@ impl LlmConversation {
             TurnIntent::Initiate => None,
         };
         let (messages, _) = project_history(&context.view, context.character_id, focus);
-        Self::build_memory_query(context, &messages)
+        let mut query = Self::memory_query_base(context);
+        for message in messages.iter().rev().take(3) {
+            query.push(' ');
+            query.push_str(&message.text);
+        }
+        if query.trim().is_empty() {
+            query.push_str(&context.description);
+        }
+        query
     }
 
-    fn build_memory_query(context: &CharacterContext, recent_messages: &[LlmMessage]) -> String {
+    pub(crate) fn history_query(
+        context: &CharacterContext,
+        window: &HistoryWindow,
+        focus: Option<EventId>,
+        tail: HistoryQueryTail,
+    ) -> String {
+        let mut query = Self::memory_query_base(context);
+        let recent = context.view.messages().into_iter().rev().filter_map(|message| {
+            let role_matches = match (tail.role, message.role) {
+                (HistoryQueryRole::Conversation, MessageRole::User | MessageRole::Assistant)
+                | (HistoryQueryRole::Player, MessageRole::User)
+                | (HistoryQueryRole::Assistant, MessageRole::Assistant) => true,
+                _ => false,
+            };
+            let text = message.content.trim();
+            if !role_matches
+                || Some(message.event_id) == focus
+                || !window.is_active(message.event_id)
+                || message.speaker.as_deref() == Some("World")
+                || text.is_empty()
+            {
+                return None;
+            }
+            Some(text.chars().take(usize::from(tail.max_chars_per_message)).collect::<String>())
+        });
+        for text in recent.take(usize::from(tail.messages)) {
+            query.push('\n');
+            query.push_str(&text);
+        }
+        if query.trim().is_empty() {
+            query.push_str(&context.description);
+        }
+        query.chars().take(2048).collect()
+    }
+
+    fn memory_query_base(context: &CharacterContext) -> String {
         let mut memory_query = context.current_input.to_string();
         if let Some(cause) = &context.focus.reaction
             && let Some(description) = &cause.description
@@ -327,13 +371,6 @@ impl LlmConversation {
                         .push_str(&serde_json::Value::Object(event.payload.clone()).to_string());
                 }
             }
-        }
-        for message in recent_messages.iter().rev().take(3) {
-            memory_query.push(' ');
-            memory_query.push_str(&message.text);
-        }
-        if memory_query.trim().is_empty() {
-            memory_query.push_str(&context.description);
         }
         memory_query
     }

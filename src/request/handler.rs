@@ -240,8 +240,18 @@ impl MessageHandler {
             }
             response = async {
                 let knowledge = self.knowledge.read().await.map_err(|error| GenerationError::Response(format!("knowledge runtime unavailable: {error}")))?;
-                let query = LlmConversation::memory_query(&context);
                 let history_policy = settings.values.history_generation;
+                let focus = match context.focus.intent {
+                    TurnIntent::Reply(id) | TurnIntent::React(id) => Some(id),
+                    TurnIntent::Initiate => None,
+                };
+                let history_window = (history_policy.mode != HistoryGenerationMode::Off).then(|| {
+                    HistoryWindow::capture(&context.view, focus, usize::from(history_policy.active_messages))
+                });
+                let query = match (history_window.as_ref(), history_policy.query_tail) {
+                    (Some(window), Some(tail)) => LlmConversation::history_query(&context, window, focus, tail),
+                    _ => LlmConversation::memory_query(&context),
+                };
                 let checks_knowledge = !knowledge.is_lexical() || history_policy.mode != HistoryGenerationMode::Off;
                 let latest = matches!(message.at(), crate::timeline::ContextPosition::Latest);
                 if checks_knowledge {
@@ -261,16 +271,12 @@ impl MessageHandler {
                             format!("knowledge retrieval failed: {error}")
                         ))?
                 };
-                let mut history_window = None;
-                if history_policy.mode != HistoryGenerationMode::Off {
-                    let focus = match context.focus.intent {
-                        TurnIntent::Reply(id) | TurnIntent::React(id) => Some(id),
-                        TurnIntent::Initiate => None,
+                if let Some(window) = history_window.as_ref() {
+                    let history_query = if history_policy.query_tail.is_some() {
+                        query.clone()
+                    } else {
+                        query.chars().take(512).collect()
                     };
-                    let window = HistoryWindow::capture(
-                        &context.view, focus, usize::from(history_policy.active_messages),
-                    );
-                    let history_query = query.chars().take(512).collect::<String>();
                     let bounds = HistorySearchConfig {
                         limit: usize::from(history_policy.max_results),
                         max_content_chars: usize::from(history_policy.max_content_chars),
@@ -281,7 +287,7 @@ impl MessageHandler {
                         islands: &context.memory_islands,
                         relations: &context.memory_relations,
                         view: &context.view,
-                        window: &window,
+                        window,
                         query: &history_query,
                         bounds,
                     };
@@ -301,14 +307,14 @@ impl MessageHandler {
                         let history_result = match history_policy.mode {
                             HistoryGenerationMode::Off => unreachable!(),
                             HistoryGenerationMode::Keyword => {
-                                search_archived_history(context.character_id, &context.view, &window, &history_query, config)
+                                search_archived_history(context.character_id, &context.view, window, &history_query, config)
                             }
                             HistoryGenerationMode::Fts => {
-                                search_archived_history_fts(context.character_id, &context.view, &window, &history_query, config)
+                                search_archived_history_fts(context.character_id, &context.view, window, &history_query, config)
                             }
                             HistoryGenerationMode::Vector | HistoryGenerationMode::Fusion => {
                                 knowledge.search_archived_history_semantic_at(
-                                    context.character_id, &context.view, &window, &history_query,
+                                    context.character_id, &context.view, window, &history_query,
                                     SemanticHistorySearchConfig {
                                         bounds: config,
                                         mode: if history_policy.mode == HistoryGenerationMode::Vector {
@@ -338,7 +344,7 @@ impl MessageHandler {
                                 "combined generation evidence rejected: {error}"
                             )))?;
                         } else if let Some(evidence) = render_archived_history_evidence(
-                            context.character_id, &context.view, &window, &history_result,
+                            context.character_id, &context.view, window, &history_result,
                             usize::from(history_policy.max_results),
                             usize::from(history_policy.max_content_chars),
                         ).map_err(|error| GenerationError::Response(format!(
@@ -350,9 +356,8 @@ impl MessageHandler {
                             }
                         }
                     }
-                    history_window = Some(window);
                 }
-                if history_policy.mode != HistoryGenerationMode::Off {
+                if history_window.is_some() {
                     let latest = character.memories().await.map_err(|error| {
                         GenerationError::Response(format!("history selection check failed: {error}"))
                     })?;

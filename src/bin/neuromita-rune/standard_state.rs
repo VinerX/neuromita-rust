@@ -3,7 +3,7 @@ use super::{settings_state::Edit, state::{Connection,State}, components::scoped_
 use neuromita::{
     ai_runtime::AiService,
     retrieval_contract::FusionMode,
-    settings::NativeKnowledgeSelection,
+    settings::{HistoryQueryRole, HistoryQueryTail, NativeKnowledgeSelection},
 };
 use neuromita::{presentation::StandardSettingsEdit as Section, settings::{AppSettings,HistoryGenerationMode,McpSettings}};
 use rune::TextEdit;
@@ -16,7 +16,7 @@ pub(super) enum Number {
     ScreenQuality, ScreenWidth, ScreenHeight,
     WebcamQuality, WebcamWidth, WebcamHeight,
     GameCameraFrames, GameCameraInterval, GameCameraBuffer, GameCameraQuality,
-    RagCache, RagRrfK, RagMinMethods, RagRerankWeight, RagRerankLimit,
+    RagTailMessages, RagTailChars, RagCache, RagRrfK, RagMinMethods, RagRerankWeight, RagRerankLimit,
 }
 
 enum NumericChange {
@@ -25,13 +25,13 @@ enum NumericChange {
 }
 
 impl Number {
-    const ALL: [Self; 22] = [
+    const ALL: [Self; 24] = [
         Self::ChatFont, Self::BubbleWidth, Self::ToolDepth, Self::Dedup,
         Self::Results, Self::Content, Self::Window,
         Self::ScreenQuality, Self::ScreenWidth, Self::ScreenHeight,
         Self::WebcamQuality, Self::WebcamWidth, Self::WebcamHeight,
         Self::GameCameraFrames, Self::GameCameraInterval, Self::GameCameraBuffer, Self::GameCameraQuality,
-        Self::RagCache, Self::RagRrfK, Self::RagMinMethods, Self::RagRerankWeight, Self::RagRerankLimit,
+        Self::RagTailMessages, Self::RagTailChars, Self::RagCache, Self::RagRrfK, Self::RagMinMethods, Self::RagRerankWeight, Self::RagRerankLimit,
     ];
     pub fn key(self) -> &'static str {
         match self {
@@ -45,6 +45,7 @@ impl Number {
             Self::GameCameraInterval => "game-camera-interval",
             Self::GameCameraBuffer => "game-camera-buffer",
             Self::GameCameraQuality => "game-camera-quality",
+            Self::RagTailMessages => "rag-tail-messages", Self::RagTailChars => "rag-tail-chars",
             Self::RagCache => "rag-cache", Self::RagRrfK => "rag-rrf-k",
             Self::RagMinMethods => "rag-min-methods", Self::RagRerankWeight => "rag-reranker-weight",
             Self::RagRerankLimit => "rag-reranker-limit",
@@ -55,7 +56,8 @@ impl Number {
             Self::ChatFont | Self::BubbleWidth => StandardSurface::Chat,
             Self::ToolDepth => StandardSurface::Request,
             Self::Dedup => StandardSurface::Memory,
-            Self::Results | Self::Content | Self::Window | Self::RagCache | Self::RagRrfK
+            Self::Results | Self::Content | Self::Window | Self::RagTailMessages | Self::RagTailChars
+                | Self::RagCache | Self::RagRrfK
                 | Self::RagMinMethods | Self::RagRerankWeight | Self::RagRerankLimit => StandardSurface::Rag,
             Self::ScreenQuality | Self::ScreenWidth | Self::ScreenHeight => StandardSurface::Screen,
             Self::WebcamQuality | Self::WebcamWidth | Self::WebcamHeight => StandardSurface::Webcam,
@@ -76,6 +78,8 @@ impl Number {
                 let range = neuromita::settings::GameCameraSettings::INTERVAL_MS;
                 (*range.start(), *range.end(), 500)
             },
+            Self::RagTailMessages => (0, HistoryQueryTail::MAX_MESSAGES.into(), 1),
+            Self::RagTailChars => (1, HistoryQueryTail::MAX_CHARS_PER_MESSAGE.into(), 50),
             Self::RagCache => (1, 32768, 128),
             Self::RagRrfK => (1, u32::MAX, 1),
             Self::RagMinMethods => (1, 4, 1),
@@ -92,6 +96,8 @@ impl Number {
             Self::Results => v.history_generation.max_results.into(),
             Self::Content => v.history_generation.max_content_chars.into(),
             Self::Window => v.history_generation.active_messages.into(),
+            Self::RagTailMessages => v.history_generation.query_tail.unwrap_or_default().messages.into(),
+            Self::RagTailChars => v.history_generation.query_tail.unwrap_or_default().max_chars_per_message.into(),
             Self::ScreenQuality => v.capture.jpeg_quality.into(),
             Self::ScreenWidth => v.capture.screen_size.width.into(),
             Self::ScreenHeight => v.capture.screen_size.height.into(),
@@ -157,12 +163,14 @@ impl Number {
         Self::BubbleWidth=>{let mut p=v.interface.chat_presentation;p.max_bubble_width=n as u16;Section::ChatPresentation(p)},
         Self::ToolDepth=>{let mut p=v.tools.clone();p.max_depth=n as u8;Section::Tools(p)},
         Self::Dedup=>{let mut p=v.memory;p.threshold_per_mille=n as u16;Section::Memory(p)},
-        Self::Results | Self::Content | Self::Window => {
+        Self::Results | Self::Content | Self::Window | Self::RagTailMessages | Self::RagTailChars => {
             let mut next = v.history_generation;
             match self {
                 Self::Results => next.max_results = n as u8,
                 Self::Content => next.max_content_chars = n as u16,
                 Self::Window => next.active_messages = n as u8,
+                Self::RagTailMessages => next.query_tail.as_mut()?.messages = n as u8,
+                Self::RagTailChars => next.query_tail.as_mut()?.max_chars_per_message = n as u16,
                 _ => unreachable!(),
             }
             Section::History(next)
@@ -332,11 +340,18 @@ pub(super) struct StandardStamp { surface: StandardSurface, navigation: u64, dis
 pub(super) enum ModelsEdit {
     Tools { field: ToolToggle, observed: bool },
     MemoryDedup { observed: bool },
+    QueryTailEnabled { observed: bool },
+    QueryTailRole { observed: HistoryQueryRole, next: HistoryQueryRole },
     Reminders(PolicyEdit),
 }
 impl ModelsEdit {
     pub fn surface(&self) -> StandardSurface {
-        match self { Self::Tools { .. } => StandardSurface::Request, Self::MemoryDedup { .. } => StandardSurface::Memory, Self::Reminders(_) => StandardSurface::Reminders }
+        match self {
+            Self::Tools { .. } => StandardSurface::Request,
+            Self::MemoryDedup { .. } => StandardSurface::Memory,
+            Self::QueryTailEnabled { .. } | Self::QueryTailRole { .. } => StandardSurface::Rag,
+            Self::Reminders(_) => StandardSurface::Reminders,
+        }
     }
     fn candidate(self, values: &AppSettings) -> Option<Section> {
         match self {
@@ -345,6 +360,25 @@ impl ModelsEdit {
                 let mut next = values.memory;
                 next.model_add_dedup_enabled = !observed;
                 Some(Section::Memory(next))
+            }
+            Self::QueryTailEnabled { observed }
+                if values.history_generation.mode != HistoryGenerationMode::Off
+                    && values.history_generation.query_tail.is_some() == observed =>
+            {
+                let mut history = values.history_generation;
+                history.query_tail = (!observed).then(HistoryQueryTail::default);
+                Some(Section::History(history))
+            }
+            Self::QueryTailRole { observed, next }
+                if values.history_generation.mode != HistoryGenerationMode::Off =>
+            {
+                let mut history = values.history_generation;
+                let tail = history.query_tail.as_mut()?;
+                if tail.role != observed || tail.messages == 0 {
+                    return None;
+                }
+                tail.role = next;
+                Some(Section::History(history))
             }
             Self::Reminders(edit) => edit.candidate(&values.reminders).map(Section::Reminders),
             _ => None,
@@ -390,6 +424,12 @@ impl State {
                     camera.enabled && (camera.on_demand || camera.continuous)
                 },
                 Number::Results|Number::Content|Number::Window=>v.history_generation.mode!=HistoryGenerationMode::Off,
+                Number::RagTailMessages | Number::RagTailChars => {
+                    v.history_generation.mode != HistoryGenerationMode::Off
+                        && v.history_generation.query_tail.is_some_and(|tail| {
+                            f == Number::RagTailMessages || tail.messages > 0
+                        })
+                },
                 f if f.is_knowledge() => !self.hub.busy() && f.knowledge_value(v.native_knowledge.0.as_ref()).is_some(),
                 _=>true,
             }
