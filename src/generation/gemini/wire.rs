@@ -113,6 +113,7 @@ pub(super) fn encode_with_memory(
 #[cfg(test)]
 fn fixture_input(context: CharacterContext) -> GenerationInput {
     GenerationInput {
+        turn_time: crate::generation::turn_context::local_now(),
         context,
         prompt: None,
         prepared_knowledge: None,

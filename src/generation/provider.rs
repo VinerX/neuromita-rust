@@ -133,6 +133,7 @@ pub use crate::turn::TurnProposal as ProposedResponse;
 /// No provider performs retrieval or chooses between semantic and lexical modes.
 #[derive(Clone)]
 pub struct GenerationInput {
+    pub(crate) turn_time: chrono::DateTime<chrono_tz::Tz>,
     pub context: CharacterContext,
     pub prompt: Option<PreparedPrompt>,
     pub prepared_knowledge: Option<String>,
@@ -341,6 +342,7 @@ impl ResponseGenerator {
             Some((target.clone(), captions.get(&target.event)?.clone()))
         });
         let mut input = GenerationInput {
+            turn_time: super::turn_context::local_now(),
             image_target: image_target.filter(|_| vision_text.is_none()),
             vision_text,
             history_image_keep_recent: request.history_image_keep_recent,

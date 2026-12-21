@@ -1727,6 +1727,12 @@ async fn model_memory_settings_capture_policy_through_live_generation() {
         .collect();
     assert_eq!(schemas.len(), 1);
     assert!(schemas[0]["properties"]["memory_add"].is_object());
+    let system = incoming.body["systemInstruction"]["parts"].to_string();
+    assert_eq!(system.matches("[First Encounter]").count(), 1);
+    assert_eq!(system.matches("[Current State]").count(), 1);
+    assert!(system.contains("Responding character: Crazy"));
+    assert!(system.contains("Latest speaker: Player"));
+    assert!(system.contains("Message recipient: Crazy"));
     incoming.respond.send(Reply::Structured(
         r#"{"segments":[{"text":"saved"}],"memory_add":["normal|The player prefers jasmine tea"]}"#,
     )).unwrap();
@@ -1749,6 +1755,10 @@ async fn model_memory_settings_capture_policy_through_live_generation() {
         .reply(CharacterId::Crazy, "Again".into())
         .unwrap();
     let pending_provider_call = server.next().await;
+    let system = pending_provider_call.body["systemInstruction"]["parts"].to_string();
+    assert!(!system.contains("[First Encounter]"));
+    assert_eq!(system.matches("[Current Dialogue Turn]").count(), 1);
+    assert_eq!(system.matches("[Current State]").count(), 1);
     SettingsApi::edit::<MemorySettings>(|value| value.model_add_dedup_enabled = false).unwrap();
     pending_provider_call.respond.send(Reply::Structured(
         r#"{"segments":[{"text":"updated"}],"memory_add":["high|The player really prefers jasmine tea"]}"#,
