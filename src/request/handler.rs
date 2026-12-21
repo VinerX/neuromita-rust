@@ -807,6 +807,10 @@ impl GenerationObserver for RecordObserver<'_> {
         self.record.stream_reset();
     }
 
+    fn tool_opener(&mut self, depth: usize, text: &str) -> bool {
+        self.record.queue_tool_opener(depth, text)
+    }
+
     fn tool_started(
         &mut self,
         name: &str,

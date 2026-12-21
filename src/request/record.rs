@@ -36,6 +36,8 @@ struct Execution {
     trace: Option<RequestTrace>,
     draft_text: Option<Arc<str>>,
     pending_terminal: Option<PendingTerminal>,
+    // Watch snapshots can coalesce multiple tools before GameLink wakes.
+    tool_openers: Option<Vec<(usize, String)>>,
 }
 
 #[derive(Clone)]
@@ -163,6 +165,10 @@ impl RequestRecord {
         if registry.upgrade().is_some_and(|registry| registry.archives_diagnostics()) {
             trace.enable_archive_capture();
         }
+        let tool_openers = message.game_context().filter(|game| {
+            game.interim_tool_speech && game.hardcore_scope.is_none()
+                && game.executor == crate::game_context::GameExecutor::Unity
+        }).map(|_| Vec::new());
         let exact_scope = message.game_context().and_then(|game| game.hardcore_scope.clone());
         Arc::new(Self {
             exact_scope,
@@ -175,6 +181,7 @@ impl RequestRecord {
                 trace: Some(trace),
                 draft_text: None,
                 pending_terminal: None,
+                tool_openers,
             }),
             updates,
             cancellation: CancellationToken::new(),
@@ -765,6 +772,27 @@ impl RequestRecord {
         snapshot.streamed_json = Some(Arc::from(combined));
         inner.snapshot = Arc::new(snapshot);
         self.updates.send_replace(Arc::clone(&inner.snapshot));
+    }
+
+    pub(crate) fn queue_tool_opener(&self, depth: usize, text: &str) -> bool {
+        let mut inner = self.inner.lock().expect("request mutex poisoned");
+        if self.cancellation.is_cancelled() || !matches!(
+            inner.snapshot.state, RequestState::Processing(ProcessingStage::GeneratingText)
+        ) {
+            return false;
+        }
+        let Some(queue) = &mut inner.tool_openers else { return false };
+        // Tool depth is validated by the generator. tool_started wakes observers.
+        queue.push((depth, text.to_owned()));
+        true
+    }
+
+    pub(crate) fn take_tool_openers(&self) -> Vec<(usize, String)> {
+        let mut inner = self.inner.lock().expect("request mutex poisoned");
+        if inner.cancel_reason.is_some() || matches!(inner.snapshot.state, RequestState::Cancelled) {
+            inner.tool_openers = None;
+        }
+        inner.tool_openers.as_mut().map(std::mem::take).unwrap_or_default()
     }
 
     pub(crate) fn tool_started(

@@ -1150,16 +1150,31 @@ async fn unity_novel_negotiates_protocol_and_preserves_visual_dialogue() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn legacy_unity_gets_tool_openers_once_in_terminal_dialogue() {
+    check_tool_openers(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opted_in_unity_gets_ordered_openers_before_final_and_no_replay() {
+    check_tool_openers(true).await;
+}
+
+async fn check_tool_openers(interim: bool) {
     use neuromita::generation::{StructuredResponse, ToolCall, ToolSettings};
     use neuromita::settings::SettingsApi;
     use tokio::{io::{AsyncWriteExt, BufReader}, net::TcpStream};
-    struct Calculator;
+    struct Calculator {
+        interim: bool,
+        finish: Arc<tokio::sync::Semaphore>,
+    }
     impl GenerationProvider for Calculator {
         fn kind(&self) -> ProviderKind { ProviderKind::Gemini }
         fn generate(&self, input: neuromita::generation::GenerationInput, _: ProviderTemplate) -> ProviderFuture<'_> {
+            let interim = self.interim;
+            let finish = self.finish.clone();
             Box::pin(async move {
-                if input.tool_history.is_empty() {
-                    let mut response = StructuredResponse::spoken("Сейчас проверю.");
+                // Every structured tool exchange contributes a call and a result.
+                if input.tool_history.is_empty() || (interim && input.tool_history.len() == 2) {
+                    let mut response = StructuredResponse::spoken(if input.tool_history.is_empty() { "Сейчас проверю." } else { "Перепроверю." });
                     response.tool_call = Some(ToolCall {
                         name: "calculator".into(),
                         args: json!({"expression":"2+3"}).as_object().unwrap().clone(),
@@ -1167,13 +1182,18 @@ async fn legacy_unity_gets_tool_openers_once_in_terminal_dialogue() {
                     });
                     return Ok(response);
                 }
+                assert_eq!(input.tool_history.len(), if interim { 4 } else { 2 });
                 assert!(input.tool_history.last().unwrap().text.contains('5'));
+                if interim {
+                    finish.acquire().await.unwrap().forget();
+                }
                 Ok(StructuredResponse::spoken("Пять."))
             })
         }
     }
     let _lock = TEST_LOCK.lock().await;
-    let mut config = config_with_provider(Arc::new(Calculator));
+    let finish = Arc::new(tokio::sync::Semaphore::new(0));
+    let mut config = config_with_provider(Arc::new(Calculator { interim, finish: finish.clone() }));
     config.game_link = Some(neuromita::game_link::GameLinkConfig::new("127.0.0.1:0".parse().unwrap()));
     let app = ApplicationLifecycle::start(config).await.unwrap();
     SettingsApi::edit::<ToolSettings>(|tools| {
@@ -1184,18 +1204,61 @@ async fn legacy_unity_gets_tool_openers_once_in_terminal_dialogue() {
     let mut reader = BufReader::new(read);
     write.write_all(b"{\"action\":\"hello\",\"client_role\":\"game\"}\n").await.unwrap();
     receive_unity(&mut reader, "hello_ack", false).await;
-    let task = json!({
+    let mut task = json!({
         "action":"create_task","req_id":Uuid::new_v4(),"type":"answer","character":"Kind","sender":"Player",
         "participants":["Kind"],"data":{"message":"Сколько два плюс три?"},"context":{}
     });
+    if interim {
+        task["interim_tool_speech"] = json!(true);
+    }
     write.write_all(format!("{task}\n").as_bytes()).await.unwrap();
-    let frame = receive_unity(&mut reader, "task_update", true).await;
+    let pending = receive_unity(&mut reader, "task_update", false).await;
+    assert_eq!(pending["status"], "PENDING", "{pending}");
+    let uid = pending["uid"].as_str().unwrap();
+    async fn next_dialogue(reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>) -> serde_json::Value {
+        use tokio::io::AsyncBufReadExt;
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).await.unwrap() > 0);
+                let frame: serde_json::Value = serde_json::from_str(&line).unwrap();
+                if frame["type"] != "loaded_settings" {
+                    return frame;
+                }
+            }
+        }).await.expect("missing dialogue frame")
+    }
+    if interim {
+        for (depth, text) in ["Сейчас проверю.", "Перепроверю."].iter().enumerate() {
+            let mut expected = json!({"type":"dialogue_interim", "uid":uid,
+                "opener_id":format!("{uid}:{depth}"), "phase":"pending", "text":text});
+            assert_eq!(next_dialogue(&mut reader).await, expected);
+            expected["phase"] = json!("ready");
+            expected["voiceover_path"] = json!("");
+            assert_eq!(next_dialogue(&mut reader).await, expected);
+        }
+        finish.add_permits(1);
+    }
+    let frame = next_dialogue(&mut reader).await;
     assert_eq!(frame["status"], "SUCCESS", "{frame}");
     let result = &frame["body"]["result"];
-    assert_eq!(result["response"], "Сейчас проверю. Пять.");
-    assert_eq!(result["segments"].as_array().unwrap().len(), 2);
-    assert_eq!(result["segments"][0], json!({"text":"Сейчас проверю."}));
-    assert_eq!(result["segments"][1]["text"], "Пять.");
+    if interim {
+        assert_eq!(result["response"], "Пять.");
+        assert_eq!(result["segments"].as_array().unwrap().len(), 1);
+        let (read, mut writer) = TcpStream::connect(app.game_link().unwrap().address()).await.unwrap().into_split();
+        let mut replay = BufReader::new(read);
+        writer.write_all(b"{\"action\":\"hello\",\"client_role\":\"game\"}\n").await.unwrap();
+        receive_unity(&mut replay, "hello_ack", false).await;
+        writer.write_all(format!("{task}\n").as_bytes()).await.unwrap();
+        let retried = next_dialogue(&mut replay).await;
+        assert_eq!(retried["status"], "SUCCESS", "{retried}");
+        assert_eq!(&retried["body"]["result"], result);
+    } else {
+        assert_eq!(result["response"], "Сейчас проверю. Пять.");
+        assert_eq!(result["segments"].as_array().unwrap().len(), 2);
+        assert_eq!(result["segments"][0], json!({"text":"Сейчас проверю."}));
+        assert_eq!(result["segments"][1]["text"], "Пять.");
+    }
     let view = app.character(CharacterId::Kind).unwrap().get_context(app.at()).await.unwrap();
     assert_eq!(view.view.messages().len(), 2);
     app.shutdown().await.unwrap();

@@ -439,7 +439,7 @@ impl ResponseGenerator {
                 if let Some(program) = &post_dsl {
                     program.filter_spoken_actions(&mut text);
                 }
-                if !text.trim().is_empty() {
+                if !text.trim().is_empty() && !observer.tool_opener(depth as usize, text.trim()) {
                     openers.push(crate::turn::ResponseSegment::spoken(text));
                 }
             }

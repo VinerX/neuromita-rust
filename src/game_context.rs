@@ -91,6 +91,8 @@ pub struct GameRuntimeContext {
     #[serde(skip)]
     /// Internally admitted observation required by this turn.
     pub current_observation: Option<crate::identity::EventId>,
+    #[serde(skip)]
+    pub interim_tool_speech: bool,
 }
 
 impl GameRuntimeContext {

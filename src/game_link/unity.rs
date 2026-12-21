@@ -80,6 +80,8 @@ struct Task {
     character: CharacterId,
     sender: String,
     #[serde(default)]
+    interim_tool_speech: bool,
+    #[serde(default)]
     participants: Vec<String>,
     #[serde(default)]
     origin_message_id: Option<String>,
@@ -501,6 +503,9 @@ impl Task {
         let Some(stamp) = self.context.get("hardcore_actor_memory") else {
             return Ok(None);
         };
+        if self.interim_tool_speech {
+            return Err("Hardcore tasks cannot request interim speech".into());
+        }
         let scope = HardcoreTurnScope::deserialize(stamp)
             .map_err(|_| "invalid exact Hardcore actor scope")?;
         let dialogue = self.context.get("dialogue").ok_or("missing exact Hardcore recipient")?;
@@ -623,6 +628,7 @@ impl Task {
             executor: GameExecutor::Unity,
             hardcore_scope: scope,
             current_observation: None,
+            interim_tool_speech: self.interim_tool_speech,
             skills: self
                 .context
                 .get("skills_catalog")

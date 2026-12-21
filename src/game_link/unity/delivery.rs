@@ -387,7 +387,7 @@ impl Hub {
         if completed.is_none() {
             tokio::spawn(
                 self.clone()
-                    .follow(api.clone(), job, route.clone(), id, uid, durable),
+                    .follow(api.clone(), job, route.clone(), id, uid, durable, lease.connection),
             );
         }
         Ok(())
@@ -445,6 +445,23 @@ impl Hub {
         Ok((Authority::Actor(access), job, durable))
     }
 
+    fn send_opener(&self, api: &GameLinkServices, connection: Uuid, uid: Uuid, depth: usize, text: &str) {
+        let state = self.state();
+        let Some(entry) = state.lookup(connection, uid, api) else { return };
+        if entry.completed.is_some() || entry.access.exact() {
+            return;
+        }
+        let Some(peer) = state.owner(connection) else { return };
+        let mut frame = json!({
+            "type": "dialogue_interim", "uid": uid, "opener_id": format!("{uid}:{depth}"),
+            "phase": "pending", "text": text,
+        });
+        peer.send(frame.clone());
+        frame["phase"] = json!("ready");
+        frame["voiceover_path"] = json!("");
+        peer.send(frame);
+    }
+
     async fn follow(
         self: Arc<Self>,
         api: Arc<GameLinkServices>,
@@ -453,6 +470,7 @@ impl Hub {
         id: Uuid,
         uid: Uuid,
         durable: bool,
+        connection: Uuid,
     ) {
         let outcome = tokio::select! {
             biased;
@@ -463,10 +481,20 @@ impl Hub {
                         let current = || self.state().requests.get(&id).is_some_and(|entry| entry.available(&api));
                         return Completion::Cartridge(generation.run(&api, current).await);
                     }
-                    Job::Request(handle) => match handle.wait().await {
-                        Ok(snapshot) => route.update(&snapshot),
-                        Err(_) => route.frame(uid, 1, "CANCELLED", json!({}), Some("Task is unavailable")),
-                    },
+                    Job::Request(handle) => {
+                        let mut observer = handle.observe();
+                        loop {
+                            let Ok(Some(snapshot)) = observer.next().await else {
+                                break route.frame(uid, 1, "CANCELLED", json!({}), Some("Task is unavailable"));
+                            };
+                            for (depth, text) in handle.record.take_tool_openers() {
+                                self.send_opener(&api, connection, uid, depth, &text);
+                            }
+                            if snapshot.is_resolved() {
+                                break route.update(&snapshot);
+                            }
+                        }
+                    }
                     Job::Observe(request, _permit) => {
                         if !self.state().requests.get(&id).is_some_and(|e| e.available(&api)) {
                             return Completion::Frame(route.frame(uid,1,"ABORTED",json!({}),Some("GameMaster observation expired")));

@@ -97,6 +97,10 @@ pub trait GenerationObserver: Send {
     fn stream_body_started(&mut self) {}
     fn stream_delta(&mut self, _delta: &str) {}
     fn stream_reset(&mut self) {}
+    /// True when a presentation channel took ownership of this opener.
+    fn tool_opener(&mut self, _depth: usize, _text: &str) -> bool {
+        false
+    }
     fn tool_started(
         &mut self,
         _name: &str,

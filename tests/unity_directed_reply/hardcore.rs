@@ -506,6 +506,9 @@ async fn death_is_atomic_and_foreign_or_expired_actors_never_reach_generation() 
     let mut unscoped = turn(&owner, 0);
     unscoped["context"] = json!({});
     game.blocked(unscoped).await;
+    let mut interim = turn(&owner, 0);
+    interim["interim_tool_speech"] = json!(true);
+    game.blocked(interim).await;
     let original = turn(&owner, 0);
     let response = game.accepted(&original).await;
     let head = game.app.at();
