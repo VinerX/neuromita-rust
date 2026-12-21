@@ -64,7 +64,7 @@ async fn setup_database(
         .exchange(&json!({"action":"hello","client_role":"game"}))
         .await;
     assert_eq!(hello["owns_player_input"], true);
-    assert!(hello.get("cartridge_protocol_version").is_none());
+    assert_eq!(hello["cartridge_protocol_version"], 1);
     (app, game, calls)
 }
 

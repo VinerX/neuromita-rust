@@ -201,6 +201,7 @@ impl Connection {
                     "type": "hello_ack", "protocol_version": PROTOCOL_VERSION,
                     "session_id": unity_id(session), "client_role": self.role_name(),
                     "owns_player_input": hub.owns(lease.connection),
+                    "cartridge_protocol_version": cartridge::CartridgeSession::PROTOCOL_VERSION,
                     "novel_protocol_version": crate::game_context::novel::VERSION,
                 })).await?;
                 if self.role == Some(SessionProtocol::Unity) {

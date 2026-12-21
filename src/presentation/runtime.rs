@@ -172,7 +172,7 @@ mod tests {
     use super::*;
     use crate::ai_runtime::{
         AiService,
-        runtime_status::{RuntimePhase, ServiceRuntimeStatus},
+        runtime_status::RuntimePhase,
     };
 
     #[tokio::test]

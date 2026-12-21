@@ -11,12 +11,9 @@ type Object = Map<String, Value>;
 /// A validated view of a single insertion. The caller must still check that the
 /// insertion is current at delivery time. A session token is not a character ID.
 pub struct CartridgeSession<'a> {
-    pub id: &'a str,
     pub character_id: &'a str,
     pub session: &'a str,
     pub group_dialogue: bool,
-    pub title: &'a str,
-    pub record: &'a str,
     pub prompt: &'a str,
     pub history_messages: usize,
     pub context_characters: usize,
@@ -90,6 +87,7 @@ fn integer(obj: &Object, key: &str, default: usize) -> Option<usize> {
 }
 
 impl<'a> CartridgeSession<'a> {
+    pub const PROTOCOL_VERSION: u64 = 1;
     pub const MAX_HISTORY: usize = 40;
 
     pub fn valid_character(character: &str) -> bool {
@@ -120,7 +118,7 @@ impl<'a> CartridgeSession<'a> {
     pub fn validate(character: &'a str, payload: &'a Value) -> Result<Self, CartridgeError> {
         use CartridgeError::*;
         let obj = payload.as_object().ok_or(MissingContext)?;
-        if obj.get("version").and_then(Value::as_u64) != Some(1) {
+        if obj.get("version").and_then(Value::as_u64) != Some(Self::PROTOCOL_VERSION) {
             return Err(ProtocolVersion);
         }
         if obj.get("ai_enabled").and_then(Value::as_bool) != Some(true) {
@@ -174,8 +172,8 @@ impl<'a> CartridgeSession<'a> {
                 }
                 _ => return Err(InvalidDefinition),
             };
-            let title = text(row, "title").ok_or(InvalidDefinition)?;
-            let record = text(row, "record").ok_or(InvalidDefinition)?;
+            text(row, "title").ok_or(InvalidDefinition)?;
+            text(row, "record").ok_or(InvalidDefinition)?;
             let prompt = text(row, "prompt").ok_or(InvalidDefinition)?;
             let history_messages = integer(row, "historyMessages", 12).ok_or(InvalidLimits)?;
             let context_characters =
@@ -206,12 +204,9 @@ impl<'a> CartridgeSession<'a> {
             }
             if id == inserted && matches_character {
                 selected = Some(Self {
-                    id,
                     character_id: character,
                     session,
                     group_dialogue,
-                    title,
-                    record,
                     prompt,
                     history_messages,
                     context_characters,
@@ -309,14 +304,16 @@ mod tests {
         let cart = CartridgeSession::from_context(CHARACTER, context)
             .unwrap()
             .unwrap();
-        assert_eq!(
-            (cart.id, cart.character_id, cart.session),
-            ("probe", CHARACTER, "synthetic")
-        );
-        assert_eq!(
-            (cart.title, cart.record, cart.prompt),
-            ("Synthetic", "Record", "Synthetic cartridge.")
-        );
+        assert_eq!((cart.character_id, cart.session), (CHARACTER, "synthetic"));
+        assert_eq!(cart.prompt, "Synthetic cartridge.");
+        for field in ["title", "record"] {
+            let mut invalid = payload();
+            invalid["catalog"]["cartridges"][0][field] = json!(" ");
+            assert_eq!(
+                CartridgeSession::validate(CHARACTER, &invalid).err(),
+                Some(CartridgeError::InvalidDefinition)
+            );
+        }
         assert_eq!(
             (cart.history_messages, cart.context_characters),
             (12, 12000)

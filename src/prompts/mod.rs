@@ -492,7 +492,7 @@ fn capture_directory(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{identity::CharacterId, prompt_contract::validate_set_name};
+    use crate::identity::CharacterId;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn root() -> PathBuf {

@@ -130,8 +130,12 @@ impl Turn {
             return Ok(None);
         }
         let context = &wire["context"];
-        let session =
-            CartridgeSession::validate(name, &context["cartridge"]).map_err(|e| e.to_string())?;
+        let session = CartridgeSession::from_context(
+            name,
+            context.as_object().ok_or("Missing cartridge context")?,
+        )
+        .map_err(|e| e.to_string())?
+        .ok_or("Missing cartridge context")?;
         if !context["hardcore_actor_memory"].is_null() {
             return Err("Cartridge cannot assume an actor scope".into());
         }
@@ -176,7 +180,7 @@ impl Turn {
             Vec::new()
         };
         Ok(Some(Self {
-            character: name.into(),
+            character: session.character_id.into(),
             request,
             event: event.into(),
             token: session.session.into(),
@@ -290,6 +294,7 @@ impl Stamp {
 impl Runtime {
     /// The timeline owner snapshots only committed lines, never insertion
     /// tokens, catalog prompts, credentials, replay frames or pending output.
+    #[cfg(test)]
     pub fn snapshot(&self) -> Result<Value, &'static str> {
         let mut rows = json!({});
         for (character, history) in &self.histories {
@@ -430,6 +435,7 @@ pub struct Reply {
 impl Reply {
     /// Commit under the same registry lock as final access validation and frame
     /// publication. Dropping a cancelled reply leaves the prior history intact.
+    #[cfg(test)]
     pub fn commit(self) -> Option<Value> {
         self.commit_with(|_, _, _| true)
     }
