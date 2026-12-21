@@ -268,6 +268,19 @@ pub trait TimelineRepository {
         drafts: Vec<EventDraft>,
         guard: AppendGuard,
     ) -> Result<Vec<TimelineFact>, TimelineError>;
+    /// Administrative edits must never run with game-turn authority.
+    /// Repositories without Sandbox support deny maintenance by default.
+    fn append_sandbox(
+        &mut self,
+        _branch: BranchId,
+        _expected_head: u64,
+        _key: &str,
+        _command: Value,
+        _drafts: Vec<EventDraft>,
+        _guard: AppendGuard,
+    ) -> Result<Vec<TimelineFact>, TimelineError> {
+        Err(TimelineError::Conflict)
+    }
     fn context_epoch_at(
         &self,
         branch: BranchId,
@@ -380,6 +393,17 @@ impl TimelineRepository for TimelineStore {
         drafts: Vec<EventDraft>,
     ) -> Result<Vec<TimelineFact>, TimelineError> {
         TimelineStore::append(self, branch, expected_head, key, command, drafts)
+    }
+    fn append_sandbox(
+        &mut self,
+        branch: BranchId,
+        expected_head: u64,
+        key: &str,
+        command: Value,
+        drafts: Vec<EventDraft>,
+        guard: AppendGuard,
+    ) -> Result<Vec<TimelineFact>, TimelineError> {
+        self.append_guarded(branch, expected_head, key, command, drafts, guard)
     }
     fn append_guarded(
         &mut self,

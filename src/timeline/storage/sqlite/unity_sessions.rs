@@ -277,6 +277,15 @@ fn ensure_ready(connection: &Connection) -> Result<(), TimelineError> {
     }
 }
 
+pub(super) fn guard_sandbox_write(connection: &Connection) -> Result<(), TimelineError> {
+    guard_gameplay(connection)?;
+    let active = branch_info(connection, current_selection(connection)?.branch_id)?;
+    if hardcore_run(connection, active.session_id)?.is_some() {
+        return Err(invalid("Hardcore history is read-only outside exact gameplay"));
+    }
+    Ok(())
+}
+
 pub(super) fn guard_gameplay(connection: &Connection) -> Result<(), TimelineError> {
     ensure_ready(connection)?;
     let selection = current_selection(connection)?;
@@ -615,14 +624,7 @@ impl SqliteTimelineRepository {
     }
 
     pub(in crate::timeline) fn unity_sandbox_write(&self) -> Result<(), TimelineError> {
-        self.read_snapshot(|connection| {
-            guard_gameplay(connection)?;
-            let active = branch_info(connection, current_selection(connection)?.branch_id)?;
-            if hardcore_run(connection, active.session_id)?.is_some() {
-                return Err(invalid("Hardcore history is read-only outside exact gameplay"));
-            }
-            Ok(())
-        })
+        self.read_snapshot(guard_sandbox_write)
     }
 
     pub(in crate::timeline) fn unity_gameplay_ready(&self) -> Result<(), TimelineError> {

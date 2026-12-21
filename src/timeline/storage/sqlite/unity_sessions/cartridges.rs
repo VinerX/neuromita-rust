@@ -3,13 +3,9 @@
 use super::*;
 
 fn check(connection: &Connection, expected: TimelineSelection) -> Result<String, TimelineError> {
-    guard_gameplay(connection)?;
+    guard_sandbox_write(connection)?;
     if current_selection(connection)? != expected {
         return Err(TimelineError::ConcurrentWrite);
-    }
-    let branch = branch_info(connection, expected.branch_id)?;
-    if hardcore_run(connection, branch.session_id)?.is_some() {
-        return Err(invalid("Cartridges require a Sandbox"));
     }
     Ok(expected.branch_id.0.to_string())
 }

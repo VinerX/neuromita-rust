@@ -1482,6 +1482,12 @@ fn read_page(
     Ok(results)
 }
 
+#[derive(Clone, Copy)]
+enum WriteScope {
+    Gameplay,
+    Sandbox,
+}
+
 impl SqliteTimelineRepository {
     fn append_inner(
         &mut self,
@@ -1490,15 +1496,18 @@ impl SqliteTimelineRepository {
         key: &str,
         command: Value,
         drafts: Vec<EventDraft>,
-        guard: Option<AppendGuard>,
+        guard: Option<(AppendGuard, WriteScope)>,
     ) -> Result<Vec<TimelineFact>, TimelineError> {
         let connection = self.connection()?;
         connection.exec("BEGIN IMMEDIATE")?;
         let result = (|| {
             let current_revision = revision(&connection)?;
             let info = branch_info(&connection, branch)?;
-            if let Some(guard) = guard {
-                unity_sessions::guard_gameplay(&connection)?;
+            if let Some((guard, scope)) = guard {
+                match scope {
+                    WriteScope::Gameplay => unity_sessions::guard_gameplay(&connection)?,
+                    WriteScope::Sandbox => unity_sessions::guard_sandbox_write(&connection)?,
+                }
                 let current = read_selection(&connection)?;
                 if current
                     != Some(TimelineSelection {
@@ -1520,7 +1529,7 @@ impl SqliteTimelineRepository {
                     }
                 }
             }
-            if let Some(guard) = guard
+            if let Some((guard, _)) = guard
                 && let Some((character, expected_revision)) = guard.accepted_reply_revision
             {
                 let facts = read_page(&connection, branch, 0, None, i64::MAX as usize, None)?;
@@ -1829,7 +1838,18 @@ impl TimelineRepository for SqliteTimelineRepository {
         drafts: Vec<EventDraft>,
         guard: AppendGuard,
     ) -> Result<Vec<TimelineFact>, TimelineError> {
-        self.append_inner(branch, expected_head, key, command, drafts, Some(guard))
+        self.append_inner(branch, expected_head, key, command, drafts, Some((guard, WriteScope::Gameplay)))
+    }
+    fn append_sandbox(
+        &mut self,
+        branch: BranchId,
+        expected_head: u64,
+        key: &str,
+        command: Value,
+        drafts: Vec<EventDraft>,
+        guard: AppendGuard,
+    ) -> Result<Vec<TimelineFact>, TimelineError> {
+        self.append_inner(branch, expected_head, key, command, drafts, Some((guard, WriteScope::Sandbox)))
     }
     fn context_epoch_at(
         &self,

@@ -776,7 +776,7 @@ impl SessionTimeline {
         let mut reset = EventDraft::new(EventKind::CharacterContextReset);
         reset.id = id;
         reset.observers.insert(character);
-        self.store.append_guarded(
+        self.store.append_sandbox(
             self.branch,
             self.anchor().through,
             &format!("context-reset:{}", id.0),
@@ -809,6 +809,7 @@ impl SessionTimeline {
         targets: Vec<EventId>,
     ) -> Result<EventId, domain::TimelineError> {
         self.assert_selection(expected)?;
+        self.assert_sandbox_write()?;
         let mut draft = EventDraft::new(if reveal {
             EventKind::CharacterKnowledgeRevealed
         } else {
@@ -826,7 +827,7 @@ impl SessionTimeline {
             )
             .map_err(|_| domain::TimelineError::Invalid("invalid knowledge targets"))?,
         );
-        self.store.append_guarded(
+        self.store.append_sandbox(
             self.branch,
             self.anchor().through,
             &format!("knowledge:{}", operation.0),
@@ -2772,7 +2773,7 @@ impl SessionTimeline {
         let character = *observers.first().ok_or(domain::TimelineError::Invalid("message action requires observers"))?;
         let mut draft = action.into_draft(operation, character);
         draft.observers = observers;
-        let facts = self.store.append_guarded(
+        let facts = self.store.append_sandbox(
             self.branch,
             self.anchor().through,
             &format!("message-action:{}", operation.0),

@@ -33,6 +33,7 @@ impl SessionTimeline {
         expected_context_epoch: u64,
         changes: &[MemoryChange],
     ) -> Result<(), TimelineError> {
+        self.assert_sandbox_write()?;
         self.assert_selection(expected_selection)?;
         if self.anchor() != expected_anchor
             || self.admission(character, expected_selection)?.context_epoch
@@ -63,7 +64,7 @@ impl SessionTimeline {
             );
             drafts.push(event);
         }
-        self.store.append_guarded(
+        self.store.append_sandbox(
             self.branch,
             expected_anchor.through,
             &format!(

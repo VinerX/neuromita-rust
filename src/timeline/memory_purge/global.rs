@@ -75,6 +75,7 @@ impl SessionTimeline {
         action: GlobalAction,
         prepare: bool,
     ) -> Result<GlobalBatch, TimelineError> {
+        self.assert_sandbox_write()?;
         let fence = TimelineFence {
             at: self.anchor(),
             selection: self.selection(),
@@ -164,6 +165,10 @@ impl GlobalBatch {
         timeline: &std::sync::Mutex<SessionTimeline>,
         root: &Path,
     ) -> Result<Option<PathBuf>, String> {
+        {
+            let owner = timeline.lock().map_err(|_| "Timeline unavailable")?;
+            self.validate(&owner).map_err(|e| e.to_string())?;
+        }
         let backup = if self.groups.is_empty() {
             None
         } else {
@@ -185,14 +190,21 @@ impl GlobalBatch {
         Ok(backup)
     }
 
-    fn commit(self, timeline: &mut SessionTimeline) -> Result<(), TimelineError> {
+    fn validate(&self, timeline: &SessionTimeline) -> Result<(), TimelineError> {
+        timeline.assert_sandbox_write()?;
         let fence = self.review.fence;
         timeline.assert_selection(fence.selection)?;
         if timeline.anchor() != fence.at {
             return Err(TimelineError::ConcurrentWrite);
         }
+        Ok(())
+    }
+
+    fn commit(self, timeline: &mut SessionTimeline) -> Result<(), TimelineError> {
+        self.validate(timeline)?;
+        let fence = self.review.fence;
         let reset = self.review.action == GlobalAction::ResetHistories;
-        timeline.store.append_guarded(
+        timeline.store.append_sandbox(
             timeline.branch,
             fence.at.through,
             &format!("global-maintenance:{}", uuid::Uuid::new_v4()),

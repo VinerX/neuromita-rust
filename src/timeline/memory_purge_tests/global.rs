@@ -87,3 +87,117 @@ fn global_reset_and_backup_first_purge_are_fenced_and_preserve_protected_records
     std::fs::remove_dir_all(folder).unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[cfg(feature = "sqlite-system")]
+#[test]
+fn hardcore_rejects_global_and_individual_maintenance_before_backup() {
+    use crate::timeline::{GlobalAction, TimelineConfig};
+    let folder = path("hardcore-maintenance");
+    std::fs::create_dir(&folder).unwrap();
+    let open = || {
+        SessionTimeline::from_config(TimelineConfig::Persistent {
+            database: folder.join("timeline.sqlite3"),
+        })
+        .unwrap()
+    };
+    let mut timeline = open();
+    let id = MemoryId::new();
+    memory(&mut timeline, id, "private", MemoryState::Deleted, false);
+    let review = timeline.review_global(GlobalAction::PurgeDeleted).unwrap();
+    let batch = timeline.prepare_global(review).unwrap();
+    let reset = timeline
+        .review_global(GlobalAction::ResetHistories)
+        .unwrap();
+    let purge = timeline
+        .preview_memory_purge(timeline.selection(), CharacterId::Crazy, &[id])
+        .unwrap();
+    let snapshot = |sha: &str| {
+        json!({"version":1,"snapshot_id":uuid::Uuid::new_v4(),
+        "sha256":sha.repeat(64),"scene":"KindHouse"})
+    };
+    let operation = uuid::Uuid::new_v4();
+    let branch = timeline.selection().branch_id;
+    timeline
+        .unity_session_command(
+            "prepare",
+            json!({
+                "kind":"hardcore_new","operation_id":operation,"expected_branch_id":branch.0,
+                "snapshot":snapshot("a"),"initial_world":snapshot("b")
+            }),
+        )
+        .unwrap();
+    assert!(
+        timeline
+            .review_global(GlobalAction::ResetHistories)
+            .is_err()
+    );
+    for name in ["commit", "ack"] {
+        timeline
+            .unity_session_command(name, json!({"operation_id":operation}))
+            .unwrap();
+    }
+    let at = timeline.anchor();
+    assert!(timeline.assert_gameplay_ready().is_ok());
+    assert!(timeline.assert_sandbox_write().is_err());
+    let selection = timeline.selection();
+    let mut draft = EventDraft::new(EventKind::CharacterContextReset);
+    draft.observers.insert(CharacterId::Crazy);
+    let guard = crate::timeline::domain::AppendGuard {
+        selection_generation: selection.generation,
+        context: None,
+        accepted_reply_revision: None,
+    };
+    let result = timeline.store.append_sandbox(
+        selection.branch_id,
+        at.through,
+        "direct-reset",
+        json!({}),
+        vec![draft],
+        guard,
+    );
+    assert!(matches!(
+        result,
+        Err(TimelineError::Invalid(
+            "Hardcore history is read-only outside exact gameplay"
+        ))
+    ));
+    assert!(
+        timeline
+            .reset_character_context(
+                selection,
+                CharacterId::Crazy,
+                crate::identity::EventId::new()
+            )
+            .is_err()
+    );
+    let record = MemoryRecord::fact(MemoryId::new(), MemoryPriority::Normal, "import");
+    assert!(
+        timeline
+            .append_character_portable_changes(
+                CharacterId::Crazy,
+                selection,
+                at,
+                0,
+                &[MemoryChange::Upsert(record)],
+                &Default::default()
+            )
+            .is_err()
+    );
+    assert_eq!(timeline.anchor(), at);
+    let owner = std::sync::Mutex::new(timeline);
+    assert!(batch.apply(&owner, &folder).is_err());
+    assert!(!folder.join("Backups").exists());
+    let mut timeline = owner.into_inner().unwrap();
+    assert!(timeline.prepare_global(reset).is_err());
+    assert!(timeline.commit_memory_purge(&purge).is_err());
+    assert!(timeline.restore_memory_backup(&purge.backup()).is_err());
+    drop(timeline);
+    let timeline = open();
+    assert_eq!(timeline.anchor(), at);
+    for action in [GlobalAction::ResetHistories, GlobalAction::PurgeDeleted] {
+        assert!(timeline.review_global(action).is_err());
+    }
+    assert_eq!(timeline.anchor(), at);
+    drop(timeline);
+    std::fs::remove_dir_all(folder).unwrap();
+}

@@ -20,6 +20,7 @@ impl SessionTimeline {
     ) -> Result<(), TimelineError> {
         crate::timeline::character_projection::validate_character_variables(changed)
             .map_err(TimelineError::Invalid)?;
+        self.assert_sandbox_write()?;
         self.assert_selection(selection)?;
         if self.anchor() != anchor
             || self.admission(character, selection)?.context_epoch != context_epoch
@@ -34,7 +35,7 @@ impl SessionTimeline {
             serde_json::to_value(changed)
                 .map_err(|_| TimelineError::Invalid("variable serialization failed"))?,
         );
-        self.store.append_guarded(
+        self.store.append_sandbox(
             self.branch,
             anchor.through,
             &format!(
