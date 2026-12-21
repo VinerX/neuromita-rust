@@ -2119,6 +2119,7 @@ fn disclosure_history() -> Value {
         append_disclosure_audit_event(&mut doc, branch, sequence, id, kind, &["B"], links);
         if kind == "MessageRevised" {
             let changes = json!({"event_id":original,"message":{"message_id":message_id,
+                "image_descriptions":{"manual":"Kind only"},
                 "content":[camera,{"type":"text","text":"edited"}]}});
             doc["events"].as_array_mut().unwrap().last_mut().unwrap()["payload"] = changes.clone();
             // replace_history discloses and revises in a single Python append.
@@ -2220,6 +2221,10 @@ fn assert_disclosure_history(
                     assert_eq!(
                         message.content,
                         if edited { "edited" } else { "before after" }
+                    );
+                    assert_eq!(
+                        message.fields["image_descriptions"],
+                        if edited { json!({"manual":"Kind only"}) } else { json!(["fixture"]) }
                     );
                     let visible = parse_message_content(&message.fields["content"]).unwrap();
                     if edited {

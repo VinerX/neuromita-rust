@@ -43,9 +43,27 @@ struct MediaCandidate<'a> {
     image_count: usize,
     bytes: u64,
     valid_sizes: bool,
+    player_image: bool,
+    described: Option<Vec<String>>,
 }
 
-fn select_media(candidates: &[MediaCandidate<'_>]) -> HashSet<EventId> {
+fn image_description(fields: &serde_json::Map<String, Value>) -> Option<String> {
+    let clean = |value: &Value| {
+        let text = value.as_str()?.split_whitespace().collect::<Vec<_>>().join(" ");
+        (!text.is_empty()).then_some(text)
+    };
+    if let Some(map) = fields.get("image_descriptions").and_then(Value::as_object) {
+        let preferred = ["manual", "detailed", "normal", "brief"];
+        if let Some(text) = preferred.iter().filter_map(|key| map.get(*key))
+            .chain(map.values()).find_map(clean)
+        {
+            return Some(text);
+        }
+    }
+    fields.get("image_description").and_then(clean)
+}
+
+fn select_media(candidates: &mut [MediaCandidate<'_>]) -> HashSet<EventId> {
     let mut selected = HashSet::new();
     let mut bytes = 0u64;
     let mut history_images = 0usize;
@@ -53,7 +71,18 @@ fn select_media(candidates: &[MediaCandidate<'_>]) -> HashSet<EventId> {
         bytes = bytes.saturating_add(item.bytes);
         selected.insert(item.id);
     }
-    for item in candidates.iter().rev().filter(|item| !item.required) {
+    // Keep the player's last screenshot even when camera observations follow it.
+    let recent = candidates.iter().rev().find(|item| item.player_image)
+        .or_else(|| candidates.iter().rev().find(|item| item.image_count > 0))
+        .map(|item| item.id);
+    if let Some(item) = candidates.iter_mut().find(|item| Some(item.id) == recent) {
+        item.described = None;
+    }
+    let history = || candidates.iter().rev()
+        .filter(|item| !item.required && item.described.is_none());
+    for item in history().filter(|item| Some(item.id) == recent)
+        .chain(history().filter(|item| Some(item.id) != recent))
+    {
         let new_bytes = bytes.saturating_add(item.bytes);
         let new_images = history_images.saturating_add(item.image_count);
         if item.valid_sizes && new_bytes <= MAX_TOTAL_BYTES && new_images <= HISTORY_IMAGE_LIMIT {
@@ -148,7 +177,27 @@ impl LiveMedia {
                         }
                     }
                 }
-                affected.push(MediaCandidate { id, prefix: prefix.to_owned(), projected, required, image_count, bytes, valid_sizes });
+                let provenance = original.fields.get("provenance");
+                let player_image = image_count > 0
+                    && original.kind == crate::timeline::domain::EventKind::PlayerMessage
+                    && provenance.and_then(|p| p.get("perspective")).and_then(Value::as_str) != Some("character")
+                    && ![original.fields.get("image_source"), provenance.and_then(|p| p.get("source"))]
+                        .into_iter().flatten().filter_map(Value::as_str)
+                        .any(|source| source.eq_ignore_ascii_case("mita_camera"));
+                let described = if !required && image_count == 1 {
+                    image_description(&original.fields).map(|description| {
+                        parts.into_iter().map(|part| match part {
+                            TimelineMessagePart::Text { text } => text,
+                            _ => format!("[Earlier image — description: {description}]"),
+                        }).collect()
+                    })
+                } else {
+                    None
+                };
+                affected.push(MediaCandidate {
+                    id, prefix: prefix.to_owned(), projected, required, image_count,
+                    bytes, valid_sizes, player_image, described,
+                });
             }
         }
         if affected.is_empty() {
@@ -160,7 +209,7 @@ impl LiveMedia {
                 "duplicate Timeline media event in prompt".into(),
             ));
         }
-        let selected = select_media(&affected);
+        let selected = select_media(&mut affected);
         let encoded = if selected.is_empty() {
             HashMap::new()
         } else {
@@ -191,7 +240,7 @@ impl LiveMedia {
             })?
         };
         let mut entries = HashMap::new();
-        for MediaCandidate { id, prefix, projected, .. } in affected {
+        for MediaCandidate { id, prefix, projected, described, .. } in affected {
             let role = match projected.role {
                 LlmRole::User => PromptRole::User,
                 LlmRole::Assistant => PromptRole::Assistant,
@@ -201,7 +250,10 @@ impl LiveMedia {
                 LiveDialect::OpenAiChat => json!({"type":"text","text":text}),
                 LiveDialect::OpenAiResponses => json!({"type":if role == PromptRole::Assistant {"output_text"} else {"input_text"},"text":text}),
             };
-            let parts = if let Some(encoded) = encoded.get(&id) {
+            let parts = if let Some(description) = described {
+                std::iter::once(prefix).filter(|text| !text.is_empty())
+                    .chain(description).map(text_part).collect()
+            } else if let Some(encoded) = encoded.get(&id) {
                 let mut parts = encoded[if matches!(dialect, LiveDialect::Gemini) {
                     "parts"
                 } else {
@@ -384,20 +436,22 @@ mod tests {
             image_count,
             bytes,
             valid_sizes: true,
+            player_image: false,
+            described: None,
         };
-        let candidates = [
+        let mut candidates = [
             candidate(false, 1, 1),
             candidate(true, 1, MAX_PART_BYTES),
             candidate(false, 4, MAX_PART_BYTES),
             candidate(false, 1, 1),
         ];
-        let chosen = select_media(&candidates);
+        let chosen = select_media(&mut candidates);
         assert!(chosen.contains(&candidates[1].id));
         assert!(chosen.contains(&candidates[3].id));
         assert!(chosen.contains(&candidates[0].id));
         assert!(!chosen.contains(&candidates[2].id));
-        let by_count = [candidate(false, 2, 1), candidate(false, 3, 1)];
-        assert_eq!(select_media(&by_count), HashSet::from([by_count[1].id]));
+        let mut by_count = [candidate(false, 2, 1), candidate(false, 3, 1)];
+        assert_eq!(select_media(&mut by_count), HashSet::from([by_count[1].id]));
     }
 
     fn conversation(view: &MitaView) -> LlmConversation {
@@ -441,6 +495,66 @@ mod tests {
             )
         }))
         .collect()
+    }
+
+    #[test]
+    fn history_uses_one_visible_caption_and_keeps_player_and_active_frames() {
+        let root = std::env::temp_dir().join(format!("nm-caption-{}", Uuid::new_v4()));
+        let assets = TimelineAssetStore::new(root.join("assets"), 1024).unwrap();
+        let mut repo = TimelineStore::new();
+        let branch = BranchId::new();
+        repo.create_session(SessionId::new(), branch).unwrap();
+        let frame = |index: u8, source: &str| {
+            let asset = assets.import("image/png", Cursor::new([index])).unwrap();
+            let mut draft = EventDraft::new(EventKind::PlayerMessage);
+            draft.observers.insert(CharacterId::Crazy);
+            draft.actor = Some("player".into());
+            draft.payload.insert("message".into(), json!({
+                "content":[{"type":"text","text":"before"},{"type":"image","asset":asset},
+                           {"type":"text","text":"after"}],
+                "image_source":source, "image_description":"legacy",
+                "image_descriptions":{"manual":"  private  caption ", "brief":"unused"}
+            }));
+            draft
+        };
+        let old = frame(1, "screen");
+        let mut player = frame(2, "file");
+        player.observers.insert(CharacterId::Kind);
+        let mut camera = frame(3, "mita_camera");
+        camera.payload["message"]["image_descriptions"] = json!(["invalid"]);
+        let active = frame(4, "mita_camera");
+        let ids = [old.id, player.id, camera.id, active.id];
+        repo.append(branch, 0, "frames", json!({}), vec![old, player, camera, active]).unwrap();
+        let view = TimelineMessageQueries::capture(&repo, branch, CharacterId::Crazy, None).unwrap();
+        let other = TimelineMessageQueries::capture(&repo, branch, CharacterId::Kind, None).unwrap();
+        let mut c = conversation(&view);
+        c.messages[0].text = format!("Focus: {}", c.messages[0].text);
+        for dialect in [LiveDialect::Gemini, LiveDialect::OpenAiChat, LiveDialect::OpenAiResponses] {
+            let media = LiveMedia::prepare(&c, &view, Some(&assets), dialect).unwrap().unwrap();
+            let parts = &media.entries[&ids[0]].parts;
+            assert_eq!(parts.len(), 4);
+            assert_eq!(parts[0]["text"], "Focus: ");
+            assert_eq!(parts[1]["text"], "before");
+            assert_eq!(parts[2]["text"], "[Earlier image — description: private caption]");
+            assert_eq!(parts[3]["text"], "after");
+            assert_eq!(media.entries[&ids[2]].parts[1]["text"], "[Earlier image — description: legacy]");
+            for id in [ids[1], ids[3]] {
+                let part = &media.entries[&id].parts[1];
+                assert!(part.get("inlineData").is_some() || part.get("image_url").is_some());
+            }
+            let private = LiveMedia::prepare(&conversation(&other), &other, Some(&assets), dialect).unwrap().unwrap();
+            assert_eq!(private.entries.len(), 1);
+            assert!(private.entries.contains_key(&ids[1]));
+        }
+        let mut edit = EventDraft::new(EventKind::MessageRevised);
+        edit.observers.insert(CharacterId::Crazy);
+        edit.payload.insert("event_id".into(), json!(ids[0].0));
+        edit.payload.insert("message".into(), json!({"content":frame(5, "file").payload["message"]["content"]}));
+        repo.append(branch, 4, "revise", json!({}), vec![edit]).unwrap();
+        let revised = TimelineMessageQueries::capture(&repo, branch, CharacterId::Crazy, None).unwrap();
+        assert_eq!(image_description(&revised.messages()[0].fields), None);
+        assert_eq!(image_description(&view.messages()[0].fields).as_deref(), Some("private caption"));
+        fs::remove_dir_all(root).ok();
     }
 
     #[test]
@@ -2479,6 +2593,9 @@ mod live_http_tests {
                 {"type":"text","text":"original-suffix"}
             ]),
         );
+        original_message.payload.insert("message".into(), json!({
+            "image_descriptions":{"normal":"older-caption", "brief":"discarded-caption"}
+        }));
         let source_id = original_message.id;
         timeline
             .append(main, 1, "media", json!({}), vec![original_message])
@@ -2495,6 +2612,18 @@ mod live_http_tests {
         let sibling = BranchId::new();
         timeline.fork(main, checkpoint_id, sibling).unwrap();
         let on_sibling =
+            TimelineMessageQueries::capture(&timeline, sibling, CharacterId::Crazy, None).unwrap();
+
+        let mut latest = EventDraft::new(EventKind::PlayerMessage);
+        latest.actor = Some("player".into());
+        latest.observers.insert(CharacterId::Crazy);
+        latest.payload.insert("content".into(), json!([
+            {"type":"text","text":"compare"}, {"type":"image","asset":revised}
+        ]));
+        let latest_id = latest.id;
+        let sibling_head = timeline.branch(sibling).unwrap().head_sequence;
+        timeline.append(sibling, sibling_head, "compare", json!({}), vec![latest]).unwrap();
+        let comparison =
             TimelineMessageQueries::capture(&timeline, sibling, CharacterId::Crazy, None).unwrap();
 
         let mut edit = EventDraft::new(EventKind::MessageRevised);
@@ -2556,6 +2685,13 @@ mod live_http_tests {
         let head = timeline.branch(main).unwrap().head_sequence;
 
         for provider_name in ["gemini", "chat", "responses"] {
+            let body = capture_history_sse_body(
+                provider_name, comparison.clone(), sibling, latest_id, Arc::clone(&assets),
+            ).await.to_string();
+            assert_eq!(body.matches("[Earlier image — description: older-caption]").count(), 1);
+            assert!(!body.contains("discarded-caption"));
+            assert!(!body.contains("aGlzdG9yeS1vcmlnaW5hbC1iaW5hcnk="));
+            assert_eq!(body.matches("aGlzdG9yeS1yZXZpc2VkLWJpbmFyeQ==").count(), 1);
             for (label, branch, target, view, expected, excluded) in [
                 (
                     "historical",
@@ -2593,6 +2729,7 @@ mod live_http_tests {
                 )
                 .await;
                 let serialized = bytes.to_string();
+                assert!(!serialized.contains("older-caption"), "{provider_name}/{label}");
                 assert_eq!(
                     serialized
                         .matches("aGlzdG9yeS1vcmlnaW5hbC1iaW5hcnk=")

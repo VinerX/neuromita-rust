@@ -110,6 +110,15 @@ impl<P: MessagePayload + Clone> MessagePayload for Arc<P> {
     }
 }
 
+fn merge_revision(fields: &mut Map<String, Value>, changes: &Map<String, Value>) {
+    // A replacement attachment cannot inherit metadata from a previous frame.
+    if changes.contains_key("content") {
+        fields.remove("image_description");
+        fields.remove("image_descriptions");
+    }
+    fields.extend(changes.clone());
+}
+
 impl MessagePayload for ProjectedMessage {
     const MATERIALIZED: bool = true;
 
@@ -175,7 +184,7 @@ impl MessagePayload for ProjectedMessage {
     }
 
     fn revise(&mut self, changes: &Map<String, Value>) {
-        self.fields.extend(changes.clone());
+        merge_revision(&mut self.fields, changes);
         self.content = self
             .fields
             .get("content")
@@ -301,10 +310,7 @@ impl<P: MessagePayload, S: Visibility> MessageFold<P,S> {
                 && draft.kind == EventKind::MessageRevised
                 && let Some(changes) = draft.payload.get("message").and_then(Value::as_object)
             {
-                self.revisions
-                    .entry(target)
-                    .or_default()
-                    .extend(changes.clone());
+                merge_revision(self.revisions.entry(target).or_default(), changes);
                 if let Some(original) = self.known.get_mut(&target) {
                     if self.visible.contains(&target) { changed(target, original, false); }
                     original.revise(changes);
