@@ -270,6 +270,7 @@ async fn b83_run_real_message_handler_provider(change: Option<B82ForeignKnowledg
         characters: characters.clone(),
         registry: Arc::clone(&fixture.api.registry),
         generator: Arc::new(generator),
+        isolated_history: false,
         knowledge: Arc::new(crate::knowledge::runtime::KnowledgeRuntime::for_test(
             Arc::new(crate::knowledge::KnowledgeRetrieval::lexical()),
         )),

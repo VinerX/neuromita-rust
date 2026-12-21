@@ -54,6 +54,7 @@ pub(crate) struct MessageHandler {
     pub(crate) registry: Arc<RequestRegistry>,
     pub(crate) generator: Arc<ResponseGenerator>,
     pub(crate) knowledge: Arc<KnowledgeRuntime>,
+    pub(crate) isolated_history: bool,
     pub(crate) voice: Arc<dyn VoiceProvider>,
     pub(crate) admission: Weak<ChatApiState>,
     pub(crate) prompt_preparation: super::prompt_preparation::PromptPreparation,
@@ -267,7 +268,7 @@ impl MessageHandler {
             .document_generation
             .sources
             .get(&message.character_id())
-            .filter(|_| exact.is_none() && profile.knowledge_enabled)
+            .filter(|_| !self.isolated_history && exact.is_none() && profile.knowledge_enabled)
             .cloned()
             .map(|source| (message.character_id(), source));
         let context_invalidated = || async {
@@ -302,25 +303,27 @@ impl MessageHandler {
                 let (history_window, selected) = if !profile.knowledge_enabled {
                     let window = profile.history_message_limit.map(|limit| HistoryWindow::capture(&context.view, focus, limit));
                     (window, None)
-                } else if let Some(scope) = exact {
-                    if context.actor_key() != owner.key() || owner.session() != scope.session_id
-                        || context.character_id != scope.character_id
-                        || context.turn.selection.branch_id != scope.branch_id
-                        || context.view.branch != scope.branch_id
+                } else if exact.is_some() || self.isolated_history {
+                    if context.actor_key() != owner.key()
+                        || context.view.branch != context.turn.selection.branch_id
                         || context.view.through != context.turn.context_head
+                        || exact.is_some_and(|scope| {
+                            owner.session() != scope.session_id || context.character_id != scope.character_id
+                                || context.turn.selection.branch_id != scope.branch_id
+                        })
                     {
-                        return Err(GenerationError::Response("Hardcore history scope changed".into()));
+                        return Err(GenerationError::Response("Private history scope changed".into()));
                     }
                     if history_policy.mode != HistoryGenerationMode::Off {
                         let validate = || async {
                             let latest = character.memories().await.map_err(|_| {
-                                GenerationError::Response("Hardcore history snapshot unavailable".into())
+                                GenerationError::Response("Private history snapshot unavailable".into())
                             })?;
                             if latest.anchor() != context.anchor || latest.selection != context.turn.selection
                                 || latest.context_epoch != context.turn.context_epoch
-                                || !self.characters.exact_owner_current(owner, scope)
+                                || exact.is_some_and(|scope| !self.characters.exact_owner_current(owner, scope))
                             {
-                                return Err(GenerationError::Response("Hardcore history lease expired".into()));
+                                return Err(GenerationError::Response("Private history lease expired".into()));
                             }
                             Ok(())
                         };

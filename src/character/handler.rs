@@ -470,6 +470,15 @@ impl CharacterRegistry {
         Self::spawn_inner(timeline, stop, capacity, Duration::from_secs(60), None, GamePolicy::default(), None)
     }
 
+    pub(crate) fn spawn_personal(
+        timeline: Arc<Mutex<SessionTimeline>>,
+        stop: CancellationToken,
+        capacity: usize,
+        policy: GamePolicy,
+    ) -> (Self, Vec<JoinHandle<()>>) {
+        Self::spawn_inner(timeline, stop, capacity, Duration::from_secs(60), None, policy, None)
+    }
+
     pub(crate) fn spawn_with_reminders(
         timeline: Arc<Mutex<SessionTimeline>>,
         stop: CancellationToken,

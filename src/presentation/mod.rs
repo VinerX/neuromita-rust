@@ -58,7 +58,7 @@ pub use chess::ChessAction;
 pub use connections::{ConnectionsPresenter, ServerSnapshot};
 pub use conversation::{
     CapturePreview, ConversationChange, ConversationChangePreview, ConversationError,
-    ConversationHistoryPage, ConversationPresenter, ConversationSnapshot, RegeneratePreview,
+    ConversationHistoryPage, ConversationPresenter, ConversationSnapshot, PersonalSandboxPresenter, RegeneratePreview,
 };
 pub(crate) use ipc::{PresenterAction, PresenterActionResult, PresenterProbe, PresenterSurface};
 pub(crate) use ipc_admin::{PresenterRead, PresenterWrite};
@@ -90,6 +90,7 @@ pub struct GuiPresenter {
     pub releases: ReleasesPresenter,
     pub connections: ConnectionsPresenter,
     pub conversation: ConversationPresenter,
+    pub personal_sandbox: PersonalSandboxPresenter,
     pub chat: ChatPresenter,
     pub settings: std::sync::Arc<SettingsPresenter>,
     pub presets: PresetsPresenter,

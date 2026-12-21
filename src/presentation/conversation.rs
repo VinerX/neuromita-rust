@@ -410,6 +410,45 @@ impl CapturePreview {
     }
 }
 
+/// The personal chat has no access to the game selection, administrative actions or media.
+#[derive(Clone)]
+pub struct PersonalSandboxPresenter(pub(crate) ConversationPresenter);
+
+impl PersonalSandboxPresenter {
+    pub fn characters(&self) -> &'static [CharacterId] {
+        self.0.characters()
+    }
+
+    pub fn current_fence(&self) -> Result<TimelineFence, String> {
+        self.0.current_fence()
+    }
+
+    pub async fn snapshot(&self, character: CharacterId) -> Result<ConversationSnapshot, ConversationError> {
+        self.0.snapshot(character).await
+    }
+
+    pub fn reply(&self, character: CharacterId, text: String) -> Result<RequestHandle, PresenterError> {
+        use crate::request::{SubmitError, UserInput};
+        use crate::timeline::conversation::{ConversationAudience, ConversationMessage, ConversationSpeaker};
+
+        let input = UserInput::new(text)?;
+        let mut message = ConversationMessage::new(
+            input.event_id().0.to_string(),
+            ConversationSpeaker::Player,
+            serde_json::json!(input.text().as_ref()),
+            [character],
+        );
+        message.id = input.event_id();
+        message.audience = ConversationAudience::player_to(character);
+        let fence = {
+            let timeline = self.0.timeline.lock().map_err(|_| SubmitError::TimelineUnavailable)?;
+            timeline.assert_sandbox_write().map_err(|_| SubmitError::StaleTimeline)?;
+            TimelineFence { at: timeline.anchor(), selection: timeline.selection() }
+        };
+        self.0.chat.reply_with_message(character, message, fence)
+    }
+}
+
 #[derive(Clone)]
 pub struct ConversationPresenter {
     chat: ChatPresenter,

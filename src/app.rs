@@ -322,6 +322,7 @@ pub struct ApplicationLifecycle {
     bindings: Arc<ApiBindings>,
     timeline: Arc<Mutex<SessionTimeline>>,
     presenter: GuiPresenter,
+    personal_api: Arc<ChatApiState>,
     server: ServerHandle,
     game_link: Option<GameLinkHandle>,
     finetune: Option<FineTuneCollector>,
@@ -775,6 +776,12 @@ impl RequestIngress for TimelineRequestIngress {
     }
 }
 
+fn personal_store(database: &std::path::Path) -> TimelineConfig {
+    let mut path = database.as_os_str().to_owned();
+    path.push(".personal.sqlite3");
+    TimelineConfig::Persistent { database: path.into() }
+}
+
 struct ApplicationOwner {
     #[cfg(feature = "mcp")]
     mcp: Option<crate::mcp::McpRuntime>,
@@ -791,6 +798,7 @@ struct ApplicationOwner {
     workers: Vec<JoinHandle<()>>,
     owners: Vec<JoinHandle<()>>,
     presenter_task: Option<JoinHandle<()>>,
+    personal_api: Arc<ChatApiState>,
     settings_stop: CancellationToken,
     settings_task: Option<JoinHandle<Result<(), SettingsError>>>,
     server_stop: CancellationToken,
@@ -945,9 +953,21 @@ impl ApplicationLifecycle {
             }),
             None => None,
         };
+        let personal_config = match &timeline {
+            TimelineConfig::Transient => TimelineConfig::Transient,
+            TimelineConfig::Persistent { database } => personal_store(database),
+            #[cfg(feature = "sqlite-system")]
+            TimelineConfig::Sqlite { database, .. } => personal_store(database),
+        };
         let timeline = Arc::new(Mutex::new(SessionTimeline::from_config(timeline)?));
+        let personal_timeline = Arc::new(Mutex::new(SessionTimeline::from_config(personal_config)?));
         {
             let owner = timeline.lock().expect("new timeline lock");
+            let personal = personal_timeline.lock().expect("new personal timeline lock");
+            personal.assert_sandbox_write()?;
+            if personal.selection().branch_id == owner.selection().branch_id {
+                return Err(TimelineError::Conflict.into());
+            }
             crate::game_link::recover_committed_deliveries(&owner)?;
         }
         let native_knowledge = settings_owner
@@ -1049,10 +1069,6 @@ impl ApplicationLifecycle {
             crate::request::DiagnosticsLimits::default(),
             request_diagnostics_root,
         ));
-        let selection_updates = timeline
-            .lock()
-            .expect("timeline lock poisoned")
-            .observe_selection();
         let workers_stop = CancellationToken::new();
         let owners_stop = CancellationToken::new();
         let presenter_stop = CancellationToken::new();
@@ -1109,51 +1125,81 @@ impl ApplicationLifecycle {
             )));
         }
         let games = Arc::new(games);
-        let shared_ingress = Arc::new(TimelineRequestIngress {
-            timeline: Arc::clone(&timeline),
-        });
-        let dispatch_fence: Arc<dyn ProviderDispatchFence> = shared_ingress.clone();
-        let mut handlers = HashMap::new();
-        let mut queues = Vec::new();
-        for id in CharacterId::ALL {
-            let (send, receive) = mpsc::channel(limits.request_queue.get());
-            handlers.insert(id, send);
-            queues.push((id, receive));
-        }
-        let ingress: Arc<dyn RequestIngress> = shared_ingress;
-        let api = Arc::new(ChatApiState::new(
-            registry,
-            handlers,
-            ingress,
-            Arc::clone(&settings_owner),
-            Arc::clone(&presets),
-            prompts.clone(),
-        ));
+        let personal_policy = Arc::new(GamePolicy { enabled: false, auto_reactions: false });
+        let (personal_characters, personal_owners) = CharacterRegistry::spawn_personal(
+            Arc::clone(&personal_timeline), owners_stop.clone(), limits.character_commands.get(), *personal_policy,
+        );
+        owners.extend(personal_owners);
         let mut workers = Vec::new();
-        for (id, receive) in queues {
-            let context_updates = timeline
+        let mut start_chat = |timeline: &Arc<Mutex<SessionTimeline>>,
+                              characters: &CharacterRegistry,
+                              registry: Arc<RequestRegistry>,
+                              games: &Arc<GamePolicy>,
+                              isolated_history: bool| {
+            let selection_updates = timeline
                 .lock()
                 .expect("timeline lock poisoned")
-                .observe_context_epoch(id);
-            let worker = MessageHandler {
-                characters: characters.clone(),
-                registry: Arc::clone(&api.registry),
-                generator: Arc::clone(&generator),
-                knowledge: Arc::clone(&knowledge),
-                voice: Arc::clone(&voice),
-                admission: Arc::downgrade(&api),
-                prompt_preparation: crate::request::prompt_preparation::PromptPreparation::new(),
-                finetune: finetune.clone(),
-                selection_updates: selection_updates.clone(),
-                context_updates,
-                games: Arc::clone(&games),
-                assets: timeline_assets.clone(),
-                dispatch_fence: Arc::clone(&dispatch_fence),
-            };
-            workers.push(tokio::spawn(
-                worker.run_queue(receive, workers_stop.clone()),
+                .observe_selection();
+            let shared_ingress = Arc::new(TimelineRequestIngress {
+                timeline: Arc::clone(timeline),
+            });
+            let dispatch_fence: Arc<dyn ProviderDispatchFence> = shared_ingress.clone();
+            let mut handlers = HashMap::new();
+            let mut queues = Vec::new();
+            for id in CharacterId::ALL {
+                let (send, receive) = mpsc::channel(limits.request_queue.get());
+                handlers.insert(id, send);
+                queues.push((id, receive));
+            }
+            let ingress: Arc<dyn RequestIngress> = shared_ingress;
+            let api = Arc::new(ChatApiState::new(
+                registry,
+                handlers,
+                ingress,
+                Arc::clone(&settings_owner),
+                Arc::clone(&presets),
+                prompts.clone(),
             ));
-        }
+
+            for (id, receive) in queues {
+                let context_updates = timeline
+                    .lock()
+                    .expect("timeline lock poisoned")
+                    .observe_context_epoch(id);
+                let worker = MessageHandler {
+                    characters: characters.clone(),
+                    registry: Arc::clone(&api.registry),
+                    generator: Arc::clone(&generator),
+                    knowledge: Arc::clone(&knowledge),
+                    voice: Arc::clone(&voice),
+                    admission: Arc::downgrade(&api),
+                    prompt_preparation: crate::request::prompt_preparation::PromptPreparation::new(),
+                    isolated_history,
+                    finetune: if isolated_history { None } else { finetune.clone() },
+                    selection_updates: selection_updates.clone(),
+                    context_updates,
+                    games: Arc::clone(games),
+                    assets: if isolated_history { None } else { timeline_assets.clone() },
+                    dispatch_fence: Arc::clone(&dispatch_fence),
+                };
+                workers.push(tokio::spawn(
+                    worker.run_queue(receive, workers_stop.clone()),
+                ));
+            }
+            api
+        };
+        let api = start_chat(&timeline, &characters, registry, &games, false);
+        let personal_registry = Arc::new(RequestRegistry::with_archive(
+            limits.discovery_buffer.get(), crate::request::DiagnosticsLimits::default(), None,
+        ));
+        let personal_api = start_chat(
+            &personal_timeline, &personal_characters, personal_registry, &personal_policy, true,
+        );
+        let (personal_chat, personal_runner) = PresenterRunner::new(
+            Arc::clone(&personal_api), personal_api.registry.observe(),
+            limits.presenter_updates.get(), limits.retained_finished.get(),
+        );
+        owners.push(tokio::spawn(personal_runner.run(owners_stop.clone())));
         let reminders_stop = CancellationToken::new();
         let (reminders, reminders_task) = ReminderService::start(
             Arc::clone(&timeline),
@@ -1252,6 +1298,7 @@ impl ApplicationLifecycle {
             workers,
             owners,
             presenter_task,
+            personal_api: Arc::clone(&personal_api),
             settings_stop,
             settings_task,
             server_stop,
@@ -1350,6 +1397,15 @@ impl ApplicationLifecycle {
             releases,
             connections: ConnectionsPresenter::new(server.observe()),
             conversation: conversation_presenter,
+            personal_sandbox: crate::presentation::PersonalSandboxPresenter(ConversationPresenter::new(
+                personal_chat,
+                CharactersPresenter::new(personal_characters, std::sync::Weak::new(), owner.server_stop.clone()),
+                personal_timeline,
+                Arc::clone(&bindings.settings),
+                Arc::clone(&presets),
+                settings_presenter.voice.volume.clone(),
+                std::sync::Weak::new(),
+            )),
             chat,
             settings: settings_presenter,
             presets: presets_presenter,
@@ -1390,6 +1446,7 @@ impl ApplicationLifecycle {
             #[cfg(feature = "mcp")]
             mcp_status,
             presenter,
+            personal_api,
             bindings,
             timeline,
             server,
@@ -1753,6 +1810,7 @@ impl ApplicationLifecycle {
                 installation.shutdown();
             }
             self.bindings.chat.close();
+            self.personal_api.close();
             self.bindings.settings.close();
             runtime::begin_stopping(self.id);
             self.stop.cancel();
@@ -1818,6 +1876,7 @@ impl ApplicationOwner {
             }
         }
         self.bindings.chat.registry.close();
+        self.personal_api.registry.close();
         self.owners_stop.cancel();
         for owner in self.owners.drain(..) {
             if let Err(error) = owner.await {
@@ -1878,6 +1937,8 @@ impl Drop for ApplicationOwner {
         if let Some(collector) = &self.finetune {
             collector.stop_delivery();
         }
+        self.personal_api.close();
+        self.personal_api.registry.close();
         self.bindings.chat.close();
         self.bindings.chat.registry.close();
         self.workers_stop.cancel();
