@@ -1150,15 +1150,89 @@ async fn unity_novel_negotiates_protocol_and_preserves_visual_dialogue() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn legacy_unity_gets_tool_openers_once_in_terminal_dialogue() {
-    check_tool_openers(false).await;
+    check_tool_openers(false, OpenerVoice::Off).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn opted_in_unity_gets_ordered_openers_before_final_and_no_replay() {
-    check_tool_openers(true).await;
+    check_tool_openers(true, OpenerVoice::Off).await;
 }
 
-async fn check_tool_openers(interim: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tool_opener_voice_failure_keeps_final_audio_and_no_replay() {
+    check_tool_openers(true, OpenerVoice::FailSecond).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_tool_opener_voice_yields_to_final_answer() {
+    check_tool_openers(true, OpenerVoice::StallSecond).await;
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum OpenerVoice { Off, FailSecond, StallSecond, Silero }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires an isolated local Silero v5_ru installation in NEUROMITA_TEST_SILERO_ROOT"]
+async fn live_silero_tool_openers() {
+    check_tool_openers(true, OpenerVoice::Silero).await;
+    check_tool_openers(false, OpenerVoice::Silero).await;
+}
+
+async fn prepare_silero(app: &ApplicationLifecycle) {
+    use neuromita::ai_runtime::{AiService, runtime_status::RuntimePhase};
+    use neuromita::settings::{SettingsApi, SpeechModelReference, SpeechSettings, TtsBackend};
+    SettingsApi::edit::<neuromita::settings::NativeWorkerSettings>(|settings| {
+        *settings = serde_json::from_value(json!({
+            "silero-tts":{"v5_ru":{"backend":"flex","gpu":null}}
+        })).unwrap();
+    }).unwrap();
+    SettingsApi::edit::<SpeechSettings>(|s| {
+        s.select_model(AiService::Tts, Some(SpeechModelReference::rust("v5_ru", "silero-tts"))).unwrap();
+        s.tts.enabled = true;
+        s.tts.backend = TtsBackend::Local;
+        s.tts.local_auto_load = true;
+    }).unwrap();
+    let start = std::time::Instant::now();
+    loop {
+        let status = app.presenter().ai_runtime.refresh_status().await.service(AiService::Tts);
+        if status.phase == RuntimePhase::ModelReady {
+            eprintln!("Silero ready after {:?}: {:?}", start.elapsed(), status.active_model);
+            break;
+        }
+        assert!(status.phase != RuntimePhase::Failed && start.elapsed() < Duration::from_secs(90),
+            "local model failed to start: {status:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+async fn check_tool_openers(interim: bool, mode: OpenerVoice) {
+    use neuromita::voice::{AudioArtifact, AudioFormat, VoiceError, VoiceFuture, VoiceOptions, VoiceProvider};
+    struct Speech {
+        mode: OpenerVoice,
+        calls: mpsc::UnboundedSender<(Arc<str>, VoiceOptions)>,
+    }
+    fn wave(value: i16) -> Vec<u8> {
+        neuromita::audio::segment::SpeechSegment { samples: vec![value; 160] }.as_wav().unwrap()
+    }
+    impl VoiceProvider for Speech {
+        fn synthesize(&self, text: Arc<str>, options: VoiceOptions) -> VoiceFuture<'_> {
+            Box::pin(async move {
+                self.calls.send((text.clone(), options)).unwrap();
+                let value = match text.as_ref() {
+                    "Сейчас проверю." => 1,
+                    "Перепроверю." if self.mode == OpenerVoice::StallSecond => std::future::pending().await,
+                    "Перепроверю." => return Err(VoiceError::Unavailable),
+                    "Пять." => 3,
+                    _ => panic!("unexpected speech: {text}"),
+                };
+                Ok(AudioArtifact { format: AudioFormat::Wave, bytes: wave(value).into() })
+            })
+        }
+    }
+    let (tx, mut calls) = mpsc::unbounded_channel();
+    let live = mode == OpenerVoice::Silero;
+    let voiced = mode != OpenerVoice::Off;
+    let mut artifacts = Vec::new();
     use neuromita::generation::{StructuredResponse, ToolCall, ToolSettings};
     use neuromita::settings::SettingsApi;
     use tokio::{io::{AsyncWriteExt, BufReader}, net::TcpStream};
@@ -1194,8 +1268,19 @@ async fn check_tool_openers(interim: bool) {
     let _lock = TEST_LOCK.lock().await;
     let finish = Arc::new(tokio::sync::Semaphore::new(0));
     let mut config = config_with_provider(Arc::new(Calculator { interim, finish: finish.clone() }));
+    if live {
+        let root = std::path::PathBuf::from(std::env::var_os("NEUROMITA_TEST_SILERO_ROOT").unwrap());
+        assert!(root.join("AIData/WorkerPackages/silero-tts/package.json").is_file());
+        config = config.with_ai_hub_install_root(root);
+    } else {
+        config.voice = Arc::new(Speech { mode, calls: tx });
+    }
     config.game_link = Some(neuromita::game_link::GameLinkConfig::new("127.0.0.1:0".parse().unwrap()));
     let app = ApplicationLifecycle::start(config).await.unwrap();
+    SettingsApi::edit::<neuromita::settings::VoiceSettings>(|settings| settings.in_game = voiced).unwrap();
+    if live {
+        prepare_silero(&app).await;
+    }
     SettingsApi::edit::<ToolSettings>(|tools| {
         tools.enabled = true;
         tools.calculator = true;
@@ -1233,15 +1318,44 @@ async fn check_tool_openers(interim: bool) {
             let mut expected = json!({"type":"dialogue_interim", "uid":uid,
                 "opener_id":format!("{uid}:{depth}"), "phase":"pending", "text":text});
             assert_eq!(next_dialogue(&mut reader).await, expected);
+            if voiced && !live {
+                let (spoken, options) = timeout(Duration::from_secs(3), calls.recv()).await.unwrap().unwrap();
+                assert_eq!(&*spoken, *text);
+                assert_eq!(options.character, Some(CharacterId::Kind));
+                if depth == 1 && mode == OpenerVoice::StallSecond {
+                    finish.add_permits(1);
+                }
+            }
             expected["phase"] = json!("ready");
             expected["voiceover_path"] = json!("");
-            assert_eq!(next_dialogue(&mut reader).await, expected);
+            let ready = next_dialogue(&mut reader).await;
+            if live || (voiced && depth == 0) {
+                let path = ready["voiceover_path"].as_str().unwrap();
+                if !live {
+                    assert_eq!(std::fs::read(path).unwrap(), wave(1));
+                }
+                artifacts.push(path.to_owned());
+                expected["voiceover_path"] = json!(path);
+            }
+            assert_eq!(ready, expected);
         }
-        finish.add_permits(1);
+        if mode != OpenerVoice::StallSecond {
+            finish.add_permits(1);
+        }
     }
     let frame = next_dialogue(&mut reader).await;
     assert_eq!(frame["status"], "SUCCESS", "{frame}");
     let result = &frame["body"]["result"];
+    if live {
+        artifacts.push(result["voiceover_path"].as_str().unwrap().to_owned());
+    } else if voiced {
+        let (spoken, options) = calls.try_recv().unwrap();
+        assert_eq!(&*spoken, "Пять.");
+        assert_eq!(options.character, Some(CharacterId::Kind));
+        let path = result["voiceover_path"].as_str().unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), wave(3));
+        artifacts.push(path.to_owned());
+    }
     if interim {
         assert_eq!(result["response"], "Пять.");
         assert_eq!(result["segments"].as_array().unwrap().len(), 1);
@@ -1262,4 +1376,24 @@ async fn check_tool_openers(interim: bool) {
     let view = app.character(CharacterId::Kind).unwrap().get_context(app.at()).await.unwrap();
     assert_eq!(view.view.messages().len(), 2);
     app.shutdown().await.unwrap();
+    assert!(calls.try_recv().is_err(), "unexpected repeated synthesis");
+    if live {
+        assert_eq!(artifacts.len(), if interim { 3 } else { 1 });
+        let mut previous = Vec::new();
+        for path in &artifacts {
+            let bytes = std::fs::read(path).unwrap();
+            assert!(bytes.starts_with(b"RIFF") && bytes.len() > 44 && bytes[44..].iter().any(|b| *b != 0));
+            assert!(!previous.contains(&bytes));
+            previous.push(bytes);
+            if interim {
+                eprintln!("Silero WAV: {path}");
+            } else {
+                eprintln!("Silero legacy WAV: {path}");
+            }
+        }
+    } else {
+        for path in artifacts {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
 }

@@ -484,6 +484,9 @@ impl MessageHandler {
                     .before_provider(id, record.admission(), record.regenerate_protocol())
                     .map_err(GenerationError::Response)?;
                 let mut combined = RecordObserver {
+                    voice: &self.voice,
+                    options: voice_options.as_ref(),
+                    roleplay,
                     record: &record,
                     capture: observer.as_mut(),
                 };
@@ -787,6 +790,9 @@ async fn selection_changed(
 struct WorkGuard(Arc<RequestRecord>);
 
 struct RecordObserver<'a> {
+    voice: &'a Arc<dyn VoiceProvider>,
+    options: Option<&'a VoiceOptions>,
+    roleplay: crate::settings::RoleplayMode,
     record: &'a RequestRecord,
     capture: Option<&'a mut FineTuneCaptureObserver>,
 }
@@ -808,7 +814,15 @@ impl GenerationObserver for RecordObserver<'_> {
     }
 
     fn tool_opener(&mut self, depth: usize, text: &str) -> bool {
-        self.record.queue_tool_opener(depth, text)
+        self.record.queue_tool_opener(depth, text, || {
+            let options = self.options?.clone();
+            let spoken = self.roleplay.speech(Arc::from(text));
+            if spoken.trim().is_empty() {
+                return None;
+            }
+            let voice = self.voice.clone();
+            Some(Box::pin(async move { voice.synthesize(spoken, options).await }))
+        })
     }
 
     fn tool_started(

@@ -27,6 +27,12 @@ pub(crate) struct AdmittedConfiguration {
     pub prompt: Option<Arc<crate::prompts::PromptSetSnapshot>>,
 }
 
+pub(crate) struct ToolOpener {
+    pub depth: usize,
+    pub text: String,
+    pub speech: Option<crate::voice::VoiceFuture<'static>>,
+}
+
 struct Execution {
     snapshot: Arc<RequestSnapshot>,
     dataset: DatasetCapture,
@@ -37,7 +43,7 @@ struct Execution {
     draft_text: Option<Arc<str>>,
     pending_terminal: Option<PendingTerminal>,
     // Watch snapshots can coalesce multiple tools before GameLink wakes.
-    tool_openers: Option<Vec<(usize, String)>>,
+    tool_openers: Option<Vec<ToolOpener>>,
 }
 
 #[derive(Clone)]
@@ -774,7 +780,9 @@ impl RequestRecord {
         self.updates.send_replace(Arc::clone(&inner.snapshot));
     }
 
-    pub(crate) fn queue_tool_opener(&self, depth: usize, text: &str) -> bool {
+    pub(crate) fn queue_tool_opener(&self, depth: usize, text: &str,
+        speech: impl FnOnce() -> Option<crate::voice::VoiceFuture<'static>>,
+    ) -> bool {
         let mut inner = self.inner.lock().expect("request mutex poisoned");
         if self.cancellation.is_cancelled() || !matches!(
             inner.snapshot.state, RequestState::Processing(ProcessingStage::GeneratingText)
@@ -783,11 +791,11 @@ impl RequestRecord {
         }
         let Some(queue) = &mut inner.tool_openers else { return false };
         // Tool depth is validated by the generator. tool_started wakes observers.
-        queue.push((depth, text.to_owned()));
+        queue.push(ToolOpener { depth, text: text.to_owned(), speech: speech() });
         true
     }
 
-    pub(crate) fn take_tool_openers(&self) -> Vec<(usize, String)> {
+    pub(crate) fn take_tool_openers(&self) -> Vec<ToolOpener> {
         let mut inner = self.inner.lock().expect("request mutex poisoned");
         if inner.cancel_reason.is_some() || matches!(inner.snapshot.state, RequestState::Cancelled) {
             inner.tool_openers = None;

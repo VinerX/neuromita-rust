@@ -445,21 +445,57 @@ impl Hub {
         Ok((Authority::Actor(access), job, durable))
     }
 
-    fn send_opener(&self, api: &GameLinkServices, connection: Uuid, uid: Uuid, depth: usize, text: &str) {
+    fn publish_opener(&self, api: &GameLinkServices, connection: Uuid, uid: Uuid, frame: Value) -> bool {
         let state = self.state();
-        let Some(entry) = state.lookup(connection, uid, api) else { return };
+        let Some(entry) = state.lookup(connection, uid, api) else { return false };
         if entry.completed.is_some() || entry.access.exact() {
+            return false;
+        }
+        let Some(peer) = state.owner(connection) else { return false };
+        peer.send(frame);
+        !peer.stop.is_cancelled()
+    }
+
+    async fn send_opener(
+        &self, api: &GameLinkServices, connection: Uuid, handle: &RequestHandle,
+        opener: crate::request::ToolOpener,
+    ) {
+        let uid = handle.id().0;
+        let mut frame = json!({
+            "type": "dialogue_interim", "uid": uid, "opener_id": format!("{uid}:{}", opener.depth),
+            "phase": "pending", "text": opener.text,
+        });
+        if !self.publish_opener(api, connection, uid, frame.clone()) {
             return;
         }
-        let Some(peer) = state.owner(connection) else { return };
-        let mut frame = json!({
-            "type": "dialogue_interim", "uid": uid, "opener_id": format!("{uid}:{depth}"),
-            "phase": "pending", "text": text,
-        });
-        peer.send(frame.clone());
+        let mut path = None;
+        if let Some(speech) = opener.speech {
+            // The final answer owns the voice worker once its text is ready.
+            let mut updates = handle.observe();
+            let end = async {
+                while let Ok(Some(snapshot)) = updates.next().await {
+                    if !matches!(snapshot.state, RequestState::Processing(crate::request::ProcessingStage::GeneratingText)) {
+                        break;
+                    }
+                }
+            };
+            let audio = tokio::select! {
+                biased;
+                _ = end => None,
+                result = async {
+                    tokio_util::task::AbortOnDropHandle::new(tokio::spawn(speech)).await.ok()?.ok()
+                } => result,
+            };
+            if let Some(audio) = audio {
+                path = tokio::task::spawn_blocking(move || write_voice_file(&audio)).await.ok().and_then(Result::ok);
+            }
+        }
+        if handle.snapshot().cancel_reason.is_some() {
+            return;
+        }
         frame["phase"] = json!("ready");
-        frame["voiceover_path"] = json!("");
-        peer.send(frame);
+        frame["voiceover_path"] = json!(path.unwrap_or_default());
+        self.publish_opener(api, connection, uid, frame);
     }
 
     async fn follow(
@@ -487,8 +523,8 @@ impl Hub {
                             let Ok(Some(snapshot)) = observer.next().await else {
                                 break route.frame(uid, 1, "CANCELLED", json!({}), Some("Task is unavailable"));
                             };
-                            for (depth, text) in handle.record.take_tool_openers() {
-                                self.send_opener(&api, connection, uid, depth, &text);
+                            for opener in handle.record.take_tool_openers() {
+                                self.send_opener(&api, connection, &handle, opener).await;
                             }
                             if snapshot.is_resolved() {
                                 break route.update(&snapshot);
