@@ -36,7 +36,9 @@ pub(super) async fn select(
         .iter()
         .map(|record| record.content.as_str())
         .chain(messages.iter().map(|message| message.content.as_str()));
-    let mut scores = if let Some(encoder) = runtime.private_encoder().await? {
+    let native = runtime.private_models().await?;
+    let mut scores = if let Some(models) = &native {
+        let encoder = models.encoder();
         let space = encoder.space().clone();
         let vector = encoder
             .embed(EmbeddingPurpose::Query, query.to_owned())
@@ -71,23 +73,33 @@ pub(super) async fn select(
         scores
     };
     let history_scores = scores.split_off(admitted.len());
-    vector_candidates(
+    let reranker = native.as_ref().and_then(|models| models.reranker());
+    let mut combined = vector_candidates(
         retrieval,
         VectorCandidates {
             admitted: &admitted,
             messages: &messages,
             memory_scores: scores,
             history_scores,
-            memory_mode: if fusion {
-                FusionMode::Union
-            } else {
-                FusionMode::VectorOnly
-            },
+            memory_mode: native.as_ref().map_or_else(
+                || if fusion { FusionMode::Union } else { FusionMode::VectorOnly },
+                |models| models.fusion,
+            ),
             history_fusion: fusion,
             minimum_cosine: Some(0.0),
-            limit: bounds.limit,
+            limit: bounds.limit.max(reranker.map_or(0, |(_, policy)| policy.limit)),
         },
-    )
+    )?;
+    if let Some((model, policy)) = reranker.filter(|_| !combined.is_empty()) {
+        let count = policy.limit.min(combined.len());
+        crate::knowledge::reranking::rerank_prefix(model, query, &mut combined, policy).await?;
+        tracing::info!(
+            target: "neuromita::diagnostics::retrieval",
+            candidates = count, limit = bounds.limit, "private history reranked"
+        );
+    }
+    combined.truncate(bounds.limit);
+    Ok(combined)
 }
 
 // Binary character trigrams keep inflections comparable without a model or a shared vocabulary.

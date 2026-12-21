@@ -711,6 +711,10 @@ impl SemanticMemoryRetriever {
             .map(|(space, scores, cost, _)| (space, scores, cost))
     }
 
+    pub(super) fn reranker(&self) -> Option<(&dyn RerankProvider, RerankPolicy)> {
+        self.reranker.as_ref().map(|(model, policy)| (model.as_ref(), *policy))
+    }
+
     pub(super) fn embedding_provider(&self) -> &(dyn EmbeddingProvider + 'static) {
         self.provider.as_ref()
     }

@@ -13,6 +13,21 @@ pub(crate) struct KnowledgeRuntime {
     failure_view: watch::Sender<Option<(NativeKnowledgeSelection, String)>>,
 }
 
+pub(super) struct PrivateModels<'a> {
+    models: RwLockReadGuard<'a, super::semantic_memory::SemanticMemoryRetriever>,
+    pub(super) fusion: crate::retrieval_contract::FusionMode,
+}
+
+impl PrivateModels<'_> {
+    pub(super) fn encoder(&self) -> &dyn super::embedding::EmbeddingProvider {
+        self.models.embedding_provider()
+    }
+
+    pub(super) fn reranker(&self) -> Option<(&dyn super::reranking::RerankProvider, super::reranking::RerankPolicy)> {
+        self.models.reranker()
+    }
+}
+
 pub(crate) struct KnowledgeRuntimeState {
     pub(crate) current: Option<Arc<KnowledgeRetrieval>>,
     pub(crate) selection: Option<NativeKnowledgeSelection>,
@@ -73,19 +88,24 @@ impl KnowledgeRuntime {
 
     /// Only a live native selection owns an indexed local worker. An injected
     /// provider (including a remote adapter) never qualifies by model name.
-    pub(super) async fn private_encoder(
-        &self,
-    ) -> Result<Option<RwLockReadGuard<'_, dyn super::embedding::EmbeddingProvider>>, EmbeddingError> {
+    pub(super) async fn private_models(&self) -> Result<Option<PrivateModels<'_>>, EmbeddingError> {
         let state = self.state.read().await;
         if state.selection.is_none() {
             return Ok(None);
         }
-        RwLockReadGuard::try_map(state, |state| {
-            match &state.current.as_ref()?.mode {
-                super::KnowledgeMode::Semantic { retriever, .. } => Some(retriever.embedding_provider()),
-                super::KnowledgeMode::Lexical => None,
+        let Some(super::KnowledgeMode::Semantic { fusion, .. }) =
+            state.current.as_ref().map(|current| &current.mode)
+        else {
+            return Err(EmbeddingError::StaleKnowledge);
+        };
+        let fusion = *fusion;
+        let models = RwLockReadGuard::map(state, |state| {
+            match &state.current.as_ref().expect("pinned native selection").mode {
+                super::KnowledgeMode::Semantic { retriever, .. } => retriever.as_ref(),
+                super::KnowledgeMode::Lexical => unreachable!("pinned native selection"),
             }
-        }).map(Some).map_err(|_| EmbeddingError::StaleKnowledge)
+        });
+        Ok(Some(PrivateModels { models, fusion }))
     }
 
     pub(crate) fn try_read(&self) -> Option<RwLockReadGuard<'_, KnowledgeRetrieval>> {
