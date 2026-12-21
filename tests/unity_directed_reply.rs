@@ -1169,7 +1169,14 @@ async fn stalled_tool_opener_voice_yields_to_final_answer() {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum OpenerVoice { Off, FailSecond, StallSecond, Silero }
+enum OpenerVoice { Off, FailSecond, StallSecond, Silero, Unity }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg(feature = "sqlite-system")]
+#[ignore = "pair with Unity Play Mode on an isolated local Silero installation"]
+async fn unity_silero_play_mode() {
+    check_tool_openers(false, OpenerVoice::Unity).await;
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires an isolated local Silero v5_ru installation in NEUROMITA_TEST_SILERO_ROOT"]
@@ -1230,7 +1237,7 @@ async fn check_tool_openers(interim: bool, mode: OpenerVoice) {
         }
     }
     let (tx, mut calls) = mpsc::unbounded_channel();
-    let live = mode == OpenerVoice::Silero;
+    let live = matches!(mode, OpenerVoice::Silero | OpenerVoice::Unity);
     let voiced = mode != OpenerVoice::Off;
     let mut artifacts = Vec::new();
     use neuromita::generation::{StructuredResponse, ToolCall, ToolSettings};
@@ -1271,6 +1278,12 @@ async fn check_tool_openers(interim: bool, mode: OpenerVoice) {
     if live {
         let root = std::path::PathBuf::from(std::env::var_os("NEUROMITA_TEST_SILERO_ROOT").unwrap());
         assert!(root.join("AIData/WorkerPackages/silero-tts/package.json").is_file());
+        #[cfg(feature = "sqlite-system")]
+        if mode == OpenerVoice::Unity {
+            config.timeline = TimelineConfig::Persistent {
+                database: root.join(format!("unity-{}.sqlite3", Uuid::new_v4())),
+            };
+        }
         config = config.with_ai_hub_install_root(root);
     } else {
         config.voice = Arc::new(Speech { mode, calls: tx });
@@ -1285,6 +1298,30 @@ async fn check_tool_openers(interim: bool, mode: OpenerVoice) {
         tools.enabled = true;
         tools.calculator = true;
     }).unwrap();
+    if mode == OpenerVoice::Unity {
+        eprintln!("UNITY_SILERO_PORT={}", app.game_link().unwrap().address().port());
+        let kind = app.character(CharacterId::Kind).unwrap();
+        let accepted = timeout(Duration::from_secs(120), async {
+            loop {
+                let context = kind.get_context(app.at()).await.unwrap();
+                if context.view.messages().len() >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }).await;
+        if accepted.is_ok() {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let context = kind.get_context(app.at()).await.unwrap();
+            let messages = context.view.messages();
+            assert_eq!(messages.len(), 2);
+            assert_eq!(messages[0].content.trim(), "Сколько два плюс три?");
+            assert_eq!(messages[1].content.trim(), "Сейчас проверю. Пять.");
+        }
+        app.shutdown().await.unwrap();
+        accepted.expect("Unity did not complete its turn");
+        return;
+    }
     let (read, mut write) = TcpStream::connect(app.game_link().unwrap().address()).await.unwrap().into_split();
     let mut reader = BufReader::new(read);
     write.write_all(b"{\"action\":\"hello\",\"client_role\":\"game\"}\n").await.unwrap();
