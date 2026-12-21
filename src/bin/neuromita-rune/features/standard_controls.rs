@@ -17,6 +17,7 @@ pub enum ControlEdit {
     Minigame { field: MinigameField, observed: bool },
     AutomaticDialogue { observed: bool },
     GameMaster { observed: bool },
+    Roleplay { observed: neuromita::settings::RoleplayMode, desired: neuromita::settings::RoleplayMode },
     IgnoreRequests { observed: bool },
     DesktopAllowed { observed: bool },
     DesktopWatchAllowed { observed: bool },
@@ -53,6 +54,12 @@ impl ControlEdit {
                     MinigameField::SeaBattle => next.sea_battle = !observed,
                 }
                 StandardSettingsEdit::Minigames(next)
+            }
+            Self::Roleplay { observed, desired } => {
+                let mut next = current.dialogue;
+                if next.roleplay_mode != observed || observed == desired { return None; }
+                next.roleplay_mode = desired;
+                StandardSettingsEdit::Dialogue(next)
             }
             Self::GameMaster { observed } => {
                 let mut next = current.dialogue;

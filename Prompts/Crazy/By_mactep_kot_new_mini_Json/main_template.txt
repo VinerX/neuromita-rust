@@ -14,3 +14,4 @@
 [<../../Common/Security.txt>]
 [<../../Common/chess_handler.script>]
 [<../../Common/seabattle_handler.script>]
+[<../../Common/roleplay_actions.script>]

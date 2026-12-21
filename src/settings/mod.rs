@@ -2,6 +2,8 @@ mod instance_lease;
 mod mcp;
 mod migration;
 mod model;
+mod roleplay;
+pub use roleplay::RoleplayMode;
 pub use mcp::McpSettings;
 mod speech;
 mod runtime_selection;

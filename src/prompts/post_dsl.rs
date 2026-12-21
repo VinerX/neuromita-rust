@@ -7,12 +7,13 @@ use serde_json::Value;
 use super::{PromptError, expression};
 use crate::generation_contract::ResponseSegment;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PostDslProgram {
     rules: Vec<Rule>,
     debug_display: BTreeMap<String, String>,
     defaults: BTreeMap<String, Value>,
     custom_params: Vec<CustomParam>,
+    roleplay_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -305,7 +306,13 @@ impl PostDslProgram {
             debug_display,
             defaults,
             custom_params: Vec::new(),
+            roleplay_enabled: None,
         })
+    }
+
+    pub(crate) fn with_roleplay(mut self, enabled: bool) -> Self {
+        self.roleplay_enabled = Some(enabled);
+        self
     }
 
     pub fn with_custom_params(mut self, params: &[Value]) -> Result<Self, PromptError> {
@@ -366,10 +373,18 @@ impl PostDslProgram {
     ) -> Result<PostDslResult, PromptError> {
         let mut vars = self.defaults.clone();
         vars.extend(context.clone());
+        if let Some(enabled) = self.roleplay_enabled {
+            vars.insert("roleplay_enabled".into(), Value::Bool(enabled));
+        }
         let mut updates = BTreeMap::new();
         let mut logs = Vec::new();
         let mut remaining_matches = 10_000;
         for segment in &mut segments {
+            if self.roleplay_enabled == Some(false)
+                && let Some(spoken) = crate::settings::RoleplayMode::without_actions(&segment.text)
+            {
+                segment.text = spoken;
+            }
             let mut locals = BTreeMap::new();
             let mut declared = BTreeSet::new();
             for rule in &self.rules {

@@ -372,6 +372,7 @@ fn binary(op: &str, left: Value, right: Value) -> Result<Value, PromptError> {
 }
 fn call(name: &str, args: Vec<Value>) -> Result<Value, PromptError> {
     match (name, args.as_slice()) {
+        ("choose", [condition, yes, no]) => Ok(if truthy(condition) { yes } else { no }.clone()),
         ("str", [v]) => Ok(Value::String(text(v))),
         ("int", [v]) => v
             .as_i64()

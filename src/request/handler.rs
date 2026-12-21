@@ -176,6 +176,7 @@ impl MessageHandler {
         };
         let owner = character.owner();
         let settings = record.admitted_settings();
+        let roleplay = settings.values.dialogue.roleplay_mode.for_speaker(message.character_id());
         let voice_settings = settings.values.voice.clone();
         let profile = message.character_id().runtime_profile();
         let voice_enabled = exact.is_none() && profile.voice_enabled && match message.source() {
@@ -200,6 +201,7 @@ impl MessageHandler {
                 message.intent(),
                 message.at(),
                 record.admission(),
+                roleplay,
                 record.admitted_prompt(),
             ) => result,
         };
@@ -525,14 +527,17 @@ impl MessageHandler {
             record.finish_cancelled();
             return;
         }
-        let voice_options = voice_options.filter(|_| !text.trim().is_empty());
-        let voice_attempted = voice_options.is_some();
-        let voice_result = match voice_options {
+        let speech = voice_options.and_then(|options| {
+            let spoken = roleplay.speech(text);
+            (!spoken.trim().is_empty()).then_some((options, spoken))
+        });
+        let voice_attempted = speech.is_some();
+        let voice_result = match speech {
             None => {
                 tracing::debug!("voice synthesis skipped");
                 Ok(None)
             }
-            Some(options) => {
+            Some((options, text)) => {
                 if !record.generating_voice() {
                     self.finish_dataset_outcome(
                         &record,

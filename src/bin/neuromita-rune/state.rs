@@ -4303,6 +4303,19 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
             tap(rt, key);
         }
         click(&mut rt, "settings-section-game-dialogues");
+        use neuromita::settings::RoleplayMode;
+        assert_eq!(rt.state.settings.as_ref().unwrap().values.dialogue.roleplay_mode, RoleplayMode::Off);
+        for (key, mode) in [
+            ("roleplay-subtle", RoleplayMode::Subtle),
+            ("roleplay-expressive", RoleplayMode::Expressive),
+            ("roleplay-off", RoleplayMode::Off),
+            ("roleplay-full", RoleplayMode::Full),
+        ] {
+            click(&mut rt, key);
+            wait_for(&mut rt, &rx, |s| s.standard_editable() && s.settings.as_ref().is_some_and(|v|
+                v.values.dialogue.roleplay_mode == mode && v.persisted_revision == Some(v.revision)));
+        }
+        Screenshots::new().capture_at(&mut rt, "roleplay-settings", Some("roleplay-full"));
         click(&mut rt, "dialogue-rounds-up");
         wait_for(&mut rt, &rx, |s| s.standard_editable() && s.settings.as_ref().unwrap().values.dialogue.minimum_rounds == 2);
         click(&mut rt, "dialogue-chain-turns-up");
@@ -4319,7 +4332,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         click(&mut rt, "game-master-repeat-up");
         wait_for(&mut rt, &rx, |s| s.standard_editable() && s.settings.as_ref().unwrap().values.dialogue.game_master_repeat == 3);
         click(&mut rt, "dialogue-continuations-down");
-        let expected = DialogueSettings { game_master_enabled: true, game_master_repeat: 3, automatic: false, minimum_rounds: 2, maximum_chain_turns: 25, maximum_continuations: 2 };
+        let expected = DialogueSettings { roleplay_mode: RoleplayMode::Full, game_master_enabled: true, game_master_repeat: 3, automatic: false, minimum_rounds: 2, maximum_chain_turns: 25, maximum_continuations: 2 };
         wait_for(&mut rt, &rx, |s| s.standard_editable() && s.settings.as_ref().is_some_and(|v| v.values.dialogue == expected && v.persisted_revision == Some(v.revision)));
         Screenshots::new().capture_at(&mut rt, "dialogue-settings", Some("dialogue-automatic"));
         drop(rt); drop(rx);

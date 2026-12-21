@@ -85,6 +85,7 @@ pub fn game(s:&State,v:&AppSettings)->El{
                     StandardSurface::GameMod, ControlEdit::DesktopWatchAllowed { observed: v.game_link.desktop_watch_allowed }))
         ))
         .child(section(s,"game-dialogues",s.t(i18n("rune.controls.dialogues", "Диалоги")),s.t(i18n("rune.controls.dialogues-help", "Автоматические разговоры персонажей и продолжения.")),'\u{f086}',false,col().gap(8.0)
+            .child(roleplay(s, v.dialogue.roleplay_mode))
             .child(control_toggle(s, "game-master", s.t(i18n("rune.controls.game-master", "Режиссёр диалога")), Some(s.t(i18n("rune.controls.game-master-help", "После нескольких ответов Мит игра запрашивает у модели подсказку для персонажей."))), v.dialogue.game_master_enabled, true, StandardSurface::Dialogue, ControlEdit::GameMaster { observed: v.dialogue.game_master_enabled }))
             .child(dialogue_limit(s, v, Number::GameMasterRepeat, s.t(i18n("rune.controls.game-master-repeat", "Ответов Мит между запросами"))))
             .child(control_toggle(s,"dialogue-automatic",s.t(i18n("rune.controls.dialogue-auto", "Автодиалоги между персонажами")),Some(s.t(i18n("rune.controls.dialogue-auto-help", "Разрешать Unity планировать следующие ходы после ответа Миты."))),v.dialogue.automatic,true,StandardSurface::Dialogue,ControlEdit::AutomaticDialogue{observed:v.dialogue.automatic}))
@@ -110,6 +111,59 @@ fn tools(s:&State,v:&AppSettings)->El{
         body=body.child(models_toggle(s,key,local(s,ru,en),observed,field.available(p),ModelsEdit::Tools{field,observed}));
     }
     body.child(number(s,Number::ToolDepth,local(s,"Макс. глубина цепочки тулов","Maximum tool chain depth"))).child(sk::value_row(local(s,"Напоминания","Reminders"),local(s,if v.reminders.enabled{"Включено"}else{"Выключено"},if v.reminders.enabled{"Enabled"}else{"Disabled"}))).child(note(s,"Поиск и чтение требуют настроенного HTTPS endpoint и списка разрешённых хостов.","Search and reading require a configured HTTPS endpoint and explicit host allowlist."))
+}
+
+fn roleplay(s: &State, observed: neuromita::settings::RoleplayMode) -> El {
+    use neuromita::settings::RoleplayMode::*;
+    let stamp = s.standard_stamp(StandardSurface::Dialogue);
+    let options = [
+        (
+            Off,
+            "roleplay-off",
+            s.t(i18n("rune.controls.roleplay-off", "Выкл.")),
+        ),
+        (
+            Subtle,
+            "roleplay-subtle",
+            s.t(i18n("rune.controls.roleplay-subtle", "Сдержанно")),
+        ),
+        (
+            Expressive,
+            "roleplay-expressive",
+            s.t(i18n("rune.controls.roleplay-expressive", "Выразительно")),
+        ),
+        (
+            Full,
+            "roleplay-full",
+            s.t(i18n("rune.controls.roleplay-full", "Подробно")),
+        ),
+    ];
+    col()
+        .gap(6.0)
+        .child(sk::ink(s.t(i18n(
+            "rune.controls.roleplay",
+            "Описание действий в репликах",
+        ))))
+        .child(row().w_full().gap(6.0).children(options.into_iter().map(
+            |(desired, key, title)| {
+                sk::button_enabled(
+                    key,
+                    title,
+                    None,
+                    observed == desired,
+                    s.standard_editable(),
+                    std::convert::identity,
+                )
+                .on_press(move |s: &mut State| {
+                    s.standard_control_at(stamp, ControlEdit::Roleplay { observed, desired })
+                })
+                .build()
+            },
+        )))
+        .child(sk::hint(s.t(i18n(
+            "rune.controls.roleplay-help",
+            "Мита может описывать жесты между звёздочками. Они видны в тексте и не озвучиваются.",
+        ))))
 }
 
 fn skills(s: &State, tools: &neuromita::generation::ToolSettings) -> El {

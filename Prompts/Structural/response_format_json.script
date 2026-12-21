@@ -130,10 +130,16 @@ SET LOCAL p_graph_schema_fields = """  "segments": [
   "relations": ["subject|predicate|object", ...],
 [{CUSTOM_PARAMS_SCHEMA}]}"""
 
+IF roleplay_enabled == True THEN
+    SET LOCAL p_text_policy = '- "text" follows [Roleplay Actions]. NEVER put XML tags in text.'
+ELSE
+    SET LOCAL p_text_policy = '- "text" must contain ONLY spoken words. NEVER put XML tags in text.'
+ENDIF
+
 SET LOCAL p_rules = """
 
 Field descriptions:
-- "text" must contain ONLY spoken words. NEVER put XML tags in text.
+""" + p_text_policy + """
 - "animations": play animation once, "idle_animations": set as idle/loop.
 - "commands": CHARACTER ACTIONS ONLY (Walk, Run, Stop, Dance, etc.). NEVER put tool names here.
 """ + p_intents_rules + """
@@ -169,7 +175,7 @@ Rules:
 SET LOCAL p_graph_rules = """
 
 Field descriptions:
-- "text" must contain ONLY spoken words. NEVER put XML tags in text.
+""" + p_text_policy + """
 - "animations": play animation once, "idle_animations": set as idle/loop.
 - "commands": CHARACTER ACTIONS ONLY (Walk, Run, Stop, Dance, etc.). NEVER put tool names here.
 """ + p_intents_rules + """

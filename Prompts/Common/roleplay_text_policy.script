@@ -1,0 +1,4 @@
+IF roleplay_enabled == True THEN
+    RETURN "реплика с описаниями жестов по правилам [Roleplay Actions], без XML-тегов и эмодзи."
+ENDIF
+RETURN "только произносимые слова, без XML-тегов, звёздочек и эмодзи."

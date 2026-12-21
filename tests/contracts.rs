@@ -779,6 +779,8 @@ async fn complete_minimal_contracts() {
         before
     );
 
+    verify_roleplay_delivery(&app, &presenter.chat, &mut generations, &mut voices).await;
+
     let address = app.server().address();
     let state = app.server().observe();
     SettingsApi::flush().await.unwrap();
@@ -794,4 +796,86 @@ async fn complete_minimal_contracts() {
     assert!(CharacterApi::get(CharacterId::Crazy).is_err());
     assert_eq!(storage.load().unwrap().settings.voice.volume.get(), 56);
     drop(write);
+}
+
+async fn verify_roleplay_delivery(
+    app: &ApplicationLifecycle,
+    chat: &ChatPresenter,
+    generations: &mut mpsc::UnboundedReceiver<GenerationCall>,
+    voices: &mut mpsc::UnboundedReceiver<VoiceCall>,
+) {
+    use neuromita::settings::{DialogueSettings, RoleplayMode};
+    SettingsApi::edit::<VoiceSettings>(|s| s.in_launcher = true).unwrap();
+    for (reply, spoken) in [
+        ("Привет. *Кивает.*", Some("Привет.")),
+        ("*Поправляет рукав.*", None),
+    ] {
+        SettingsApi::edit::<DialogueSettings>(|s| s.roleplay_mode = RoleplayMode::Full).unwrap();
+        let request = chat.reply(CharacterId::Crazy, "Привет".into()).unwrap();
+        let generation = next(generations).await;
+        // Switching settings mid-turn only affects the next admission.
+        SettingsApi::edit::<DialogueSettings>(|s| s.roleplay_mode = RoleplayMode::Off).unwrap();
+        generation.reply.send(Ok(Arc::from(reply))).unwrap();
+        if let Some(expected) = spoken {
+            let call = next(voices).await;
+            assert_eq!(call.text.as_ref(), expected);
+            call.reply
+                .send(Ok(AudioArtifact {
+                    format: AudioFormat::Wave,
+                    bytes: Arc::from(&b"RIFF-test-fixture"[..]),
+                }))
+                .unwrap();
+        }
+        let result = done(&request).await;
+        assert!(
+            matches!(&result.state, RequestState::Finished(RequestOutcome::Success(response))
+            if response.text.as_ref() == reply && response.audio.is_some() == spoken.is_some())
+        );
+        assert!(voices.try_recv().is_err());
+        assert!(app.timeline().iter().any(|event| event.request_id == Some(request.id())
+            && matches!(&event.content, EventContent::CharacterReply { text, .. } if text.as_ref() == reply)));
+    }
+    SettingsApi::edit::<VoiceSettings>(|s| s.in_launcher = false).unwrap();
+}
+
+#[test]
+fn roleplay_catalog_resolves_for_every_bundled_character() {
+    use neuromita::prompts::PromptCatalog;
+    let catalog = PromptCatalog::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Prompts"));
+    for speaker in CharacterId::ALL {
+        let sets = catalog.list(speaker).unwrap();
+        assert!(!sets.is_empty(), "{speaker}");
+        for set in sets {
+            let snapshot = catalog.capture(speaker, Some(&set.name)).unwrap().unwrap();
+            for mode in ["off", "subtle", "expressive", "full"] {
+                let enabled = mode != "off" && speaker != CharacterId::GameMaster;
+                let vars = std::collections::BTreeMap::from([
+                    ("roleplay_mode".into(), json!(mode)),
+                    ("roleplay_enabled".into(), json!(enabled)),
+                ]);
+                let rendered = snapshot
+                    .render(vars, "main_template.txt")
+                    .unwrap_or_else(|e| panic!("{speaker}/{} {mode}: {e}", set.name));
+                let text = rendered.system_text();
+                assert_eq!(
+                    text.matches("[Roleplay Actions]\n").count(),
+                    usize::from(enabled),
+                    "{speaker}/{} {mode}",
+                    set.name
+                );
+                if enabled {
+                    assert!(
+                        !text.contains("только произносимые слова"),
+                        "{speaker}/{} {mode}",
+                        set.name
+                    );
+                    assert!(
+                        !text.contains("must contain ONLY spoken words"),
+                        "{speaker}/{} {mode}",
+                        set.name
+                    );
+                }
+            }
+        }
+    }
 }

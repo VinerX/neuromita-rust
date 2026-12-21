@@ -1,6 +1,7 @@
 mod dsl;
 mod expression;
 mod portable_bundle;
+mod portable_upgrades;
 mod post_dsl;
 pub use post_dsl::{PostDslProgram, PostDslResult};
 
@@ -75,6 +76,7 @@ const MAX_SNAPSHOT_FILE_BYTES: usize = 1024 * 1024;
 /// Request-scoped, fully owned prompt sources; no disk reads during execution.
 #[derive(Debug, Clone)]
 pub struct PromptSetSnapshot {
+    character: CharacterId,
     root: PathBuf,
     base: PathBuf,
     set_name: String,
@@ -94,6 +96,25 @@ impl PromptSetSnapshot {
 
     pub fn post_dsl(&self) -> Option<PostDslProgram> {
         self.post_dsl.clone()
+    }
+
+    pub(crate) fn render_turn(
+        &self,
+        mut variables: BTreeMap<String, Value>,
+        template: &str,
+        roleplay: crate::settings::RoleplayMode,
+    ) -> Result<(RenderedPrompt, Option<PostDslProgram>), PromptError> {
+        let roleplay = roleplay.for_speaker(self.character);
+        let enabled = roleplay != crate::settings::RoleplayMode::Off;
+        variables.insert("roleplay_enabled".into(), Value::Bool(enabled));
+        variables.insert("roleplay_mode".into(), Value::from(roleplay.key()));
+        let rendered = self.render(variables, template)?;
+        let post = if self.character == CharacterId::GameMaster {
+            self.post_dsl()
+        } else {
+            Some(self.post_dsl().unwrap_or_default().with_roleplay(enabled))
+        };
+        Ok((rendered, post))
     }
 
     pub fn render(
@@ -137,6 +158,7 @@ impl PromptSetSnapshot {
 #[derive(Debug, Clone)]
 pub struct PromptCatalog {
     root: PathBuf,
+    portable: bool,
     admitted: Arc<Mutex<AdmittedPromptSets>>,
 }
 
@@ -146,6 +168,7 @@ impl PromptCatalog {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
+            portable: false,
             admitted: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
@@ -272,6 +295,9 @@ impl PromptCatalog {
                 capture_directory(&directory, &root, &mut files, &mut total)?;
             }
         }
+        if self.portable {
+            portable_upgrades::apply(&root, &mut files)?;
+        }
         if !files.contains_key(&base.join("main_template.txt")) {
             return Err(PromptError::MissingSet(format!(
                 "{character}/{name}/main_template.txt"
@@ -309,6 +335,7 @@ impl PromptCatalog {
             None
         };
         let snapshot = Arc::new(PromptSetSnapshot {
+            character,
             root,
             base,
             set_name: name,
@@ -374,6 +401,11 @@ impl PromptCatalog {
         context_variables: BTreeMap<String, Value>,
         template: &str,
     ) -> Result<RenderedPrompt, PromptError> {
+        if self.portable {
+            return self.capture(character, selected)?
+                .ok_or_else(|| PromptError::MissingSet(character.to_string()))?
+                .render(context_variables, template);
+        }
         let set_name = self.resolve_set(character, selected)?;
         let dir = self.root.join(character.to_string()).join(&set_name);
         let mut vars = self.read_defaults(&dir)?;
@@ -520,6 +552,86 @@ mod tests {
         .unwrap();
         root
     }
+    #[test]
+    fn roleplay_off_filters_before_post_rules_and_excludes_director() {
+        use crate::{generation_contract::ResponseSegment, settings::RoleplayMode};
+        let catalog = PromptCatalog::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("Prompts"));
+        for speaker in [CharacterId::Kind, CharacterId::Mila, CharacterId::TwoD, CharacterId::GameMaster] {
+            let snapshot = catalog.capture(speaker, None).unwrap().unwrap();
+            let director = speaker == CharacterId::GameMaster;
+            let mode = if director { RoleplayMode::Full } else { RoleplayMode::Off };
+            let (prompt, post) = snapshot.render_turn(BTreeMap::new(), "main_template.txt", mode).unwrap();
+            assert!(!prompt.system_text().contains("[Roleplay Actions]\n"));
+            let reply = post.unwrap_or_default().apply(
+                vec![ResponseSegment::spoken("Привет. *Кивает.*")], None, &BTreeMap::new(),
+            ).unwrap();
+            assert_eq!(reply.segments[0].text.contains("Кивает"), director);
+        }
+    }
+
+    #[test]
+    fn roleplay_switches_bundled_prompt_post_rules_and_speech_together() {
+        use crate::{generation_contract::ResponseSegment, settings::RoleplayMode::*};
+        let catalog = PromptCatalog::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("Prompts"));
+        for preset in [
+            "Default",
+            "By_mactep_kot_new_mini",
+            "DefaultJson",
+            "By_mactep_kot_new_mini_Json",
+        ] {
+            let snapshot = catalog
+                .capture(CharacterId::Crazy, Some(preset))
+                .unwrap()
+                .unwrap();
+            for mode in [Off, Subtle, Expressive, Full, Off] {
+                let (rendered, post) = snapshot
+                    .render_turn(BTreeMap::new(), "main_template.txt", mode)
+                    .unwrap();
+                let prompt = rendered.stable.join("\n");
+                let enabled = mode != Off;
+                assert_eq!(
+                    prompt.matches("[Roleplay Actions]\n").count(),
+                    usize::from(enabled),
+                    "{preset} {mode:?}"
+                );
+                assert!(!rendered.variable_updates.contains_key("roleplay_enabled"));
+                for (other, phrase) in [
+                    (Subtle, "at most one short gesture"),
+                    (Expressive, "one short action beat"),
+                    (Full, "two or three distinct action beats"),
+                ] {
+                    assert_eq!(prompt.contains(phrase), mode == other, "{preset} {mode:?}");
+                }
+                if prompt.contains("Response Format (Structured JSON)") {
+                    assert_eq!(prompt.contains("must contain ONLY spoken words"), !enabled);
+                    assert_eq!(prompt.contains("follows [Roleplay Actions]"), enabled);
+                }
+                let line = "Привет. *Кивает.*";
+                let reply = post
+                    .unwrap()
+                    .apply(
+                        vec![ResponseSegment::spoken(line)],
+                        None,
+                        &BTreeMap::from([("roleplay_enabled".into(), Value::Bool(!enabled))]),
+                    )
+                    .unwrap();
+                let shown = reply.segments[0].text.trim();
+                assert_eq!(
+                    shown,
+                    if enabled {
+                        line
+                    } else {
+                        "Привет."
+                    }
+                );
+                assert_eq!(
+                    &*mode.speech(shown.into()),
+                    if enabled { "Привет." } else { shown }
+                );
+            }
+        }
+    }
+
     #[test]
     fn admitted_snapshot_is_immutable_after_files_change_or_disappear() {
         let root = root();

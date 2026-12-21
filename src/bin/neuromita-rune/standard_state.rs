@@ -822,7 +822,7 @@ impl State {
             ControlEdit::IgnoreRequests { .. }
             | ControlEdit::DesktopAllowed { .. }
             | ControlEdit::DesktopWatchAllowed { .. } => stamp.surface == StandardSurface::GameMod,
-            ControlEdit::AutomaticDialogue { .. } | ControlEdit::GameMaster { .. } => stamp.surface == StandardSurface::Dialogue,
+            ControlEdit::AutomaticDialogue { .. } | ControlEdit::GameMaster { .. } | ControlEdit::Roleplay { .. } => stamp.surface == StandardSurface::Dialogue,
             ControlEdit::GameLink { .. } | ControlEdit::Asr { .. } => false,
             ControlEdit::ScreenOnSend { .. } => stamp.surface == StandardSurface::ImageOptions,
             ControlEdit::Screen { .. } => stamp.surface == StandardSurface::Screen,

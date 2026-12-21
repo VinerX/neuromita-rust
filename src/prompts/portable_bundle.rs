@@ -5,13 +5,28 @@ use crate::identity::CharacterId;
 
 include!(concat!(env!("OUT_DIR"), "/bundled-prompts.rs"));
 
+pub(super) fn source(relative: &str) -> Result<std::sync::Arc<str>, super::PromptError> {
+    let (_, bytes) = BUNDLED_PROMPTS
+        .iter()
+        .find(|(path, _)| Path::new(path) == Path::new(relative))
+        .ok_or_else(|| super::PromptError::Dsl(format!("missing bundled prompt {relative}")))?;
+    let source = std::str::from_utf8(bytes)
+        .map_err(|_| super::PromptError::Dsl(format!("invalid bundled prompt {relative}")))?;
+    Ok(std::sync::Arc::from(
+        source.replace("\r\n", "\n").replace('\r', "\n").trim_end(),
+    ))
+}
+
 impl PromptCatalog {
     pub fn open_portable(data_directory: &Path) -> io::Result<Self> {
         let root = data_directory.join("Prompts");
         match fs::metadata(&root) {
             Ok(directory) if directory.is_dir() => {
                 seed_missing_characters(data_directory, &root)?;
-                return Ok(Self::new(root));
+                return Ok(Self {
+                    portable: true,
+                    ..Self::new(root)
+                });
             }
             Ok(_) => {
                 return Err(io::Error::new(
@@ -31,7 +46,10 @@ impl PromptCatalog {
                 .map(|(name, bytes)| (Path::new(name), *bytes)),
         )?;
         seed_missing_characters(data_directory, &root)?;
-        Ok(Self::new(root))
+        Ok(Self {
+            portable: true,
+            ..Self::new(root)
+        })
     }
 }
 

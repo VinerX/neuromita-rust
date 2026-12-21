@@ -56,6 +56,7 @@ impl PromptPreparation {
         intent: TurnIntent,
         at: ContextPosition,
         admission: TimelineAdmission,
+        roleplay: crate::settings::RoleplayMode,
         captured: Option<Arc<PromptSetSnapshot>>,
     ) -> Result<PreparedCharacterTurn, PromptPreparationError> {
         let mut context = character
@@ -77,10 +78,11 @@ impl PromptPreparation {
         } else {
             "main_template.txt"
         };
-        let post_dsl = captured.post_dsl();
-        let rendered = tokio::task::spawn_blocking(move || captured.render(variables, template))
-            .await
-            .map_err(|error| PromptPreparationError::FileTask(error.to_string()))??;
+        let (rendered, post_dsl) = tokio::task::spawn_blocking(move || {
+            captured.render_turn(variables, template, roleplay)
+        })
+        .await
+        .map_err(|error| PromptPreparationError::FileTask(error.to_string()))??;
         if !rendered.initialization.is_empty() {
             if !matches!(at, ContextPosition::Latest) {
                 return Err(PromptPreparationError::Initialization(
@@ -170,6 +172,7 @@ mod tests {
                 TurnIntent::Initiate,
                 ContextPosition::Latest,
                 admission,
+                Default::default(),
                 PromptCatalog::new(&root)
                     .capture(CharacterId::Crazy, None)
                     .unwrap(),
@@ -228,6 +231,7 @@ mod tests {
                 TurnIntent::Initiate,
                 ContextPosition::Latest,
                 admission,
+                Default::default(),
                 PromptCatalog::new(&root)
                     .capture(CharacterId::Crazy, Some("Default"))
                     .unwrap(),
@@ -275,6 +279,7 @@ mod tests {
                 TurnIntent::Initiate,
                 at,
                 admission,
+                Default::default(),
                 PromptCatalog::new(&root)
                     .capture(CharacterId::Crazy, None)
                     .unwrap(),
@@ -325,6 +330,7 @@ mod tests {
                 TurnIntent::Initiate,
                 ContextPosition::Latest,
                 admission,
+                Default::default(),
                 PromptCatalog::new(&root)
                     .capture(CharacterId::Crazy, None)
                     .unwrap(),
@@ -372,6 +378,7 @@ mod tests {
                 TurnIntent::Initiate,
                 ContextPosition::Latest,
                 admission,
+                Default::default(),
                 PromptCatalog::new(&root)
                     .capture(CharacterId::Crazy, None)
                     .unwrap(),

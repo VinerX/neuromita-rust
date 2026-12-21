@@ -563,6 +563,7 @@ impl Default for GameLinkSettings {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DialogueSettings {
+    pub roleplay_mode: super::RoleplayMode,
     pub game_master_enabled: bool,
     pub game_master_repeat: u8,
     pub automatic: bool,
@@ -574,6 +575,7 @@ pub struct DialogueSettings {
 impl Default for DialogueSettings {
     fn default() -> Self {
         Self {
+            roleplay_mode: super::RoleplayMode::Off,
             game_master_enabled: false,
             game_master_repeat: 2,
             automatic: true,

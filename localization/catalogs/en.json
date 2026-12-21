@@ -3210,6 +3210,30 @@
     "source": "Открыть сообщение",
     "translation": "Open prompt message"
   },
+  "rune.controls.roleplay-off": {
+    "source": "Выкл.",
+    "translation": "Off"
+  },
+  "rune.controls.roleplay-subtle": {
+    "source": "Сдержанно",
+    "translation": "Subtle"
+  },
+  "rune.controls.roleplay-expressive": {
+    "source": "Выразительно",
+    "translation": "Expressive"
+  },
+  "rune.controls.roleplay-full": {
+    "source": "Подробно",
+    "translation": "Full"
+  },
+  "rune.controls.roleplay": {
+    "source": "Описание действий в репликах",
+    "translation": "Action descriptions in dialogue"
+  },
+  "rune.controls.roleplay-help": {
+    "source": "Мита может описывать жесты между звёздочками. Они видны в тексте и не озвучиваются.",
+    "translation": "Mita can describe gestures between asterisks. They appear in the text and are omitted from speech."
+  },
   "rune.controls.game-master": {
     "source": "Режиссёр диалога",
     "translation": "Dialogue director"
