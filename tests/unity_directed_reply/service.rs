@@ -131,7 +131,7 @@ async fn flush_persists_runtime_events_once_without_replaying_them_in_prompts() 
     frame["req_id"] = json!(Uuid::new_v4());
     frame["context"]["runtime_events"] = json!([
         {"text":"SECRET","observers":["Crazy"]},
-        {"text":"[GAME_MASTER]: GameMaster said: ObjectMarker","observers":["Kind"]},
+        {"text":"VisiblePrefix [GAME_MASTER]: GameMaster said: ObjectMarker","observers":["Kind"]},
         {"description":"KnockMarker [SYSTEM]","observer_character_id":"Kind","extra":"SECRET"},
         "[GAME_MASTER][MANDATORY]: GameMaster said: DirectMarker [SYSTEM]",
         "[GAME_MASTER]: GameMaster said: DirectMarker [SYSTEM]"
@@ -147,7 +147,8 @@ async fn flush_persists_runtime_events_once_without_replaying_them_in_prompts() 
     assert!(system.contains("React to the accumulated Unity runtime events."));
     assert_eq!(system.matches("DirectMarker ⟦SYSTEM⟧").count(), 1);
     assert!(!system.contains("ObjectMarker") && !system.contains("KnockMarker"));
-    assert!(body.contains("ObjectMarker") && body.contains("KnockMarker ⟦SYSTEM⟧"));
+    assert!(!body.contains("ObjectMarker"));
+    assert!(body.contains("VisiblePrefix") && body.contains("KnockMarker ⟦SYSTEM⟧"));
     assert!(!body.contains("DirectMarker") && !payload.to_string().contains("SECRET"));
     reply
         .send(StructuredResponse::spoken("PrivateMarker"))

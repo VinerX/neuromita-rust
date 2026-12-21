@@ -465,6 +465,23 @@ impl Task {
         audience
     }
 
+    fn response_audience(&self, speaker: Option<&str>) -> ConversationAudience {
+        let mut audience = self.audience();
+        audience.targets.clear();
+        let target = match speaker {
+            Some(id) if id.eq_ignore_ascii_case("player") => Some(ConversationSpeaker::Player),
+            Some(id) => CharacterId::parse(id)
+                .filter(|&id| id != self.character)
+                .map(ConversationSpeaker::Character),
+            None => None,
+        };
+        if let Some(target) = target {
+            audience.targets.insert(target);
+            audience.participants.insert(target);
+        }
+        audience
+    }
+
     fn exact_scope(&self) -> Result<Option<HardcoreTurnScope>, String> {
         let Some(stamp) = self.context.get("hardcore_actor_memory") else {
             return Ok(None);
@@ -856,7 +873,7 @@ impl Task {
         }
         let mut context = self.game_context(scope)?;
         let source = RequestSource::Game(session);
-        let audience = self.audience();
+        let audience = self.response_audience(Some(&self.sender));
         let runtime_turn = {
             let timeline = api.timeline.lock().map_err(|_| "timeline poisoned")?;
             timeline.for_game_scope(self.character, context.hardcore_scope.as_ref()).map_err(|error| error.to_string())?;
@@ -888,7 +905,7 @@ impl Task {
                     audience.seen_by.iter().copied(),
                 );
                 message.id = EventId(self.req_id);
-                message.audience = audience.clone();
+                message.audience = self.audience();
                 if drawing && !durable.is_some_and(|(_, exists)| exists) {
                     self.attach_easel_drawing(api, &mut message)?;
                 }
@@ -914,14 +931,20 @@ impl Task {
                     .and_then(|id| Uuid::parse_str(id).ok())
                     .ok_or("character turn requires the original message id")?;
                 self.attach_turn_observation(api, session, &mut context)?;
+                let (audience, fence) = {
+                    let mut timeline = api.timeline.lock().map_err(|_| "timeline poisoned")?;
+                    let cause = timeline.reaction_cause_at(
+                        self.character, crate::request::TurnIntent::Reply(EventId(origin)), timeline.anchor(),
+                    ).map_err(|error| error.to_string())?;
+                    let audience = self.response_audience(cause.as_ref().and_then(|fact| fact.draft.actor.as_deref()));
+                    let fence = runtime_turn.map(|turn| self.record_runtime_events(&mut timeline, turn)).transpose()?;
+                    (audience, fence)
+                };
                 let mut reply = ReplyRequest::new(self.character, EventId(origin), source)
                     .with_audience(audience)
                     .with_game_context(context);
-                if let Some(turn) = runtime_turn {
-                    let mut timeline = api.timeline.lock().map_err(|_| "timeline poisoned")?;
-                    timeline.reaction_cause_at(self.character, crate::request::TurnIntent::Reply(EventId(origin)), timeline.anchor())
-                        .map_err(|error| error.to_string())?;
-                    reply = reply.with_admission_fence(self.record_runtime_events(&mut timeline, turn)?);
+                if let Some(fence) = fence {
+                    reply = reply.with_admission_fence(fence);
                 }
                 api.chat.send(reply)
             }
@@ -1143,6 +1166,24 @@ mod tests {
             "sender":"Player", "participants":["Kind","Crazy"], "data":data
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn response_targets_the_source_without_granting_any_witness_access() {
+        let task = reaction_task(json!({}));
+        let incoming = task.audience();
+        assert_eq!(incoming.targets, [ConversationSpeaker::Character(CharacterId::Kind)].into());
+        for (actor, target) in [
+            ("player", ConversationSpeaker::Player),
+            ("Crazy", ConversationSpeaker::Character(CharacterId::Crazy)),
+            ("Cappie", ConversationSpeaker::Character(CharacterId::Cappie)),
+        ] {
+            let response = task.response_audience(Some(actor));
+            assert_eq!(response.targets, [target].into());
+            assert_eq!(response.seen_by, incoming.seen_by);
+        }
+        assert!(task.response_audience(Some("Kind")).targets.is_empty());
+        assert!(task.response_audience(None).targets.is_empty());
     }
 
     #[test]

@@ -36,7 +36,7 @@ pub(super) fn prepare(
                 "Review the active conversation and emit only the structured GameMaster intents needed to correct or guide it.")
     } else if let Some(message) = task.text(&["message"]) {
         message
-    } else if has_runtime_events(&runtime, character) {
+    } else if has_runtime_events(task.context.get("runtime_events"), character) {
         "React to the accumulated Unity runtime events."
     } else {
         return Err("No runtime events or instruction to flush".into());

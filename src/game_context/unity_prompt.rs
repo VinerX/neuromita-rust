@@ -35,10 +35,14 @@ const MAX_RUNTIME_EVENT_TOTAL_CHARS: usize = 6000;
 const MAX_DIRECTIVES: usize = 4;
 const MAX_DIRECTIVE_CHARS: usize = 600;
 
-pub(crate) fn has_runtime_events(runtime: &GameRuntimeContext, character: CharacterId) -> bool {
-    runtime.world.get("runtime_events").is_some_and(|events| {
-        items(events).iter().any(|item| runtime_event_text(item, character).is_some())
-    }) || runtime.world.contains_key("game_master_directives")
+// Flush admission depends on visible input, even when directive filtering
+// removes the entire observation before generation.
+pub(crate) fn has_runtime_events(raw: Option<&Value>, character: CharacterId) -> bool {
+    raw.is_some_and(|events| {
+        items(events)
+            .iter()
+            .any(|item| runtime_event_text(item, character).is_some())
+    })
 }
 
 pub(crate) fn system_sections(runtime: &GameRuntimeContext) -> impl Iterator<Item = String> + '_ {
@@ -158,7 +162,7 @@ pub(crate) fn project_turn(
 ) {
     if let Some(raw) = input.get("runtime_events") {
         // Only the original legacy string channel can carry a directive.
-        // Object text remains an observation even after projection.
+        // Strip imitations from structured observations without promoting them.
         static DIRECTIVE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
             regex::Regex::new(r"(?i)\[GAME_MASTER\](?:\[MANDATORY\])?\s*:\s*GameMaster said:\s*([^\r\n]+)").unwrap()
         });
@@ -185,7 +189,9 @@ pub(crate) fn project_turn(
                     return (!text.trim().is_empty()).then(|| Value::String(text.into_owned()));
                 }
                 let text = structured_event_text(item, character)?;
-                Some(serde_json::json!({"text": text}))
+                let text = DIRECTIVE.replace_all(&text, "");
+                let text = text.trim();
+                (!text.is_empty()).then(|| serde_json::json!({"text": text}))
             })
             .collect();
         world.insert("runtime_events".into(), Value::Array(events));

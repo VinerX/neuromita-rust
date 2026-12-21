@@ -665,7 +665,8 @@ async fn unity_turn_context_is_private_and_expires_at_the_provider_boundary() {
             );
             assert!(!body.contains(marker));
         }
-        for marker in ["KitchenMarker", "HitMarker", "ChangeMarker", "ObjectMarker"] {
+        assert!(!wire.contains("ObjectMarker"));
+        for marker in ["KitchenMarker", "HitMarker", "ChangeMarker"] {
             assert!(!system.contains(marker));
             assert_eq!(
                 body.matches(marker).count(),
@@ -695,6 +696,10 @@ async fn unity_turn_context_is_private_and_expires_at_the_provider_boundary() {
             ] {
                 assert_eq!(wire.matches(&format!("[{tag}]")).count(), 1);
             }
+        }
+        if turn == 1 {
+            assert!(body.contains("Understood."));
+            assert!(!body.contains("[To: Kind"), "{body}");
         }
         call.reply.send(Arc::from("Understood.")).unwrap();
         assert_eq!(
