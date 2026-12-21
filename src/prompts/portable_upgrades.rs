@@ -9,6 +9,8 @@ use std::{
 };
 
 const ORIGINALS: &str = include_str!("portable-26cca3cb7.sha256");
+const ROLEPLAY_ORIGINALS: &str = include_str!("portable-roleplay-9f079bc44.sha256");
+const LORE_ORIGINALS: &str = include_str!("portable-9f079bc44.sha256");
 const ROLEPLAY: &str = "Common/roleplay_actions.script";
 const TEXT_POLICY: &str = "Common/roleplay_text_policy.script";
 
@@ -16,7 +18,7 @@ pub(super) fn apply(
     root: &Path,
     files: &mut BTreeMap<PathBuf, Arc<str>>,
 ) -> Result<(), PromptError> {
-    for line in ORIGINALS.lines() {
+    for line in ORIGINALS.lines().chain(LORE_ORIGINALS.lines()).chain(ROLEPLAY_ORIGINALS.lines()) {
         let (expected, path) = line.split_once("  ").expect("bundled prompt fingerprint");
         let Some(current) = files.get_mut(&root.join(path)) else {
             continue;
@@ -37,6 +39,25 @@ pub(super) fn apply(
             }
         }
     }
+    for line in LORE_ORIGINALS.lines() {
+        let (_, path) = line.split_once("  ").expect("bundled prompt fingerprint");
+        let character = path.split('/').next().unwrap();
+        let shared = format!("Common/CharacterSeeds/{character}.script");
+        if files.get(&root.join(path)).is_some_and(|text|
+            text.lines().any(|line| line.trim() == format!("RUN ../../../{shared}")))
+            && !files.contains_key(&root.join(&shared))
+        {
+            files.insert(root.join(&shared), super::portable_bundle::source(&shared)?);
+        }
+    }
+    let main = "TwoD/Default/main_template.txt";
+    let reaction = "TwoD/Default/react_template.txt";
+    if let Some(current) = files.get(&root.join(main))
+        && !files.contains_key(&root.join(reaction))
+        && current == &super::portable_bundle::source(main)?
+    {
+        files.insert(root.join(reaction), super::portable_bundle::source(reaction)?);
+    }
     if files.len() > MAX_SNAPSHOT_FILES
         || files
             .values()
@@ -54,6 +75,52 @@ pub(super) fn apply(
 mod tests {
     use super::*;
     use crate::{identity::CharacterId, prompts::PromptCatalog, settings::RoleplayMode};
+
+    #[test]
+    fn missing_reaction_is_supplied_only_for_stock_twod_templates() {
+        let root = Path::new("Prompts");
+        let main = "TwoD/Default/main_template.txt";
+        let reaction = root.join("TwoD/Default/react_template.txt");
+        let mut files = BTreeMap::from([(root.join(main), super::super::portable_bundle::source(main).unwrap())]);
+        apply(root, &mut files).unwrap();
+        assert!(files[&reaction].contains("game_link_reaction"));
+        files.insert(reaction.clone(), Arc::from("custom reaction"));
+        apply(root, &mut files).unwrap();
+        assert_eq!(&*files[&reaction], "custom reaction");
+        files.remove(&reaction);
+        files.insert(root.join(main), Arc::from("custom main"));
+        apply(root, &mut files).unwrap();
+        assert!(!files.contains_key(&reaction));
+    }
+
+    #[test]
+    fn dated_lore_upgrades_unmodified_seeds_without_writing_the_profile() {
+        let dir = std::env::temp_dir().join(format!("lore-upgrade-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let catalog = PromptCatalog::open_portable(&dir).unwrap();
+        let seed = catalog.root().join("Kind/Default/Scripts/character_seed.script");
+        let text = std::fs::read_to_string(&seed).unwrap();
+        let old = text.split("RUN ../../../Common/CharacterSeeds/").next().unwrap().trim_end();
+        std::fs::write(&seed, old).unwrap();
+        let shared = catalog.root().join("Common/CharacterSeeds/Kind.script");
+        std::fs::remove_file(&shared).unwrap();
+        let render = || {
+            let snapshot = catalog.capture(CharacterId::Kind, Some("Default")).unwrap().unwrap();
+            let mut vars = BTreeMap::new();
+            vars.insert("SEED_CHARACTER_MEMORIES".into(), serde_json::json!(true));
+            snapshot.render_turn(vars, "main_template.txt", RoleplayMode::Off).unwrap().0.initialization
+        };
+        let dated = |items: &[crate::prompts::PromptInitializationDeclaration]| items.iter()
+            .filter(|item| matches!(item, crate::prompts::PromptInitializationDeclaration::Memory {
+                days_before_start: Some(_), rag_only: true, content, ..
+            } if !content.contains("AGE_BEFORE_START"))).count();
+        assert_eq!(dated(&render()), 10);
+        assert_eq!(std::fs::read_to_string(&seed).unwrap(), old);
+        assert!(!shared.exists());
+        std::fs::write(&seed, format!("{old}\n// custom")).unwrap();
+        assert_eq!(dated(&render()), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn roleplay_portable_upgrade_preserves_disk_and_custom_dialogue() {

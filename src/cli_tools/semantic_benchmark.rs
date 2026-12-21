@@ -140,6 +140,7 @@ async fn benchmark(
                 kind: neuromita::memory::MemoryKind::Fact,
                 state: neuromita::memory::MemoryState::Active,
                 protected: false,
+                lore_date: None,
                 expires_at_unix_ms: None,
             })
             .collect();

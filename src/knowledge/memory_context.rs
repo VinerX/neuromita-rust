@@ -85,12 +85,25 @@ pub(super) fn render_ranked_memory_context<'a>(
     render_ranked_memory_context_scoped(records, false)
 }
 
+fn describe_lore_age(days: u64) -> String {
+    let count = |period: u64| (days as f64 / period as f64).round_ties_even() as u64;
+    match days {
+        0..=1 => "совсем недавно".into(),
+        2..=20 => format!("около {days} дней назад"),
+        21..=49 => format!("около {} недель назад", count(7)),
+        50..=539 => format!("около {} месяцев назад", count(30)),
+        540..=649 => "около полутора лет назад".into(),
+        _ => format!("около {} лет назад", count(365)),
+    }
+}
+
 /// Never call with `include_forgotten = true` from ordinary generation.
 /// This shares exactly the active-only context budget and marks historical facts.
 pub(super) fn render_ranked_memory_context_scoped<'a>(
     records: impl Iterator<Item = &'a MemoryRecord>,
     include_forgotten: bool,
 ) -> (Option<String>, Vec<crate::timeline::domain::MemoryId>) {
+    let now = chrono::Utc::now().timestamp_millis() as u64;
     let mut lines = String::from(HEADER);
     let mut ids = Vec::new();
     let mut used = HEADER.chars().count() + FOOTER.chars().count();
@@ -109,8 +122,11 @@ pub(super) fn render_ranked_memory_context_scoped<'a>(
         } else {
             ""
         };
+        let age = record.lore_date.map(|date| {
+            format!(" [{}]", describe_lore_age(date.age_days(now)))
+        }).unwrap_or_default();
         let line = format!(
-            "{} ({:?}){}: {}\n",
+            "{} ({:?}){}{age}: {}\n",
             record.id.0, record.priority, state, record.content
         );
         let length = line.chars().count();
@@ -228,8 +244,30 @@ mod tests {
             kind: crate::memory::MemoryKind::Fact,
             state: crate::memory::MemoryState::Active,
             protected: false,
+            lore_date: None,
             expires_at_unix_ms: None,
         }
+    }
+
+    #[test]
+    fn lore_age_tracks_offline_time_without_leaking_calendar_dates_or_changing_text() {
+        let start = chrono::Utc::now().timestamp_millis() as u64;
+        let date = crate::memory::LoreDate { world_start_unix_ms: start, days_before_start: 180 };
+        assert_eq!(describe_lore_age(date.age_days(start)), "около 6 месяцев назад");
+        assert_eq!(describe_lore_age(date.age_days(start + 90 * 86_400_000)), "около 9 месяцев назад");
+        assert_eq!(describe_lore_age(540), "около полутора лет назад");
+        assert_eq!(describe_lore_age(730), "около 2 лет назад");
+        let mut dated = memory(1, MemoryPriority::Normal, "archive");
+        dated.kind = MemoryKind::RagOnly;
+        dated.lore_date = Some(date);
+        let ordinary = memory(2, MemoryPriority::Normal, "ordinary");
+        let (text, _) = render_ranked_memory_context([&dated, &ordinary].into_iter());
+        let text = text.unwrap();
+        assert_eq!(text.matches("назад").count(), 1);
+        assert!(text.contains("около 6 месяцев назад"));
+        assert!(!text.contains(&start.to_string()));
+        assert_eq!(dated.content, "archive");
+        assert!(serde_json::to_value(&ordinary).unwrap().get("lore_date").is_none());
     }
 
     #[test]
@@ -308,6 +346,7 @@ mod lifecycle_visibility_tests {
             kind: MemoryKind::Fact,
             state,
             protected: false,
+            lore_date: None,
             expires_at_unix_ms: None,
         };
         let input = [

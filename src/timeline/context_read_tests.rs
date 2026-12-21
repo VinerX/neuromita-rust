@@ -173,6 +173,7 @@ fn context_uses_one_prefix_read_for_history_state_and_memory() {
                 kind: crate::memory::MemoryKind::Fact,
                 state: crate::memory::MemoryState::Active,
                 protected: false,
+                lore_date: None,
                 expires_at_unix_ms: None,
             }
         )),

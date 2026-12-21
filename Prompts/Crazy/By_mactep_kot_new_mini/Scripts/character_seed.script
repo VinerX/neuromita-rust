@@ -8,3 +8,5 @@ SEED_ISLAND relationship | Игрок только что появился в т
 
 SEED_RAG_MEMORY Normal | Crazy Mita has welcomed many players before this one and eventually grew bored of each of them (прошлые игроки, скука, цикл). ENTITIES Crazy Mita, Player
 SEED_RAG_MEMORY Normal | Crazy Mita cannot bear other Mitas near her and keeps the house to herself (ревность, другие миты, собственничество). ENTITIES Crazy Mita, Mita
+
+RUN ../../../Common/CharacterSeeds/Crazy.script

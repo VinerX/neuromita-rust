@@ -107,6 +107,31 @@ pub(crate) fn read_memory_snapshot(
     })
 }
 
+fn lore_world_start(world: &[crate::timeline::domain::TimelineFact], now: u64) -> u64 {
+    use crate::timeline::domain::EventKind;
+    let mut earliest = now;
+    for fact in world {
+        let draft = &fact.draft;
+        match draft.kind {
+            EventKind::CharacterMemoryChanged => {
+                if let Some(date) = draft.payload.get("change")
+                    .and_then(|change| change.get("value"))
+                    .and_then(|record| record.get("lore_date"))
+                    .and_then(|date| serde_json::from_value::<crate::memory::LoreDate>(date.clone()).ok())
+                    && date.world_start_unix_ms > 0
+                {
+                    return date.world_start_unix_ms;
+                }
+            }
+            EventKind::PlayerMessage | EventKind::CharacterMessage if draft.occurred_at_unix_ms > 0 => {
+                earliest = earliest.min(draft.occurred_at_unix_ms);
+            }
+            _ => {}
+        }
+    }
+    earliest
+}
+
 /// Resolve the command inside the character boundary, then atomically persist
 /// the derived changes with Timeline's existing guarded append operation.
 pub(crate) fn edit_memory_snapshot(
@@ -147,7 +172,10 @@ pub(crate) fn edit_memory_snapshot(
     {
         return Err(TimelineError::ConcurrentWrite);
     }
-    let changes = memories.resolve(commands).map_err(TimelineError::Invalid)?;
+    let start = commands.iter().any(|command| matches!(command,
+        MemoryCommand::SeedFromPrompt { days_before_start: Some(_), .. }
+    )).then(|| lore_world_start(&world, chrono::Utc::now().timestamp_millis() as u64));
+    let changes = memories.resolve_at_world_start(commands, start).map_err(TimelineError::Invalid)?;
     if !changes.is_empty() {
         timeline.append_character_memory_changes(
             character,
@@ -174,6 +202,68 @@ mod tests {
         memory::{MemoryCommand, MemoryId, MemoryPriority, MemoryState},
         timeline::SessionTimeline,
     };
+
+    #[test]
+    fn dated_lore_uses_shared_world_start_after_reset_and_sqlite_reopen() {
+        use crate::timeline::{TimelineConfig, domain::{SessionId, BranchId, EventDraft, EventKind}};
+        use super::{read_memory_snapshot, edit_memory_snapshot};
+        let path = std::env::temp_dir().join(format!("lore-{}.db", uuid::Uuid::new_v4()));
+        let session = SessionId::new();
+        let root = BranchId::new();
+        let open = || SessionTimeline::from_config(TimelineConfig::Sqlite {
+            database: path.clone(), session, root,
+        }).unwrap();
+        let seed = |timeline: &mut SessionTimeline, character, days| {
+            let old = read_memory_snapshot(timeline, character).unwrap();
+            let command = MemoryCommand::SeedFromPrompt {
+                priority: MemoryPriority::Normal, content: format!("private {character}"),
+                entities: Vec::new(), rag_only: true, days_before_start: Some(days),
+            };
+            edit_memory_snapshot(timeline, character, &old, &[command]).unwrap();
+            let snapshot = read_memory_snapshot(timeline, character).unwrap();
+            assert_eq!(snapshot.records().len(), 1);
+            let record = &snapshot.records()[0];
+            assert_eq!(record.content, format!("private {character}"));
+            let date = record.lore_date.unwrap();
+            assert_eq!(date.world_start_unix_ms, 1_700_000_000_000);
+            assert_eq!(date.age_days(date.world_start_unix_ms + 86_400_000), u64::from(days) + 1);
+            assert_eq!(date.age_days(0), u64::from(days));
+            record.id
+        };
+        let mut timeline = open();
+        let mut input = EventDraft::new(EventKind::PlayerMessage);
+        input.actor = Some("player".into());
+        input.observers.insert(CharacterId::Crazy);
+        input.occurred_at_unix_ms = 1_700_000_000_000;
+        timeline.append_test_fact("early", input).unwrap();
+        let id = seed(&mut timeline, CharacterId::Crazy, 180);
+        let head = timeline.anchor();
+        assert_eq!(id, seed(&mut timeline, CharacterId::Crazy, 180));
+        assert_eq!(timeline.anchor(), head);
+        let mut checkpoint = EventDraft::new(EventKind::Checkpoint);
+        let point = checkpoint.id;
+        checkpoint.payload.insert("snapshot".into(), serde_json::json!({}));
+        timeline.append_test_fact("point", checkpoint).unwrap();
+        let mut reset = EventDraft::new(EventKind::CharacterContextReset);
+        reset.observers.insert(CharacterId::Crazy);
+        timeline.append_test_fact("reset", reset).unwrap();
+        drop(timeline);
+        let mut timeline = open();
+        let mut later = EventDraft::new(EventKind::PlayerMessage);
+        later.actor = Some("player".into());
+        later.observers.insert(CharacterId::Kind);
+        later.occurred_at_unix_ms = 1_600_000_000_000;
+        timeline.append_test_fact("backdated", later).unwrap();
+        assert_ne!(id, seed(&mut timeline, CharacterId::Kind, 7));
+        assert_eq!(id, seed(&mut timeline, CharacterId::Crazy, 180));
+        let parent = timeline.selection();
+        timeline.fork_and_select_checkpoint(point, BranchId::new(), parent, timeline.anchor().through).unwrap();
+        assert!(read_memory_snapshot(&timeline, CharacterId::Kind).unwrap().records().is_empty());
+        assert_eq!(id, seed(&mut timeline, CharacterId::Crazy, 180));
+        assert_ne!(id, seed(&mut timeline, CharacterId::Kind, 7));
+        drop(timeline);
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[tokio::test]
     async fn memory_edits_are_character_owned_versioned_and_soft_delete_only() {

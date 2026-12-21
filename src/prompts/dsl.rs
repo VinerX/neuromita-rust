@@ -12,6 +12,39 @@ use super::{
     expression::{evaluate, text},
 };
 
+fn split_lore_age(content: &str, rag_only: bool) -> Result<(&str, Option<u16>), PromptError> {
+    let invalid = || PromptError::Dsl(
+        "AGE_BEFORE_START requires SEED_RAG_MEMORY and a positive age up to 100 years".into()
+    );
+    let mut tokens = content.split_whitespace();
+    while let Some(token) = tokens.next() {
+        if !token.eq_ignore_ascii_case("AGE_BEFORE_START") {
+            if token.split(|c: char| !c.is_alphanumeric() && c != '_')
+                .any(|word| word.eq_ignore_ascii_case("AGE_BEFORE_START"))
+            {
+                return Err(invalid());
+            }
+            continue;
+        }
+        let raw = tokens.next().ok_or_else(invalid)?.to_ascii_lowercase();
+        if !rag_only || tokens.next().is_some() { return Err(invalid()); }
+        let digits = raw.bytes().take_while(u8::is_ascii_digit).count();
+        if !(1..=4).contains(&digits) { return Err(invalid()); }
+        let multiplier = match &raw[digits..] {
+            "d" => 1, "w" => 7, "mo" => 30, "y" => 365, _ => return Err(invalid()),
+        };
+        let days = raw[..digits].parse::<u16>().ok()
+            .and_then(|n| n.checked_mul(multiplier))
+            .filter(|n| (1..=crate::memory::LoreDate::MAX_DAYS).contains(n))
+            .ok_or_else(invalid)?;
+        let text = content.rsplit_once(token).ok_or_else(invalid)?.0.trim_end();
+        if text.is_empty() { return Err(invalid()); }
+        return Ok((text, Some(days)));
+    }
+    Ok((content, None))
+}
+
+
 const MAX_DEPTH: usize = 10;
 const MAX_FILE_SIZE: u64 = 1_000_000;
 
@@ -561,7 +594,8 @@ impl Interpreter {
                         } else {
                             (remaining, Vec::new())
                         };
-                        let content = content.trim();
+                        let (content, days_before_start) =
+                            split_lore_age(content.trim(), command == "SEED_RAG_MEMORY")?;
                         let content = if content.contains('{') {
                             text(&self.evaluate(&format!("f\"\"\"{content}\"\"\""), parent)?)
                         } else {
@@ -574,6 +608,7 @@ impl Interpreter {
                                     content,
                                     entities,
                                     rag_only: command == "SEED_RAG_MEMORY",
+                                    days_before_start,
                                 });
                         }
                     }
@@ -662,4 +697,20 @@ fn logical_lines(input: &str) -> Result<Vec<String>, PromptError> {
         lines.push(current);
     }
     Ok(lines)
+}
+
+#[cfg(test)]
+mod lore_tests {
+    use super::*;
+    #[test]
+    fn age_suffix_is_metadata_only_for_lore() {
+        for (age, days) in [("1d", 1), ("2w", 14), ("6mo", 180), ("100Y", 36500)] {
+            let input = format!("факт AGE_BEFORE_START {age}");
+            assert_eq!(split_lore_age(&input, true).unwrap(), ("факт", Some(days)));
+            assert!(split_lore_age(&input, false).is_err());
+        }
+        for age in ["", "0d", "1m", "101y", "9999y", "1d extra", "5d AGE_BEFORE_START 1w"] {
+            assert!(split_lore_age(&format!("x AGE_BEFORE_START {age}"), true).is_err());
+        }
+    }
 }

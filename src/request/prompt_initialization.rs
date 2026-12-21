@@ -37,12 +37,14 @@ pub(super) fn commands(
                 priority: level,
                 content,
                 rag_only,
+                days_before_start,
                 entities,
             } => Ok(MemoryCommand::SeedFromPrompt {
                 priority: priority(level)?,
                 content: content.clone(),
                 entities: entities.clone(),
                 rag_only: *rag_only,
+                days_before_start: *days_before_start,
             }),
             PromptInitializationDeclaration::Island { kind, content } => {
                 Ok(MemoryCommand::SeedIsland {
@@ -100,6 +102,7 @@ mod tests {
             content: content.into(),
             entities: vec!["Mita".into()],
             rag_only,
+            days_before_start: None,
         }
     }
 
@@ -111,6 +114,7 @@ mod tests {
                 content: "invalid".into(),
                 entities: vec![],
                 rag_only: false,
+                days_before_start: None,
             }])
             .unwrap_err()
             .contains("priority")

@@ -304,10 +304,10 @@ fn number(value: f64) -> Result<Value, PromptError> {
 }
 fn binary(op: &str, left: Value, right: Value) -> Result<Value, PromptError> {
     if op == "and" {
-        return Ok(Value::Bool(truthy(&left) && truthy(&right)));
+        return Ok(if truthy(&left) { right } else { left });
     }
     if op == "or" {
-        return Ok(Value::Bool(truthy(&left) || truthy(&right)));
+        return Ok(if truthy(&left) { left } else { right });
     }
     match op {
         "==" => {
@@ -474,6 +474,14 @@ fn call(name: &str, args: Vec<Value>) -> Result<Value, PromptError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn boolean_operators_return_the_selected_operand() {
+        let vars = BTreeMap::new();
+        assert_eq!(evaluate("True and 'gesture' or ''", &vars).unwrap(), Value::from("gesture"));
+        assert_eq!(evaluate("False and 'gesture' or ''", &vars).unwrap(), Value::from(""));
+        assert_eq!(evaluate("0 or 7", &vars).unwrap().as_f64(), Some(7.0));
+    }
+
     #[test]
     fn evaluates_python_like_basics() {
         let vars = BTreeMap::from([

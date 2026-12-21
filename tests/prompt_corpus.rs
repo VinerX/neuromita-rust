@@ -78,8 +78,8 @@ fn supplied_prompt_corpus_renders_and_matches_python_reference() {
             total += 1;
         }
     }
-    assert_eq!(total, 31, "uploaded corpus set coverage changed");
-    assert_eq!(matches, 21, "Python/Rust exact-match coverage changed");
+    assert_eq!(total, 32, "uploaded corpus set coverage changed");
+    assert_eq!(matches, 22, "Python/Rust exact-match coverage changed");
 }
 
 #[test]
@@ -236,5 +236,35 @@ fn supplied_custom_params_apply_real_formulas_and_boolean_fields() {
         let result = program.apply(response.segments, response.custom_fields, &vars).unwrap();
         assert_eq!(result.variables["Love"], json!(7.0));
         assert_eq!(result.variables["secret_trial"], json!(true));
+    }
+}
+
+#[test]
+fn dated_lore_is_character_scoped_and_opt_in() {
+    use neuromita::prompts::PromptInitializationDeclaration;
+    let catalog = PromptCatalog::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Prompts"));
+    for (character, expected) in [
+        (CharacterId::Crazy, 11), (CharacterId::Kind, 10), (CharacterId::Mila, 4),
+        (CharacterId::Cappie, 3), (CharacterId::Creepy, 2), (CharacterId::ShortHair, 2),
+        (CharacterId::Sleepy, 2), (CharacterId::Ghost, 0),
+    ] {
+        for set in ["Default", "Lite"] {
+            let snapshot = catalog.capture(character, Some(set)).unwrap().unwrap();
+            for enabled in [false, true] {
+                let vars = BTreeMap::from([("SEED_CHARACTER_MEMORIES".into(), Value::Bool(enabled))]);
+                let output = snapshot.render(vars, "main_template.txt").unwrap();
+                let mut count = 0;
+                for item in output.initialization {
+                    if let PromptInitializationDeclaration::Memory { content, days_before_start, rag_only, .. } = item {
+                        assert!(!content.contains("AGE_BEFORE_START"));
+                        if let Some(days) = days_before_start {
+                            assert!(rag_only && days > 0);
+                            count += 1;
+                        }
+                    }
+                }
+                assert_eq!(count, if enabled { expected } else { 0 }, "{character}/{set}");
+            }
+        }
     }
 }

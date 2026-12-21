@@ -20,6 +20,8 @@ def main():
     cli.add_argument("--python-src", type=Path, required=True)
     cli.add_argument("--prompts", type=Path, required=True)
     cli.add_argument("--output", type=Path, required=True)
+    cli.add_argument("--templates-only", action="store_true",
+                     help="Only generate the template reference, without running PostDSL.")
     args = cli.parse_args()
     root = args.prompts.resolve()
     args.output.mkdir(parents=True, exist_ok=True)
@@ -74,7 +76,7 @@ def main():
                     return str(corrected)
 
             reference = {
-                "reference": "Python NeuroMita bridge/session-timeline-export-20261101, src/DSL/dsl_engine.py",
+                "reference": "Python NeuroMita src/DSL/dsl_engine.py, current checked-in prompt corpus",
                 "harness": "Python synthetic Character with set_variable and no memory subsystem; case-insensitive path resolution to emulate Windows; config.json initial values; seed flags disabled",
                 "known_python_semantics_differences": {
                     key: "Python implicit None local variable shadows later Character.set_variable attitude_band"
@@ -91,7 +93,7 @@ def main():
             )
             for character in [
                 "Crazy", "Kind", "Cappie", "ShortHair", "Mila",
-                "Sleepy", "Ghost", "Creepy", "GameMaster",
+                "Sleepy", "Ghost", "Creepy", "GameMaster", "TwoD",
             ]:
                 for template in sorted((root / character).glob("*/main_template.txt")):
                     base = template.parent
@@ -121,6 +123,10 @@ def main():
             target = args.output / "python_reference_sha256.json"
             target.write_text(json.dumps(reference, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
+            if args.templates_only:
+                print(f"Reference captured: {len(reference['sets'])} Prompt Sets")
+                return
+
             sample = 'Hello. love_change: +2 <secret_revealed> <action name="Wave" value1="4" value2="true"/> *hello*'
             post = {
                 "reference": "Python PostDslInterpreter, sample text and synthetic character state, FIELD rules applied with love_change=2.0/secret_trial=true",
@@ -146,6 +152,7 @@ def main():
             target.write_text(json.dumps(post, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             print(f"Reference captured: {len(reference['sets'])} Prompt Sets and {len(post['sets'])} PostDSL programs")
         finally:
+            logging.shutdown()
             os.chdir(previous)
 
 

@@ -34,6 +34,7 @@ pub enum PromptInitializationDeclaration {
         content: String,
         entities: Vec<String>,
         rag_only: bool,
+        days_before_start: Option<u16>,
     },
     Island {
         kind: String,
@@ -946,6 +947,7 @@ mod tests {
                 content: "Initial setting".into(),
                 entities: vec!["Mita".into(), "Player".into()],
                 rag_only: false,
+                days_before_start: None,
             }
         );
         assert!(

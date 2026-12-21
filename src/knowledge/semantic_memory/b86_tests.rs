@@ -57,6 +57,7 @@ fn sample() -> MemoryRecord {
         state: MemoryState::Active,
         entities: vec![],
         protected: false,
+        lore_date: None,
         expires_at_unix_ms: None,
     }
 }

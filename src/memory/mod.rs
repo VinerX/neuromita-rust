@@ -80,6 +80,23 @@ pub enum MemoryKind {
     Island(MemoryIsland),
 }
 
+/// World chronology is independent of when a character acquired the memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoreDate {
+    pub world_start_unix_ms: u64,
+    pub days_before_start: u16,
+}
+
+impl LoreDate {
+    pub const MAX_DAYS: u16 = 36_500;
+
+    pub fn age_days(self, now_unix_ms: u64) -> u64 {
+        let elapsed = now_unix_ms.saturating_sub(self.world_start_unix_ms);
+        u64::from(self.days_before_start) + elapsed.saturating_add(43_200_000) / 86_400_000
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemoryRecord {
@@ -95,6 +112,8 @@ pub struct MemoryRecord {
     /// A protected record cannot be forgotten, purged or merged until explicitly unprotected.
     #[serde(default, skip_serializing_if = "is_unprotected")]
     pub protected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lore_date: Option<LoreDate>,
     /// Explicit expiration cutoff, applied only by a committed maintenance operation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_unix_ms: Option<u64>,
@@ -129,6 +148,7 @@ impl MemoryRecord {
             kind: MemoryKind::Fact,
             state: MemoryState::Active,
             protected: false,
+            lore_date: None,
             expires_at_unix_ms: None,
         }
     }
@@ -143,6 +163,9 @@ impl MemoryRecord {
     pub fn is_valid(&self) -> bool {
         let content = self.content.trim();
         !content.is_empty()
+            && self.lore_date.is_none_or(|date| self.kind == MemoryKind::RagOnly
+                && date.world_start_unix_ms > 0
+                && (1..=LoreDate::MAX_DAYS).contains(&date.days_before_start))
             && content.chars().count() <= 2000
             && self.entities.len() <= 32
             && self
@@ -176,6 +199,7 @@ pub enum MemoryCommand {
         content: String,
         entities: Vec<String>,
         rag_only: bool,
+        days_before_start: Option<u16>,
     },
     LinkEntities(MemoryRelation),
     /// The extractor must supply the source revision captured before inference.
@@ -648,6 +672,14 @@ impl CharacterMemories {
 
     /// Resolves a proposed batch completely before any Timeline append.
     pub fn resolve(&self, commands: &[MemoryCommand]) -> Result<Vec<MemoryChange>, &'static str> {
+        self.resolve_at_world_start(commands, None)
+    }
+
+    pub(crate) fn resolve_at_world_start(
+        &self,
+        commands: &[MemoryCommand],
+        world_start: Option<u64>,
+    ) -> Result<Vec<MemoryChange>, &'static str> {
         let mut next = self.clone();
         let mut changes = Vec::new();
         for command in commands {
@@ -764,7 +796,16 @@ impl CharacterMemories {
                     content,
                     entities,
                     rag_only,
+                    days_before_start,
                 } => {
+                    let lore_date = match days_before_start {
+                        None => None,
+                        Some(days) if *rag_only && (1..=LoreDate::MAX_DAYS).contains(days) => Some(LoreDate {
+                            world_start_unix_ms: world_start.ok_or("missing lore world start")?,
+                            days_before_start: *days,
+                        }),
+                        _ => return Err("invalid age for seeded memory"),
+                    };
                     if content.trim().is_empty()
                         || content.chars().count() > 2000
                         || entities.len() > 32
@@ -794,6 +835,7 @@ impl CharacterMemories {
                         }
                         if previous.state == MemoryState::Active
                             && (!rag_only || previous.priority == *priority)
+                            && (lore_date.is_none() || previous.lore_date == lore_date)
                         {
                             continue;
                         }
@@ -802,6 +844,7 @@ impl CharacterMemories {
                         }
                         previous.state = MemoryState::Active;
                         previous.priority = *priority;
+                        previous.lore_date = lore_date.or(previous.lore_date);
                         let change = MemoryChange::Upsert(previous);
                         next.apply_committed(&change)?;
                         changes.push(change);
@@ -809,6 +852,7 @@ impl CharacterMemories {
                         let mut record =
                             MemoryRecord::fact(MemoryId::new(), *priority, content.clone());
                         record.kind = expected_kind;
+                        record.lore_date = lore_date;
                         record.entities = entities.clone();
                         let change = MemoryChange::Upsert(record);
                         next.apply_committed(&change)?;
@@ -1047,6 +1091,7 @@ mod tests {
             kind: crate::memory::MemoryKind::Fact,
             state: crate::memory::MemoryState::Active,
             protected: false,
+            lore_date: None,
             expires_at_unix_ms: None,
         }))
         .unwrap();
@@ -1073,6 +1118,7 @@ mod tests {
                 kind: crate::memory::MemoryKind::Fact,
                 state: crate::memory::MemoryState::Active,
                 protected: false,
+                lore_date: None,
                 expires_at_unix_ms: None,
             })
         );
@@ -1112,6 +1158,7 @@ mod tests {
                 kind: crate::memory::MemoryKind::Fact,
                 state: crate::memory::MemoryState::Active,
                 protected: false,
+                lore_date: None,
                 expires_at_unix_ms: None,
             }))
             .unwrap();
@@ -1148,6 +1195,7 @@ mod tests {
                 kind: crate::memory::MemoryKind::Fact,
                 state: crate::memory::MemoryState::Active,
                 protected: false,
+                lore_date: None,
                 expires_at_unix_ms: None,
             }))
             .unwrap();

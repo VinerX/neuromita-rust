@@ -1,5 +1,5 @@
 {
-  "reference": "Python NeuroMita bridge/session-timeline-export-20261101, src/DSL/dsl_engine.py",
+  "reference": "Python NeuroMita src/DSL/dsl_engine.py, current checked-in prompt corpus",
   "harness": "Python synthetic Character with set_variable and no memory subsystem; case-insensitive path resolution to emulate Windows; config.json initial values; seed flags disabled",
   "known_python_semantics_differences": {
     "Cappie/Default": "Python implicit None local variable shadows later Character.set_variable attitude_band",
@@ -16,7 +16,7 @@
   "sets": {
     "Crazy/By_mactep_kot_new_mini": {
       "stable": [
-        "58a0324705d83aa4d28d7058a1af3545a3efc1b07021ff5d6d3eeee75de06a24",
+        "06f391db16983dc7a7584894c8e3d785ea2f378959f9c3784d460d57aa06cad5",
         "2ed4038edae9e1222145e8c4781c37568098920ac32c6ea50797ee8c39ad177c",
         "f2120725fe7766762144201f7d785e878a411c0db2685e506d43a8305443dc42",
         "0442ccf2ae27e5fb5c65a1639015249d7f3656a2cd14ef562b82278f98c5e805",
@@ -34,7 +34,7 @@
     },
     "Crazy/By_mactep_kot_new_mini_Json": {
       "stable": [
-        "0183cb2a64defe55982ea4232d0dd1c693d8b5d2de57499e60a3b8fe48223180",
+        "77a1209ff6e7cf13a9542a2ff6c833ba41300f70c8198da528ad710af22b35d4",
         "5fafa707a9b8dd4134c562f4b8d894d82444388e4dfc12c1521a72946a6a12b5",
         "90d6ee6f49152e346b47e232525a48bb6ff09fe80042fb6edb845a3221534d97",
         "0442ccf2ae27e5fb5c65a1639015249d7f3656a2cd14ef562b82278f98c5e805",
@@ -53,7 +53,7 @@
     "Crazy/Default": {
       "stable": [
         "dbecf4eed7f59e398a780af7172a5126ccddf119e0f55a74aefaded398929098",
-        "630bd95f5b6b8c0bf09ebca044c596994babf488fa5442bdb55e96dd424ec4cd",
+        "40889118ed76e3be165aced54099664f603958c1581aaadfd4e9fb4b829c14d8",
         "03fc97fd600c03564166e7bb0ce6584c84ce5e5ed0e1626189b2bd136a3f765c",
         "a7aa5ca4dcf38e9ac0f4a847ce189c6a80a9cb4311d5055d8d16f66c7a3567b8",
         "39baea77e3c1023da6b641b159ea3889b3962e9c43a7bb449d1a1d87c9c77328",
@@ -71,7 +71,7 @@
     "Crazy/DefaultJson": {
       "stable": [
         "7b78fe89f6c47a640a8dc17f50413a570aa3d7ada4c57e362da54319fd1be0c1",
-        "630bd95f5b6b8c0bf09ebca044c596994babf488fa5442bdb55e96dd424ec4cd",
+        "40889118ed76e3be165aced54099664f603958c1581aaadfd4e9fb4b829c14d8",
         "734781934c74f54947791fde30ff8bebd0492c644f74fbbb2d9e1c2bbcd8a149",
         "a7aa5ca4dcf38e9ac0f4a847ce189c6a80a9cb4311d5055d8d16f66c7a3567b8",
         "d02c330a6d5c286f3e0292eb4786a826af3f2d78f0879fab02d50d6418061b5c",
@@ -87,7 +87,7 @@
     "Crazy/Lite": {
       "stable": [
         "dbecf4eed7f59e398a780af7172a5126ccddf119e0f55a74aefaded398929098",
-        "630bd95f5b6b8c0bf09ebca044c596994babf488fa5442bdb55e96dd424ec4cd",
+        "40889118ed76e3be165aced54099664f603958c1581aaadfd4e9fb4b829c14d8",
         "03fc97fd600c03564166e7bb0ce6584c84ce5e5ed0e1626189b2bd136a3f765c",
         "a7aa5ca4dcf38e9ac0f4a847ce189c6a80a9cb4311d5055d8d16f66c7a3567b8",
         "39baea77e3c1023da6b641b159ea3889b3962e9c43a7bb449d1a1d87c9c77328",
@@ -105,7 +105,7 @@
     "Crazy/LiteJson": {
       "stable": [
         "7b78fe89f6c47a640a8dc17f50413a570aa3d7ada4c57e362da54319fd1be0c1",
-        "630bd95f5b6b8c0bf09ebca044c596994babf488fa5442bdb55e96dd424ec4cd",
+        "40889118ed76e3be165aced54099664f603958c1581aaadfd4e9fb4b829c14d8",
         "734781934c74f54947791fde30ff8bebd0492c644f74fbbb2d9e1c2bbcd8a149",
         "a7aa5ca4dcf38e9ac0f4a847ce189c6a80a9cb4311d5055d8d16f66c7a3567b8",
         "55c128f26dcc3eda8aa491b0d6f1f11ec8528ad250ba9e9243cc20914f1af0b6",
@@ -121,7 +121,7 @@
     "Kind/Default": {
       "stable": [
         "56f1fdf2b02e65aee6e54f6fcaef7af6bc942c5c342e6ea2ecd22c80bb96f6da",
-        "630bd95f5b6b8c0bf09ebca044c596994babf488fa5442bdb55e96dd424ec4cd",
+        "40889118ed76e3be165aced54099664f603958c1581aaadfd4e9fb4b829c14d8",
         "03fc97fd600c03564166e7bb0ce6584c84ce5e5ed0e1626189b2bd136a3f765c",
         "a7aa5ca4dcf38e9ac0f4a847ce189c6a80a9cb4311d5055d8d16f66c7a3567b8",
         "39baea77e3c1023da6b641b159ea3889b3962e9c43a7bb449d1a1d87c9c77328",
@@ -140,7 +140,7 @@
     "Kind/DefaultJson": {
       "stable": [
         "dda0043b180a0f368f6ff4a6a60ca74aa5b44b4cc9b0c7541ee5f9759e97a75e",
-        "630bd95f5b6b8c0bf09ebca044c596994babf488fa5442bdb55e96dd424ec4cd",
+        "40889118ed76e3be165aced54099664f603958c1581aaadfd4e9fb4b829c14d8",
         "734781934c74f54947791fde30ff8bebd0492c644f74fbbb2d9e1c2bbcd8a149",
         "a7aa5ca4dcf38e9ac0f4a847ce189c6a80a9cb4311d5055d8d16f66c7a3567b8",
         "3515ea52b9e323b5480fd516ddb2354c874ee38a973ef1d3bc68441912ecfc64",
@@ -157,7 +157,7 @@
     "Kind/Lite": {
       "stable": [
         "56f1fdf2b02e65aee6e54f6fcaef7af6bc942c5c342e6ea2ecd22c80bb96f6da",
-        "630bd95f5b6b8c0bf09ebca044c596994babf488fa5442bdb55e96dd424ec4cd",
+        "40889118ed76e3be165aced54099664f603958c1581aaadfd4e9fb4b829c14d8",
         "03fc97fd600c03564166e7bb0ce6584c84ce5e5ed0e1626189b2bd136a3f765c",
         "a7aa5ca4dcf38e9ac0f4a847ce189c6a80a9cb4311d5055d8d16f66c7a3567b8",
         "39baea77e3c1023da6b641b159ea3889b3962e9c43a7bb449d1a1d87c9c77328",
@@ -174,7 +174,7 @@
     "Kind/LiteJson": {
       "stable": [
         "dda0043b180a0f368f6ff4a6a60ca74aa5b44b4cc9b0c7541ee5f9759e97a75e",
-        "630bd95f5b6b8c0bf09ebca044c596994babf488fa5442bdb55e96dd424ec4cd",
+        "40889118ed76e3be165aced54099664f603958c1581aaadfd4e9fb4b829c14d8",
         "734781934c74f54947791fde30ff8bebd0492c644f74fbbb2d9e1c2bbcd8a149",
         "a7aa5ca4dcf38e9ac0f4a847ce189c6a80a9cb4311d5055d8d16f66c7a3567b8",
         "c567ccb0a9a95a090bd7722da6454eb2d2b6ebc2ce4bb3840bb766da579a9518",
@@ -192,7 +192,7 @@
     "Cappie/Default": {
       "stable": [
         "0be9ca3b99d8698cea30a245987e3af23f86a032b23e4d18e975480e0bf40f99",
-        "630bd95f5b6b8c0bf09ebca044c596994babf488fa5442bdb55e96dd424ec4cd",
+        "40889118ed76e3be165aced54099664f603958c1581aaadfd4e9fb4b829c14d8",
         "03fc97fd600c03564166e7bb0ce6584c84ce5e5ed0e1626189b2bd136a3f765c",
         "a7aa5ca4dcf38e9ac0f4a847ce189c6a80a9cb4311d5055d8d16f66c7a3567b8",
         "39baea77e3c1023da6b641b159ea3889b3962e9c43a7bb449d1a1d87c9c77328",
@@ -213,7 +213,7 @@
     "Cappie/DefaultJson": {
       "stable": [
         "8dfc58264409889845cee039aaf5fa924b8ec0b8d1a55a26f830a6c165af4adb",
-        "630bd95f5b6b8c0bf09ebca044c596994babf488fa5442bdb55e96dd424ec4cd",
+        "40889118ed76e3be165aced54099664f603958c1581aaadfd4e9fb4b829c14d8",
         "734781934c74f54947791fde30ff8bebd0492c644f74fbbb2d9e1c2bbcd8a149",
         "a7aa5ca4dcf38e9ac0f4a847ce189c6a80a9cb4311d5055d8d16f66c7a3567b8",
         "32ddc9f92c30d3ff983c002d107001906b7a02110931dfcfe94b511d608b0f78",
@@ -232,7 +232,7 @@
     "Cappie/Lite": {
       "stable": [
         "0be9ca3b99d8698cea30a245987e3af23f86a032b23e4d18e975480e0bf40f99",
-        "630bd95f5b6b8c0bf09ebca044c596994babf488fa5442bdb55e96dd424ec4cd",
+        "40889118ed76e3be165aced54099664f603958c1581aaadfd4e9fb4b829c14d8",
         "03fc97fd600c03564166e7bb0ce6584c84ce5e5ed0e1626189b2bd136a3f765c",
         "a7aa5ca4dcf38e9ac0f4a847ce189c6a80a9cb4311d5055d8d16f66c7a3567b8",
         "39baea77e3c1023da6b641b159ea3889b3962e9c43a7bb449d1a1d87c9c77328",
@@ -249,7 +249,7 @@
     "ShortHair/Default": {
       "stable": [
         "4b9697586d360ecc28b570a279ffe7eca61e9ac479e87f45d51d2d292b80d1af",
-        "630bd95f5b6b8c0bf09ebca044c596994babf488fa5442bdb55e96dd424ec4cd",
+        "40889118ed76e3be165aced54099664f603958c1581aaadfd4e9fb4b829c14d8",
         "03fc97fd600c03564166e7bb0ce6584c84ce5e5ed0e1626189b2bd136a3f765c",
         "a7aa5ca4dcf38e9ac0f4a847ce189c6a80a9cb4311d5055d8d16f66c7a3567b8",
         "39baea77e3c1023da6b641b159ea3889b3962e9c43a7bb449d1a1d87c9c77328",
@@ -269,7 +269,7 @@
     "ShortHair/DefaultJson": {
       "stable": [
         "e7c9a491f9140f2f9ccee0f0b77da1bb0ef9bcf83943c7a21aac2103c5d3f444",
-        "630bd95f5b6b8c0bf09ebca044c596994babf488fa5442bdb55e96dd424ec4cd",
+        "40889118ed76e3be165aced54099664f603958c1581aaadfd4e9fb4b829c14d8",
         "734781934c74f54947791fde30ff8bebd0492c644f74fbbb2d9e1c2bbcd8a149",
         "a7aa5ca4dcf38e9ac0f4a847ce189c6a80a9cb4311d5055d8d16f66c7a3567b8",
         "7231a12962bc58e7bd0ec7b0cf83e7b53fe3fcba61dc9ac6f13e6a6446f86dee",
@@ -287,7 +287,7 @@
     "ShortHair/Lite": {
       "stable": [
         "4b9697586d360ecc28b570a279ffe7eca61e9ac479e87f45d51d2d292b80d1af",
-        "630bd95f5b6b8c0bf09ebca044c596994babf488fa5442bdb55e96dd424ec4cd",
+        "40889118ed76e3be165aced54099664f603958c1581aaadfd4e9fb4b829c14d8",
         "03fc97fd600c03564166e7bb0ce6584c84ce5e5ed0e1626189b2bd136a3f765c",
         "a7aa5ca4dcf38e9ac0f4a847ce189c6a80a9cb4311d5055d8d16f66c7a3567b8",
         "39baea77e3c1023da6b641b159ea3889b3962e9c43a7bb449d1a1d87c9c77328",
@@ -304,7 +304,7 @@
     "Mila/Default": {
       "stable": [
         "0aa2f45cfe30aafa34fea18f632b8425675f6a91ae6a2cea5a3571bb34653bb0",
-        "630bd95f5b6b8c0bf09ebca044c596994babf488fa5442bdb55e96dd424ec4cd",
+        "40889118ed76e3be165aced54099664f603958c1581aaadfd4e9fb4b829c14d8",
         "03fc97fd600c03564166e7bb0ce6584c84ce5e5ed0e1626189b2bd136a3f765c",
         "a7aa5ca4dcf38e9ac0f4a847ce189c6a80a9cb4311d5055d8d16f66c7a3567b8",
         "39baea77e3c1023da6b641b159ea3889b3962e9c43a7bb449d1a1d87c9c77328",
@@ -324,7 +324,7 @@
     "Mila/DefaultJson": {
       "stable": [
         "4d64b4875d937d79fbb1053903dae6764ad883ab9e77a87bbe0c82cb1dd0b226",
-        "630bd95f5b6b8c0bf09ebca044c596994babf488fa5442bdb55e96dd424ec4cd",
+        "40889118ed76e3be165aced54099664f603958c1581aaadfd4e9fb4b829c14d8",
         "734781934c74f54947791fde30ff8bebd0492c644f74fbbb2d9e1c2bbcd8a149",
         "a7aa5ca4dcf38e9ac0f4a847ce189c6a80a9cb4311d5055d8d16f66c7a3567b8",
         "ef20f38ab34ea7b23efe1f143411e43075206f98c9d74f325e85a957dfe3f55c",
@@ -342,7 +342,7 @@
     "Mila/Lite": {
       "stable": [
         "0aa2f45cfe30aafa34fea18f632b8425675f6a91ae6a2cea5a3571bb34653bb0",
-        "630bd95f5b6b8c0bf09ebca044c596994babf488fa5442bdb55e96dd424ec4cd",
+        "40889118ed76e3be165aced54099664f603958c1581aaadfd4e9fb4b829c14d8",
         "03fc97fd600c03564166e7bb0ce6584c84ce5e5ed0e1626189b2bd136a3f765c",
         "a7aa5ca4dcf38e9ac0f4a847ce189c6a80a9cb4311d5055d8d16f66c7a3567b8",
         "39baea77e3c1023da6b641b159ea3889b3962e9c43a7bb449d1a1d87c9c77328",
@@ -359,7 +359,7 @@
     "Sleepy/Default": {
       "stable": [
         "846093f4aab09afbc7b811214e2bf23d87f0fcdee5e3212e1fe5d45eceed494b",
-        "630bd95f5b6b8c0bf09ebca044c596994babf488fa5442bdb55e96dd424ec4cd",
+        "40889118ed76e3be165aced54099664f603958c1581aaadfd4e9fb4b829c14d8",
         "03fc97fd600c03564166e7bb0ce6584c84ce5e5ed0e1626189b2bd136a3f765c",
         "a7aa5ca4dcf38e9ac0f4a847ce189c6a80a9cb4311d5055d8d16f66c7a3567b8",
         "39baea77e3c1023da6b641b159ea3889b3962e9c43a7bb449d1a1d87c9c77328",
@@ -380,7 +380,7 @@
     "Sleepy/DefaultJson": {
       "stable": [
         "e31000d537202c17a23ea4dcffa7f435255bdad63530aecbbf91bb40409fbb81",
-        "630bd95f5b6b8c0bf09ebca044c596994babf488fa5442bdb55e96dd424ec4cd",
+        "40889118ed76e3be165aced54099664f603958c1581aaadfd4e9fb4b829c14d8",
         "734781934c74f54947791fde30ff8bebd0492c644f74fbbb2d9e1c2bbcd8a149",
         "a7aa5ca4dcf38e9ac0f4a847ce189c6a80a9cb4311d5055d8d16f66c7a3567b8",
         "80c27e09b6ac758677bc22bda2d729cee38fcc75b044c1948090de081514dfe2",
@@ -398,7 +398,7 @@
     "Sleepy/Lite": {
       "stable": [
         "846093f4aab09afbc7b811214e2bf23d87f0fcdee5e3212e1fe5d45eceed494b",
-        "630bd95f5b6b8c0bf09ebca044c596994babf488fa5442bdb55e96dd424ec4cd",
+        "40889118ed76e3be165aced54099664f603958c1581aaadfd4e9fb4b829c14d8",
         "03fc97fd600c03564166e7bb0ce6584c84ce5e5ed0e1626189b2bd136a3f765c",
         "a7aa5ca4dcf38e9ac0f4a847ce189c6a80a9cb4311d5055d8d16f66c7a3567b8",
         "39baea77e3c1023da6b641b159ea3889b3962e9c43a7bb449d1a1d87c9c77328",
@@ -415,7 +415,7 @@
     "Ghost/Default": {
       "stable": [
         "1d433cd017e04d61ceb143805e6fda6dc7aa0ed52c414ab4ff3ca2d7eea697f3",
-        "630bd95f5b6b8c0bf09ebca044c596994babf488fa5442bdb55e96dd424ec4cd",
+        "40889118ed76e3be165aced54099664f603958c1581aaadfd4e9fb4b829c14d8",
         "03fc97fd600c03564166e7bb0ce6584c84ce5e5ed0e1626189b2bd136a3f765c",
         "a7aa5ca4dcf38e9ac0f4a847ce189c6a80a9cb4311d5055d8d16f66c7a3567b8",
         "39baea77e3c1023da6b641b159ea3889b3962e9c43a7bb449d1a1d87c9c77328",
@@ -433,7 +433,7 @@
     "Ghost/DefaultJson": {
       "stable": [
         "403e22e4ee3c6d70f62a0e87cc620020a1c549929b8bef21ae569db1fa195151",
-        "630bd95f5b6b8c0bf09ebca044c596994babf488fa5442bdb55e96dd424ec4cd",
+        "40889118ed76e3be165aced54099664f603958c1581aaadfd4e9fb4b829c14d8",
         "734781934c74f54947791fde30ff8bebd0492c644f74fbbb2d9e1c2bbcd8a149",
         "a7aa5ca4dcf38e9ac0f4a847ce189c6a80a9cb4311d5055d8d16f66c7a3567b8",
         "593ee3a4cd5475c01dbc21e62a3a32ce45f17e1ee58366e97184049d843fa0c1",
@@ -449,7 +449,7 @@
     "Ghost/Lite": {
       "stable": [
         "1d433cd017e04d61ceb143805e6fda6dc7aa0ed52c414ab4ff3ca2d7eea697f3",
-        "630bd95f5b6b8c0bf09ebca044c596994babf488fa5442bdb55e96dd424ec4cd",
+        "40889118ed76e3be165aced54099664f603958c1581aaadfd4e9fb4b829c14d8",
         "03fc97fd600c03564166e7bb0ce6584c84ce5e5ed0e1626189b2bd136a3f765c",
         "a7aa5ca4dcf38e9ac0f4a847ce189c6a80a9cb4311d5055d8d16f66c7a3567b8",
         "39baea77e3c1023da6b641b159ea3889b3962e9c43a7bb449d1a1d87c9c77328",
@@ -466,7 +466,7 @@
     "Creepy/Default": {
       "stable": [
         "ebe3e01fe90e092cfbc96e19bf025e21a6a97d331d23bfc1ddc21d6368efee7d",
-        "630bd95f5b6b8c0bf09ebca044c596994babf488fa5442bdb55e96dd424ec4cd",
+        "40889118ed76e3be165aced54099664f603958c1581aaadfd4e9fb4b829c14d8",
         "03fc97fd600c03564166e7bb0ce6584c84ce5e5ed0e1626189b2bd136a3f765c",
         "a7aa5ca4dcf38e9ac0f4a847ce189c6a80a9cb4311d5055d8d16f66c7a3567b8",
         "39baea77e3c1023da6b641b159ea3889b3962e9c43a7bb449d1a1d87c9c77328",
@@ -486,7 +486,7 @@
     "Creepy/DefaultJson": {
       "stable": [
         "1f824f474e032d3bbd62d0f85f155237f7258df6fb0e19185dfb1c66ea2fb993",
-        "630bd95f5b6b8c0bf09ebca044c596994babf488fa5442bdb55e96dd424ec4cd",
+        "40889118ed76e3be165aced54099664f603958c1581aaadfd4e9fb4b829c14d8",
         "734781934c74f54947791fde30ff8bebd0492c644f74fbbb2d9e1c2bbcd8a149",
         "a7aa5ca4dcf38e9ac0f4a847ce189c6a80a9cb4311d5055d8d16f66c7a3567b8",
         "3e82a53e95625671b6c585d457abac0396cf5e9719617c7ac93435450ff2c0cf",
@@ -504,7 +504,7 @@
     "Creepy/Lite": {
       "stable": [
         "ebe3e01fe90e092cfbc96e19bf025e21a6a97d331d23bfc1ddc21d6368efee7d",
-        "630bd95f5b6b8c0bf09ebca044c596994babf488fa5442bdb55e96dd424ec4cd",
+        "40889118ed76e3be165aced54099664f603958c1581aaadfd4e9fb4b829c14d8",
         "03fc97fd600c03564166e7bb0ce6584c84ce5e5ed0e1626189b2bd136a3f765c",
         "a7aa5ca4dcf38e9ac0f4a847ce189c6a80a9cb4311d5055d8d16f66c7a3567b8",
         "39baea77e3c1023da6b641b159ea3889b3962e9c43a7bb449d1a1d87c9c77328",
@@ -518,10 +518,20 @@
       ],
       "python_error_markers": 0
     },
+    "GameMaster/default": {
+      "stable": [
+        "a440e8494288b5773be9b17f5a907e64066bc02dcb3615141977b143ca55f733",
+        "d360c3af1056d4dce9d68ba66004797276fd5f7c30dac8b37c3e3a2bc4f00deb",
+        "f80e8fff70cf1316d68b1beaec025b293c027baf6315cf0a355db17ba4b75d06",
+        "a7aa5ca4dcf38e9ac0f4a847ce189c6a80a9cb4311d5055d8d16f66c7a3567b8"
+      ],
+      "context": [],
+      "python_error_markers": 0
+    },
     "GameMaster/DefaultJson": {
       "stable": [
         "431798d534e6fa247ead62095c5f8d1d672394c87f4d0a8e52c419a00a2e4133",
-        "630bd95f5b6b8c0bf09ebca044c596994babf488fa5442bdb55e96dd424ec4cd",
+        "40889118ed76e3be165aced54099664f603958c1581aaadfd4e9fb4b829c14d8",
         "734781934c74f54947791fde30ff8bebd0492c644f74fbbb2d9e1c2bbcd8a149",
         "a7aa5ca4dcf38e9ac0f4a847ce189c6a80a9cb4311d5055d8d16f66c7a3567b8"
       ],
@@ -538,12 +548,11 @@
       "context": [],
       "python_error_markers": 0
     },
-    "GameMaster/default": {
+    "TwoD/Default": {
       "stable": [
-        "a440e8494288b5773be9b17f5a907e64066bc02dcb3615141977b143ca55f733",
-        "d360c3af1056d4dce9d68ba66004797276fd5f7c30dac8b37c3e3a2bc4f00deb",
-        "f80e8fff70cf1316d68b1beaec025b293c027baf6315cf0a355db17ba4b75d06",
-        "a7aa5ca4dcf38e9ac0f4a847ce189c6a80a9cb4311d5055d8d16f66c7a3567b8"
+        "505041b4a589d76ebe1ecfb13daf35cda28502545cd30dd3f4899b02fe8f41d6",
+        "656c0826e6b91392a17b6bb7c6174c950305f4a9002e1ffc80bc56267657f677",
+        "58907645dad3d4dde44b925faa16c440d5d919128b45ba7ee6ba5f81a66412b4"
       ],
       "context": [],
       "python_error_markers": 0

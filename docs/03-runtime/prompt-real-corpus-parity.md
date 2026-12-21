@@ -1,9 +1,9 @@
 # Prompt DSL / PostDSL parity against real NeuroMita prompts
 
-Validated on **2026-11-05** against the user-supplied `Prompts.zip`.
-The full original directory is kept byte-for-byte under
-`Prompts/` (538 files, 31 prompt sets, 9 characters). It is byte-identical to
-the `Prompts/` directory in `PythonBuild-v2026.06.22.1` at the time of validation.
+The original validation on 2026-11-05 covered the supplied `Prompts.zip`
+from `PythonBuild-v2026.06.22.1` (538 files, 31 sets, 9 characters).
+The 2026-12-21 reference uses the current Rust prompt files, including TwoD,
+roleplay controls and optional dated character lore. It covers 32 sets.
 The current desktop initializes `UserData/Prompts` beside the executable from
 its bundled corpus. To use a separate profile, pass `--data-dir` and put the
 desired corpus in that profile's `Prompts` subdirectory before launching it.
@@ -13,9 +13,11 @@ The uploaded archive SHA-256 was:
 
 ## Reference and method
 
-Python baseline: `Atm4x/NeuroMita`, branch
-`bridge/session-timeline-export-20261101`; reference source tree at
-`5f3d061f523d9abefa6a264bb2953048a935fa65`.
+The original baseline used `5f3d061f523d9abefa6a264bb2953048a935fa65`.
+The refreshed reference uses the Python implementation at
+`ca26cd26d164df2ea2fb826d53d85b04585680bd` with the Rust repository's
+`Prompts` directory as shared input. This measures interpreter behavior.
+It does not establish that the two projects ship identical prompt files.
 The harness invokes **the actual Python** `DSL.dsl_engine.DslInterpreter`
 and `DSL.post_dsl_engine.PostDslInterpreter` with a deterministic synthetic
 Character. Its `set_variable` mutates a Python dictionary; memory is absent.
@@ -31,10 +33,10 @@ just whether parsing succeeded.
 
 | Test | Observed | Scope |
 | --- | --- | --- |
-| Main DSL loads/rendering | 31/31 sets | Includes nested templates and shared `Common/` and `Structural/` resources |
-| Exact Python stable/dynamic output | 21/31 sets | Same synthetic inputs and normalized block boundaries |
-| Documented behavior differences | 10/31 sets | Below; not asserted as exact parity |
-| Seed-flag branches | 31/31 sets | Rust interpretation and declaration building with all six flags true; *not* Python/Rust memory side-effect parity |
+| Main DSL loads/rendering | 32/32 sets | Includes nested templates and shared `Common/` and `Structural/` resources |
+| Exact Python stable/dynamic output | 22/32 sets | Same synthetic inputs and normalized block boundaries |
+| Documented behavior differences | 10/32 sets | Below; not asserted as exact parity |
+| Seed-flag branches | 32/32 sets | Rust interpretation and declaration building with all six flags true; *not* Python/Rust memory side-effect parity |
 | Real PostDSL scripts | 9/9 cases | One fixed test response plus a synthetic initial variable state; text and resulting variables match Python |
 | Real `custom_params` | 2 sets | `Love` formula and boolean field handling |
 
@@ -95,7 +97,7 @@ cargo test --offline --test prompt_corpus
 
 Compare the two generated `python_*.json` manifests **as parsed JSON** with
 those in `tests/fixtures/prompt-corpus/`. The Rust integration test asserts
-that all 31 sets are present, all 21 exact matches remain exact, all
+that all 32 sets are present, all 22 exact matches remain exact, all
 10 exceptions are explicitly recorded, and all 9 sampled PostDSL behaviors
 match. To promote a documented exception to an exact match, delete its key
 from `known_python_semantics_differences`; the test will then verify its

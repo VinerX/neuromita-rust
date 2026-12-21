@@ -1309,6 +1309,7 @@ mod b84_tests {
             kind: MemoryKind::Fact,
             state: MemoryState::Active,
             protected: false,
+            lore_date: None,
             expires_at_unix_ms: None,
         };
         let previous = retriever

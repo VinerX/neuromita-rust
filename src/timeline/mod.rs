@@ -3688,6 +3688,7 @@ mod tests {
                 kind: crate::memory::MemoryKind::Fact,
                 state: crate::memory::MemoryState::Active,
                 protected: false,
+                lore_date: None,
                 expires_at_unix_ms: None,
             };
             let turn = timeline
@@ -3715,6 +3716,7 @@ mod tests {
                 kind: crate::memory::MemoryKind::Fact,
                 state: crate::memory::MemoryState::Active,
                 protected: false,
+                lore_date: None,
                 expires_at_unix_ms: None,
             };
             let turn = timeline
