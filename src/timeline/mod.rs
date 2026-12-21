@@ -262,7 +262,7 @@ impl KnowledgeDispatchLease {
 /// snapshot so two siblings at the same head and epoch are not interchangeable.
 #[cfg(feature = "sqlite-system")]
 pub struct HardcoreActorSnapshot {
-    scope: crate::game_context::HardcoreTurnScope,
+    scope: crate::identity::HardcoreTurnScope,
     selection: TimelineSelection,
     head: u64,
     owner: domain::CharacterOwner,
@@ -275,7 +275,7 @@ impl HardcoreActorSnapshot {
     pub fn owner(&self) -> domain::CharacterOwner { self.owner }
     pub fn known(&self) -> &[domain::KnownEvent] { &self.known }
     pub fn memories(&self) -> &CharacterMemories { &self.memories }
-    pub fn scope(&self) -> &crate::game_context::HardcoreTurnScope { &self.scope }
+    pub fn scope(&self) -> &crate::identity::HardcoreTurnScope { &self.scope }
 }
 
 pub(crate) struct SessionTimeline {
@@ -386,7 +386,7 @@ impl SessionTimeline {
     pub(crate) fn for_game_scope(
         &self,
         character: CharacterId,
-        scope: Option<&crate::game_context::HardcoreTurnScope>,
+        scope: Option<&crate::identity::HardcoreTurnScope>,
     ) -> Result<Option<(domain::CharacterOwner, SessionTimeline)>, domain::TimelineError> {
         if self.store.instance_binding().is_some() {
             return Err(domain::TimelineError::Conflict);
@@ -423,7 +423,7 @@ impl SessionTimeline {
     }
 
     pub(crate) fn assert_game_scope(
-        &self, character: CharacterId, scope: Option<&crate::game_context::HardcoreTurnScope>,
+        &self, character: CharacterId, scope: Option<&crate::identity::HardcoreTurnScope>,
     ) -> Result<(), domain::TimelineError> {
         #[cfg(feature = "sqlite-system")]
         if let Some(repository) = &self.selection_repository {

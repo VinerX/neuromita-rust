@@ -5,6 +5,7 @@ mod effects;
 pub mod gemini;
 mod http;
 mod live_multimodal;
+mod novel;
 pub mod multimodal;
 pub mod openai;
 pub mod openrouter_routing;

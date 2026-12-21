@@ -1,5 +1,5 @@
 use super::*;
-use crate::game_context::HardcoreTurnScope;
+use crate::identity::HardcoreTurnScope;
 use serde_json::json;
 
 struct Run {

@@ -190,7 +190,7 @@ impl ProposedResponse {
         mode: ResponseMode,
     ) -> Result<Self, GenerationError> {
         if executor == GameExecutor::Novel {
-            structured = crate::game_context::novel::sanitize_response(structured);
+            structured = super::novel::sanitize_response(structured);
         }
         executor.normalize_response_segments(&mut structured.segments);
         structured.validate_for(mode)?;
@@ -352,7 +352,7 @@ impl ResponseGenerator {
                 }
             };
             if GameExecutor::for_context(&input.context) == GameExecutor::Novel {
-                break crate::game_context::novel::sanitize_response(output);
+                break super::novel::sanitize_response(output);
             }
             let Some(tool_call) = output.tool_call.clone() else {
                 break output;

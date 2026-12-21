@@ -10,7 +10,7 @@ use super::{
     advance_revision, branch_info, decode, encode, read_page, read_selection, revision,
     save_branch, save_indexed_append, save_session_root, select_branch_in_transaction,
 };
-use crate::{game_context::HardcoreTurnScope, identity::CharacterId};
+use crate::identity::{CharacterId, HardcoreTurnScope};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;

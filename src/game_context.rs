@@ -73,15 +73,7 @@ fn unity_invitation(command: &str) -> Option<&'static str> {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct HardcoreTurnScope {
-    pub(crate) session_id: crate::identity::SessionId,
-    pub(crate) branch_id: crate::identity::BranchId,
-    pub(crate) actor_instance_id: String,
-    pub(crate) character_id: crate::identity::CharacterId,
-    pub(crate) epoch: u64,
-}
+pub use crate::identity::HardcoreTurnScope;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]

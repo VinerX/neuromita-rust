@@ -3284,7 +3284,7 @@ mod tests {
 
     #[test]
     fn hardcore_run_end_and_actor_epoch_are_isolated_from_sandbox_selection() {
-        use crate::game_context::HardcoreTurnScope;
+        use crate::identity::HardcoreTurnScope;
         let db = TestDb::new();
         let mut repo = SqliteTimelineRepository::open(&db.0).unwrap();
         let (sandbox_session, sandbox) = repo.open_or_create_session().unwrap();

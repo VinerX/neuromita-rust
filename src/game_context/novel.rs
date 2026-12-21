@@ -1,9 +1,6 @@
 use serde_json::{Map, Value, json};
 
-use crate::{
-    generation::StructuredResponse,
-    turn::{ResponseSegment, SegmentIntent},
-};
+use crate::turn::SegmentIntent;
 
 pub(crate) const VERSION: u64 = 1;
 const ROOMS: &[&str] = &["corridor", "hall", "kitchen", "bedroom"];
@@ -135,7 +132,7 @@ pub(crate) fn scene_state(value: Option<&Value>) -> Result<Value, &'static str> 
     Ok(Value::Object(state))
 }
 
-fn intent(mut value: SegmentIntent) -> Option<SegmentIntent> {
+pub(crate) fn sanitize_intent(mut value: SegmentIntent) -> Option<SegmentIntent> {
     value.payload = match value.kind.as_str() {
         "novel.pose" => Map::from_iter([("pose".into(), known(value.payload.get("pose"), POSES)?)]),
         "novel.move" => Map::from_iter([("room".into(), known(value.payload.get("room"), ROOMS)?)]),
@@ -148,25 +145,8 @@ fn intent(mut value: SegmentIntent) -> Option<SegmentIntent> {
     Some(value)
 }
 
-pub(crate) fn sanitize_response(response: StructuredResponse) -> StructuredResponse {
-    StructuredResponse {
-        segments: response
-            .segments
-            .into_iter()
-            .take(24)
-            .map(|segment| ResponseSegment {
-                text: segment.text.chars().take(4000).collect(),
-                emotions: segment
-                    .emotions
-                    .into_iter()
-                    .filter(|emotion| POSES.contains(&emotion.as_str()))
-                    .collect(),
-                intents: segment.intents.into_iter().filter_map(intent).collect(),
-                ..ResponseSegment::default()
-            })
-            .collect(),
-        ..StructuredResponse::default()
-    }
+pub(crate) fn valid_emotion(value: &str) -> bool {
+    POSES.contains(&value)
 }
 
 #[cfg(test)]
@@ -193,36 +173,5 @@ mod tests {
             invalid[key] = value;
             assert!(scene_state(Some(&invalid)).is_err(), "{key}");
         }
-    }
-
-    #[test]
-    fn novel_response_preserves_only_valid_visual_intents_and_dialogue() {
-        let response = StructuredResponse::parse(&json!({"segments":[{"text":"Hello", "emotions":["happy","unknown"], "animations":["patting"], "intents":[
-            {"type":"novel.pose","payload":{"pose":"ring","extra":1}},
-            {"type":"novel.move","payload":{"room":"kitchen"}},
-            {"type":"novel.move","payload":{"room":"jail"}},
-            {"type":"novel.transform","payload":{"x":0.8,"scale":1.3}},
-            {"type":"novel.tint","payload":{"color":"#ffaacc","opacity":0}},
-            {"type":"novel.shake","payload":{"strength":9,"duration":9}},
-            {"type":"novel.effect","payload":{"effect":"pulse"}},
-            {"type":"novel.effect","payload":{"effect":"invalid"}},
-            {"type":"inventory.collect","payload":{"item":"ring"}}
-        ]}],"attitude_change":4,"memory_add":["high|test"]}).to_string()).unwrap();
-        let response = sanitize_response(response);
-        let segment = &response.segments[0];
-        assert_eq!(segment.text, "Hello");
-        assert_eq!(segment.emotions, ["happy"]);
-        assert!(segment.animations.is_empty());
-        assert_eq!(segment.intents.len(), 6);
-        assert_eq!(
-            segment.intents[0].payload,
-            Map::from_iter([("pose".into(), json!("ring"))])
-        );
-        assert_eq!(segment.intents[2].payload["x"], 0.35);
-        assert_eq!(segment.intents[3].payload["opacity"], 0.15);
-        assert_eq!(segment.intents[4].payload["strength"], 0.03);
-        assert_eq!(segment.intents[5].payload["duration"], 0.5);
-        assert_eq!(response.attitude_change, 0.0);
-        assert!(response.memory_add.is_none());
     }
 }
