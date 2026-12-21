@@ -115,7 +115,6 @@ fn bubble(s: &State, snapshot: &ConversationSnapshot, message: &ProjectedMessage
     let colors = palette(message.role);
     let size = font(s);
     let id = message.event_id;
-    let role = message.role;
     let key = id.0;
     let images=if last {message_media::images(message)} else {Vec::new()};
     let extras=if last {attachments(s,message)} else {Vec::new()};
@@ -123,12 +122,7 @@ fn bubble(s: &State, snapshot: &ConversationSnapshot, message: &ProjectedMessage
     let mut card = if series_only {
         message_media::series_card(s,snapshot,message,images.clone()).key(format!("sandbox-bubble-{key}-{index}"))
     } else {
-        col().key(format!("sandbox-bubble-{key}-{index}")).w_fit().shrink().min_w(0.0).min_h(AVATAR)
-        .pl(12.0 + if role == MessageRole::Assistant {TAIL} else {0.0})
-        .pr(12.0 + if role == MessageRole::User {TAIL} else {0.0}).py(8.0).gap(2.0)
-        .shape_with(move |size,_|bubble_shape(size,role,last))
-        .child(label(&name,(size-2.0).max(8.0),700.0,colors.name).wrap())
-        .children((!text.is_empty()).then(||label(&text,size,400.0,colors.text).wrap().selectable(true)))
+        text_card(s,message,index,last,&name,&text)
     };
     if last {
         if images.len()==1 { card=card.child(message_media::tile(s,snapshot,images.into_iter().next().unwrap(),false)); }
@@ -142,10 +136,34 @@ fn bubble(s: &State, snapshot: &ConversationSnapshot, message: &ProjectedMessage
         s.message_menu_open(scope,id,index,point,&menu_text,last);
     });
     let card=bubble_limit(s,context_menu(menu_key,card,None).build_trigger(&sk::form_kit()).shrink().min_w(0.0),0.0);
+    message_line(s,snapshot,message,&name,last,card)
+}
+
+fn text_card(s:&State,message:&ProjectedMessage,index:usize,last:bool,name:&str,text:&str)->El {
+    let role=message.role;
+    let key=message.event_id.0;
+    let size=font(s);
+    let colors=palette(role);
+    col().key(format!("sandbox-bubble-{key}-{index}")).w_fit().shrink().min_w(0.0).min_h(AVATAR)
+        .pl(12.0 + if role == MessageRole::Assistant {TAIL} else {0.0})
+        .pr(12.0 + if role == MessageRole::User {TAIL} else {0.0}).py(8.0).gap(2.0)
+        .shape_with(move |size,_|bubble_shape(size,role,last))
+        .child(label(name,(size-2.0).max(8.0),700.0,colors.name).wrap())
+        .children((!text.is_empty()).then(||label(text,size,400.0,colors.text).wrap().selectable(true)))
+}
+
+pub(super) fn personal(s:&State,snapshot:&ConversationSnapshot,message:&ProjectedMessage)->El {
+    let name=sender(s,snapshot,message);
+    let card=bubble_limit(s,text_card(s,message,0,true,&name,&message.content),0.0);
+    message_line(s,snapshot,message,&name,true,card)
+}
+
+fn message_line(s:&State,snapshot:&ConversationSnapshot,message:&ProjectedMessage,name:&str,last:bool,card:El)->El {
+    let role=message.role;
     let mut line=row().w_full().gap(8.0).items_end().py(3.0);
     match role {
-        MessageRole::Assistant => {line=line.child(avatar(s,snapshot,message,&name,last)).child(card).child(spacer());}
-        MessageRole::User => {line=line.child(spacer()).child(card).child(avatar(s,snapshot,message,&name,last));}
+        MessageRole::Assistant => {line=line.child(avatar(s,snapshot,message,name,last)).child(card).child(spacer());}
+        MessageRole::User => {line=line.child(spacer()).child(card).child(avatar(s,snapshot,message,name,last));}
         MessageRole::System => {line=line.child(spacer()).child(card).child(spacer());}
     }
     line

@@ -85,7 +85,7 @@ impl State {
         }
     }
     pub(in crate::desktop) fn chat_surface_current(&self, stamp: ChatSurfaceStamp) -> bool {
-        self.mount().page() == Some(Page::Sandbox) && self.chat_surface_stamp() == stamp
+        !self.personal.active && self.mount().page() == Some(Page::Sandbox) && self.chat_surface_stamp() == stamp
     }
     pub(in crate::desktop) fn chat_editor_current(&self, stamp: ChatSurfaceStamp) -> bool {
         self.chat_surface_current(stamp) && self.sandbox_live() && !self.chat.operations().message_pending() && self.inline_speech_partial().is_none()
@@ -196,6 +196,7 @@ impl State {
         finish_capture(&mut self.sandbox_ui, &mut self.chat, &mut self.capture_ui, ticket, origin, result)
     }
     pub fn draft_changed(&mut self) {
+        if self.personal.active { return; }
         if let Some(o) = self.origin() {
             let (ticket, text) = self.chat.composer_mut().begin();
             if !self.dispatch(Command::EditDraft(o, ticket, text)) {
@@ -241,7 +242,7 @@ impl State {
     }
 
     pub(in crate::desktop) fn sandbox_connected(&self) -> bool {
-        !self.preview
+        !(self.personal.active && self.mount().page() == Some(Page::Sandbox)) && !self.preview
             && self.origin().is_some()
             && self.chat.operations().selection_ready()
             && matches!(self.connection, Connection::Connected(_))

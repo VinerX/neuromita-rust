@@ -9,6 +9,7 @@ use crate::desktop::sandbox_state::AttachmentIntent;
 use neuromita::character::{CharacterId, character_definition};
 use rune::{El, ScrollFade, ScrollSpec, SurfaceFit, TextStyle, col, el, row, text_input};
 mod inspector;
+mod personal;
 mod messages;
 mod message_media;
 mod structured_effects;
@@ -44,7 +45,7 @@ fn header_bar(s: &State, layer: &mut Vec<El>) -> El {
     row().key("sandbox-header").w_full().max_w(CHAT_WIDTH).h(44.0).gap(10.0).items_center()
         .child(row().grow(1.0).min_w(0.0).items_center().gap(8.0)
             .child(sk::glyph('\u{f0c3}',19.0,SETTINGS_HERO_ICON))
-            .child(label(s.active_chat_mode(),22.0,750.0,TEXT).truncate()))
+            .child(label(s.t(i18n("rune.personal.unity", "Игра Unity")),22.0,750.0,TEXT).truncate()))
         .child(inspector::character_choice(s,layer).w(176.0))
         .child(row().grow(1.0).min_w(0.0).gap(12.0).items_center().justify_end()
             .child(col().key("sandbox-active-model").grow(1.0).min_w(0.0).gap(2.0).items_end()
@@ -204,6 +205,12 @@ fn confirmation(s: &State) -> Option<El> {
 
 pub fn view(s: &State) -> El {
     let mut layer=Vec::new();
+    let page=col().key("page-sandbox").w_full().h_full().fill(c(BACKGROUND)).px(24.0).py(14.0).gap(6.0).items_center()
+        .child(personal::switcher(s));
+    if s.personal.active {
+        let page=page.child(personal::page(s,&mut layer));
+        return rune_kit::root(super::super::shell(s,page),layer);
+    }
     let empty = is_empty_conversation(s);
     let centered = empty && !s.all_mitas_history() && !s.game_history_read_only() && s.media_idle() && s.staged_file().is_none();
     let header=header_bar(s,&mut layer);
@@ -221,8 +228,7 @@ pub fn view(s: &State) -> El {
     messages::edit_dialog(s,&mut layer);
     messages::image_dialog(s,&mut layer);
     let scope = s.chat_surface_stamp();
-    let page=col().key("page-sandbox").w_full().h_full().fill(c(BACKGROUND)).px(24.0).py(14.0).gap(6.0).items_center()
-        .on_layout_tx(move |s: &mut State, _, tx| {
+    let page=page.on_layout_tx(move |s: &mut State, _, tx| {
             if s.chat_surface_current(scope) && s.set_sandbox_media_scale(tx.scale()) { s.queue_thumbnail(); }
             else { tx.live_only(); }
         })

@@ -32,6 +32,7 @@ mod speech;
 mod capture;
 #[path = "state/chat.rs"]
 mod chat;
+mod personal;
 pub(in crate::desktop) use chat::{ChatComposerRead, ChatSurfaceStamp, RequestIntent};
 pub(in crate::desktop) use speech::ChatTranscriptRead;
 #[path = "state/telegram.rs"]
@@ -146,6 +147,7 @@ pub struct State {
     pub hub: super::hub_state::Hub,
     pub selection: Option<ChatSelection>,
     capture_ui: super::features::capture::CaptureFeature,
+    pub(in crate::desktop) personal: personal::PersonalUi,
     chat: super::features::chat::ChatFeature,
     pub(super) sandbox_ui: super::sandbox_state::SandboxUi,
     pub generation_error: Option<crate::desktop_common::contracts::GameGeneration>,
@@ -252,6 +254,7 @@ impl State {
             hub: super::hub_state::Hub::new(),
             selection: None,
             capture_ui: Default::default(),
+            personal: Default::default(),
             chat: Default::default(),
             sandbox_ui: Default::default(),
             generation_error: None,
@@ -417,6 +420,7 @@ impl State {
     }
     pub(super) fn navigation_epoch(&self) -> u64 { self.navigation_epoch }
     pub(super) fn navigation_changed(&mut self) {
+        self.personal.picker = false;
         self.ptt.retire();
         self.settings_ui.tab_scroll.retire();
         self.schema_picker.clear();
@@ -604,6 +608,7 @@ impl State {
                 return false;
             }
             Update::Snapshot(origin,snapshot)=>{
+                let previous_mode = self.chat.conversation().snapshot().map(|v| (v.hardcore, v.read_only));
                 let global_access = self.global_access();
                 let history_access = self.character_history_read().map(|_| (self.history_writable(), self.game_history_read_only()));
                 let Some(observation)=self.observe_conversation(origin,snapshot) else {return false;};
@@ -614,6 +619,9 @@ impl State {
                     return camera_ready_before.is_some_and(|before| before != self.camera_controls_ready())
                         || (global_changed && self.settings_observe(&[neuromita::settings::SettingsArea::Characters]) && self.settings_section_open("characters-danger", false))
                         || history_access.is_some_and(|before| before != (self.history_writable(), self.game_history_read_only()));
+                }
+                if self.personal.active {
+                    return previous_mode != self.chat.conversation().snapshot().map(|v| (v.hardcore, v.read_only));
                 }
                 if !observation.changed { return false; }
                 if observation.animate {tx.animated();}
@@ -673,6 +681,7 @@ impl State {
 
     fn apply_update(&mut self, update: Update, route: Route) -> bool {
         match update {
+            Update::Personal(receipt) => return self.personal.receive(receipt) && self.mount().page() == Some(Page::Sandbox),
             Update::Connecting => {
                 if matches!(self.connection, Connection::Connecting) { return false; }
                 self.rebind_connection();
@@ -685,6 +694,7 @@ impl State {
                 }
                 self.rebind_connection();
                 self.connection = Connection::Connected(addr);
+                self.refresh_personal();
             }
             Update::GameGeneration(event) => {
                 if event.issue.is_none() && self.generation_error.is_none_or(|old| old.session != event.session) {
@@ -962,6 +972,7 @@ mod sandbox_reactivity;
 #[cfg(test)]
 mod api_acceptance {
     mod desktop_permissions;
+    mod personal;
     mod unity_director;
     use super::*;
     use crate::desktop_common::{runtime::DesktopRuntime, contracts::HubWorkerAction};
@@ -2502,12 +2513,12 @@ mod api_acceptance {
         (rt,rx)
     }
 
-    struct Screenshots {
+    pub(super) struct Screenshots {
         target: Option<(std::path::PathBuf, rune::render::Gpu, rune::render::Renderer)>,
     }
 
     impl Screenshots {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             Self { target: std::env::var_os("NEUROMITA_TEST_CAPTURE_DIR").map(|dir| {
                 use rune::render::{Gpu, Renderer, OFFSCREEN_FORMAT};
                 let gpu = Gpu::headless();
@@ -2515,7 +2526,7 @@ mod api_acceptance {
                 (std::path::PathBuf::from(dir), gpu, renderer)
             }) }
         }
-        fn capture<S: 'static>(&mut self, rt: &mut Runtime<S>, name: &str) {
+        pub(super) fn capture<S: 'static>(&mut self, rt: &mut Runtime<S>, name: &str) {
             self.capture_at(rt,name,None);
         }
         fn capture_current<S: 'static>(&mut self, rt: &mut Runtime<S>, name: &str, w: u32, h: u32) {

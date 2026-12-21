@@ -185,7 +185,30 @@ pub enum GlobalReceipt {
     Applied(Option<std::path::PathBuf>),
 }
 
+#[cfg(feature = "rune-ui")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PersonalTicket {
+    pub id: uuid::Uuid,
+    pub character: CharacterId,
+}
+
+#[cfg(feature = "rune-ui")]
+pub enum PersonalAction {
+    Read,
+    Reply(String),
+}
+
+#[cfg(feature = "rune-ui")]
+pub struct PersonalReceipt {
+    pub ticket: PersonalTicket,
+    pub admitted: bool,
+    pub failure: Option<String>,
+    pub history: Result<Box<ConversationSnapshot>, String>,
+}
+
 pub enum Command {
+    #[cfg(feature = "rune-ui")]
+    Personal(PersonalTicket, PersonalAction),
     GlobalMaintenance(uuid::Uuid, GlobalIntent),
     Profile(uuid::Uuid, ProfileAction),
     #[cfg(feature = "rune-ui")]
@@ -536,6 +559,8 @@ pub enum VoiceSetUpdate {
 
 
 pub enum Update {
+    #[cfg(feature = "rune-ui")]
+    Personal(PersonalReceipt),
     GlobalMaintenance(uuid::Uuid, Result<GlobalReceipt, String>),
     Profile(uuid::Uuid, Result<ProfileResult, String>),
     #[cfg(feature = "rune-ui")]

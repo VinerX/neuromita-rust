@@ -51,7 +51,7 @@ impl Update {
             Self::IndexedCatalog(_) | Self::WorkerCatalogError(_) | Self::WorkerBrowserAt(..) | Self::SpeechDevices(_) => Route::follow(Follow::SPEECH),
             Self::VoiceSetAt(..) | Self::SpeechSelectionAt(..) => Route::follow(Follow::SPEECH_VOICE),
             Self::VoiceSetInventory(_) => Route::follow(Follow::VOICE),
-            Self::GameGeneration(_) | Self::GlobalMaintenance(..) => Route::MAIN,
+            Self::Personal(_) | Self::GameGeneration(_) | Self::GlobalMaintenance(..) => Route::MAIN,
             Self::Profile(..) | Self::SettingsReceipt(..) | Self::InterfaceLanguageError(_) => Route::follow(Follow::VOICE_CAMERA),
             Self::NativeError(_) | Self::RvcSelected(..) => Route::follow(Follow::KNOWLEDGE),
             Self::NativeDownloadStatus { .. } => Route::follow(Follow::TRANSFER),

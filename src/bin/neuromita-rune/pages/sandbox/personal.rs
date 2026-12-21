@@ -1,0 +1,282 @@
+use super::*;
+use std::sync::Arc;
+
+pub(super) fn switcher(s: &State) -> El {
+    let epoch = s.navigation_epoch();
+    let personal = s.personal.active;
+    let choice = |key: &str, title: String, target: bool| {
+        let enabled = !target || s.personal.current().is_some() || s.selection.is_some();
+        sk::button_enabled(key, title, None, personal == target, enabled, |el| {
+            el.h(32.0).checked(personal == target)
+        })
+        .on_press(move |s: &mut State| s.choose_history(epoch, target))
+        .build()
+    };
+    row()
+        .key("history-source")
+        .w_full()
+        .max_w(CHAT_WIDTH)
+        .items_center()
+        .gap(6.0)
+        .child(label(
+            s.t(i18n("rune.personal.view", "История")),
+            13.0,
+            600.0,
+            MUTED,
+        ))
+        .child(choice(
+            "history-unity",
+            s.t(i18n("rune.personal.unity", "Игра Unity")),
+            false,
+        ))
+        .child(choice(
+            "history-personal",
+            s.t(i18n("rune.personal.title", "Личная песочница")),
+            true,
+        ))
+        .child(spacer())
+        .child(
+            label(
+                format!(
+                    "{} · {}",
+                    s.t(i18n("rune.personal.game", "Режим игры")),
+                    s.active_chat_mode()
+                ),
+                13.0,
+                650.0,
+                TEXT,
+            )
+            .key("history-live-mode")
+            .truncate(),
+        )
+}
+
+fn picker(s: &State, id: CharacterId, layer: &mut Vec<El>) -> El {
+    let epoch = s.navigation_epoch();
+    let title = s.t(character_definition(id).name);
+    let options = CharacterId::ALL.into_iter().map(|id| {
+        rune_kit::headless::SelectOption::new(id.as_str(), s.t(character_definition(id).name))
+    });
+    let key = "personal-character";
+    sk::form_select(
+        key,
+        sk::field_trigger(s, key, title.clone(), None),
+        s.t(strings::hub_character()),
+        Some(id.as_str()),
+        options,
+        true,
+        220.0,
+    )
+    .current_label(Some(title))
+    .open(s.personal.picker)
+    .on_toggle(move |s: &mut State| {
+        if s.personal_current(epoch) {
+            s.personal.picker = !s.personal.picker;
+        }
+    })
+    .on_close(move |s: &mut State| {
+        if s.personal_current(epoch) {
+            s.personal.picker = false;
+        }
+    })
+    .on_choose(move |s: &mut State, value, _| {
+        if let Some(id) = CharacterId::parse(value) {
+            s.personal_choose(epoch, id)
+        }
+    })
+    .build(layer)
+}
+
+fn history(
+    s: &State,
+    snapshot: Arc<neuromita::presentation::ConversationSnapshot>,
+    non_system: Arc<[usize]>,
+) -> El {
+    let show = show_system(s);
+    let count = if show {
+        snapshot.messages.len()
+    } else {
+        non_system.len()
+    };
+    let index = move |i: usize| if show { i } else { non_system[i] };
+    if count == 0 {
+        return col().w_full().grow(1.0).center().child(sk::hint(
+            s.t(i18n("rune.personal.empty", "Здесь пока нет сообщений.")),
+        ));
+    }
+    let key_index = index.clone();
+    let keys = snapshot.clone();
+    let version = (snapshot.at.branch_id, snapshot.at.through, show);
+    col()
+        .key(format!("personal-scroll-{}", snapshot.character.as_str()))
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec { stick_bottom: true })
+        .scroll_anchor()
+        .child(
+            col()
+                .key("personal-rows")
+                .w_full()
+                .gap(MESSAGE_GAP)
+                .py(10.0)
+                .px(6.0)
+                .growth(rune::GrowthSpec::default())
+                .virtual_rows(
+                    count,
+                    72.0,
+                    move |_: &State, i| keys.messages[key_index(i)].event_id.0.to_string().into(),
+                    move |s: &State, i| {
+                        messages::personal(s, &snapshot, &snapshot.messages[index(i)])
+                    },
+                )
+                .virtual_rows_version(version),
+        )
+}
+
+pub(super) fn page(s: &State, layer: &mut Vec<El>) -> El {
+    let epoch = s.navigation_epoch();
+    let (id, thread) = s.personal.current().expect("active personal thread");
+    let editable = s.personal_editable(epoch);
+    let setup = thread
+        .history
+        .as_ref()
+        .is_some_and(|h| h.preset_setup_required);
+    let can_send = editable && !setup && !thread.editor.text.trim().is_empty();
+    let header = row()
+        .key("personal-header")
+        .w_full()
+        .gap(10.0)
+        .items_center()
+        .child(character_avatar(s, id, 34.0))
+        .child(col().w(180.0).child(picker(s, id, layer)))
+        .child(
+            label(
+                s.t(i18n(
+                    "rune.personal.note",
+                    "История сохраняется отдельно. Сообщения не попадают в Unity.",
+                )),
+                12.0,
+                500.0,
+                MUTED,
+            )
+            .grow(1.0)
+            .min_w(0.0)
+            .wrap(),
+        )
+        .child(
+            icon_button(
+                "personal-refresh",
+                s.t(strings::refresh()),
+                '\u{f021}',
+                32.0,
+                s.personal_connected() && !thread.busy(),
+                false,
+            )
+            .on_press(move |s: &mut State| s.personal_reload(epoch))
+            .build(),
+        );
+    let title = s.t(i18n("rune.personal.message", "Личное сообщение"));
+    let input = text_input(&thread.editor, TextStyle::new(14.0, 450.0))
+        .key(format!("personal-input-{}", id.as_str()))
+        .label(&title)
+        .placeholder(title, c(MUTED))
+        .w_full()
+        .min_w(0.0)
+        .min_h(36.0)
+        .padding(5.0)
+        .color(c(TEXT))
+        .disabled(!editable)
+        .on_edit_opt(rune::edit_access_opt(move |s: &mut State| {
+            s.personal_editor(epoch)
+        }))
+        .on_input_change(|_: &mut State, _| {})
+        .on_input_key(move |s: &mut State, ev, tx| {
+            if ev.key == rune::Key::Enter
+                && !ev.mods.shift
+                && !ev.mods.ctrl
+                && !ev.mods.cmd
+                && !ev.mods.alt
+            {
+                if !tx.key_repeat() {
+                    s.personal_submit(epoch);
+                }
+                true
+            } else {
+                false
+            }
+        });
+    let composer = col()
+        .key("personal-composer")
+        .w_full()
+        .gap(3.0)
+        .padding(8.0)
+        .radius(11.0)
+        .fill(c(PANEL))
+        .border(1.0, c(BORDER))
+        .child(rune::auto_grow(input, 1, 4).max_h(80.0).min_h(36.0))
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .children(thread.busy().then(|| {
+                    sk::hint(if thread.sending() {
+                        s.t(i18n("rune.personal.wait", "Ожидание ответа…"))
+                    } else {
+                        s.t(i18n("rune.personal.loading", "Загрузка истории…"))
+                    })
+                }))
+                .child(spacer())
+                .child(label("Shift + Enter", 10.0, 450.0, SUBTLE))
+                .child(
+                    icon_button(
+                        "personal-send",
+                        s.t(strings::chat_send()),
+                        '\u{f1d8}',
+                        34.0,
+                        can_send,
+                        false,
+                    )
+                    .on_press(move |s: &mut State| s.personal_submit(epoch))
+                    .build(),
+                ),
+        );
+    col()
+        .key("personal-chat")
+        .w_full()
+        .max_w(CHAT_WIDTH)
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(8.0)
+        .child(header)
+        .child(
+            thread
+                .history
+                .as_ref()
+                .map_or_else(spacer, |h| history(s, h.clone(), thread.non_system.clone())),
+        )
+        .children(
+            thread
+                .failure
+                .as_ref()
+                .map(|error| label(error, 12.0, 500.0, DANGER).truncate().help(error)),
+        )
+        .children(thread.interrupted.then(|| {
+            sk::hint(s.t(i18n(
+                "rune.personal.interrupted",
+                "Связь прервалась. Перед повторной отправкой проверьте историю.",
+            )))
+        }))
+        .children(
+            (thread.history.is_none() && !thread.busy() && thread.failure.is_none())
+                .then(|| sk::hint(s.t(strings::core_unavailable()))),
+        )
+        .children(setup.then(|| {
+            sk::hint(s.t(i18n(
+                "rune.personal.setup",
+                "Для отправки выберите пресет в настройках API.",
+            )))
+        }))
+        .child(composer)
+}

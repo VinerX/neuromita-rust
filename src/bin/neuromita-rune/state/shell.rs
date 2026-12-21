@@ -117,6 +117,7 @@ impl State {
             Mount::Consent | Mount::Guide => self.retire_manual_guide(),
             Mount::Settings(tab) => self.enter_settings(tab),
             Mount::Page(Page::Gallery) => self.gallery_ui.enter(),
+            Mount::Page(Page::Sandbox) if self.personal.active => self.refresh_personal(),
             Mount::Page(Page::Sandbox) => self.sandbox_ui.enter_media(self.capture_ui.view()),
             Mount::Page(Page::AiHub) if !self.preview => {
                 if let Some(runtime) = &self.runtime
@@ -152,6 +153,7 @@ impl State {
     }
 
     pub(super) fn interrupt_connection(&mut self, error: &str) {
+        self.personal.disconnect();
         self.generation_error = None;
         self.navigation_changed();
         self.retire_guide_publication();

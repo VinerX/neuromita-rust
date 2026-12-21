@@ -13,6 +13,8 @@ mod updater_jobs;
 mod beat_jobs;
 mod speech_jobs;
 mod conversation_tasks;
+#[cfg(feature = "rune-ui")]
+mod personal_tasks;
 mod media_tasks;
 #[cfg(any(test, not(feature = "rune-ui")))]
 pub mod chat_fence;

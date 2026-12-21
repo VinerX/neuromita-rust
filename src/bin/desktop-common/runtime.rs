@@ -373,6 +373,8 @@ async fn observe(
         .ok_or("desktop has no NativeHub Presenter")?;
     let mut native_jobs = NativeJobs::new(native_owner.clone(), administration.settings.clone(), publish);
     let mut speech_model_tasks = SpeechTasks::new();
+    #[cfg(feature = "rune-ui")]
+    let mut personal = super::personal_tasks::PersonalTasks::default();
     let mut settings_jobs = tokio::task::JoinSet::new();
     let mut core_views = CoreViews::default();
     let mut demand = ViewDemand::default();
@@ -453,6 +455,12 @@ async fn observe(
             _ = stop.cancelled() => {
                 return Ok(());
             },
+            Some(update) = async {
+                #[cfg(feature = "rune-ui")]
+                { personal.next().await }
+                #[cfg(not(feature = "rune-ui"))]
+                { std::future::pending::<Option<Update>>().await }
+            } => publish(update),
             result = settings_jobs.join_next(), if !settings_jobs.is_empty() => {
                 match result {
                     Some(Ok(update)) => publish(update),
@@ -783,6 +791,10 @@ async fn observe(
                 Some(Command::SelectRoster(ticket, origin, roster)) => conversation.select_roster(ticket, origin, roster, publish).await,
                 #[cfg(feature = "rune-ui")]
                 Some(Command::CancelGroup(origin, attempt)) => conversation.cancel_group(origin, attempt, publish).await,
+                #[cfg(feature = "rune-ui")]
+                Some(Command::Personal(ticket, action)) => {
+                    personal.start(administration.personal_sandbox.clone(), ticket, action);
+                }
                 Some(Command::Refresh) => { demand.conversation = true; },
                 Some(Command::LoadOlder(origin, ticket, at, expected, offset)) => conversation.load_older(origin, ticket, at, expected, offset, publish).await,
                 Some(Command::DraftChanged(origin, text)) => conversation.draft_changed(origin, text, publish).await,

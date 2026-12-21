@@ -59,6 +59,8 @@ fn frame(rt: &mut Runtime<State>) {
 
 #[path = "sandbox_reactivity/history_inspection.rs"]
 mod history_inspection;
+#[path = "sandbox_reactivity/personal.rs"]
+mod personal;
 
 #[test]
 fn sandbox_read_only_request_context_follows_the_visible_assistant_reply() {
