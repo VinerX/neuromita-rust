@@ -87,18 +87,25 @@ mod tests {
     use crate::{identity::CharacterId, prompts::PromptCatalog, settings::RoleplayMode};
 
     #[test]
+    fn missing_lore_is_supplied_only_for_a_referenced_script() {
+        let root = Path::new("Prompts");
+        let lore = root.join("Common/InitialMemories/cartridges_and_exploits.script");
+        let mut files = BTreeMap::new();
+        apply(root, &mut files).unwrap();
+        assert!(!files.contains_key(&lore));
+        files.insert(root.join("Common/world_knowledge.script"),
+            Arc::from("RUN ./InitialMemories/cartridges_and_exploits.script"));
+        apply(root, &mut files).unwrap();
+        assert!(files.contains_key(&lore));
+        files.insert(lore.clone(), Arc::from("custom lore"));
+        apply(root, &mut files).unwrap();
+        assert_eq!(&*files[&lore], "custom lore");
+    }
+
+    #[test]
     fn missing_reaction_is_supplied_only_for_stock_twod_templates() {
         let root = Path::new("Prompts");
-        let lore = "Common/InitialMemories/cartridges_and_exploits.script";
-    if !files.contains_key(&root.join(lore))
-        && files.get(&root.join("Common/world_knowledge.script"))
-            .is_some_and(|text| text.lines().any(|line| {
-                line.trim() == "RUN ./InitialMemories/cartridges_and_exploits.script"
-            }))
-    {
-        files.insert(root.join(lore), super::portable_bundle::source(lore)?);
-    }
-    let main = "TwoD/Default/main_template.txt";
+        let main = "TwoD/Default/main_template.txt";
         let reaction = root.join("TwoD/Default/react_template.txt");
         let mut files = BTreeMap::from([(root.join(main), super::super::portable_bundle::source(main).unwrap())]);
         apply(root, &mut files).unwrap();

@@ -187,7 +187,7 @@ fn section_style(name: &str, role: &str) -> Option<(Group, &'static str, char, &
         "WORKING STATE" | "Current State" => (Group::Context, "working state", '\u{f017}', "#22D3EE"),
         "Behavior State" => (Group::Context, "behavior state", '\u{f080}', "#F472B6"),
         "System State" => (Group::Context, "system state", '\u{f1e6}', "#38BDF8"),
-        "Active Cognitive Effects" | "Recent Effect Aftermath" => (Group::Context, "cognitive effects", '\u{f06e}', "#F472B6"),
+        "Active Cognitive Effects" | "Recent Effect Aftermath" | "Cognitive Effect Changes" => (Group::Context, "cognitive effects", '\u{f06e}', "#F472B6"),
         "PENDING REMINDERS" => (Group::Context, "reminders", '\u{f0f3}', AMBER),
         "LONG-TERM MEMORY" | "MEMORY ISLANDS" | "Relevant Memories" => (Group::Context, "memories", '\u{f5dc}', GREEN),
         "ENTITY RELATIONS" => (Group::Context, "entity relations", '\u{f542}', PURPLE),

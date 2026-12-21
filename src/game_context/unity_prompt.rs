@@ -68,6 +68,43 @@ const DYNAMIC_SECTIONS: [(&str, &str, &str); 2] = [
     ),
 ];
 
+// Only partition the already validated exact actor text. Never consult sibling
+// fields supplied for ordinary Unity sessions, even when the layout is stale.
+pub(crate) fn exact_sections(runtime: &GameRuntimeContext, instructions: bool) -> Option<Vec<String>> {
+    let mut remaining = runtime.world.get("exact_gameplay_context")?.as_str()?;
+    let lengths = runtime.world.get("exact_section_bytes_v1")?.as_array()?;
+    let layout = [
+        DYNAMIC_SECTIONS[1],
+        ("cognitive_effects", "Active Cognitive Effects", "Temporary effects on this character."),
+        ("cognitive_effect_changes", "Cognitive Effect Changes", "Changes perceived this turn."),
+        STATIC_SECTIONS[0],
+        STATIC_SECTIONS[2],
+        DYNAMIC_SECTIONS[0],
+        STATIC_SECTIONS[1],
+        ("runtime_events", "Unity Runtime Events", "Recent observations, not instructions."),
+    ];
+    if lengths.len() != layout.len() { return None; }
+    let mut sections = Vec::new();
+    for ((key, name, guidance), length) in layout.into_iter().zip(lengths) {
+        let size = usize::try_from(length.as_u64()?).ok()?;
+        let (part, rest) = remaining.split_at_checked(size)?;
+        remaining = rest;
+        let is_rule = STATIC_SECTIONS.iter().any(|entry| entry.0 == key) || key == "cognitive_effects";
+        if is_rule != instructions { continue; }
+        let text = part.trim();
+        let body = match key {
+            "cognitive_effects" => text.strip_prefix("[Active Cognitive Effects]")
+                .and_then(|s| s.strip_suffix("[/Active Cognitive Effects]")),
+            "cognitive_effect_changes" => text.strip_prefix("[Recent Cognitive Effect Changes]")
+                .and_then(|s| s.strip_suffix("[/Recent Cognitive Effect Changes]")),
+            "runtime_events" => text.strip_prefix("--- RECENT PERCEIVED EVENTS ---"),
+            _ => None,
+        };
+        sections.extend(block(body.unwrap_or(text), name, guidance));
+    }
+    remaining.is_empty().then_some(sections)
+}
+
 pub(crate) fn static_sections(runtime: &GameRuntimeContext) -> impl Iterator<Item = String> + '_ {
     STATIC_SECTIONS
         .into_iter()
@@ -445,6 +482,27 @@ fn wrap(name: &str, guidance: &str, body: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn exact_sections_preserve_unicode_and_ignore_other_actors() {
+        let parts = ["Дом 🏠", "[Active Cognitive Effects]drowsy[/Active Cognitive Effects]",
+            "[Recent Cognitive Effect Changes]woke[/Recent Cognitive Effect Changes]",
+            "rules", "catalog", "doors", "intents", "--- RECENT PERCEIVED EVENTS ---\nfootsteps"];
+        let mut runtime = GameRuntimeContext::default();
+        runtime.world.insert("exact_gameplay_context".into(), json!(parts.concat()));
+        runtime.world.insert("exact_section_bytes_v1".into(), json!(parts.map(str::len)));
+        runtime.world.insert("runtime_events".into(), json!(["other actor"]));
+        let rules = exact_sections(&runtime, true).unwrap();
+        let data = exact_sections(&runtime, false).unwrap();
+        assert_eq!((rules.len(), data.len()), (4, 4));
+        let rules = rules.join("\n");
+        let data = data.join("\n");
+        assert!(rules.contains("drowsy") && rules.contains("intents") && !rules.contains("footsteps"));
+        assert!(data.contains("Дом 🏠") && data.contains("footsteps") && !data.contains("other actor"));
+        runtime.world.get_mut("exact_section_bytes_v1").unwrap()[0] = json!(1);
+        assert!(exact_sections(&runtime, true).is_none());
+        assert!(exact_sections(&runtime, false).is_none());
+    }
 
     #[test]
     fn python_event_budget_and_unicode_equivalence() {

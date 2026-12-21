@@ -549,6 +549,9 @@ impl Task {
                 "exact_gameplay_context".into(),
                 self.context["exact_gameplay_context"].clone(),
             );
+            if let Some(lengths) = self.context.get("exact_section_bytes_v1") {
+                world.insert("exact_section_bytes_v1".into(), lengths.clone());
+            }
             None
         } else {
             let name = |value: &Value| {
