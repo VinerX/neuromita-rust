@@ -813,7 +813,9 @@ impl State {
         use super::features::standard_controls::ControlEdit;
         let allowed = match action {
             ControlEdit::Minigame { .. } => stamp.surface == StandardSurface::Minigames,
-            ControlEdit::IgnoreRequests { .. } => stamp.surface == StandardSurface::GameMod,
+            ControlEdit::IgnoreRequests { .. }
+            | ControlEdit::DesktopAllowed { .. }
+            | ControlEdit::DesktopWatchAllowed { .. } => stamp.surface == StandardSurface::GameMod,
             ControlEdit::AutomaticDialogue { .. } => stamp.surface == StandardSurface::Dialogue,
             ControlEdit::GameLink { .. } | ControlEdit::Asr { .. } => false,
             ControlEdit::Screen { .. } | ControlEdit::ScreenOnSend { .. } => stamp.surface == StandardSurface::Screen,

@@ -2122,6 +2122,34 @@
     "source": "Громкость озвучки",
     "translation": "Speech volume"
   },
+  "rune.settings.game-mod": {
+    "source": "Настройки мода",
+    "translation": "Mod settings"
+  },
+  "rune.settings.game-mod-hint": {
+    "source": "Запросы из игры и локальные разрешения Desktop Mate.",
+    "translation": "Game requests and local Desktop Mate permissions."
+  },
+  "rune.settings.ignore-requests": {
+    "source": "Игнорировать запросы из игры",
+    "translation": "Ignore game requests"
+  },
+  "rune.settings.ignore-requests-hint": {
+    "source": "Блокирует новые запросы GameLink. Сохраняет соединение и уже принятые запросы.",
+    "translation": "Block new GameLink requests while keeping the connection and requests already accepted."
+  },
+  "rune.settings.desktop-allowed": {
+    "source": "Разрешить подключение Desktop Mate",
+    "translation": "Allow Desktop Mate connections"
+  },
+  "rune.settings.desktop-watch-allowed": {
+    "source": "Разрешить Desktop Mate видеть экран",
+    "translation": "Allow Desktop Mate to view the screen"
+  },
+  "rune.settings.desktop-watch-hint": {
+    "source": "Изображение экрана может передаваться модели. Для этого также нужны разрешения на захват экрана и изображения из игры.",
+    "translation": "Screen images may be sent to the model. This also requires permission for screen capture and game images."
+  },
   "rune.settings.game-voice": {
     "source": "Озвучивать в игре",
     "translation": "Speak in game"

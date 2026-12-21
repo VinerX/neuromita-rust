@@ -84,7 +84,7 @@ fn export_is_a_complete_canonical_envelope() {
     assert_eq!(document["preferences"]["voice"]["volume"], 42);
     assert!(document.get("settings").is_none());
     assert!(document.get("requirements").is_none());
-    for name in ["mcp", "native_workers", "native_knowledge", "device_id", "tensorrt", "media_root", "sources", "webcam_allowed"] {
+    for name in ["mcp", "native_workers", "native_knowledge", "device_id", "tensorrt", "media_root", "sources", "webcam_allowed", "desktop_allowed", "desktop_watch_allowed"] {
         assert!(!String::from_utf8_lossy(&backup).contains(&format!("\"{name}\"")));
         let mut injected = document.clone();
         injected["preferences"][name] = serde_json::json!({});

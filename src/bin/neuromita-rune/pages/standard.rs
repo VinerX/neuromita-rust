@@ -69,7 +69,23 @@ pub fn game(s:&State,v:&AppSettings)->El{
             .child(button(s,"game-chess-open",local(s,"Шахматы","Chess"),s.engine_live()&&s.selection.is_some(),move|s|s.open_game_at(super::super::game_windows::Kind::Chess,game_binding,selection)))
             .child(button(s,"sea-open",local(s,"Морской бой","Sea Battle"),s.engine_live()&&s.selection.is_some(),move|s|s.open_game_at(super::super::game_windows::Kind::SeaBattle,game_binding,selection))));
     col().w_full().gap(12.0)
-        .child(section(s,"game-mod",local(s,"Настройки мода","Mod settings"),local(s,"Внутриигровые меню мода и обработка запросов из игры.","In-game menus and game request handling."),'\u{f0b0}',true,col().gap(8.0).child(control_toggle(s,"game-voice",s.t(strings::settings_game_voice()),None,v.voice.in_game,true,StandardSurface::GameMod,ControlEdit::GameVoice{observed:v.voice.in_game})).child(control_toggle(s,"game-ignore-requests",local(s,"Игнорировать запросы из игры","Ignore game requests"),None,v.game_link.ignore_requests,true,StandardSurface::GameMod,ControlEdit::IgnoreRequests{observed:v.game_link.ignore_requests})).child(note(s,"Блокирует новые Reply, React и Initiate из GameLink. Сообщения, события, контекст и соединение сохраняются; уже принятые запросы не отменяются.","Blocks new Reply, React and Initiate from GameLink. Messages, events, context and connection remain active; admitted requests are not cancelled."))))
+        .child(section(
+            s, "game-mod", s.t(strings::settings_game_mod()),
+            s.t(strings::settings_game_mod_hint()), '\u{f0b0}', true,
+            col().gap(8.0)
+                .child(control_toggle(s, "game-voice", s.t(strings::settings_game_voice()),
+                    None, v.voice.in_game, true, StandardSurface::GameMod,
+                    ControlEdit::GameVoice { observed: v.voice.in_game }))
+                .child(control_toggle(s, "game-ignore-requests", s.t(strings::settings_ignore_requests()),
+                    Some(s.t(strings::settings_ignore_requests_hint())), v.game_link.ignore_requests, true,
+                    StandardSurface::GameMod, ControlEdit::IgnoreRequests { observed: v.game_link.ignore_requests }))
+                .child(control_toggle(s, "desktop-allowed", s.t(strings::settings_desktop_allowed()),
+                    None, v.game_link.desktop_allowed, true, StandardSurface::GameMod,
+                    ControlEdit::DesktopAllowed { observed: v.game_link.desktop_allowed }))
+                .child(control_toggle(s, "desktop-watch-allowed", s.t(strings::settings_desktop_watch_allowed()),
+                    Some(s.t(strings::settings_desktop_watch_hint())), v.game_link.desktop_watch_allowed, true,
+                    StandardSurface::GameMod, ControlEdit::DesktopWatchAllowed { observed: v.game_link.desktop_watch_allowed }))
+        ))
         .child(section(s,"game-dialogues",local(s,"Диалоги","Dialogues"),local(s,"Автоматические разговоры персонажей и продолжения.","Automatic character dialogue and continuations."),'\u{f086}',false,col().gap(8.0)
             .child(control_toggle(s,"dialogue-automatic",local(s,"Автодиалоги между персонажами","Automatic dialogues between characters"),Some(local(s,"Разрешать Unity планировать следующие ходы после ответа Миты.","Allow Unity to schedule follow-up turns after a Mita reply.")),v.dialogue.automatic,true,StandardSurface::Dialogue,ControlEdit::AutomaticDialogue{observed:v.dialogue.automatic}))
             .child(dialogue_limit(s, v, Number::DialogueRounds, "Минимум кругов разговора", "Minimum conversation rounds"))

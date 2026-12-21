@@ -862,6 +862,34 @@ pub fn settings_volume() -> LocalizedText {
     i18n("rune.settings.volume", "Громкость озвучки")
 }
 
+pub fn settings_game_mod() -> LocalizedText {
+    i18n("rune.settings.game-mod", "Настройки мода")
+}
+
+pub fn settings_game_mod_hint() -> LocalizedText {
+    i18n("rune.settings.game-mod-hint", "Запросы из игры и локальные разрешения Desktop Mate.")
+}
+
+pub fn settings_ignore_requests() -> LocalizedText {
+    i18n("rune.settings.ignore-requests", "Игнорировать запросы из игры")
+}
+
+pub fn settings_ignore_requests_hint() -> LocalizedText {
+    i18n("rune.settings.ignore-requests-hint", "Блокирует новые запросы GameLink. Сохраняет соединение и уже принятые запросы.")
+}
+
+pub fn settings_desktop_allowed() -> LocalizedText {
+    i18n("rune.settings.desktop-allowed", "Разрешить подключение Desktop Mate")
+}
+
+pub fn settings_desktop_watch_allowed() -> LocalizedText {
+    i18n("rune.settings.desktop-watch-allowed", "Разрешить Desktop Mate видеть экран")
+}
+
+pub fn settings_desktop_watch_hint() -> LocalizedText {
+    i18n("rune.settings.desktop-watch-hint", "Изображение экрана может передаваться модели. Для этого также нужны разрешения на захват экрана и изображения из игры.")
+}
+
 pub fn settings_game_voice() -> LocalizedText {
     i18n("rune.settings.game-voice", "Озвучивать в игре")
 }

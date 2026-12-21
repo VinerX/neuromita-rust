@@ -17,6 +17,8 @@ pub enum ControlEdit {
     Minigame { field: MinigameField, observed: bool },
     AutomaticDialogue { observed: bool },
     IgnoreRequests { observed: bool },
+    DesktopAllowed { observed: bool },
+    DesktopWatchAllowed { observed: bool },
     GameLink { observed: bool },
     Screen { observed: bool },
     ScreenOnSend { observed: bool },
@@ -57,16 +59,20 @@ impl ControlEdit {
                 next.automatic = !observed;
                 StandardSettingsEdit::Dialogue(next)
             }
-            Self::IgnoreRequests { observed } => {
+            Self::IgnoreRequests { observed }
+            | Self::GameLink { observed }
+            | Self::DesktopAllowed { observed }
+            | Self::DesktopWatchAllowed { observed } => {
                 let mut next = current.game_link;
-                if next.ignore_requests != observed { return None; }
-                next.ignore_requests = !observed;
-                StandardSettingsEdit::GameLink(next)
-            }
-            Self::GameLink { observed } => {
-                let mut next = current.game_link;
-                if next.enabled != observed { return None; }
-                next.enabled = !observed;
+                let field = match self {
+                    Self::IgnoreRequests { .. } => &mut next.ignore_requests,
+                    Self::GameLink { .. } => &mut next.enabled,
+                    Self::DesktopAllowed { .. } => &mut next.desktop_allowed,
+                    Self::DesktopWatchAllowed { .. } => &mut next.desktop_watch_allowed,
+                    _ => unreachable!(),
+                };
+                if *field != observed { return None; }
+                *field = !observed;
                 StandardSettingsEdit::GameLink(next)
             }
             Self::Screen { observed } => {
@@ -134,5 +140,27 @@ impl ControlEdit {
             }
         };
         Some(Candidate::Standard(edit))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_permissions_are_independent_and_reject_stale_edits() {
+        let mut settings = AppSettings::initial_profile();
+        let connect = ControlEdit::DesktopAllowed { observed: true };
+        let watch = ControlEdit::DesktopWatchAllowed { observed: false };
+        assert!(!settings.game_link.desktop_watch_allowed);
+        for edit in [watch, connect] {
+            let Some(Candidate::Standard(StandardSettingsEdit::GameLink(next))) =
+                edit.candidate(&settings) else { panic!("missing local permission edit") };
+            settings.game_link = next;
+            assert!(edit.candidate(&settings).is_none());
+        }
+        assert!(!settings.game_link.desktop_allowed);
+        assert!(settings.game_link.desktop_watch_allowed);
+        assert_eq!(settings.capture.screen_allowed, AppSettings::initial_profile().capture.screen_allowed);
     }
 }

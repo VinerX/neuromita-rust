@@ -948,6 +948,7 @@ mod sandbox_reactivity;
 
 #[cfg(test)]
 mod api_acceptance {
+    mod desktop_permissions;
     use super::*;
     use crate::desktop_common::{runtime::DesktopRuntime, contracts::HubWorkerAction};
     use std::{io::{Read, Write}, net::TcpListener, sync::mpsc, time::{Duration, Instant}};
