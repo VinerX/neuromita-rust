@@ -3234,6 +3234,18 @@
     "source": "Мита может описывать жесты между звёздочками. Они видны в тексте и не озвучиваются.",
     "translation": "Mita can describe gestures between asterisks. They appear in the text and are omitted from speech."
   },
+  "rune.controls.image-description": {
+    "source": "Описания кадров в истории",
+    "translation": "Image descriptions in history"
+  },
+  "rune.controls.image-description-help": {
+    "source": "Просить модель описать одиночный кадр. Мита сохранит описание для будущих разговоров. Оригинал останется в истории.",
+    "translation": "Ask the model to describe a single image. Mita will save the description for future conversations. The original stays in history."
+  },
+  "rune.controls.history-image-keep-recent": {
+    "source": "Последних сообщений с кадрами без замены описанием",
+    "translation": "Recent image messages to keep as originals"
+  },
   "rune.controls.game-master": {
     "source": "Режиссёр диалога",
     "translation": "Dialogue director"

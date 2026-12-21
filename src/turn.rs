@@ -10,6 +10,7 @@ use std::sync::Arc;
 /// occurs while these values are being assembled.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ResponseEffect {
+    DescribeImage(crate::timeline::domain::ImageDescriptionTarget, String),
     ChangeCharacterState(CharacterStateDelta),
     ReplaceWorkingState(CharacterWorkingState),
     MutateMemory(Vec<MemoryCommand>),

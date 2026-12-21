@@ -33,7 +33,7 @@ struct MediaEntry {
     parts: Vec<Value>,
 }
 
-const HISTORY_IMAGE_LIMIT: usize = 4;
+use crate::generation_contract::HISTORY_IMAGE_LIMIT;
 
 struct MediaCandidate<'a> {
     id: EventId,
@@ -47,23 +47,32 @@ struct MediaCandidate<'a> {
     described: Option<Vec<String>>,
 }
 
-fn image_description(fields: &serde_json::Map<String, Value>) -> Option<String> {
-    let clean = |value: &Value| {
-        let text = value.as_str()?.split_whitespace().collect::<Vec<_>>().join(" ");
-        (!text.is_empty()).then_some(text)
-    };
-    if let Some(map) = fields.get("image_descriptions").and_then(Value::as_object) {
-        let preferred = ["manual", "detailed", "normal", "brief"];
-        if let Some(text) = preferred.iter().filter_map(|key| map.get(*key))
-            .chain(map.values()).find_map(clean)
-        {
-            return Some(text);
-        }
+pub(super) fn description_target(
+    context: &crate::character::CharacterContext,
+) -> Option<crate::timeline::domain::ImageDescriptionTarget> {
+    use crate::{game_context::GameExecutor, interaction::TurnIntent, timeline::domain::ImageDescriptionTarget};
+    let runtime = context.runtime_context.as_deref();
+    if context.character_id == crate::identity::CharacterId::GameMaster
+        || GameExecutor::for_context(context) == GameExecutor::Novel
+        || runtime.is_some_and(|runtime| runtime.hardcore_scope.is_some())
+    {
+        return None;
     }
-    fields.get("image_description").and_then(clean)
+    let focus = match context.focus.intent {
+        TurnIntent::Reply(id) | TurnIntent::React(id) => Some(id),
+        TurnIntent::Initiate => None,
+    };
+    let observation = runtime.and_then(|runtime| runtime.current_observation);
+    let mut candidates = [focus, observation.filter(|id| Some(*id) != focus)]
+        .into_iter().flatten().filter_map(|id| context.view.message_by_event(id))
+        .filter(|message| message.fields.get("content").and_then(Value::as_array)
+            .is_some_and(|parts| parts.iter().any(|part| part["type"] == "image")));
+    let only = candidates.next()?;
+    if candidates.next().is_some() { return None; }
+    ImageDescriptionTarget::capture(only)
 }
 
-fn select_media(candidates: &mut [MediaCandidate<'_>]) -> HashSet<EventId> {
+fn select_media(candidates: &mut [MediaCandidate<'_>], keep_recent: u8) -> HashSet<EventId> {
     let mut selected = HashSet::new();
     let mut bytes = 0u64;
     let mut history_images = 0usize;
@@ -71,21 +80,23 @@ fn select_media(candidates: &mut [MediaCandidate<'_>]) -> HashSet<EventId> {
         bytes = bytes.saturating_add(item.bytes);
         selected.insert(item.id);
     }
-    // Keep the player's last screenshot even when camera observations follow it.
-    let recent = candidates.iter().rev().find(|item| item.player_image)
-        .or_else(|| candidates.iter().rev().find(|item| item.image_count > 0))
-        .map(|item| item.id);
-    if let Some(item) = candidates.iter_mut().find(|item| Some(item.id) == recent) {
+    // Current frames are mandatory. The window counts messages, not attachments.
+    let has_player = candidates.iter().any(|item| item.player_image);
+    let recent: HashSet<_> = candidates.iter().rev()
+        .filter(|item| item.image_count > 0 && (!has_player || item.player_image))
+        .take(usize::from(keep_recent))
+        .map(|item| item.id).collect();
+    for item in candidates.iter_mut().filter(|item| recent.contains(&item.id)) {
         item.described = None;
     }
     let history = || candidates.iter().rev()
         .filter(|item| !item.required && item.described.is_none());
-    for item in history().filter(|item| Some(item.id) == recent)
-        .chain(history().filter(|item| Some(item.id) != recent))
+    for item in history().filter(|item| recent.contains(&item.id))
+        .chain(history().filter(|item| !recent.contains(&item.id)))
     {
         let new_bytes = bytes.saturating_add(item.bytes);
         let new_images = history_images.saturating_add(item.image_count);
-        if item.valid_sizes && new_bytes <= MAX_TOTAL_BYTES && new_images <= HISTORY_IMAGE_LIMIT {
+        if item.valid_sizes && new_bytes <= MAX_TOTAL_BYTES && new_images <= usize::from(HISTORY_IMAGE_LIMIT) {
             bytes = new_bytes;
             history_images = new_images;
             selected.insert(item.id);
@@ -95,11 +106,22 @@ fn select_media(candidates: &mut [MediaCandidate<'_>]) -> HashSet<EventId> {
 }
 
 impl LiveMedia {
-    pub(crate) fn prepare(
+    #[cfg(test)]
+    fn prepare(
         conversation: &LlmConversation,
         view: &MitaView,
         assets: Option<&TimelineAssetStore>,
         dialect: LiveDialect,
+    ) -> Result<Option<Self>, GenerationError> {
+        Self::prepare_with_history(conversation, view, assets, dialect, 1)
+    }
+
+    pub(crate) fn prepare_with_history(
+        conversation: &LlmConversation,
+        view: &MitaView,
+        assets: Option<&TimelineAssetStore>,
+        dialect: LiveDialect,
+        keep_recent: u8,
     ) -> Result<Option<Self>, GenerationError> {
         if conversation.source_observer != view.observer()
             || conversation.source_anchor.branch_id != view.branch.0
@@ -185,7 +207,7 @@ impl LiveMedia {
                         .into_iter().flatten().filter_map(Value::as_str)
                         .any(|source| source.eq_ignore_ascii_case("mita_camera"));
                 let described = if !required && image_count == 1 {
-                    image_description(&original.fields).map(|description| {
+                    original.image_description().map(|description| {
                         parts.into_iter().map(|part| match part {
                             TimelineMessagePart::Text { text } => text,
                             _ => format!("[Earlier image — description: {description}]"),
@@ -209,7 +231,7 @@ impl LiveMedia {
                 "duplicate Timeline media event in prompt".into(),
             ));
         }
-        let selected = select_media(&mut affected);
+        let selected = select_media(&mut affected, keep_recent);
         let encoded = if selected.is_empty() {
             HashMap::new()
         } else {
@@ -445,13 +467,13 @@ mod tests {
             candidate(false, 4, MAX_PART_BYTES),
             candidate(false, 1, 1),
         ];
-        let chosen = select_media(&mut candidates);
+        let chosen = select_media(&mut candidates, 1);
         assert!(chosen.contains(&candidates[1].id));
         assert!(chosen.contains(&candidates[3].id));
         assert!(chosen.contains(&candidates[0].id));
         assert!(!chosen.contains(&candidates[2].id));
         let mut by_count = [candidate(false, 2, 1), candidate(false, 3, 1)];
-        assert_eq!(select_media(&mut by_count), HashSet::from([by_count[1].id]));
+        assert_eq!(select_media(&mut by_count, 1), HashSet::from([by_count[1].id]));
     }
 
     fn conversation(view: &MitaView) -> LlmConversation {
@@ -542,6 +564,15 @@ mod tests {
                 let part = &media.entries[&id].parts[1];
                 assert!(part.get("inlineData").is_some() || part.get("image_url").is_some());
             }
+            for (window, expected) in [(0, [true, true]), (1, [true, false]), (2, [false, false])] {
+                let scoped = LiveMedia::prepare_with_history(&c, &view, Some(&assets), dialect, window)
+                    .unwrap().unwrap();
+                for (id, described) in ids[..2].iter().zip(expected) {
+                    assert_eq!(scoped.entries[id].parts.iter().any(|part|
+                        part["text"].as_str().is_some_and(|text| text.contains("private caption"))), described);
+                }
+                assert_eq!(scoped.entries[&ids[3]].parts, media.entries[&ids[3]].parts);
+            }
             let private = LiveMedia::prepare(&conversation(&other), &other, Some(&assets), dialect).unwrap().unwrap();
             assert_eq!(private.entries.len(), 1);
             assert!(private.entries.contains_key(&ids[1]));
@@ -552,8 +583,8 @@ mod tests {
         edit.payload.insert("message".into(), json!({"content":frame(5, "file").payload["message"]["content"]}));
         repo.append(branch, 4, "revise", json!({}), vec![edit]).unwrap();
         let revised = TimelineMessageQueries::capture(&repo, branch, CharacterId::Crazy, None).unwrap();
-        assert_eq!(image_description(&revised.messages()[0].fields), None);
-        assert_eq!(image_description(&view.messages()[0].fields).as_deref(), Some("private caption"));
+        assert_eq!(revised.messages()[0].image_description(), None);
+        assert_eq!(view.messages()[0].image_description().as_deref(), Some("private caption"));
         fs::remove_dir_all(root).ok();
     }
 
@@ -1560,7 +1591,7 @@ mod live_http_tests {
                 let mut data = vec![0; length];
                 reader.read_exact(&mut data).await.unwrap();
                 let payload: Value = serde_json::from_slice(&data).unwrap();
-                let answer = "{\"segments\":[{\"text\":\"ack\"}]}";
+                let answer = r#"{"segments":[{"text":"ack"}],"image_description":"  blue   cup "}"#;
                 let reply = if name == "gemini" {
                     json!({"candidates":[{"content":{"role":"model","parts":[{"text":answer}]},"finishReason":"STOP"}]})
                 } else if name == "responses" {
@@ -1580,6 +1611,7 @@ mod live_http_tests {
             let output = generator
                 .generate_observed(
                     GenerationRequest::new(request_context, preset, None)
+                        .with_image_history(true, 1)
                         .with_assets(Some(Arc::clone(&assets))),
                     &mut observation,
                 )
@@ -1587,6 +1619,10 @@ mod live_http_tests {
                 .unwrap();
             assert_eq!(output.text().as_ref(), "ack");
             let payload = server.await.unwrap();
+            assert!(matches!(output.effects(), [crate::turn::ResponseEffect::DescribeImage(source, text)]
+                if source.event == target && text == "blue cup"));
+            assert!(payload.to_string().contains("image_description"));
+            assert!(!payload.to_string().contains("blue cup"));
             let entries = if provider_name == "gemini" {
                 &payload["contents"]
             } else if provider_name == "responses" {

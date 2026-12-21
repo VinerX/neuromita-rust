@@ -16,6 +16,7 @@ pub enum GameCameraField { Enabled, Continuous, OnDemand }
 pub enum ControlEdit {
     Minigame { field: MinigameField, observed: bool },
     AutomaticDialogue { observed: bool },
+    ImageDescription { observed: bool },
     GameMaster { observed: bool },
     Roleplay { observed: neuromita::settings::RoleplayMode, desired: neuromita::settings::RoleplayMode },
     IgnoreRequests { observed: bool },
@@ -59,6 +60,12 @@ impl ControlEdit {
                 let mut next = current.dialogue;
                 if next.roleplay_mode != observed || observed == desired { return None; }
                 next.roleplay_mode = desired;
+                StandardSettingsEdit::Dialogue(next)
+            }
+            Self::ImageDescription { observed } => {
+                let mut next = current.dialogue;
+                if next.image_inline_description != observed { return None; }
+                next.image_inline_description = !observed;
                 StandardSettingsEdit::Dialogue(next)
             }
             Self::GameMaster { observed } => {

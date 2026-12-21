@@ -563,6 +563,8 @@ impl Default for GameLinkSettings {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DialogueSettings {
+    pub image_inline_description: bool,
+    pub history_image_keep_recent: u8,
     pub roleplay_mode: super::RoleplayMode,
     pub game_master_enabled: bool,
     pub game_master_repeat: u8,
@@ -575,6 +577,8 @@ pub struct DialogueSettings {
 impl Default for DialogueSettings {
     fn default() -> Self {
         Self {
+            image_inline_description: false,
+            history_image_keep_recent: crate::generation_contract::DEFAULT_RECENT_IMAGES,
             roleplay_mode: super::RoleplayMode::Off,
             game_master_enabled: false,
             game_master_repeat: 2,
@@ -587,13 +591,15 @@ impl Default for DialogueSettings {
 }
 
 impl DialogueSettings {
+    pub const HISTORY_IMAGE_KEEP_RECENT: std::ops::RangeInclusive<u8> = 0..=crate::generation_contract::HISTORY_IMAGE_LIMIT;
     pub const GAME_MASTER_REPEAT: std::ops::RangeInclusive<u8> = 1..=100;
     pub const ROUNDS: std::ops::RangeInclusive<u8> = 1..=24;
     pub const CHAIN_TURNS: std::ops::RangeInclusive<u8> = 1..=200;
     pub const CONTINUATIONS: std::ops::RangeInclusive<u8> = 0..=12;
 
     pub fn validate(&self) -> Result<(), SettingsError> {
-        if !Self::GAME_MASTER_REPEAT.contains(&self.game_master_repeat)
+        if !Self::HISTORY_IMAGE_KEEP_RECENT.contains(&self.history_image_keep_recent)
+            || !Self::GAME_MASTER_REPEAT.contains(&self.game_master_repeat)
             || !Self::ROUNDS.contains(&self.minimum_rounds)
             || !Self::CHAIN_TURNS.contains(&self.maximum_chain_turns)
             || !Self::CONTINUATIONS.contains(&self.maximum_continuations)
@@ -830,6 +836,17 @@ pub struct SectionSnapshot<T> {
 #[cfg(test)]
 mod structured_display_tests {
     use super::*;
+
+    #[test]
+    fn image_history_is_opt_in_and_respects_the_media_budget() {
+        let old: DialogueSettings = serde_json::from_str("{}").unwrap();
+        assert!(!old.image_inline_description);
+        assert_eq!(old.history_image_keep_recent, 1);
+        for n in [0, 1, 4, 5] {
+            let settings = DialogueSettings { history_image_keep_recent: n, ..old };
+            assert_eq!(settings.validate().is_ok(), n <= 4);
+        }
+    }
 
     #[test]
     fn capture_profiles_are_validated_and_old_settings_get_source_defaults() {

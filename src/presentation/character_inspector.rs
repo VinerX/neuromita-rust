@@ -75,15 +75,20 @@ fn image_rows(messages: &[ProjectedMessage]) -> (Vec<InspectorRow>, usize) {
     let mut rows = Vec::new();
     for message in messages.iter().rev() {
         let Some(parts) = message.fields.get("content").and_then(|v| parse_message_content(v).ok()) else { continue; };
+        let single = parts.iter().filter(|part| matches!(part, TimelineMessagePart::Image { .. })).count() == 1;
         for (part, value) in parts.into_iter().enumerate() {
             let TimelineMessagePart::Image { asset } = value else { continue; };
             total += 1;
             if rows.len() == IMAGE_LIMIT { continue; }
             let time = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(message.occurred_at_unix_ms.try_into().unwrap_or(i64::MAX)).map(|d| d.format("%Y-%m-%d %H:%M:%S UTC").to_string()).unwrap_or_else(|| message.occurred_at_unix_ms.to_string());
             let speaker = message.speaker.clone().unwrap_or_else(|| format!("{:?}", message.role));
+            let mut record = json!({"event":message.event_id,"sequence":message.sequence,"occurred_at_unix_ms":message.occurred_at_unix_ms,"speaker":speaker,"part":part,"asset":asset});
+            if single && let Some(description) = message.image_description() {
+                record["image_description"] = Value::String(description);
+            }
             rows.push(InspectorRow {
                 columns: [time, speaker.clone(), format!("{} · {} B", asset.media_type, asset.size), format!("{} · #{}", asset.digest, part + 1)],
-                record: json!({"event":message.event_id,"sequence":message.sequence,"occurred_at_unix_ms":message.occurred_at_unix_ms,"speaker":speaker,"part":part,"asset":asset}),
+                record,
                 image: Some(ImageId { event: message.event_id, part }),
             });
         }

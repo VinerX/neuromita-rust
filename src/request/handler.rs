@@ -452,6 +452,10 @@ impl MessageHandler {
                     tools.max_depth = 0;
                 }
                 let request = GenerationRequest::new(context, preset, selected)
+                    .with_image_history(
+                        exact.is_none() && settings.values.dialogue.image_inline_description,
+                        settings.values.dialogue.history_image_keep_recent,
+                    )
                     .with_history_window(history_window)
                     .with_model_memory_policy(settings.values.memory.model_add_policy())
                     .with_prompt(prompt)

@@ -28,7 +28,7 @@ pub(crate) use content::canonical_message_content;
 pub use content::{
     TimelineAssetRef, TimelineContentError, TimelineMessagePart, parse_message_content,
 };
-pub use messages::{CharacterMessageProjection, MessageRole, ProjectedMessage, character_messages};
+pub use messages::{CharacterMessageProjection, ImageDescriptionTarget, MessageRole, ProjectedMessage, character_messages};
 pub(crate) use messages::{LauncherMessageProjection, MessageIdentityProjection, character_visible_message_ids, launcher_messages};
 pub use model::{
     ActorKey, ActorRole, AppendGuard, AppliedEffect, BranchId, BranchInfo, CausalLink,

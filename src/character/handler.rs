@@ -1253,6 +1253,13 @@ impl CharacterHandler {
         let current_memories = current.memories;
         for effect in proposed.effects().iter() {
             match effect {
+                ResponseEffect::DescribeImage(target, text) => {
+                    let visible = current.view.message_by_event(target.event)
+                        .and_then(crate::timeline::domain::ImageDescriptionTarget::capture);
+                    if visible.as_ref() == Some(target) {
+                        effects.push(AppliedEffect::ImageDescribed(target.clone(), text.clone()));
+                    }
+                }
                 ResponseEffect::ChangeCharacterState(delta) => {
                     let state = current_behavior.apply(*delta).ok_or_else(|| {
                         CharacterError::Internal("invalid character state change".into())
@@ -1790,6 +1797,71 @@ mod turn_tests {
             None,
             ConversationAudience::private_to(CharacterId::Crazy),
         )
+    }
+
+    #[test]
+    fn image_description_follows_accepted_visible_frame_only() {
+        use crate::timeline::domain::ImageDescriptionTarget;
+        use serde_json::json;
+        for scenario in ["accepted", "edited", "hidden", "rejected"] {
+            let mut handler = handler();
+            let request = RequestId::new();
+            let mut frame = EventDraft::new(EventKind::PlayerMessage);
+            let id = frame.id;
+            frame.actor = Some("player".into());
+            frame.observers.extend([CharacterId::Crazy, CharacterId::Kind]);
+            frame.payload.insert("content".into(), json!([
+                {"type":"text","text":"look"},
+                {"type":"image","asset":{"digest":"a".repeat(64),"size":42,"media_type":"image/png"}}
+            ]));
+            handler.timeline.lock().unwrap().append_test_fact("frame", frame).unwrap();
+            let context = handler.context(request, Arc::from(""), TurnIntent::Reply(id), ContextPosition::Latest).unwrap();
+            let target = ImageDescriptionTarget::capture(context.view.message_by_event(id).unwrap()).unwrap();
+            let mut proposal = TurnProposal::validated(
+                Arc::from("answer"),
+                vec![crate::turn::ResponseSegment::spoken("answer")],
+                vec![ResponseEffect::DescribeImage(target, "blue cup".into())],
+            );
+            if scenario == "rejected" {
+                proposal = proposal.with_character_variables(
+                    std::collections::BTreeMap::from([("CURRENT_INPUT".into(), json!("forged"))])
+                );
+            }
+            if scenario == "edited" || scenario == "hidden" {
+                let mut change = if scenario == "edited" {
+                    let mut edit = EventDraft::new(EventKind::MessageRevised);
+                    edit.payload.insert("event_id".into(), json!(id.0));
+                    edit.payload.insert("message".into(), json!({"content":"new text"}));
+                    edit
+                } else {
+                    let mut hide = EventDraft::new(EventKind::MessageHidden);
+                    hide.payload.insert("event_ids".into(), json!([id.0]));
+                    hide
+                };
+                change.observers.insert(CharacterId::Crazy);
+                handler.timeline.lock().unwrap().append_test_fact("change", change).unwrap();
+            }
+            let before = handler.timeline.lock().unwrap().anchor();
+            let result = handler.accept(request, acceptance(&context), proposal, None,
+                ConversationAudience::private_to(CharacterId::Crazy));
+            let timeline = handler.timeline.lock().unwrap();
+            let after = timeline.anchor();
+            if scenario == "rejected" {
+                assert!(result.is_err());
+                assert_eq!(before, after);
+            } else {
+                result.unwrap();
+            }
+            let crazy = timeline.inspect_context_at(CharacterId::Crazy, after).unwrap();
+            let kind = timeline.inspect_context_at(CharacterId::Kind, after).unwrap();
+            let visible = crazy.view.message_by_event(id);
+            assert_eq!(visible.is_none(), scenario == "hidden");
+            assert_eq!(visible.and_then(|m| m.image_description()).as_deref(),
+                (scenario == "accepted").then_some("blue cup"));
+            if scenario == "edited" { assert_eq!(visible.unwrap().content, "new text"); }
+            assert!(kind.view.message_by_event(id).unwrap().image_description().is_none());
+            assert!(context.view.message_by_event(id).unwrap().image_description().is_none());
+        }
     }
 
     #[test]

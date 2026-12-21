@@ -179,6 +179,9 @@ pub enum SkillLoadingMode {
     Eager,
 }
 
+pub const HISTORY_IMAGE_LIMIT: u8 = 4;
+pub const DEFAULT_RECENT_IMAGES: u8 = 1;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ToolSettings {

@@ -53,6 +53,8 @@ pub struct GenerationRequest {
     pub prepared_knowledge: Option<String>,
     pub history_window: Option<HistoryWindow>,
     pub tools: ToolSettings,
+    pub image_descriptions: bool,
+    pub history_image_keep_recent: u8,
     pub model_memory_policy: ModelMemoryAddPolicy,
     pub assets: Option<Arc<crate::timeline::storage::assets::TimelineAssetStore>>,
 }
@@ -73,6 +75,8 @@ impl GenerationRequest {
             history_window: None,
             tools: ToolSettings::default(),
             assets: None,
+            image_descriptions: false,
+            history_image_keep_recent: crate::generation_contract::DEFAULT_RECENT_IMAGES,
             model_memory_policy: ModelMemoryAddPolicy::Ordinary,
         }
     }
@@ -80,6 +84,12 @@ impl GenerationRequest {
     /// Capture the model-write policy with this request, never from mutable global state.
     pub fn with_model_memory_policy(mut self, policy: ModelMemoryAddPolicy) -> Self {
         self.model_memory_policy = policy;
+        self
+    }
+
+    pub fn with_image_history(mut self, enabled: bool, keep_recent: u8) -> Self {
+        self.history_image_keep_recent = keep_recent;
+        self.image_descriptions = enabled;
         self
     }
 
@@ -128,6 +138,8 @@ pub struct GenerationInput {
     pub prepared_knowledge: Option<String>,
     pub history_window: Option<HistoryWindow>,
     pub tool_history: Vec<PromptMessage>,
+    pub(crate) history_image_keep_recent: u8,
+    pub(crate) image_target: Option<crate::timeline::domain::ImageDescriptionTarget>,
     pub(crate) native_tool_history: Vec<NativeToolExchange>,
     pub tool_settings: ToolSettings,
     pub assets: Option<Arc<crate::timeline::storage::assets::TimelineAssetStore>>,
@@ -180,7 +192,7 @@ impl ProposedResponse {
         structured: StructuredResponse,
         policy: ModelMemoryAddPolicy,
     ) -> Result<Self, GenerationError> {
-        Self::from_structured_for(structured, policy, GameExecutor::Native, ResponseMode::Speech)
+        Self::from_structured_for(structured, policy, GameExecutor::Native, ResponseMode::Speech, None)
     }
 
     fn from_structured_for(
@@ -188,6 +200,7 @@ impl ProposedResponse {
         policy: ModelMemoryAddPolicy,
         executor: GameExecutor,
         mode: ResponseMode,
+        image_target: Option<crate::timeline::domain::ImageDescriptionTarget>,
     ) -> Result<Self, GenerationError> {
         if executor == GameExecutor::Novel {
             structured = super::novel::sanitize_response(structured);
@@ -195,9 +208,16 @@ impl ProposedResponse {
         executor.normalize_response_segments(&mut structured.segments);
         structured.validate_for(mode)?;
         structured.normalize_segment_hints()?;
+        let caption = image_target.and_then(|target| {
+            let text = structured.image_description.take()?;
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            (!text.is_empty() && text.chars().count() <= MAX_CAPTION_CHARS)
+                .then_some(crate::turn::ResponseEffect::DescribeImage(target, text))
+        });
         structured.ensure_supported_effects_for(executor)?;
         let text = structured.full_text();
-        let effects = structured.proposed_effects_for(policy, executor)?;
+        let mut effects = structured.proposed_effects_for(policy, executor)?;
+        effects.extend(caption);
         let segments = match executor {
             GameExecutor::Native => structured
                 .segments
@@ -241,6 +261,8 @@ pub trait GenerationProvider: Send + Sync {
         self.generate(context, template)
     }
 }
+
+pub(super) const MAX_CAPTION_CHARS: usize = 2048;
 
 pub struct ResponseGenerator {
     providers: HashMap<ProviderKind, Arc<dyn GenerationProvider>>,
@@ -307,7 +329,11 @@ impl ResponseGenerator {
         let context_variables = request.context.variables.clone();
         request.tools.validate()?;
         let tools = request.tools;
+        let image_target = (request.image_descriptions && request.assets.is_some())
+            .then(|| super::live_multimodal::description_target(captured)).flatten();
         let mut input = GenerationInput {
+            image_target,
+            history_image_keep_recent: request.history_image_keep_recent,
             context: request.context,
             prompt: request.prompt,
             prepared_knowledge: request.prepared_knowledge,
@@ -472,6 +498,7 @@ impl ResponseGenerator {
             model_memory_policy,
             executor,
             input.response_mode(),
+            input.image_target,
         ) {
             Ok(response) => Ok(response.with_character_variables(variables)),
             Err(error) => {
@@ -508,6 +535,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn model_cannot_attach_a_description_without_a_host_target() {
+        let mut structured = StructuredResponse::spoken("reply");
+        structured.image_description = Some("unbound".into());
+        assert!(ProposedResponse::from_structured(structured).is_err());
+    }
+
+    #[test]
     fn unity_invitation_uses_animation_field_and_preserves_world_interactions() {
         let mut structured = StructuredResponse::spoken("You may pat my head.");
         structured.segments[0].animations = vec!["cover_mouth_shy".into(), "hug".into()];
@@ -528,6 +562,7 @@ mod tests {
             ModelMemoryAddPolicy::Ordinary,
             GameExecutor::Unity,
             ResponseMode::Speech,
+            None,
         )
         .unwrap();
         assert_eq!(

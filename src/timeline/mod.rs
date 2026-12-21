@@ -2950,6 +2950,17 @@ impl SessionTimeline {
         );
         for effect in effects {
             match effect {
+                AppliedEffect::ImageDescribed(target, text) => {
+                    let mut revision = MessageAction::Revise {
+                        target: target.event,
+                        changes: target.revision(text),
+                    }.into_draft(EventId::new(), character);
+                    revision.links.push(CausalLink {
+                        relation: CausalRelation::CausedBy,
+                        event_id: id,
+                    });
+                    drafts.push(revision);
+                }
                 AppliedEffect::CharacterStateChanged(behavior) => {
                     if ![behavior.attitude, behavior.boredom, behavior.stress]
                         .iter()

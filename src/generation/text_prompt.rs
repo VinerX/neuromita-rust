@@ -24,11 +24,12 @@ impl GenerationInput {
         dialect: LiveDialect,
     ) -> Result<(TextPrompt<'_>, Option<LiveMedia>), GenerationError> {
         let conversation = self.conversation();
-        let media = LiveMedia::prepare(
+        let media = LiveMedia::prepare_with_history(
             &conversation,
             &self.context.view,
             self.assets.as_deref(),
             dialect,
+            self.history_image_keep_recent,
         )?;
         Ok((self.assemble_text(conversation), media))
     }
@@ -42,11 +43,17 @@ impl GenerationInput {
     }
 
     fn assemble_text(&self, conversation: LlmConversation) -> TextPrompt<'_> {
-        let tools = ToolAvailability::for_context(&self.tool_settings, &self.context);
+        let mut tools = ToolAvailability::for_context(&self.tool_settings, &self.context);
+        tools.image_description = self.image_target.is_some();
+        let caption = tools.image_description.then(|| format!(
+            "In the final JSON response include image_description for the single current image. Describe visible facts briefly in the dialogue language (at most {} characters). Keep it separate from speech. Omit it on intermediate tool calls.",
+            super::provider::MAX_CAPTION_CHARS
+        ));
         let system = tools::advertisement(tools)
             .into_iter()
             .chain(conversation.system_segments(&self.context, self.prompt.as_ref()))
             .chain(tools.skill_sections())
+            .chain(caption)
             .map(|text| {
                 (
                     PromptMessage {

@@ -118,6 +118,8 @@ fn fixture_input(context: CharacterContext) -> GenerationInput {
         prepared_knowledge: None,
         history_window: None,
         tool_history: Vec::new(),
+        history_image_keep_recent: 1,
+        image_target: None,
         native_tool_history: Vec::new(),
         tool_settings: Default::default(),
         assets: None,

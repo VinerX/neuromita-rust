@@ -37,6 +37,22 @@ pub struct ProjectedMessage {
 }
 
 impl ProjectedMessage {
+    pub(crate) fn image_description(&self) -> Option<String> {
+        let clean = |value: &Value| {
+            let text = value.as_str()?.split_whitespace().collect::<Vec<_>>().join(" ");
+            (!text.is_empty()).then_some(text)
+        };
+        if let Some(map) = self.fields.get("image_descriptions").and_then(Value::as_object) {
+            let preferred = ["manual", "detailed", "normal", "brief"];
+            if let Some(text) = preferred.iter().filter_map(|key| map.get(*key))
+                .chain(map.values()).find_map(clean)
+            {
+                return Some(text);
+            }
+        }
+        self.fields.get("image_description").and_then(clean)
+    }
+
     pub fn diagnostic_request(&self) -> Option<RequestId> {
         self.diagnostic_request_id.or(self.request_id)
     }
@@ -45,6 +61,37 @@ impl ProjectedMessage {
         (self.kind == EventKind::CharacterObservation)
             .then(|| self.fields.get("unity_action_receipt"))
             .flatten()
+    }
+}
+
+/// A caption is bound by the host to one visible image, never to a model-supplied id.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImageDescriptionTarget {
+    pub(crate) event: EventId,
+    content: Value,
+}
+
+impl ImageDescriptionTarget {
+    pub(crate) fn capture(message: &ProjectedMessage) -> Option<Self> {
+        if !matches!(message.kind, EventKind::PlayerMessage | EventKind::CharacterObservation)
+            || message.image_description().is_some()
+        {
+            return None;
+        }
+        let content = message.fields.get("content")?;
+        let parts = parse_message_content(content).ok()?;
+        let mut media = parts.iter().filter(|part| part.asset().is_some());
+        if !matches!(media.next(), Some(TimelineMessagePart::Image { .. })) || media.next().is_some() {
+            return None;
+        }
+        Some(Self { event: message.event_id, content: content.clone() })
+    }
+
+    pub(crate) fn revision(&self, description: String) -> Map<String, Value> {
+        Map::from_iter([
+            ("content".into(), self.content.clone()),
+            ("image_description".into(), Value::String(description)),
+        ])
     }
 }
 

@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 #[derive(Clone,Copy,Debug,Eq,PartialEq,Ord,PartialOrd)]
 pub(super) enum Number {
     ChatFont, BubbleWidth, ToolDepth, Dedup, Results, Content, Window,
-    DialogueRounds, DialogueChainTurns, DialogueContinuations, GameMasterRepeat,
+    DialogueRounds, DialogueChainTurns, DialogueContinuations, GameMasterRepeat, HistoryImageKeepRecent,
     ScreenQuality, ScreenWidth, ScreenHeight,
     WebcamQuality, WebcamWidth, WebcamHeight,
     GameCameraFrames, GameCameraInterval, GameCameraBuffer, GameCameraQuality,
@@ -26,10 +26,10 @@ enum NumericChange {
 }
 
 impl Number {
-    const ALL: [Self; 28] = [
+    const ALL: [Self; 29] = [
         Self::ChatFont, Self::BubbleWidth, Self::ToolDepth, Self::Dedup,
         Self::Results, Self::Content, Self::Window,
-        Self::DialogueRounds, Self::DialogueChainTurns, Self::DialogueContinuations, Self::GameMasterRepeat,
+        Self::DialogueRounds, Self::DialogueChainTurns, Self::DialogueContinuations, Self::GameMasterRepeat, Self::HistoryImageKeepRecent,
         Self::ScreenQuality, Self::ScreenWidth, Self::ScreenHeight,
         Self::WebcamQuality, Self::WebcamWidth, Self::WebcamHeight,
         Self::GameCameraFrames, Self::GameCameraInterval, Self::GameCameraBuffer, Self::GameCameraQuality,
@@ -42,6 +42,7 @@ impl Number {
             Self::Results => "rag-results", Self::Content => "rag-chars", Self::Window => "rag-window",
             Self::DialogueRounds => "dialogue-rounds", Self::DialogueChainTurns => "dialogue-chain-turns",
             Self::GameMasterRepeat => "game-master-repeat",
+            Self::HistoryImageKeepRecent => "history-image-keep-recent",
             Self::DialogueContinuations => "dialogue-continuations",
             Self::ScreenQuality => "screen-quality", Self::ScreenWidth => "screen-width",
             Self::ScreenHeight => "screen-height", Self::WebcamQuality => "webcam-quality",
@@ -64,7 +65,7 @@ impl Number {
             Self::Results | Self::Content | Self::Window | Self::RagTailMessages | Self::RagTailChars
                 | Self::RagCache | Self::RagRrfK
                 | Self::RagMinMethods | Self::RagRerankWeight | Self::RagRerankLimit => StandardSurface::Rag,
-            Self::DialogueRounds | Self::DialogueChainTurns | Self::DialogueContinuations | Self::GameMasterRepeat => StandardSurface::Dialogue,
+            Self::DialogueRounds | Self::DialogueChainTurns | Self::DialogueContinuations | Self::GameMasterRepeat | Self::HistoryImageKeepRecent => StandardSurface::Dialogue,
             Self::ScreenQuality | Self::ScreenWidth | Self::ScreenHeight
                 | Self::WebcamQuality | Self::WebcamWidth | Self::WebcamHeight
                 | Self::GameCameraFrames | Self::GameCameraInterval | Self::GameCameraBuffer
@@ -75,12 +76,13 @@ impl Number {
         match self {
             Self::ChatFont => (6, 96, 1), Self::BubbleWidth => (0, 8192, 50),
             Self::ToolDepth => (1, 5, 1), Self::Dedup => (500, 1000, 10),
-            Self::DialogueRounds | Self::DialogueChainTurns | Self::DialogueContinuations | Self::GameMasterRepeat => {
+            Self::DialogueRounds | Self::DialogueChainTurns | Self::DialogueContinuations | Self::GameMasterRepeat | Self::HistoryImageKeepRecent => {
                 use neuromita::settings::DialogueSettings;
                 let range = match self {
                     Self::DialogueRounds => DialogueSettings::ROUNDS,
                     Self::DialogueChainTurns => DialogueSettings::CHAIN_TURNS,
                     Self::GameMasterRepeat => DialogueSettings::GAME_MASTER_REPEAT,
+                    Self::HistoryImageKeepRecent => DialogueSettings::HISTORY_IMAGE_KEEP_RECENT,
                     Self::DialogueContinuations => DialogueSettings::CONTINUATIONS,
                     _ => unreachable!(),
                 };
@@ -112,6 +114,7 @@ impl Number {
             Self::DialogueRounds => v.dialogue.minimum_rounds.into(),
             Self::DialogueChainTurns => v.dialogue.maximum_chain_turns.into(),
             Self::GameMasterRepeat => v.dialogue.game_master_repeat.into(),
+            Self::HistoryImageKeepRecent => v.dialogue.history_image_keep_recent.into(),
             Self::DialogueContinuations => v.dialogue.maximum_continuations.into(),
             Self::Dedup => v.memory.threshold_per_mille.into(),
             Self::Results => v.history_generation.max_results.into(),
@@ -198,12 +201,13 @@ impl Number {
         Self::ChatFont=>Section::InterfaceFontSize(n as u16),
         Self::BubbleWidth=>{let mut p=v.interface.chat_presentation;p.max_bubble_width=n as u16;Section::ChatPresentation(p)},
         Self::ToolDepth=>{let mut p=v.tools.clone();p.max_depth=n as u8;Section::Tools(p)},
-        Self::DialogueRounds | Self::DialogueChainTurns | Self::DialogueContinuations | Self::GameMasterRepeat => {
+        Self::DialogueRounds | Self::DialogueChainTurns | Self::DialogueContinuations | Self::GameMasterRepeat | Self::HistoryImageKeepRecent => {
             let mut next = v.dialogue;
             match self {
                 Self::DialogueRounds => next.minimum_rounds = n as u8,
                 Self::DialogueChainTurns => next.maximum_chain_turns = n as u8,
                 Self::GameMasterRepeat => next.game_master_repeat = n as u8,
+                Self::HistoryImageKeepRecent => next.history_image_keep_recent = n as u8,
                 Self::DialogueContinuations => next.maximum_continuations = n as u8,
                 _ => unreachable!(),
             }
@@ -822,7 +826,7 @@ impl State {
             ControlEdit::IgnoreRequests { .. }
             | ControlEdit::DesktopAllowed { .. }
             | ControlEdit::DesktopWatchAllowed { .. } => stamp.surface == StandardSurface::GameMod,
-            ControlEdit::AutomaticDialogue { .. } | ControlEdit::GameMaster { .. } | ControlEdit::Roleplay { .. } => stamp.surface == StandardSurface::Dialogue,
+            ControlEdit::AutomaticDialogue { .. } | ControlEdit::ImageDescription { .. } | ControlEdit::GameMaster { .. } | ControlEdit::Roleplay { .. } => stamp.surface == StandardSurface::Dialogue,
             ControlEdit::GameLink { .. } | ControlEdit::Asr { .. } => false,
             ControlEdit::ScreenOnSend { .. } => stamp.surface == StandardSurface::ImageOptions,
             ControlEdit::Screen { .. } => stamp.surface == StandardSurface::Screen,

@@ -86,6 +86,12 @@ pub fn game(s:&State,v:&AppSettings)->El{
         ))
         .child(section(s,"game-dialogues",s.t(i18n("rune.controls.dialogues", "Диалоги")),s.t(i18n("rune.controls.dialogues-help", "Автоматические разговоры персонажей и продолжения.")),'\u{f086}',false,col().gap(8.0)
             .child(roleplay(s, v.dialogue.roleplay_mode))
+            .child(control_toggle(s, "image-description", s.t(i18n("rune.controls.image-description", "Описания кадров в истории")),
+                Some(s.t(i18n("rune.controls.image-description-help", "Просить модель описать одиночный кадр. Мита сохранит описание для будущих разговоров. Оригинал останется в истории."))),
+                v.dialogue.image_inline_description, true, StandardSurface::Dialogue,
+                ControlEdit::ImageDescription { observed: v.dialogue.image_inline_description }))
+            .child(dialogue_limit(s, v, Number::HistoryImageKeepRecent,
+                s.t(i18n("rune.controls.history-image-keep-recent", "Последних сообщений с кадрами без замены описанием"))))
             .child(control_toggle(s, "game-master", s.t(i18n("rune.controls.game-master", "Режиссёр диалога")), Some(s.t(i18n("rune.controls.game-master-help", "После нескольких ответов Мит игра запрашивает у модели подсказку для персонажей."))), v.dialogue.game_master_enabled, true, StandardSurface::Dialogue, ControlEdit::GameMaster { observed: v.dialogue.game_master_enabled }))
             .child(dialogue_limit(s, v, Number::GameMasterRepeat, s.t(i18n("rune.controls.game-master-repeat", "Ответов Мит между запросами"))))
             .child(control_toggle(s,"dialogue-automatic",s.t(i18n("rune.controls.dialogue-auto", "Автодиалоги между персонажами")),Some(s.t(i18n("rune.controls.dialogue-auto-help", "Разрешать Unity планировать следующие ходы после ответа Миты."))),v.dialogue.automatic,true,StandardSurface::Dialogue,ControlEdit::AutomaticDialogue{observed:v.dialogue.automatic}))

@@ -153,6 +153,7 @@ impl EventKind {
 /// Other modules produce this value but Timeline never depends on the generator.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AppliedEffect {
+    ImageDescribed(super::ImageDescriptionTarget, String),
     CharacterStateChanged(CharacterBehavior),
     CharacterWorkingStateReplaced(CharacterWorkingState),
     CharacterVariablesChanged(std::collections::BTreeMap<String, Value>),

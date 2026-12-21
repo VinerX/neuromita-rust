@@ -19,6 +19,7 @@ pub(crate) struct ToolAvailability<'a> {
     skill_runtime: Option<&'a GameRuntimeContext>,
     executor: GameExecutor,
     allows_memory_search: bool,
+    pub(super) image_description: bool,
 }
 
 impl<'a> ToolAvailability<'a> {
@@ -40,6 +41,7 @@ impl<'a> ToolAvailability<'a> {
         Self {
             settings,
             executor,
+            image_description: false,
             allows_memory_search: character != CharacterId::GameMaster
                 && runtime.is_none_or(|runtime| runtime.hardcore_scope.is_none()),
             skill_runtime: runtime.filter(|runtime| {
@@ -114,6 +116,11 @@ pub(crate) fn response_schema(settings: ToolAvailability<'_>) -> Value {
         }});
     }
     let mut schema = super::structured::gemini_message_schema();
+    if settings.image_description {
+        schema["properties"]["image_description"] = serde_json::json!({
+            "type":"string", "description":"Brief factual description of the current image for future history"
+        });
+    }
     let mut names = vec![Value::String("reminder".into())];
     names.extend(
         settings
