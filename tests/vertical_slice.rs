@@ -490,6 +490,23 @@ fn preset(endpoint: &str) -> GenerationPreset {
     ))
 }
 
+// These tests exercise Gemini's responseSchema wire contract without function declarations.
+fn schema_preset(endpoint: &str) -> GenerationPreset {
+    use neuromita::generation::{gemini::GeminiRequestOptions, parameter_schema};
+    let mut parameters = parameter_schema::for_model("gemini", "test-model").unwrap();
+    parameters.support_overrides.structured_output = Some(true);
+    parameters.support_overrides.tools_native = Some(false);
+    let settings = GenerationSettings::new(0.7, 512, Duration::from_secs(10)).unwrap();
+    let template = GeminiTemplate::new(endpoint, "test-model", "test-key", settings)
+        .unwrap()
+        .with_options(GeminiRequestOptions {
+            parameters: Some(parameters),
+            ..Default::default()
+        })
+        .unwrap();
+    GenerationPreset::new(ProviderTemplate::Gemini(template))
+}
+
 fn limits() -> RuntimeLimits {
     RuntimeLimits {
         request_queue: NonZeroUsize::new(2).unwrap(),
@@ -990,7 +1007,7 @@ async fn presenter_to_provider_observation_cancellation_and_commit() {
         Err(SubmitError::Uninitialized | SubmitError::Stopped)
     ));
     let mut server = GeminiServer::start().await;
-    let preset = preset(&server.endpoint);
+    let preset = schema_preset(&server.endpoint);
     let provider: Arc<dyn GenerationProvider> =
         Arc::new(CheckedProvider(GeminiProvider::new().unwrap()));
     let config = ApplicationConfig::minimal(
@@ -1020,10 +1037,11 @@ async fn presenter_to_provider_observation_cancellation_and_commit() {
         json!(["segments"])
     );
     assert!(
-        first_call.body["systemInstruction"]["parts"][0]["text"]
-            .as_str()
+        first_call.body["systemInstruction"]["parts"]
+            .as_array()
             .unwrap()
-            .contains("Мита")
+            .iter()
+            .any(|part| part["text"].as_str().is_some_and(|text| text.contains("Безумная Мита")))
     );
 
     let queued = presenter
@@ -1227,7 +1245,7 @@ async fn accepted_structured_segments_keep_emotions_and_order_in_canonical_timel
     let mut server = GeminiServer::start().await;
     let provider: Arc<dyn GenerationProvider> = Arc::new(GeminiProvider::new().unwrap());
     let config = ApplicationConfig::minimal(
-        preset(&server.endpoint),
+        schema_preset(&server.endpoint),
         ResponseGenerator::new([provider]).unwrap(),
         limits(),
         "127.0.0.1:0".parse().unwrap(),
@@ -1293,7 +1311,7 @@ async fn structured_state_deltas_apply_only_with_accepted_reply() {
     let mut server = GeminiServer::start().await;
     let provider: Arc<dyn GenerationProvider> = Arc::new(GeminiProvider::new().unwrap());
     let app = ApplicationLifecycle::start(ApplicationConfig::minimal(
-        preset(&server.endpoint),
+        schema_preset(&server.endpoint),
         ResponseGenerator::new([provider]).unwrap(),
         limits(),
         "127.0.0.1:0".parse().unwrap(),
@@ -1346,7 +1364,7 @@ async fn working_state_is_atomic_private_and_available_only_to_its_character() {
     let mut server = GeminiServer::start().await;
     let provider: Arc<dyn GenerationProvider> = Arc::new(GeminiProvider::new().unwrap());
     let app = ApplicationLifecycle::start(ApplicationConfig::minimal(
-        preset(&server.endpoint),
+        schema_preset(&server.endpoint),
         ResponseGenerator::new([provider]).unwrap(),
         limits(),
         "127.0.0.1:0".parse().unwrap(),
@@ -1479,7 +1497,7 @@ async fn typed_memories_are_atomic_and_visible_in_followup_context() {
     let mut server = GeminiServer::start().await;
     let provider: Arc<dyn GenerationProvider> = Arc::new(GeminiProvider::new().unwrap());
     let app = ApplicationLifecycle::start(ApplicationConfig::minimal(
-        preset(&server.endpoint),
+        schema_preset(&server.endpoint),
         ResponseGenerator::new([provider]).unwrap(),
         limits(),
         "127.0.0.1:0".parse().unwrap(),
@@ -1697,7 +1715,19 @@ async fn model_memory_settings_capture_policy_through_live_generation() {
         .chat
         .reply(CharacterId::Crazy, "Remember tea".into())
         .unwrap();
-    server.next().await.respond.send(Reply::Structured(
+    let incoming = server.next().await;
+    assert!(!incoming.body["tools"][0]["functionDeclarations"].as_array().unwrap().is_empty());
+    assert!(incoming.body["generationConfig"].get("responseSchema").is_none());
+    let schemas: Vec<Value> = incoming.body["systemInstruction"]["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|part| part["text"].as_str()?.strip_prefix("Return only JSON conforming to this response schema:\n"))
+        .map(|schema| serde_json::from_str(schema).unwrap())
+        .collect();
+    assert_eq!(schemas.len(), 1);
+    assert!(schemas[0]["properties"]["memory_add"].is_object());
+    incoming.respond.send(Reply::Structured(
         r#"{"segments":[{"text":"saved"}],"memory_add":["normal|The player prefers jasmine tea"]}"#,
     )).unwrap();
     assert!(matches!(
