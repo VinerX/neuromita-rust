@@ -711,6 +711,10 @@ impl SemanticMemoryRetriever {
             .map(|(space, scores, cost, _)| (space, scores, cost))
     }
 
+    pub(super) fn embedding_provider(&self) -> &(dyn EmbeddingProvider + 'static) {
+        self.provider.as_ref()
+    }
+
     /// Score one caller-admitted Memory+History corpus using one query embedding.
     /// Source identity remains typed in the existing derived embedding cache.
     pub(crate) async fn score_joint_generation(

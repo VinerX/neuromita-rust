@@ -103,9 +103,11 @@ pub(crate) fn select_lexical_generation(
     render_generation_selection(retrieval, combined, topic, None)
 }
 
-/// Use only the admitted actor snapshot. Shared continuity and embedding caches
-/// cannot distinguish two live owners of the same template.
-pub(crate) fn select_private_generation(
+#[path = "private_vectors.rs"]
+mod private_vectors;
+
+pub(crate) async fn select_private_generation(
+    runtime: &super::runtime::KnowledgeRuntime,
     context: &crate::character::CharacterContext,
     window: &HistoryWindow,
     query: &str,
@@ -122,33 +124,6 @@ pub(crate) fn select_private_generation(
         limit: usize::from(policy.max_results),
         max_content_chars: usize::from(policy.max_content_chars),
     };
-    if policy.mode == HistoryGenerationMode::Fts
-        && (window.archived_count() > super::scoped_fts::MAX_SCOPED_FTS_ROWS
-            || active_retrieval_facts(&context.memories).count()
-                > super::scoped_fts::MAX_SCOPED_FTS_ROWS)
-    {
-        return Ok(None);
-    }
-    let candidates = HistorySearchConfig {
-        limit: 32,
-        ..bounds
-    };
-    let (history, method) = match policy.mode {
-        HistoryGenerationMode::Keyword => (
-            history_retrieval::search_archived_history(character, view, window, query, candidates)?,
-            RetrievalMethod::Keyword,
-        ),
-        HistoryGenerationMode::Fts => (
-            history_retrieval::search_archived_history_fts(
-                character, view, window, query, candidates,
-            )?,
-            RetrievalMethod::Fts,
-        ),
-        _ => return Ok(None),
-    };
-    if history.hits.is_empty() {
-        return Ok(None);
-    }
     let retrieval = GenerationRetrieval {
         character,
         memories: &context.memories,
@@ -159,7 +134,15 @@ pub(crate) fn select_private_generation(
         query,
         bounds,
     };
-    let combined = lexical_candidates(retrieval, &history, method)?;
+    let combined = match policy.mode {
+        HistoryGenerationMode::Vector | HistoryGenerationMode::Fusion => {
+            private_vectors::select(runtime, retrieval, policy.mode == HistoryGenerationMode::Fusion).await?
+        }
+        HistoryGenerationMode::Keyword | HistoryGenerationMode::Fts => {
+            private_lexical(retrieval, policy.mode)?
+        }
+        HistoryGenerationMode::Off => return Ok(None),
+    };
     // A memory-only result must never authorize dropping older dialogue.
     if !combined
         .iter()
@@ -168,6 +151,42 @@ pub(crate) fn select_private_generation(
         return Ok(None);
     }
     render_generation_selection(retrieval, combined, None, None)
+}
+
+fn private_lexical(
+    retrieval: GenerationRetrieval<'_>,
+    mode: crate::settings::HistoryGenerationMode,
+) -> Result<Vec<FusedHit>, GenerationFusionError> {
+    use crate::settings::HistoryGenerationMode;
+    let GenerationRetrieval { character, view, window, query, bounds, memories, .. } = retrieval;
+    if mode == HistoryGenerationMode::Fts
+        && (window.archived_count() > super::scoped_fts::MAX_SCOPED_FTS_ROWS
+            || active_retrieval_facts(memories).count()
+                > super::scoped_fts::MAX_SCOPED_FTS_ROWS)
+    {
+        return Ok(Vec::new());
+    }
+    let candidates = HistorySearchConfig {
+        limit: 32,
+        ..bounds
+    };
+    let (history, method) = match mode {
+        HistoryGenerationMode::Keyword => (
+            history_retrieval::search_archived_history(character, view, window, query, candidates)?,
+            RetrievalMethod::Keyword,
+        ),
+        HistoryGenerationMode::Fts => (
+            history_retrieval::search_archived_history_fts(
+                character, view, window, query, candidates,
+            )?,
+            RetrievalMethod::Fts,
+        ),
+        _ => return Ok(Vec::new()),
+    };
+    if history.hits.is_empty() {
+        return Ok(Vec::new());
+    }
+    lexical_candidates(retrieval, &history, method)
 }
 
 fn lexical_candidates(
@@ -286,6 +305,8 @@ fn lexical_candidates(
     Ok(combined)
 }
 
+const MAX_JOINT_SOURCES: usize = 1024;
+
 /// Single semantic admission: one embedding query, one cross-source RRF, and one
 /// reranker. Only snapshot-owned Memory facts and archived Timeline messages may
 /// enter; subsequent rendering independently validates exact event provenance.
@@ -316,7 +337,7 @@ pub(crate) async fn select_semantic_generation(
     let facts = active_retrieval_facts(memories).collect::<Vec<_>>();
     let messages =
         history_retrieval::scoped_candidates(view, config.max_content_chars, Some(window))?;
-    if facts.len() + messages.len() > 1024 {
+    if facts.len() + messages.len() > MAX_JOINT_SOURCES {
         return Err(GenerationFusionError::Embedding(
             EmbeddingError::Configuration(
                 "combined semantic source exceeds bounded per-query capacity".into(),
@@ -330,14 +351,51 @@ pub(crate) async fn select_semantic_generation(
     let (space, memory_scores, history_scores, cost) = retriever
         .score_joint_generation(character, &admitted, &messages, query, turn)
         .await?;
-    let mut ranked_facts = facts.iter().copied().zip(memory_scores).collect::<Vec<_>>();
+    let mut combined = vector_candidates(retrieval, VectorCandidates {
+        admitted: &admitted,
+        messages: &messages,
+        memory_scores,
+        history_scores,
+        memory_mode,
+        history_fusion,
+        minimum_cosine: None,
+        limit: config.limit.max(retriever.rerank_candidate_limit()),
+    })?;
+    retriever
+        .rerank_fused(query, &mut combined, Some(turn))
+        .await?;
+    combined.truncate(config.limit);
+    render_generation_selection(retrieval, combined, topic, Some((space, cost)))
+}
+
+struct VectorCandidates<'a> {
+    admitted: &'a [MemoryRecord],
+    messages: &'a [crate::timeline::domain::ProjectedMessage],
+    memory_scores: Vec<f64>,
+    history_scores: Vec<f64>,
+    memory_mode: FusionMode,
+    history_fusion: bool,
+    minimum_cosine: Option<f64>,
+    limit: usize,
+}
+
+fn vector_candidates(
+    retrieval: GenerationRetrieval<'_>,
+    candidates: VectorCandidates<'_>,
+) -> Result<Vec<FusedHit>, GenerationFusionError> {
+    let GenerationRetrieval { character, view, query, .. } = retrieval;
+    let VectorCandidates {
+        admitted, messages, memory_scores, history_scores, memory_mode,
+        history_fusion, minimum_cosine, limit,
+    } = candidates;
+    let mut ranked_facts = admitted.iter().zip(memory_scores).collect::<Vec<_>>();
     ranked_facts.sort_by(|(a, a_score), (b, b_score)| {
         b_score
             .total_cmp(a_score)
             .then_with(|| priority_rank(b.priority).cmp(&priority_rank(a.priority)))
             .then_with(|| a.id.cmp(&b.id))
     });
-    let lexical = keyword_generation_facts(&admitted, query)
+    let lexical = keyword_generation_facts(admitted, query)
         .into_iter()
         .map(|record| RetrievalHit {
             key: RetrievalKey {
@@ -356,6 +414,7 @@ pub(crate) async fn select_semantic_generation(
         .collect::<std::collections::BTreeSet<_>>();
     let memory_vectors = ranked_facts
         .iter()
+        .filter(|(_, score)| minimum_cosine.is_none_or(|min| *score > min))
         .filter(|(record, _)| match memory_mode {
             FusionMode::Intersect { min_methods, .. } if min_methods >= 3 => false,
             FusionMode::Intersect { min_methods: 2, .. } => {
@@ -384,6 +443,7 @@ pub(crate) async fn select_semantic_generation(
     });
     let history_vectors = ranked_history
         .iter()
+        .filter(|(_, score)| minimum_cosine.is_none_or(|min| *score > min))
         .map(|(message, score)| history_retrieval::hit(character, view, message, *score))
         .collect::<Vec<_>>();
     let mut buckets = vec![
@@ -418,14 +478,14 @@ pub(crate) async fn select_semantic_generation(
     }
     if history_fusion {
         buckets.push(history_retrieval::lexical_bucket(
-            character, view, &messages, query,
+            character, view, messages, query,
         ));
     }
     let nonempty = buckets
         .into_iter()
         .filter(|bucket| !bucket.hits.is_empty())
         .collect::<Vec<_>>();
-    let mut combined = fuse(
+    Ok(fuse(
         character,
         &nonempty,
         FusionConfig {
@@ -435,15 +495,10 @@ pub(crate) async fn select_semantic_generation(
                     _ => 60,
                 },
             },
-            limit: config.limit.max(retriever.rerank_candidate_limit()),
+            limit,
             minimum_graph: 0,
         },
-    )?;
-    retriever
-        .rerank_fused(query, &mut combined, Some(turn))
-        .await?;
-    combined.truncate(config.limit);
-    render_generation_selection(retrieval, combined, topic, Some((space, cost)))
+    )?)
 }
 
 fn render_generation_selection(

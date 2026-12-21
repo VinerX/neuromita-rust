@@ -311,14 +311,28 @@ impl MessageHandler {
                     {
                         return Err(GenerationError::Response("Hardcore history scope changed".into()));
                     }
-                    if matches!(history_policy.mode, HistoryGenerationMode::Keyword | HistoryGenerationMode::Fts) {
+                    if history_policy.mode != HistoryGenerationMode::Off {
+                        let validate = || async {
+                            let latest = character.memories().await.map_err(|_| {
+                                GenerationError::Response("Hardcore history snapshot unavailable".into())
+                            })?;
+                            if latest.anchor() != context.anchor || latest.selection != context.turn.selection
+                                || latest.context_epoch != context.turn.context_epoch
+                                || !self.characters.exact_owner_current(owner, scope)
+                            {
+                                return Err(GenerationError::Response("Hardcore history lease expired".into()));
+                            }
+                            Ok(())
+                        };
+                        validate().await?;
                         let window = HistoryWindow::capture(&context.view, focus, usize::from(history_policy.active_messages));
                         let tail = history_policy.query_tail.unwrap_or(crate::settings::HistoryQueryTail {
                             messages: 0, ..Default::default()
                         });
                         let query = LlmConversation::history_query(&context, &window, focus, tail, None);
-                        let selected = select_private_generation(&context, &window, &query, history_policy)
-                            .map_err(|error| GenerationError::Response(format!("private history retrieval failed: {error}")))?;
+                        let selected = select_private_generation(&self.knowledge, &context, &window, &query, history_policy)
+                            .await.map_err(|_| GenerationError::Response("private history retrieval failed".into()))?;
+                        validate().await?;
                         (selected.is_some().then_some(window), selected)
                     } else {
                         (None, None)
@@ -476,7 +490,7 @@ impl MessageHandler {
                     }
                     (history_window, selected)
                 };
-                if profile.knowledge_enabled && history_window.is_some() {
+                if exact.is_none() && profile.knowledge_enabled && history_window.is_some() {
                     let latest = character.memories().await.map_err(|error| {
                         GenerationError::Response(format!("history selection check failed: {error}"))
                     })?;
