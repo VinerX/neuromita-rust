@@ -58,9 +58,109 @@ impl TryFrom<Vec<Skill>> for GameSkills {
     }
 }
 
-impl GameSkills {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Availability {
+    Available,
+    Missing,
+    Unavailable,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Mechanic<'a> {
+    pub name: &'a str,
+    pub skill: &'a str,
+    pub state: Availability,
+}
+
+impl<'a> Mechanic<'a> {
+    fn parse(entry: &'a serde_json::Value) -> Option<Self> {
+        let name = entry
+            .as_str()
+            .or_else(|| entry.get("mechanic").or_else(|| entry.get("id"))?.as_str())?
+            .trim();
+        if name.is_empty() {
+            return None;
+        }
+        let skill = entry
+            .get("skill")
+            .or_else(|| entry.get("skill_id"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(name);
+        let state = match entry.get("state") {
+            None => Availability::Available,
+            Some(value) => match value.as_str().unwrap_or_default().trim() {
+                s if s.eq_ignore_ascii_case("available") => Availability::Available,
+                s if s.eq_ignore_ascii_case("missing") => Availability::Missing,
+                _ => Availability::Unavailable,
+            },
+        };
+        Some(Self { name, skill, state })
+    }
+}
+
+pub(crate) struct SceneSkills<'a> {
+    entries: BTreeMap<&'a str, &'a Skill>,
+    pub(super) mechanics: Vec<Mechanic<'a>>,
+}
+
+impl super::GameRuntimeContext {
+    pub(super) fn uses_scene_mechanics(&self) -> bool {
+        self.world
+            .get("prompt_contract_version")
+            .and_then(|v| v.as_u64())
+            .is_some_and(|version| version >= 2)
+    }
+
+    pub(crate) fn scene_skills(&self) -> SceneSkills<'_> {
+        let mut entries: BTreeMap<_, _> = self
+            .skills
+            .0
+            .iter()
+            .map(|(id, skill)| (id.as_str(), skill))
+            .collect();
+        let mut mechanics: Vec<Mechanic<'_>> = Vec::new();
+        if self.uses_scene_mechanics() {
+            let mut declared = BTreeSet::new();
+            let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+            for entry in self
+                .world
+                .get("scene_mechanics")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(Mechanic::parse)
+            {
+                declared.insert(entry.skill);
+                let key = entry.name.to_ascii_lowercase();
+                if let Some(&index) = seen.get(&key) {
+                    let prior = &mut mechanics[index];
+                    if *prior != entry {
+                        prior.state = Availability::Unavailable;
+                    }
+                } else {
+                    seen.insert(key, mechanics.len());
+                    mechanics.push(entry);
+                }
+            }
+            // Shared instructions remain usable if any other active mechanic requires them.
+            for entry in &mechanics {
+                if entry.state == Availability::Available {
+                    declared.remove(entry.skill);
+                }
+            }
+            for blocked in declared {
+                entries.remove(blocked);
+            }
+        }
+        SceneSkills { entries, mechanics }
+    }
+}
+
+impl SceneSkills<'_> {
     pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.entries.is_empty()
     }
 
     pub(crate) fn catalog(&self) -> String {
@@ -70,7 +170,7 @@ impl GameSkills {
         ));
         let closing = "[/SKILLS]";
         let mut size = text.chars().count() + closing.len();
-        for skill in self.0.values() {
+        for skill in self.entries.values() {
             let line = if skill.description.is_empty() {
                 format!("- {}: {}\n", skill.id, skill.title)
             } else {
@@ -93,7 +193,7 @@ impl GameSkills {
         ));
         let closing = "[/LOADED SKILLS]";
         let mut remaining = MAX_EAGER_CHARS - text.chars().count() - closing.len();
-        for skill in self.0.values() {
+        for skill in self.entries.values() {
             let header = format!("## {} ({})\n", skill.title, skill.id);
             let overhead = header.chars().count() + 1;
             let body_budget = remaining.saturating_sub(overhead);
@@ -111,7 +211,7 @@ impl GameSkills {
     }
 
     pub(super) fn body(&self, id: &str) -> Option<&str> {
-        self.0.get(id).map(|skill| skill.body.as_str())
+        self.entries.get(id).map(|skill| skill.body.as_str())
     }
 
     pub(crate) fn load(&self, ids: &[&str]) -> Result<String, &'static str> {
@@ -121,7 +221,7 @@ impl GameSkills {
         let mut unique = BTreeSet::new();
         let mut text = String::new();
         for id in ids.iter().copied().filter(|id| unique.insert(*id)) {
-            if let Some(skill) = self.0.get(id) {
+            if let Some(skill) = self.entries.get(id) {
                 text.push_str(&format!("[skill:{}]\n{}\n[/skill]\n", skill.id, skill.body));
             } else {
                 text.push_str(&format!(
@@ -158,6 +258,11 @@ mod tests {
             "id": "wardrobe", "title": "Wardrobe", "description": "Choose an outfit", "body": body
         }]))
         .unwrap();
+        let runtime = super::super::GameRuntimeContext {
+            skills: catalog,
+            ..Default::default()
+        };
+        let catalog = runtime.scene_skills();
         assert!(catalog.catalog().contains("Wardrobe"));
         assert!(!catalog.catalog().contains('я'));
         let result = catalog.load(&["wardrobe", "wardrobe"]).unwrap();

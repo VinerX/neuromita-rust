@@ -77,40 +77,22 @@ pub(crate) fn static_sections(runtime: &GameRuntimeContext) -> impl Iterator<Ite
 }
 
 pub(crate) fn scene_mechanics(
-    runtime: &GameRuntimeContext,
+    scene: &super::skills::SceneSkills<'_>,
     on_demand: bool,
     eager: bool,
 ) -> Option<String> {
-    let contract = runtime.world.get("prompt_contract_version")?.as_u64()?;
-    if contract < 2 {
-        return None;
-    }
-    let entries = runtime.world.get("scene_mechanics")?.as_array()?;
-    let mut seen = BTreeSet::new();
+    use super::skills::Availability;
     let mut status = Vec::new();
     let mut instructions = Vec::new();
     let mut inlined = BTreeSet::new();
-    for entry in entries {
-        let (mechanic, skill, state) = if let Some(name) = entry.as_str() {
-            (name, name, "available")
-        } else {
-            let Some(name) = entry.get("mechanic").or_else(|| entry.get("id")).and_then(Value::as_str) else {
-                continue;
-            };
-            let skill = entry.get("skill").or_else(|| entry.get("skill_id")).and_then(Value::as_str);
-            let state = entry.get("state").and_then(Value::as_str);
-            (name, skill.filter(|id| !id.trim().is_empty()).unwrap_or(name), state.unwrap_or("available"))
-        };
-        let mechanic = mechanic.trim();
-        let skill = skill.trim();
-        if mechanic.is_empty() || !seen.insert(mechanic.to_ascii_lowercase()) {
+    for entry in &scene.mechanics {
+        if entry.state == Availability::Unavailable {
             continue;
         }
-        if state.trim().eq_ignore_ascii_case("unavailable") {
-            continue;
-        }
-        let body = runtime.skills.body(skill);
-        if body.is_none() || state.trim().eq_ignore_ascii_case("missing") {
+        let mechanic = entry.name;
+        let skill = entry.skill;
+        let body = scene.body(skill);
+        if body.is_none() || entry.state == Availability::Missing {
             status.push(format!("{mechanic}: skill {skill} was not delivered. Do not use this mechanic."));
         } else {
             status.push(format!("Available: {mechanic} (skill {skill})."));
@@ -388,7 +370,8 @@ pub(crate) fn dynamic_sections(
         .world
         .iter()
         .filter_map(|(key, value)| {
-            if TURN_EFFECTS.iter().any(|(section, _)| *section == key)
+            if (key == "scene_mechanics" && runtime.uses_scene_mechanics())
+                || TURN_EFFECTS.iter().any(|(section, _)| *section == key)
                 || matches!(
                     key.as_str(),
                     "character_world_context"

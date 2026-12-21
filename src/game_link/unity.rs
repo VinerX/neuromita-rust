@@ -1281,6 +1281,47 @@ mod tests {
     }
 
     #[test]
+    fn scene_skills_recheck_each_turn_and_keep_unrelated_and_shared_instructions() {
+        let mut task = reaction_task(json!({"reason":"door"}));
+        task.context = serde_json::from_value(json!({
+            "prompt_contract_version": 2,
+            "scene_mechanics": [
+                {"mechanic":"radio", "skill":"audio", "state":"available"},
+                {"id":"piano", "skill_id":"audio", "state":"unavailable"},
+                {"mechanic":"display", "skill":"tv", "state":"missing"},
+                {"mechanic":"drawing", "skill":"easel", "state":"paused"},
+                "travel", {"mechanic":"TRAVEL", "skill":"travel", "state":"unavailable"}
+            ],
+            "skills_catalog": (["audio", "tv", "easel", "travel", "general"].map(|id|
+                json!({"id":id, "title":id, "description":"", "body":format!("body-{id}")})))
+        })).unwrap();
+        let first = task.game_context(None).unwrap();
+        let initial = first.scene_skills();
+        assert!(initial.load(&["audio", "general"]).unwrap().contains("body-audio"));
+        assert!(initial.eager().contains("body-general"));
+        let prompt = |runtime: &GameRuntimeContext| {
+            crate::game_context::unity_prompt::dynamic_sections(runtime, CharacterId::Kind).join("\n")
+        };
+        assert!(first.world.contains_key("scene_mechanics"));
+        assert!(!prompt(&first).contains("scene_mechanics"));
+        for id in ["tv", "easel", "travel"] {
+            assert!(!initial.eager().contains(&format!("body-{id}")));
+            assert!(initial.load(&[id]).unwrap().contains("Unknown skill"));
+        }
+        let entries = task.context.get_mut("scene_mechanics").unwrap();
+        entries[0]["state"] = json!("unavailable");
+        entries[2]["state"] = json!("available");
+        let next = task.game_context(None).unwrap();
+        let updated = next.scene_skills().load(&["audio", "tv"]).unwrap();
+        assert!(!updated.contains("body-audio"));
+        assert!(updated.contains("body-tv"));
+        task.context.remove("prompt_contract_version");
+        let legacy = task.game_context(None).unwrap();
+        assert!(legacy.scene_skills().eager().contains("body-audio"));
+        assert!(prompt(&legacy).contains("scene_mechanics"));
+    }
+
+    #[test]
     fn unity_scene_uses_explicit_world_then_legacy_dialogue_then_player() {
         for (input, scene, player) in [
             (

@@ -55,14 +55,18 @@ impl<'a> ToolAvailability<'a> {
         Self::for_turn(settings, CharacterId::Kind, GameExecutor::Native, None)
     }
 
+    fn load_skill_enabled(self) -> bool {
+        self.executor != GameExecutor::Novel && self.settings.supports("load_skill")
+    }
+
     pub(crate) fn supports(self, name: &str) -> bool {
         if self.executor == GameExecutor::Novel { return false; }
         if name == "memory_search" && !self.allows_memory_search {
             return false;
         }
         if name == "load_skill" {
-            return self.settings.supports(name)
-                && self.skill_runtime.is_some_and(|runtime| !runtime.skills.is_empty());
+            return self.load_skill_enabled()
+                && self.skill_runtime.is_some_and(|runtime| !runtime.scene_skills().is_empty());
         }
         self.settings.supports(name)
     }
@@ -71,15 +75,16 @@ impl<'a> ToolAvailability<'a> {
         let Some(runtime) = self.skill_runtime else {
             return Vec::new();
         };
-        let on_demand = self.supports("load_skill");
+        let scene = runtime.scene_skills();
+        let on_demand = self.load_skill_enabled() && !scene.is_empty();
         let eager = self.settings.skill_loading_mode == SkillLoadingMode::Eager;
         let mut sections = Vec::new();
-        if eager && !runtime.skills.is_empty() {
-            sections.push(runtime.skills.eager());
+        if eager && !scene.is_empty() {
+            sections.push(scene.eager());
         } else if on_demand {
-            sections.push(runtime.skills.catalog());
+            sections.push(scene.catalog());
         }
-        if let Some(mechanics) = crate::game_context::unity_prompt::scene_mechanics(runtime, on_demand, eager) {
+        if let Some(mechanics) = crate::game_context::unity_prompt::scene_mechanics(&scene, on_demand, eager) {
             sections.push(mechanics);
         }
         sections
@@ -241,7 +246,7 @@ pub(crate) async fn execute(
                     .collect::<Option<Vec<_>>>().ok_or_else(|| invalid("skill ids must be strings"))?,
                 _ => return Err(invalid("expected id or ids")),
             };
-            available.skill_runtime.expect("registered game catalog").skills.load(&ids).map_err(invalid)
+            available.skill_runtime.expect("registered game catalog").scene_skills().load(&ids).map_err(invalid)
         }
         "web_search" | "web_reader" => super::web_tools::execute(&settings.web, name, args).await,
         "calculator" => {
@@ -514,6 +519,11 @@ mod tests {
         let on_demand = availability(&settings).skill_sections().join("\n");
         assert!(on_demand.starts_with("[SKILLS]"));
         assert!(!on_demand.contains("Payload tv.power"));
+        assert!(!on_demand.contains("Piano"));
+        let loaded = runtime.scene_skills().load(&["tv", "piano"]).unwrap();
+        assert!(loaded.contains("Payload tv.power"));
+        assert!(loaded.contains("Unknown skill"));
+        assert!(!loaded.contains("Payload piano.play"));
 
         let settings = ToolSettings {
             enabled: false,
@@ -523,6 +533,7 @@ mod tests {
         assert!(!availability(&settings).supports("load_skill"));
         let eager = availability(&settings).skill_sections().join("\n");
         assert!(eager.starts_with("[LOADED SKILLS]"));
+        assert!(!eager.contains("Payload piano.play"));
         assert_eq!(eager.matches("Payload tv.power").count(), 1);
         assert!(ToolAvailability::for_settings(&settings).skill_sections().is_empty());
     }
