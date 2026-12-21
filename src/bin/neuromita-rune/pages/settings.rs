@@ -35,6 +35,26 @@ fn tab_icon(tab: Tab) -> char {
         },
     }
 }
+fn tab_scroll_button(s: &State, nav: &SettingsNavigation, next: bool) -> El {
+    let scroll = nav.scroll.clone();
+    let (key, glyph, title) = if next {
+        ("settings-tabs-next", '\u{f054}', tr::settings_tabs_next())
+    } else {
+        ("settings-tabs-prev", '\u{f053}', tr::settings_tabs_prev())
+    };
+    sk::button_enabled(key, String::new(), Some(glyph), false, true, |button| {
+        button.label(s.t(title)).size(30.0, 32.0).px(0.0)
+    })
+    .on_press(move |_: &mut State, tx: &mut rune::Tx| {
+        let Some(pos) = scroll.read() else { return };
+        let page = pos.viewport[0] * 0.8;
+        let x = pos.offset[0] + if next { page } else { -page };
+        tx.scroll_to_x("settings-tab-viewport", x.clamp(0.0, pos.max[0]));
+        tx.live_only();
+    })
+    .build()
+}
+
 fn tabs(s: &State, nav: &SettingsNavigation) -> El {
     let active = nav.active;
     let lease = nav.lease;
@@ -86,15 +106,23 @@ fn tabs(s: &State, nav: &SettingsNavigation) -> El {
             .w_full()
             .gap(0.0)
             .child(
-                el().key("settings-tab-viewport")
-                    .w_full()
+                row().w_full().items_center().gap(4.0)
+                .child(tab_scroll_button(s, nav, false))
+                .child(el().key("settings-tab-viewport")
+                    .grow(1.0)
                     .h(42.0)
                     .min_w(0.0)
                     .scroll_x()
+                    .on_layout_tx(move |s: &mut State, _, tx| {
+                        if s.admits_mount(lease) {
+                            tx.scroll_into_view(&format!("settings-tab-{}", active.key()));
+                        }
+                        tx.live_only();
+                    })
                     .scroll_edge_fade(22.0)
                     .on_scroll_offset(move |position| offset.set(position))
                     .on_wheel_any(move |event, tx| {
-                        if event.precise || event.dx != 0.0 || event.dy == 0.0 || event.mods.ctrl {
+                        if event.dx != 0.0 || event.dy == 0.0 || event.mods.ctrl {
                             return false;
                         }
                         let Some(position) = wheel.read() else { return false; };
@@ -105,7 +133,8 @@ fn tabs(s: &State, nav: &SettingsNavigation) -> El {
                         tx.live_only();
                         true
                     })
-                    .child(strip),
+                    .child(strip))
+                .child(tab_scroll_button(s, nav, true)),
             )
             .child(el().w_full().h(1.0).fill(c(SETTINGS_BUTTON_BORDER)))
     })
@@ -216,7 +245,12 @@ fn general(s: &State, v: &AppSettings) -> El {
             Some(s.t(tr::ref_settings_general_ipc_note())),
             '\u{e55d}',
             false,
-            sk::hint(s.t(tr::ref_settings_general_ipc_pending())),
+            match &s.connection {
+                super::super::state::Connection::Connected(address) => col().gap(6.0)
+                    .child(sk::ink(format!("LocalControl · {address}")))
+                    .child(sk::hint(format!("neuromita agent --addr {address} inspect features"))),
+                _ => sk::hint(s.t(tr::settings_ipc_offline())),
+            },
         ))
         .child(sk::collapsible(
             s,

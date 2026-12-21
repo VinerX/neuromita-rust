@@ -1182,11 +1182,14 @@ pub fn ref_settings_general_ipc_note() -> LocalizedText {
         "Локальный IPC принимает только явно разрешённые команды на 127.0.0.1.",
     )
 }
-pub fn ref_settings_general_ipc_pending() -> LocalizedText {
-    i18n(
-        "settings.general.ipc-pending",
-        "Настройка локального IPC пока недоступна в Rust API.",
-    )
+pub fn settings_ipc_offline() -> LocalizedText {
+    i18n("settings.general.ipc-offline", "Нет подключения к ядру")
+}
+pub fn settings_tabs_prev() -> LocalizedText {
+    i18n("settings.tabs.prev", "Прокрутить вкладки влево")
+}
+pub fn settings_tabs_next() -> LocalizedText {
+    i18n("settings.tabs.next", "Прокрутить вкладки вправо")
 }
 pub fn ref_settings_general_chat() -> LocalizedText {
     i18n("settings.general.chat", "Настройки чата")

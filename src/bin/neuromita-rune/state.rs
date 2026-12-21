@@ -2467,6 +2467,44 @@ mod api_acceptance {
     }
 
     #[test]
+    fn settings_tabs_reach_mcp_with_pointer_in_windowed_mode() {
+        for width in [920.0, 1120.0, 1280.0, 1440.0] {
+            let mut state = State::fixture();
+            state.navigate(Page::Settings);
+            let mut rt = Runtime::new(state, super::super::view, (width, 680.0), Env::new(true, 1.0));
+            rt.add_font(include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
+            rt.frame(0.016);
+            rt.settle_all();
+            rt.frame(0.016);
+            for _ in 0..5 {
+                let pos = rt.state.settings_ui.tab_scroll.read();
+                if pos.offset[0] >= pos.max[0] - 0.5 { break; }
+                tap(&mut rt, "settings-tabs-next");
+            }
+            let viewport = rt.presented("settings-tab-viewport").unwrap().0;
+            let last = rt.presented("settings-tab-mcp").unwrap().0;
+            assert!(last[0] >= viewport[0] && last[0] + last[2] <= viewport[0] + viewport[2] + 1.0,
+                "{width}: {last:?} outside {viewport:?}");
+            tap(&mut rt, "settings-tab-mcp");
+            assert_eq!(rt.state.settings_ui.tab, super::super::settings_state::Tab::Mcp);
+            rt.set_viewport((width - 100.0, 680.0), 1.0);
+            rt.frame(0.016);
+            rt.settle_all();
+            rt.frame(0.016);
+            let viewport = rt.presented("settings-tab-viewport").unwrap().0;
+            let last = rt.presented("settings-tab-mcp").unwrap().0;
+            assert!(last[0] + last[2] <= viewport[0] + viewport[2] + 1.0,
+                "{width}: selected tab clipped after resize: {last:?} in {viewport:?}");
+            for _ in 0..5 {
+                if rt.state.settings_ui.tab_scroll.read().offset[0] < 0.5 { break; }
+                tap(&mut rt, "settings-tabs-prev");
+            }
+            tap(&mut rt, "settings-tab-general");
+            assert_eq!(rt.state.settings_ui.tab, super::super::settings_state::Tab::General);
+        }
+    }
+
+    #[test]
     fn settings_tabs_center_when_they_fit_and_scroll_with_a_mouse_wheel() {
         let mut state = State::fixture();
         state.navigate(Page::Settings);

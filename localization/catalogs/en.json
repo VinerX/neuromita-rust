@@ -783,9 +783,17 @@
     "source": "Локальный IPC принимает только явно разрешённые команды на 127.0.0.1.",
     "translation": "Local IPC accepts only explicitly allowed commands on 127.0.0.1."
   },
-  "settings.general.ipc-pending": {
-    "source": "Настройка локального IPC пока недоступна в Rust API.",
-    "translation": "Local IPC settings are not yet available through the Rust API."
+  "settings.general.ipc-offline": {
+    "source": "Нет подключения к ядру",
+    "translation": "Disconnected from Core"
+  },
+  "settings.tabs.prev": {
+    "source": "Прокрутить вкладки влево",
+    "translation": "Scroll tabs left"
+  },
+  "settings.tabs.next": {
+    "source": "Прокрутить вкладки вправо",
+    "translation": "Scroll tabs right"
   },
   "settings.general.chat": {
     "source": "Настройки чата",

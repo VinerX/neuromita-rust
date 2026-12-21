@@ -160,6 +160,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let fonts=spec.fonts;
     let mut app = App::new(spec).wheel_line(36.0);
     let handle = app.handle();
+    #[cfg(target_os = "windows")]
+    handle.set_color_scheme(rune::ColorScheme::Dark);
     let windows=game_windows::Windows::register(&mut app,handle.clone(),fonts);
     let guide_window=guide_window::GuideWindow::register(&mut app,handle.clone(),fonts);
     let args = options.rune_args.clone();
