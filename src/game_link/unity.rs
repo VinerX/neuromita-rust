@@ -361,7 +361,7 @@ fn recover_player_task(
             Ok(PlayerRecovery::Submit { input_exists: true })
         }
         RequestEvidence::AcceptedReply(fact) => {
-            let frame = recovered_reply(route, id, &fact)?;
+            let frame = recovered_reply(&timeline, task.character, route, id, &fact)?;
             timeline.finish_unity_player_task(id, &frame).map_err(|error| error.to_string())?;
             Ok(PlayerRecovery::Terminal(frame))
         }
@@ -369,15 +369,24 @@ fn recover_player_task(
     }
 }
 
-fn recovered_reply(route: &TaskRoute, id: RequestId, fact: &crate::timeline::domain::TimelineFact) -> Result<Value, String> {
+fn recovered_reply(
+    timeline: &crate::timeline::SessionTimeline,
+    character: CharacterId,
+    route: &TaskRoute,
+    id: RequestId,
+    fact: &crate::timeline::domain::TimelineFact,
+) -> Result<Value, String> {
     // The canonical commit can survive an interrupted Unity delivery. Its
     // dialogue is recoverable; commands of uncertain execution are never replayed.
     let segments = fact.draft.payload.get("content").ok_or("accepted reply has no content")?;
     let text = crate::timeline::conversation::spoken_text(segments).ok_or("accepted reply has invalid content")?;
-    Ok(route.frame(id.0, 1, "SUCCESS", json!({
+    let stats = timeline.behavior_after_reply(character, fact).map_err(|e| e.to_string())?;
+    let mut frame = route.frame(id.0, 1, "SUCCESS", json!({
         "response_protocol_version": crate::generation::RESPONSE_PROTOCOL_VERSION,
         "response": text, "segments": segments, "message_id": unity_id(fact.draft.id.0),
-    }), None))
+    }), None);
+    frame["body"]["data"]["character_stats"] = json!(stats);
+    Ok(frame)
 }
 
 /// Resolve committed replies before session admission is exposed or a pending
@@ -385,7 +394,7 @@ fn recovered_reply(route: &TaskRoute, id: RequestId, fact: &crate::timeline::dom
 pub(crate) fn recover_committed_deliveries(timeline: &crate::timeline::SessionTimeline) -> Result<(), TimelineError> {
     for (request, character, fact) in timeline.pending_unity_player_replies()? {
         let route = TaskRoute::new(&unity_id(request), character.as_str(), "answer");
-        let frame = recovered_reply(&route, RequestId(request), &fact).map_err(TimelineError::Storage)?;
+        let frame = recovered_reply(timeline, character, &route, RequestId(request), &fact).map_err(TimelineError::Storage)?;
         timeline.finish_unity_player_task(RequestId(request), &frame)?;
     }
     Ok(())
@@ -1084,13 +1093,23 @@ impl TaskRoute {
             }
             error = error.map(|_| "Hardcore dialogue could not finish".into());
         }
-        self.frame(
+        let mut frame = self.frame(
             snapshot.metadata.id.0,
             snapshot.revision,
             status,
             result,
             error.as_deref(),
-        )
+        );
+        if !self.data["hardcore_actor_memory"].is_object()
+            && snapshot.metadata.character_id != CharacterId::GameMaster
+            && let RequestState::Finished(
+                RequestOutcome::Success(response)
+                | RequestOutcome::VoiceGenerationFailed { response, .. }
+            ) = &snapshot.state
+        {
+            frame["body"]["data"]["character_stats"] = character_stats(&response.state_after);
+        }
+        frame
     }
 
     fn frame(
@@ -1146,6 +1165,14 @@ fn refresh_voice_path(mut frame: Value) -> Value {
         result.remove("voiceover_path");
     }
     frame
+}
+
+fn character_stats(state: &crate::character_state::CharacterState) -> Value {
+    json!(crate::character_state::CharacterBehavior {
+        attitude: state.attitude,
+        boredom: state.boredom,
+        stress: state.stress,
+    })
 }
 
 fn accepted(response: &AcceptedResponse) -> Value {
@@ -1325,6 +1352,9 @@ mod tests {
             "epoch": 2
         });
         let hardcore = route.update(&snapshot);
+        assert!(hardcore["body"]["data"].get("character_stats").is_none());
+        assert!(hardcore["body"]["result"].get("character_stats").is_none());
+        assert_eq!(sandbox["body"]["data"]["character_stats"], character_stats(&CharacterState::default()));
         let before = &sandbox["body"]["result"]["segments"][0];
         let after = &hardcore["body"]["result"]["segments"][0];
         assert_eq!(before["target"], "Cappie");

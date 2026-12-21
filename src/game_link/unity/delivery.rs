@@ -406,6 +406,18 @@ impl Hub {
         if scope.is_some() {
             route.data["hardcore_actor_memory"] = task.context["hardcore_actor_memory"].clone();
         }
+        let stats = if scope.is_none() && task.character != CharacterId::GameMaster {
+            let timeline = api.timeline.lock().map_err(|_| "timeline poisoned")?;
+            timeline.assert_turn(access.turn).map_err(|e| e.to_string())?;
+            let at = crate::timeline::ContextAnchor {
+                branch_id: access.turn.selection.branch_id.0,
+                through: access.turn.context_head,
+            };
+            let view = timeline.inspect_conversation_at(task.character, at)?;
+            Some(character_stats(&view.state))
+        } else {
+            None
+        };
         let durable = scope.is_none() && task.is_player_reply();
         let job = match task.kind.as_str() {
             "system_info_flush" | "game_master_observe" => {
@@ -426,6 +438,9 @@ impl Hub {
             },
             _ => Job::Request(task.submit(api, session, scope, None)?),
         };
+        if let Some(stats) = stats {
+            route.data["character_stats"] = stats;
+        }
         Ok((Authority::Actor(access), job, durable))
     }
 

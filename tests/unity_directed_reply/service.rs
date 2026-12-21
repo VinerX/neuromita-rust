@@ -115,6 +115,35 @@ fn task(kind: &str, character: &str) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sandbox_stats_follow_accepted_state_and_replay_the_original_snapshot() {
+    let _lock = TEST_LOCK.lock().await;
+    let (app, mut game, mut calls) = start().await;
+    game.hello().await;
+    let mut frame = task("answer", "Kind");
+    frame["data"] = json!({"message":"Hello","character_stats":{"attitude":1}});
+    let mut first = None;
+    for (actor, before, after) in [("Kind",60.0,62.0), ("Kind",62.0,64.0), ("Crazy",60.0,62.0)] {
+        frame["character"] = json!(actor);
+        frame["req_id"] = json!(Uuid::new_v4());
+        let pending = game.submit(&frame, "PENDING").await;
+        assert_eq!(pending["body"]["data"]["character_stats"]["attitude"], before);
+        let Pending(_, reply) = next(&mut calls).await;
+        reply.send(serde_json::from_value(json!({
+            "attitude_change":2,"segments":[{"text":"Hello!"}]
+        })).unwrap()).unwrap();
+        let done = game.status("SUCCESS").await;
+        assert_eq!(done["body"]["data"]["character_stats"],
+            json!({"attitude":after,"boredom":10.0,"stress":5.0}));
+        first.get_or_insert((frame.clone(),done));
+    }
+    let (original, response) = first.unwrap();
+    assert_eq!(game.submit(&original, "SUCCESS").await, response);
+    assert!(calls.try_recv().is_err());
+    drop(game);
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn flush_persists_runtime_events_once_without_replaying_them_in_prompts() {
     let _lock = TEST_LOCK.lock().await;
     let (app, mut game, mut calls) = start().await;

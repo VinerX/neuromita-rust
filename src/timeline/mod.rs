@@ -2530,6 +2530,27 @@ impl SessionTimeline {
         )
     }
 
+    /// Recovery must include changes committed with the reply, never a later turn.
+    pub(crate) fn behavior_after_reply(
+        &self,
+        character: CharacterId,
+        reply: &domain::TimelineFact,
+    ) -> Result<crate::character_state::CharacterBehavior, domain::TimelineError> {
+        let facts = self.store.read(reply.branch_id, 0, None, i64::MAX as usize, None)?;
+        let index = facts.iter().position(|f| {
+            f.draft.id == reply.draft.id
+                && f.draft.kind == EventKind::CharacterMessage
+                && f.draft.actor.as_deref() == Some(character.as_str())
+        })
+            .ok_or(domain::TimelineError::Conflict)?;
+        let changes = facts[index + 1..].iter().take_while(|fact| {
+            fact.draft.links.iter().any(|link| {
+                link.relation == domain::CausalRelation::CausedBy && link.event_id == reply.draft.id
+            })
+        }).count();
+        character_projection::character_behavior_at(&facts[..=index + changes], character)
+    }
+
     #[cfg(all(test, feature = "sqlite-system"))]
     pub(crate) fn character_behavior_at(
         &self,
@@ -3343,6 +3364,40 @@ mod tests {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
         }
+    }
+
+    #[test]
+    fn recovery_uses_the_reply_branch_and_only_its_committed_changes() {
+        let mut timeline = SessionTimeline::new();
+        let selection = timeline.selection();
+        let mut marker = EventDraft::new(EventKind::Checkpoint);
+        marker.payload.insert("snapshot".into(), json!({}));
+        let checkpoint = marker.id;
+        timeline.append_test_fact("before", marker).unwrap();
+        let actor = CharacterId::Kind;
+        for (expected_revision, attitude) in [(0, 62.0), (1, 64.0)] {
+            let turn = timeline.capture_turn(actor, None, timeline.anchor()).unwrap();
+            let state = crate::character_state::CharacterBehavior {
+                attitude,
+                ..Default::default()
+            };
+            timeline.append_reply(GeneratedReply {
+                request: RequestId::new(),
+                intent: TurnIntent::Initiate,
+                turn,
+                expected_revision,
+                content: json!([{"text":"Hi"}]),
+                audience: ConversationAudience::private_to(actor),
+                effects: vec![AppliedEffect::CharacterStateChanged(state)],
+            }).unwrap();
+        }
+        let facts = timeline.read_prefix(timeline.anchor()).unwrap();
+        let reply = facts.iter().find(|f| f.draft.kind == EventKind::CharacterMessage).unwrap();
+        timeline.fork_and_select_checkpoint(
+            checkpoint, BranchId::new(), selection, timeline.anchor().through,
+        ).unwrap();
+        assert_eq!(timeline.behavior_after_reply(actor, reply).unwrap().attitude, 62.0);
+        assert!(timeline.behavior_after_reply(CharacterId::Crazy, reply).is_err());
     }
 
     #[test]
