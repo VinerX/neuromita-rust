@@ -183,7 +183,7 @@ impl MessageHandler {
         let roleplay = settings.values.dialogue.roleplay_mode.for_speaker(message.character_id());
         let voice_settings = settings.values.voice.clone();
         let profile = message.character_id().runtime_profile();
-        let voice_enabled = exact.is_none() && profile.voice_enabled && match message.source() {
+        let voice_enabled = profile.voice_enabled && match message.source() {
             RequestSource::Presenter | RequestSource::Scheduler | RequestSource::GameFollowUp => {
                 voice_settings.in_launcher
             }

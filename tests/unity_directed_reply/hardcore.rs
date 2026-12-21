@@ -37,6 +37,23 @@ impl Database {
         let (sent, calls) = mpsc::unbounded_channel();
         let mut cfg = config(sent);
         if prompts {
+            struct ActorVoice;
+            impl neuromita::voice::VoiceProvider for ActorVoice {
+                fn synthesize(&self, text: std::sync::Arc<str>, options: neuromita::voice::VoiceOptions)
+                    -> neuromita::voice::VoiceFuture<'_>
+                {
+                    Box::pin(async move {
+                        assert_eq!(options.character, Some(super::CharacterId::Crazy));
+                        assert_eq!(&*text, "synthetic response");
+                        let samples = vec![12i16; 320];
+                        let bytes = neuromita::audio::segment::SpeechSegment { samples }.as_wav().unwrap();
+                        Ok(neuromita::voice::AudioArtifact {
+                            format: neuromita::voice::AudioFormat::Wave, bytes: bytes.into(),
+                        })
+                    })
+                }
+            }
+            cfg.voice = std::sync::Arc::new(ActorVoice);
             cfg.prompts = Some(std::sync::Arc::new(neuromita::prompts::PromptCatalog::new(
                 PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Prompts"),
             )));
@@ -786,13 +803,24 @@ async fn bundled_hardcore_dialogue_for_crazy() {
     let mut owner = binding(&run, "crazy-1");
     owner["template_id"] = json!("Crazy");
     game.ok("hardcore_actor_bind", owner.clone()).await;
-    game.accepted(&turn(&owner, 0)).await;
-    game.accepted(&turn(&owner, 0)).await;
+    use neuromita::settings::{SettingsApi, VoiceSettings};
+    SettingsApi::edit::<VoiceSettings>(|s| { s.in_launcher = true; s.in_game = false; }).unwrap();
+    let silent = game.accepted(&turn(&owner, 0)).await;
+    assert!(silent["body"]["result"].get("voiceover_path").is_none());
+    SettingsApi::edit::<VoiceSettings>(|s| { s.in_launcher = false; s.in_game = true; }).unwrap();
+    let spoken = game.accepted(&turn(&owner, 0)).await;
+    let first = spoken["body"]["result"]["voiceover_path"].as_str().unwrap();
+    assert!(std::fs::read(first).unwrap().starts_with(b"RIFF"));
     let after = game.app.presenter().conversation.snapshot(super::CharacterId::Crazy).await.unwrap();
     assert!(after.hardcore && after.read_only);
     let mut second = binding(&run, "crazy-2");
     second["template_id"] = json!("Crazy");
     game.ok("hardcore_actor_bind", second.clone()).await;
-    game.accepted(&turn(&second, 0)).await;
+    let other = game.accepted(&turn(&second, 0)).await;
+    let second_path = other["body"]["result"]["voiceover_path"].as_str().unwrap();
+    assert_ne!(first, second_path);
+    assert!(std::fs::read(second_path).unwrap().starts_with(b"RIFF"));
+    std::fs::remove_file(first).unwrap();
+    std::fs::remove_file(second_path).unwrap();
     game.app.shutdown().await.unwrap();
 }
