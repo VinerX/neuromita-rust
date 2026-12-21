@@ -566,6 +566,22 @@ async fn receive_unity(
     }).await.expect("Unity response timeout")
 }
 
+async fn receive_settings_revision(
+    reader: &mut tokio::io::BufReader<tokio::net::tcp::OwnedReadHalf>,
+    revision: u64,
+) -> serde_json::Value {
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let frame = receive_unity(reader, "loaded_settings", false).await;
+            let actual = frame["body"]["settings_revision"].as_u64().expect("settings revision");
+            if actual >= revision {
+                assert_eq!(actual, revision, "missing settings update");
+                return frame;
+            }
+        }
+    }).await.expect("Unity settings revision timeout")
+}
+
 async fn local_gemini_payload(input: neuromita::generation::GenerationInput) -> serde_json::Value {
     use neuromita::generation::{GenerationObserver, PreparedRequest, gemini::GeminiProvider};
     struct Capture(Option<oneshot::Sender<PreparedRequest>>);
@@ -792,8 +808,8 @@ async fn unity_tv_observation_routes_socket_frames_and_subtitles() {
     assert_eq!(app.at().through, head);
     assert!(calls.try_recv().is_err());
 
-    SettingsApi::edit::<CaptureSettings>(|settings| settings.game_images_allowed = false).unwrap();
-    let updated = receive_unity(&mut reader, "loaded_settings", false).await;
+    let edited = SettingsApi::edit::<CaptureSettings>(|settings| settings.game_images_allowed = false).unwrap();
+    let updated = receive_settings_revision(&mut reader, edited.revision).await;
     assert_eq!(updated["body"]["ENABLE_IMAGE_ANALYSIS"], false);
     task["req_id"] = json!(Uuid::new_v4());
     task["type"] = json!("react");
@@ -874,8 +890,8 @@ async fn unity_easel_drawing_is_a_player_attachment() {
     assert_eq!(rejected["status"], "ABORTED");
     assert!(rejected["body"]["error"].as_str().unwrap().contains("image bytes"));
 
-    SettingsApi::edit::<CaptureSettings>(|settings| settings.game_images_allowed = false).unwrap();
-    receive_unity(&mut reader, "loaded_settings", false).await;
+    let edited = SettingsApi::edit::<CaptureSettings>(|settings| settings.game_images_allowed = false).unwrap();
+    receive_settings_revision(&mut reader, edited.revision).await;
     task["req_id"] = json!(Uuid::new_v4());
     task["context"]["image_base64_list"] = valid;
     write.write_all(format!("{task}\n").as_bytes()).await.unwrap();
@@ -908,7 +924,7 @@ async fn unity_continuous_camera_frames_follow_the_recipient_and_turn() {
     write.write_all(b"{\"action\":\"hello\",\"client_role\":\"game\"}\n").await.unwrap();
     receive_unity(&mut reader, "loaded_settings", false).await;
 
-    SettingsApi::edit::<CaptureSettings>(|settings| {
+    let edited = SettingsApi::edit::<CaptureSettings>(|settings| {
         settings.game_camera.enabled = true;
         settings.game_camera.continuous = true;
         settings.game_camera.on_demand = false;
@@ -917,7 +933,7 @@ async fn unity_continuous_camera_frames_follow_the_recipient_and_turn() {
         settings.game_camera.frames_to_send = 2;
         settings.game_camera.jpeg_quality = 65;
     }).unwrap();
-    let settings = receive_unity(&mut reader, "loaded_settings", false).await;
+    let settings = receive_settings_revision(&mut reader, edited.revision).await;
     let wire = &settings["body"];
     assert_eq!(wire["MITA_CAMERA_ENABLED"], true);
     assert_eq!(wire["MITA_CAMERA_CONTINUOUS"], true);
@@ -981,8 +997,8 @@ async fn unity_continuous_camera_frames_follow_the_recipient_and_turn() {
         assert_eq!(receive_unity(&mut reader, "task_update", true).await["status"], "SUCCESS");
     }
 
-    SettingsApi::edit::<CaptureSettings>(|settings| settings.game_images_allowed = false).unwrap();
-    let settings = receive_unity(&mut reader, "loaded_settings", false).await;
+    let edited = SettingsApi::edit::<CaptureSettings>(|settings| settings.game_images_allowed = false).unwrap();
+    let settings = receive_settings_revision(&mut reader, edited.revision).await;
     assert_eq!(settings["body"]["MITA_CAMERA_CONTINUOUS"], false);
     task["req_id"] = json!(Uuid::new_v4());
     task["type"] = json!("answer");
@@ -1017,13 +1033,13 @@ async fn unity_dialogue_settings_reach_the_game_and_preserve_direct_replies() {
     assert_eq!(initial["body"]["DIALOGUE_MAX_CHAIN_TURNS"], 24);
     assert_eq!(initial["body"]["DIALOGUE_MAX_CONTINUES"], 3);
 
-    SettingsApi::edit::<DialogueSettings>(|settings| {
+    let edited = SettingsApi::edit::<DialogueSettings>(|settings| {
         settings.automatic = false;
         settings.minimum_rounds = 2;
         settings.maximum_chain_turns = 5;
         settings.maximum_continuations = 0;
     }).unwrap();
-    let changed = receive_unity(&mut reader, "loaded_settings", false).await;
+    let changed = receive_settings_revision(&mut reader, edited.revision).await;
     assert_eq!(changed["body"]["MITA_DIALOGUE_AUTO"], false);
     assert_eq!(changed["body"]["DIALOGUE_AUTO_ROUNDS"], 2);
     assert_eq!(changed["body"]["DIALOGUE_MAX_CHAIN_TURNS"], 5);

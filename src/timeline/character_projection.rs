@@ -5,7 +5,7 @@ use crate::{
     timeline::domain::{self, CausalRelation, EventKind, TimelineError, TimelineFact},
 };
 
-fn resets_hardcore_actor(fact: &TimelineFact, character: CharacterId) -> bool {
+pub(super) fn resets_hardcore_actor(fact: &TimelineFact, character: CharacterId) -> bool {
     fact.draft.kind == EventKind::CharacterContextReset
         && fact.draft.observers.contains(&character)
         && fact.draft.payload.contains_key("hardcore_death_id")

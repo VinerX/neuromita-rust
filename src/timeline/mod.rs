@@ -17,6 +17,7 @@ mod context_read_tests;
 mod context_summary;
 pub(crate) use context_summary::CharacterConversationView;
 pub(crate) mod character_projection;
+mod reply_behavior;
 pub(crate) mod reminder;
 mod event_index;
 mod message_history;
@@ -2555,27 +2556,6 @@ impl SessionTimeline {
         )
     }
 
-    /// Recovery must include changes committed with the reply, never a later turn.
-    pub(crate) fn behavior_after_reply(
-        &self,
-        character: CharacterId,
-        reply: &domain::TimelineFact,
-    ) -> Result<crate::character_state::CharacterBehavior, domain::TimelineError> {
-        let facts = self.store.read(reply.branch_id, 0, None, i64::MAX as usize, None)?;
-        let index = facts.iter().position(|f| {
-            f.draft.id == reply.draft.id
-                && f.draft.kind == EventKind::CharacterMessage
-                && f.draft.actor.as_deref() == Some(character.as_str())
-        })
-            .ok_or(domain::TimelineError::Conflict)?;
-        let changes = facts[index + 1..].iter().take_while(|fact| {
-            fact.draft.links.iter().any(|link| {
-                link.relation == domain::CausalRelation::CausedBy && link.event_id == reply.draft.id
-            })
-        }).count();
-        character_projection::character_behavior_at(&facts[..=index + changes], character)
-    }
-
     #[cfg(all(test, feature = "sqlite-system"))]
     pub(crate) fn character_behavior_at(
         &self,
@@ -3399,6 +3379,9 @@ mod tests {
         marker.payload.insert("snapshot".into(), json!({}));
         let checkpoint = marker.id;
         timeline.append_test_fact("before", marker).unwrap();
+        // Keep the first accepted reply and its state change on different pages.
+        let prior = (0..254).map(|_| EventDraft::new(EventKind::UnityEvent)).collect();
+        timeline.store.append(selection.branch_id, 1, "prefix", json!({}), prior).unwrap();
         let actor = CharacterId::Kind;
         for (expected_revision, attitude) in [(0, 62.0), (1, 64.0)] {
             let turn = timeline.capture_turn(actor, None, timeline.anchor()).unwrap();
@@ -3421,8 +3404,10 @@ mod tests {
         timeline.fork_and_select_checkpoint(
             checkpoint, BranchId::new(), selection, timeline.anchor().through,
         ).unwrap();
-        assert_eq!(timeline.behavior_after_reply(actor, reply).unwrap().attitude, 62.0);
-        assert!(timeline.behavior_after_reply(CharacterId::Crazy, reply).is_err());
+        let last = facts.iter().rev().find(|f| f.draft.kind == EventKind::CharacterMessage).unwrap();
+        let stats = timeline.behaviors_after_replies(&[(actor, last), (actor, reply)]).unwrap();
+        assert_eq!((stats[0].attitude, stats[1].attitude), (64.0, 62.0));
+        assert!(timeline.behaviors_after_replies(&[(CharacterId::Crazy, reply)]).is_err());
     }
 
     #[test]

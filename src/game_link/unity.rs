@@ -362,7 +362,9 @@ fn recover_player_task(
             Ok(PlayerRecovery::Submit { input_exists: true })
         }
         RequestEvidence::AcceptedReply(fact) => {
-            let frame = recovered_reply(&timeline, task.character, route, id, &fact)?;
+            let stats = timeline.behaviors_after_replies(&[(task.character, &fact)])
+                .map_err(|error| error.to_string())?;
+            let frame = recovered_reply(stats[0], route, id, &fact)?;
             timeline.finish_unity_player_task(id, &frame).map_err(|error| error.to_string())?;
             Ok(PlayerRecovery::Terminal(frame))
         }
@@ -371,8 +373,7 @@ fn recover_player_task(
 }
 
 fn recovered_reply(
-    timeline: &crate::timeline::SessionTimeline,
-    character: CharacterId,
+    stats: crate::character_state::CharacterBehavior,
     route: &TaskRoute,
     id: RequestId,
     fact: &crate::timeline::domain::TimelineFact,
@@ -381,7 +382,6 @@ fn recovered_reply(
     // dialogue is recoverable; commands of uncertain execution are never replayed.
     let segments = fact.draft.payload.get("content").ok_or("accepted reply has no content")?;
     let text = crate::timeline::conversation::spoken_text(segments).ok_or("accepted reply has invalid content")?;
-    let stats = timeline.behavior_after_reply(character, fact).map_err(|e| e.to_string())?;
     let mut frame = route.frame(id.0, 1, "SUCCESS", json!({
         "response_protocol_version": crate::generation::RESPONSE_PROTOCOL_VERSION,
         "response": text, "segments": segments, "message_id": unity_id(fact.draft.id.0),
@@ -393,9 +393,12 @@ fn recovered_reply(
 /// Resolve committed replies before session admission is exposed or a pending
 /// world transition can gate normal game requests. Never dispatch a provider.
 pub(crate) fn recover_committed_deliveries(timeline: &crate::timeline::SessionTimeline) -> Result<(), TimelineError> {
-    for (request, character, fact) in timeline.pending_unity_player_replies()? {
+    let pending = timeline.pending_unity_player_replies()?;
+    let targets = pending.iter().map(|(_, actor, fact)| (*actor, fact)).collect::<Vec<_>>();
+    let snapshots = timeline.behaviors_after_replies(&targets)?;
+    for ((request, character, fact), stats) in pending.into_iter().zip(snapshots) {
         let route = TaskRoute::new(&unity_id(request), character.as_str(), "answer");
-        let frame = recovered_reply(timeline, character, &route, RequestId(request), &fact).map_err(TimelineError::Storage)?;
+        let frame = recovered_reply(stats, &route, RequestId(request), &fact).map_err(TimelineError::Storage)?;
         timeline.finish_unity_player_task(RequestId(request), &frame)?;
     }
     Ok(())
