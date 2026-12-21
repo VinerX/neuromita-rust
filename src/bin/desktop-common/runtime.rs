@@ -177,6 +177,10 @@ async fn run(
             return;
         }
     };
+    #[cfg(test)]
+    if let Some(link) = app.game_link() {
+        eprintln!("Rune test GameLink {}", link.address());
+    }
     publish(Update::Connected(app.server().address().to_string()));
     publish(Update::GraphCapability(
         app.presenter().graph.reindex_available().unwrap_or(false),
