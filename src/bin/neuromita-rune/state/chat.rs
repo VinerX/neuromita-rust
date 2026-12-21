@@ -224,6 +224,14 @@ impl State {
         self.sandbox_connected() && !self.all_mitas_history() && !self.game_history_read_only()
     }
 
+    pub(in crate::desktop) fn active_chat_mode(&self) -> String {
+        match self.chat.conversation().snapshot() {
+            Some(snapshot) if snapshot.hardcore => "Hardcore".to_owned(),
+            Some(snapshot) if !snapshot.read_only => self.t(crate::desktop::strings::nav_sandbox()),
+            _ => "…".to_owned(),
+        }
+    }
+
     pub(in crate::desktop) fn game_history_read_only(&self) -> bool {
         self.chat.conversation().snapshot().is_some_and(|snapshot| snapshot.read_only)
     }

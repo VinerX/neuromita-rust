@@ -484,6 +484,14 @@ impl SessionTimeline {
         Ok(true)
     }
 
+    pub(crate) fn hardcore_selected(&self) -> Result<bool, domain::TimelineError> {
+        #[cfg(feature = "sqlite-system")]
+        if let Some(repository) = &self.selection_repository {
+            return repository.hardcore_selected(self.selection());
+        }
+        Ok(self.store.instance_binding().is_some())
+    }
+
     pub(crate) fn assert_sandbox_write(&self) -> Result<(), domain::TimelineError> {
         if self.store.instance_binding().is_some() {
             return Err(domain::TimelineError::Conflict);

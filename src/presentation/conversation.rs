@@ -290,6 +290,7 @@ pub struct GroupConversation {
 pub struct ConversationSnapshot {
     pub group: Option<GroupConversation>,
     pub read_only: bool,
+    pub hardcore: bool,
     pub character: CharacterId,
     pub at: ContextAnchor,
     pub selection: TimelineSelection,
@@ -907,8 +908,9 @@ impl ConversationPresenter {
             roster: scope.roster,
             turn: turn.filter(|turn| turn.scope == scope && turn.timeline == fence.selection && Some(turn.input) == projection.last_group_input),
         });
+        let (read_only, hardcore) = self.history_access_at(fence)?;
         Ok(ConversationSnapshot {
-            group, read_only: self.read_only_at(fence)?, character, at: fence.at, selection: fence.selection,
+            group, read_only, hardcore, character, at: fence.at, selection: fence.selection,
             state: projection.state.clone(),
             messages: Arc::clone(&projection.history.messages),
             actionable_messages: Arc::clone(&projection.actionable_messages),
@@ -1293,9 +1295,14 @@ impl ConversationPresenter {
     }
 
     fn read_only_at(&self, fence: TimelineFence) -> Result<bool, ConversationError> {
+        Ok(self.history_access_at(fence)?.0)
+    }
+
+    fn history_access_at(&self, fence: TimelineFence) -> Result<(bool, bool), ConversationError> {
         let timeline = self.timeline.lock().map_err(|_| ConversationError::TimelineUnavailable)?;
         if timeline.selection() != fence.selection { return Err(ConversationError::StalePreview); }
-        Ok(timeline.assert_sandbox_write().is_err())
+        let read_only = timeline.assert_sandbox_write().is_err();
+        Ok((read_only, read_only && timeline.hardcore_selected()?))
     }
 
     /// Returns a fixed-prefix character view and independent request observations.
@@ -1308,8 +1315,9 @@ impl ConversationPresenter {
         let messages = view.view.messages();
         let actionable_messages = messages.iter().map(|m| m.event_id).collect();
         let latest_usage = self.latest_visible_usage(messages.iter());
+        let (read_only, hardcore) = self.history_access_at(fence)?;
         Ok(ConversationSnapshot {
-            group: None, read_only: self.read_only_at(fence)?, character, at: fence.at, selection: fence.selection,
+            group: None, read_only, hardcore, character, at: fence.at, selection: fence.selection,
             state: view.state,
             messages: Arc::new(messages.into_iter().map(Arc::new).collect()),
             actionable_messages: Arc::new(actionable_messages),

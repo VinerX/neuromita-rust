@@ -167,6 +167,7 @@ enum Command {
         reply: oneshot::Sender<Result<MemoryEditResult, CharacterError>>,
     },
     InitializeAndPrepare {
+        scope: Option<crate::identity::HardcoreTurnScope>,
         request: RequestId,
         guidance: Arc<str>,
         intent: TurnIntent,
@@ -199,6 +200,7 @@ enum Command {
 
 #[derive(Clone)]
 pub struct CharacterHandle {
+    exact_scope: Option<crate::identity::HardcoreTurnScope>,
     owner: CharacterOwner,
     commands: mpsc::Sender<Command>,
     memory_updates: watch::Receiver<u64>,
@@ -308,6 +310,7 @@ impl CharacterHandle {
         let (reply, receive) = oneshot::channel();
         self.commands
             .send(Command::InitializeAndPrepare {
+                scope: self.exact_scope.clone(),
                 request,
                 guidance,
                 intent,
@@ -594,7 +597,7 @@ impl CharacterRegistry {
                     self.game_start.clone(), self.reminders.clone(),
                 );
                 let memory_updates = timeline.observe_memory_changes(id);
-                by_template.insert(id, CharacterHandle { owner, commands, memory_updates });
+                by_template.insert(id, CharacterHandle { owner, commands, memory_updates, exact_scope: None });
                 self.tasks.spawn_on(handler.run(receive, self.stop.clone()), &self.runtime);
             }
             *active = PrimaryHandles { session: Some(session), by_template };
@@ -612,7 +615,9 @@ impl CharacterRegistry {
         };
         let instance = self.timeline.lock().ok()?.for_game_scope(id, Some(scope)).ok()?;
         let Some((owner, timeline)) = instance else {
-            return self.get(id);
+            let mut handle = self.get(id)?;
+            handle.exact_scope = Some(scope.clone());
+            return Some(handle);
         };
         if self.stop.is_cancelled() || owner.template() != id || owner.is_primary() {
             return None;
@@ -626,7 +631,7 @@ impl CharacterRegistry {
         );
         let (commands, receive) = mpsc::channel(self.capacity);
         self.tasks.spawn_on(handler.run(receive, self.stop.clone()), &self.runtime);
-        Some(CharacterHandle { owner, commands, memory_updates })
+        Some(CharacterHandle { owner, commands, memory_updates, exact_scope: Some(scope.clone()) })
     }
 
     pub(crate) fn exact_owner_current(
@@ -906,6 +911,7 @@ impl CharacterHandler {
                     let _ = reply.send(result);
                 }
                 Command::InitializeAndPrepare {
+                    scope,
                     request,
                     guidance,
                     intent,
@@ -915,7 +921,7 @@ impl CharacterHandler {
                     reply,
                 } => {
                     let result = self.initialize_and_prepare(
-                        request, guidance, intent, at, admission, &commands,
+                        request, guidance, intent, at, admission, &commands, scope.as_ref(),
                     );
                     let _ = reply.send(result);
                 }
@@ -993,6 +999,7 @@ impl CharacterHandler {
         at: ContextPosition,
         admission: TimelineAdmission,
         commands: &[MemoryCommand],
+        scope: Option<&crate::identity::HardcoreTurnScope>,
     ) -> Result<(CharacterContext, bool), CharacterError> {
         let (updated_admission, applied) = {
             let mut timeline = self
@@ -1010,7 +1017,7 @@ impl CharacterHandler {
             }
             let expected = read_memory_snapshot(&timeline, self.character.id)
                 .map_err(|error| CharacterError::Internal(error.to_string()))?;
-            let edit = edit_memory_snapshot(&mut timeline, self.character.id, &expected, commands)
+            let edit = super::memory_access::initialize_prompt_memory(&mut timeline, self.character.id, &expected, commands, scope)
                 .map_err(|error| match error {
                     crate::timeline::domain::TimelineError::ConcurrentWrite => {
                         CharacterError::StaleState

@@ -32,8 +32,13 @@ impl SessionTimeline {
         expected_anchor: ContextAnchor,
         expected_context_epoch: u64,
         changes: &[MemoryChange],
+        scope: Option<&crate::identity::HardcoreTurnScope>,
     ) -> Result<(), TimelineError> {
-        self.assert_sandbox_write()?;
+        if let Some(scope) = scope {
+            self.assert_game_scope(character, Some(scope))?;
+        } else {
+            self.assert_sandbox_write()?;
+        }
         self.assert_selection(expected_selection)?;
         if self.anchor() != expected_anchor
             || self.admission(character, expected_selection)?.context_epoch
@@ -64,22 +69,19 @@ impl SessionTimeline {
             );
             drafts.push(event);
         }
-        self.store.append_sandbox(
-            self.branch,
-            expected_anchor.through,
-            &format!(
-                "character-memory-edit:{}:{}",
-                character,
-                uuid::Uuid::new_v4()
-            ),
-            json!({"character": character.to_string(), "expected_head": expected_anchor.through}),
-            drafts,
-            AppendGuard {
-                selection_generation: expected_selection.generation,
-                context: Some((character, expected_context_epoch, None)),
-                accepted_reply_revision: None,
-            },
-        )?;
+        let guard = AppendGuard {
+            selection_generation: expected_selection.generation,
+            context: Some((character, expected_context_epoch, None)),
+            accepted_reply_revision: None,
+        };
+        let command = json!({"character": character.to_string(), "expected_head": expected_anchor.through});
+        if scope.is_some() {
+            let key = format!("prompt-seed:{character}:{}", uuid::Uuid::new_v4());
+            self.store.append_guarded(self.branch, expected_anchor.through, &key, command, drafts, guard)?;
+        } else {
+            let key = format!("character-memory-edit:{character}:{}", uuid::Uuid::new_v4());
+            self.store.append_sandbox(self.branch, expected_anchor.through, &key, command, drafts, guard)?;
+        }
         self.notify_memory_changed(character);
         Ok(())
     }

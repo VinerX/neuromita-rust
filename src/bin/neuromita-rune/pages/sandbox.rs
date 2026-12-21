@@ -44,7 +44,7 @@ fn header_bar(s: &State, layer: &mut Vec<El>) -> El {
     row().key("sandbox-header").w_full().max_w(CHAT_WIDTH).h(44.0).gap(10.0).items_center()
         .child(row().grow(1.0).min_w(0.0).items_center().gap(8.0)
             .child(sk::glyph('\u{f0c3}',19.0,SETTINGS_HERO_ICON))
-            .child(label(s.t(strings::nav_sandbox()),22.0,750.0,TEXT).truncate()))
+            .child(label(s.active_chat_mode(),22.0,750.0,TEXT).truncate()))
         .child(inspector::character_choice(s,layer).w(176.0))
         .child(row().grow(1.0).min_w(0.0).gap(12.0).items_center().justify_end()
             .child(col().key("sandbox-active-model").grow(1.0).min_w(0.0).gap(2.0).items_end()

@@ -140,6 +140,32 @@ pub(crate) fn edit_memory_snapshot(
     expected: &CharacterMemorySnapshot,
     commands: &[MemoryCommand],
 ) -> Result<MemoryEditResult, TimelineError> {
+    apply_memory_batch(timeline, character, expected, commands, None)
+}
+
+pub(super) fn initialize_prompt_memory(
+    timeline: &mut SessionTimeline,
+    character: CharacterId,
+    expected: &CharacterMemorySnapshot,
+    commands: &[MemoryCommand],
+    scope: Option<&crate::identity::HardcoreTurnScope>,
+) -> Result<MemoryEditResult, TimelineError> {
+    if !commands.iter().all(|command| matches!(command,
+        MemoryCommand::SeedFromPrompt { .. } | MemoryCommand::SeedIsland { .. }
+            | MemoryCommand::LinkEntities(_)
+    )) {
+        return Err(TimelineError::Invalid("invalid prompt initialization command"));
+    }
+    apply_memory_batch(timeline, character, expected, commands, scope)
+}
+
+fn apply_memory_batch(
+    timeline: &mut SessionTimeline,
+    character: CharacterId,
+    expected: &CharacterMemorySnapshot,
+    commands: &[MemoryCommand],
+    scope: Option<&crate::identity::HardcoreTurnScope>,
+) -> Result<MemoryEditResult, TimelineError> {
     if expected.character != character {
         return Err(TimelineError::ConcurrentWrite);
     }
@@ -183,6 +209,7 @@ pub(crate) fn edit_memory_snapshot(
             anchor,
             expected.context_epoch,
             &changes,
+            scope,
         )?;
     }
     Ok(MemoryEditResult {

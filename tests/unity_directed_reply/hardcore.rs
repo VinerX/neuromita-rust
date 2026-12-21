@@ -31,8 +31,16 @@ impl Database {
         rusqlite::Connection::open(self.path()).unwrap()
     }
     async fn start(&self) -> Game {
+        self.start_with_catalog(false).await
+    }
+    async fn start_with_catalog(&self, prompts: bool) -> Game {
         let (sent, calls) = mpsc::unbounded_channel();
         let mut cfg = config(sent);
+        if prompts {
+            cfg.prompts = Some(std::sync::Arc::new(neuromita::prompts::PromptCatalog::new(
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Prompts"),
+            )));
+        }
         cfg.game_link = Some(GameLinkConfig::new("127.0.0.1:0".parse().unwrap()));
         cfg.timeline = TimelineConfig::Persistent {
             database: self.path(),
@@ -762,4 +770,29 @@ async fn hardcore_rejects_unscoped_service_turns_before_generation() {
             "character":character,"sender":"Player","data":{"message":"Synthetic"}})).await;
     }
     game.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bundled_hardcore_dialogue_for_crazy() {
+    let _lock = TEST_LOCK.lock().await;
+    let db = Database::new();
+    let mut game = db.start_with_catalog(true).await;
+    let sandbox = game.ready().await;
+    let before = game.app.presenter().conversation.snapshot(super::CharacterId::Crazy).await.unwrap();
+    assert!(!before.hardcore && !before.read_only);
+    let run=game.transition(json!({"operation_id":uid(),"expected_branch_id":sandbox["active_branch_id"],
+        "expected_source_session_id":sandbox["active_session_id"],"source_kind":"unopened_sandbox",
+        "kind":"hardcore_new","snapshot":snapshot("SceneMenu","a"),"initial_world":snapshot("CrazyHouse","b")})).await;
+    let mut owner = binding(&run, "crazy-1");
+    owner["template_id"] = json!("Crazy");
+    game.ok("hardcore_actor_bind", owner.clone()).await;
+    game.accepted(&turn(&owner, 0)).await;
+    game.accepted(&turn(&owner, 0)).await;
+    let after = game.app.presenter().conversation.snapshot(super::CharacterId::Crazy).await.unwrap();
+    assert!(after.hardcore && after.read_only);
+    let mut second = binding(&run, "crazy-2");
+    second["template_id"] = json!("Crazy");
+    game.ok("hardcore_actor_bind", second.clone()).await;
+    game.accepted(&turn(&second, 0)).await;
+    game.app.shutdown().await.unwrap();
 }

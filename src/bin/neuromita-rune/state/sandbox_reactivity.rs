@@ -19,7 +19,7 @@ fn request(id: u128, character: CharacterId, intent: TurnIntent, state: RequestS
 
 pub(super) fn snapshot(revision: u64, head: u64, requests: Vec<RequestView>, messages: Vec<ProjectedMessage>) -> Box<ConversationSnapshot> {
     Box::new(ConversationSnapshot {
-        group: None, read_only: false, character: CharacterId::Crazy, at: ContextAnchor { branch_id: uuid::Uuid::nil(), through: head },
+        group: None, read_only: false, hardcore: false, character: CharacterId::Crazy, at: ContextAnchor { branch_id: uuid::Uuid::nil(), through: head },
         selection: TimelineSelection { branch_id: BranchId(uuid::Uuid::nil()), generation: 1 },
         state: CharacterState { accepted_replies: 0, revision: 0, attitude: 0.0, boredom: 0.0, stress: 0.0 },
         actionable_messages: Arc::new(messages.iter().map(|m| m.event_id).collect()), messages: Arc::new(messages.into_iter().map(Arc::new).collect()),
@@ -31,7 +31,7 @@ pub(super) fn snapshot(revision: u64, head: u64, requests: Vec<RequestView>, mes
 
 fn request_tick(previous: &ConversationSnapshot, revision: u64, requests: Vec<RequestView>) -> Box<ConversationSnapshot> {
     Box::new(ConversationSnapshot {
-        group: None, read_only: previous.read_only, character: previous.character, at: previous.at, selection: previous.selection,
+        group: None, read_only: previous.read_only, hardcore: previous.hardcore, character: previous.character, at: previous.at, selection: previous.selection,
         state: previous.state.clone(), messages: Arc::clone(&previous.messages),
         actionable_messages: Arc::clone(&previous.actionable_messages), participants: Arc::clone(&previous.participants),
         accepted_replies: Arc::clone(&previous.accepted_replies),

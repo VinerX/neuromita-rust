@@ -623,6 +623,16 @@ impl SqliteTimelineRepository {
         )
     }
 
+    pub(in crate::timeline) fn hardcore_selected(&self, expected: TimelineSelection) -> Result<bool, TimelineError> {
+        self.read_snapshot(|connection| {
+            if current_selection(connection)? != expected {
+                return Err(TimelineError::ConcurrentWrite);
+            }
+            let active = branch_info(connection, expected.branch_id)?;
+            Ok(hardcore_run(connection, active.session_id)?.is_some())
+        })
+    }
+
     pub(in crate::timeline) fn unity_sandbox_write(&self) -> Result<(), TimelineError> {
         self.read_snapshot(guard_sandbox_write)
     }

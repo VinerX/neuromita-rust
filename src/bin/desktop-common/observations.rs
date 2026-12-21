@@ -170,6 +170,7 @@ struct ConversationVersion {
     model: Result<String, String>,
     preset_setup_required: bool,
     read_only: bool,
+    hardcore: bool,
 }
 
 impl ConversationPublication {
@@ -185,6 +186,7 @@ impl ConversationPublication {
             preset_name: snapshot.preset_name.clone(),
             preset_setup_required: snapshot.preset_setup_required,
             read_only: snapshot.read_only,
+            hardcore: snapshot.hardcore,
             model: snapshot.model.as_ref().map(Clone::clone).map_err(ToString::to_string),
         };
         // History, actionability, participants and accepted effects are immutable
@@ -195,7 +197,7 @@ impl ConversationPublication {
             || last.requests_revision != next.requests_revision || last.group != next.group
             || last.state != next.state || last.preset != next.preset
             || last.preset_name != next.preset_name || last.model != next.model
-            || last.preset_setup_required != next.preset_setup_required || last.read_only != next.read_only);
+            || last.preset_setup_required != next.preset_setup_required || last.read_only != next.read_only || last.hardcore != next.hardcore);
         if changed { self.last = Some(next); }
         changed
     }
@@ -293,7 +295,7 @@ mod tests {
         let character = CharacterId::Crazy;
         let origin = ChatOrigin { character, selection_revision: 0 };
         let mut snapshot = ConversationSnapshot {
-            group: None, read_only: false, character, at: ContextAnchor { branch_id: uuid::Uuid::nil(), through: 0 },
+            group: None, read_only: false, hardcore: false, character, at: ContextAnchor { branch_id: uuid::Uuid::nil(), through: 0 },
             selection: TimelineSelection { branch_id: BranchId(uuid::Uuid::nil()), generation: 1 },
             state: Default::default(), messages: Default::default(), actionable_messages: Default::default(),
             participants: Default::default(), accepted_replies: Default::default(), latest_usage: None,
