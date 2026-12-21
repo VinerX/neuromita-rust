@@ -39,8 +39,23 @@ async fn setup() -> (
     Socket,
     mpsc::UnboundedReceiver<VirtualCall>,
 ) {
+    setup_database(None).await
+}
+
+async fn setup_database(
+    database: Option<&std::path::Path>,
+) -> (
+    ApplicationLifecycle,
+    Socket,
+    mpsc::UnboundedReceiver<VirtualCall>,
+) {
     let (sent, calls) = mpsc::unbounded_channel();
     let (app, mut game, _) = start_with(|cfg| {
+        if let Some(database) = database {
+            cfg.timeline = TimelineConfig::Persistent {
+                database: database.to_owned(),
+            };
+        }
         let provider: Arc<dyn GenerationProvider> = Arc::new(VirtualProvider(sent));
         cfg.generator = ResponseGenerator::new([provider]).unwrap();
     })
@@ -239,4 +254,93 @@ async fn malformed_or_blocked_cards_never_rotate_a_valid_insertion() {
     assert!(calls.try_recv().is_err());
     drop(game);
     app.shutdown().await.unwrap();
+}
+
+#[cfg(feature = "sqlite-system")]
+mod persistence {
+    use super::*;
+
+    async fn command(game: &mut Socket, name: &str, mut data: Value) -> Value {
+        data["action"] = json!("timeline");
+        data["req_id"] = json!(Uuid::new_v4().simple().to_string());
+        data["command"] = json!(name);
+        data["protocol_version"] = json!(1);
+        let frame = game.exchange(&data).await;
+        assert_eq!(frame["ok"], true, "{frame}");
+        frame["body"].clone()
+    }
+
+    async fn transition(game: &mut Socket, branch: &Value, checkpoint: Option<&Value>) -> Value {
+        let id = Uuid::new_v4().simple().to_string();
+        let mut data = json!({
+            "operation_id":id, "kind":"checkpoint","expected_branch_id":branch,
+            "snapshot":{"snapshot_id":Uuid::new_v4().simple().to_string(),"version":1,"sha256":"a".repeat(64),"scene":"KindHouse"}
+        });
+        if let Some(checkpoint) = checkpoint {
+            data["kind"] = json!("fork");
+            data["checkpoint_id"] = checkpoint.clone();
+        }
+        let prepared = command(game, "prepare", data).await;
+        for name in ["commit", "ack"] {
+            command(game, name, json!({"operation_id":id})).await;
+        }
+        prepared["target"]["checkpoint_id"].clone()
+    }
+
+    async fn speak(
+        game: &mut Socket,
+        calls: &mut mpsc::UnboundedReceiver<VirtualCall>,
+        text: &str,
+        status: &str,
+    ) -> String {
+        let request = card("probe", "PrivateInsertionToken", text);
+        game.submit(&request, "PENDING").await;
+        let VirtualCall(messages, reply) = next_virtual(calls).await;
+        reply
+            .send(StructuredResponse::spoken(format!("reply-{text}")))
+            .unwrap();
+        game.status(status).await;
+        prompt_text(&messages)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cartridge_restart_fork_and_failed_commit_preserve_only_accepted_lines() {
+        let _lock = TEST_LOCK.lock().await;
+        let path = std::env::temp_dir().join(format!("nm-cart-{}.sqlite", Uuid::new_v4()));
+        let (app, mut game, mut calls) = setup_database(Some(&path)).await;
+        let root = command(&mut game, "hardcore_readiness", json!({})).await;
+        let branch = &root["active_branch_id"];
+        speak(&mut game, &mut calls, "initial", "SUCCESS").await;
+        let checkpoint = transition(&mut game, branch, None).await;
+        let prompt = speak(&mut game, &mut calls, "future", "SUCCESS").await;
+        assert!(prompt.contains("reply-initial"));
+        drop(game);
+        app.shutdown().await.unwrap();
+
+        let (app, mut game, mut calls) = setup_database(Some(&path)).await;
+        let prompt = speak(&mut game, &mut calls, "restart", "SUCCESS").await;
+        assert!(prompt.contains("reply-initial") && prompt.contains("reply-future"));
+        transition(&mut game, branch, Some(&checkpoint)).await;
+        let prompt = speak(&mut game, &mut calls, "child", "SUCCESS").await;
+        assert!(prompt.contains("reply-initial"));
+        assert!(!prompt.contains("future") && !prompt.contains("restart"));
+
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let records: String = db
+            .query_row(
+                "SELECT group_concat(lines_json) FROM timeline_unity_cartridges",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!records.contains("PrivateInsertionToken") && !records.contains("Voice of probe"));
+        db.execute_batch("CREATE TRIGGER reject_cart BEFORE UPDATE ON timeline_unity_cartridges BEGIN SELECT RAISE(ABORT,'test only'); END;").unwrap();
+        speak(&mut game, &mut calls, "unsaved", "CANCELLED").await;
+        db.execute_batch("DROP TRIGGER reject_cart").unwrap();
+        let prompt = speak(&mut game, &mut calls, "next", "SUCCESS").await;
+        assert!(prompt.contains("reply-child") && !prompt.contains("unsaved"));
+        drop((game, db));
+        app.shutdown().await.unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
 }

@@ -2,6 +2,7 @@
 //! the Timeline owns its snapshot descriptor, branch and decision receipt.
 pub(super) mod instances;
 mod memory;
+mod cartridges;
 
 use super::{
     BranchId, Connection, EventDraft, EventId, EventKind, IndexedWorld, Receipt, SessionId,
@@ -29,6 +30,13 @@ CREATE TABLE IF NOT EXISTS timeline_unity_names(
 CREATE TABLE IF NOT EXISTS timeline_unity_legacy_saves(
     save_id TEXT PRIMARY KEY,
     branch_id TEXT NOT NULL REFERENCES timeline_branches(branch_id)
+);
+CREATE TABLE IF NOT EXISTS timeline_unity_cartridges(
+    branch_id TEXT NOT NULL REFERENCES timeline_branches(branch_id) ON DELETE CASCADE,
+    checkpoint_id TEXT NOT NULL,
+    character_id TEXT NOT NULL,
+    lines_json TEXT NOT NULL,
+    PRIMARY KEY(branch_id, checkpoint_id, character_id)
 );
 CREATE TABLE IF NOT EXISTS timeline_unity_player_tasks(
     request_id TEXT PRIMARY KEY,
@@ -479,6 +487,7 @@ fn write_checkpoint(
     let sequence = facts.last().ok_or(TimelineError::NotFound)?.sequence;
     let receipt = Receipt::new(json!({"type": "joint_unity_checkpoint"}), drafts, facts);
     save_indexed_append(connection, branch, previous.head_sequence, key, &receipt)?;
+    cartridges::checkpoint(connection, branch, event)?;
     Ok(Checkpoint {
         event,
         branch,
@@ -1096,6 +1105,7 @@ fn advance(
                     operation.target_branch,
                 )?;
                 save_branch(connection, &store, operation.target_branch)?;
+                cartridges::inherit(connection, &operation.target, operation.target_branch)?;
                 write_checkpoint(
                     connection,
                     operation.target_branch,
@@ -1122,6 +1132,9 @@ fn advance(
                         "INSERT INTO timeline_unity_hardcore_runs(session_id,branch_id) VALUES(?,?)",
                         &[&session.0.to_string(), &operation.target_branch.0.to_string()],
                     )?;
+                }
+                if !hardcore {
+                    cartridges::inherit(connection, &operation.target, operation.target_branch)?;
                 }
                 operation.target = write_checkpoint(
                     connection,

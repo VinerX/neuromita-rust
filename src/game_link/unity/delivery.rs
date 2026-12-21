@@ -485,7 +485,7 @@ impl Hub {
             return;
         };
         let frame = if entry.available(&api) {
-            outcome.publish(&route, uid)
+            outcome.publish(&api, &entry.access, &route, uid)
         } else {
             entry.revoked = true;
             route.frame(
@@ -529,7 +529,7 @@ enum Completion {
 
 impl Completion {
     // The hub lock protects the final insertion check, history and UID publication.
-    fn publish(self, route: &TaskRoute, uid: Uuid) -> Value {
+    fn publish(self, api: &GameLinkServices, access: &Authority, route: &TaskRoute, uid: Uuid) -> Value {
         match self {
             Self::Frame(frame) => frame,
             Self::Cartridge(Err(cartridge_runtime::Failure::Generation)) => route.frame(
@@ -540,7 +540,10 @@ impl Completion {
                 Some("Cartridge generation failed"),
             ),
             Self::Cartridge(outcome) => {
-                match outcome.ok().and_then(cartridge_runtime::Reply::commit) {
+                match outcome.ok().and_then(|reply| {
+                    let Authority::Cartridge(scope) = access else { return None; };
+                    reply.commit_with(|character, before, after| scope.persist(api, character, before, after))
+                }) {
                     Some(mut result) => {
                         result["response_protocol_version"] =
                             json!(crate::generation::RESPONSE_PROTOCOL_VERSION);

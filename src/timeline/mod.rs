@@ -324,6 +324,30 @@ impl SessionTimeline {
         Err(domain::TimelineError::Invalid("Unity joint sessions require persistent Timeline storage"))
     }
 
+    pub(crate) fn cartridge_histories(&self, selection: TimelineSelection) -> Result<serde_json::Value, domain::TimelineError> {
+        self.assert_selection(selection)?;
+        self.assert_sandbox_write()?;
+        #[cfg(feature = "sqlite-system")]
+        if let Some(repository) = &self.selection_repository {
+            return repository.cartridge_histories(selection);
+        }
+        Ok(serde_json::json!({}))
+    }
+
+    pub(crate) fn commit_cartridge(
+        &self, selection: TimelineSelection, character: &str,
+        previous: &serde_json::Value, next: &serde_json::Value,
+    ) -> Result<(), domain::TimelineError> {
+        self.assert_selection(selection)?;
+        self.assert_sandbox_write()?;
+        #[cfg(feature = "sqlite-system")]
+        if let Some(repository) = &self.selection_repository {
+            return repository.commit_cartridge(selection, character, previous, next);
+        }
+        let _ = (character, previous, next);
+        Ok(())
+    }
+
     /// Receipt state is transport metadata. Canonical input and accepted replies
     /// remain the source of truth if a process stops between commit and delivery.
     pub(crate) fn unity_player_task(

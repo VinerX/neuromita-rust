@@ -239,6 +239,20 @@ struct Line {
     text: String,
 }
 
+fn saved_lines(history: &[Line]) -> Value {
+    Value::Array(
+        history
+            .iter()
+            .map(|line| {
+                json!({
+                    "role": if line.role == PromptRole::User { "user" } else { "assistant" },
+                    "content": line.text
+                })
+            })
+            .collect(),
+    )
+}
+
 type History = Mutex<Vec<Line>>;
 
 #[derive(Default)]
@@ -282,7 +296,7 @@ impl Runtime {
             let history = history
                 .try_lock()
                 .map_err(|_| "Cartridge generation in progress")?;
-            rows[character]=Value::Array(history.iter().map(|line|json!({"role":if line.role==PromptRole::User{"user"}else{"assistant"},"content":line.text})).collect());
+            rows[character] = saved_lines(&history);
         }
         Ok(rows)
     }
@@ -300,6 +314,9 @@ impl Runtime {
                 .filter(|a| a.len() <= CartridgeSession::MAX_HISTORY)
                 .ok_or(INVALID)?
             {
+                if row.as_object().is_none_or(|fields| fields.len() != 2) {
+                    return Err(INVALID);
+                }
                 let role = match row["role"].as_str() {
                     Some("user") => PromptRole::User,
                     Some("assistant") => PromptRole::Assistant,
@@ -413,8 +430,28 @@ pub struct Reply {
 impl Reply {
     /// Commit under the same registry lock as final access validation and frame
     /// publication. Dropping a cancelled reply leaves the prior history intact.
-    pub fn commit(mut self) -> Option<Value> {
-        if !self.stamp.current() {
+    pub fn commit(self) -> Option<Value> {
+        self.commit_with(|_, _, _| true)
+    }
+
+    pub fn commit_with(
+        mut self,
+        persist: impl FnOnce(&str, &Value, &Value) -> bool,
+    ) -> Option<Value> {
+        if !self.stamp.current()
+            || self
+                .recent
+                .iter()
+                .any(|line| line.text.len() > MAX_RESPONSE_BYTES)
+        {
+            return None;
+        }
+        let insertion = self.stamp.insertion.upgrade()?;
+        if !persist(
+            &insertion.character,
+            &saved_lines(&self.history),
+            &saved_lines(&self.recent),
+        ) {
             return None;
         }
         *self.history = self.recent;

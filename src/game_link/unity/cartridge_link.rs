@@ -36,6 +36,28 @@ impl Scope {
         })
     }
 
+    pub(super) fn persist(
+        self,
+        api: &GameLinkServices,
+        character: &str,
+        before: &serde_json::Value,
+        after: &serde_json::Value,
+    ) -> bool {
+        let Ok(timeline) = api.timeline.lock() else {
+            return false;
+        };
+        if timeline.session() != self.session {
+            return false;
+        }
+        match timeline.commit_cartridge(self.selection, character, before, after) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(%error, "Cartridge history commit rejected");
+                false
+            }
+        }
+    }
+
     pub(super) fn current(self, api: &GameLinkServices) -> bool {
         Self::capture(api).is_ok_and(|scope| scope == self)
     }
@@ -71,9 +93,18 @@ impl Cartridges {
         {
             self.active = None;
         }
-        let (_, runtime) = self
-            .active
-            .get_or_insert_with(|| (scope, runtime::Runtime::default()));
+        if self.active.is_none() {
+            let history = api
+                .timeline
+                .lock()
+                .map_err(|_| "timeline poisoned")?
+                .cartridge_histories(scope.selection)
+                .map_err(|e| e.to_string())?;
+            let mut runtime = runtime::Runtime::default();
+            runtime.restore(&history)?;
+            self.active = Some((scope, runtime));
+        }
+        let (_, runtime) = self.active.as_mut().ok_or("Cartridge scope unavailable")?;
         let (stamp, job) = runtime.start(turn);
         receipt.bind(stamp);
         Ok((scope, Generation { job, preset }))
