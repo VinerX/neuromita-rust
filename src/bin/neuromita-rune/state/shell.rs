@@ -152,6 +152,7 @@ impl State {
     }
 
     pub(super) fn interrupt_connection(&mut self, error: &str) {
+        self.generation_error = None;
         self.navigation_changed();
         self.retire_guide_publication();
         self.interrupt_standard();

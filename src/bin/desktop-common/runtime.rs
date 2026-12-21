@@ -325,6 +325,8 @@ async fn observe(
     publish(Update::Selection(current));
     let mut debug_character = CharacterId::Crazy;
     let mut requests = presenter.observe_requests();
+    #[cfg(feature = "rune-ui")]
+    let mut generation = super::game_generation::Cursor::default();
     let mut settings = administration
         .settings
         .observe()
@@ -405,10 +407,15 @@ async fn observe(
         }
         let observed_settings = settings.borrow_and_update().clone();
         let force_conversation = demand.conversation;
+        let model = requests.borrow_and_update().clone();
+        #[cfg(feature = "rune-ui")]
+        generation.observe(&model, |id| {
+            administration.chat.trace(id)?.provider_response.as_ref()?.status
+        }, publish);
         let changes = core_views.advance(CoreViewInputs {
             settings: observed_settings.clone(),
             presets_revision: presets.borrow_and_update().revision,
-            requests_revision: requests.borrow_and_update().revision,
+            requests_revision: model.revision,
             scope: conversation.scope(),
             group: group_turns.borrow_and_update().clone(),
             debug_character,

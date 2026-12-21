@@ -148,6 +148,7 @@ pub struct State {
     capture_ui: super::features::capture::CaptureFeature,
     chat: super::features::chat::ChatFeature,
     pub(super) sandbox_ui: super::sandbox_state::SandboxUi,
+    pub generation_error: Option<crate::desktop_common::contracts::GameGeneration>,
     pub notice: Option<LocalizedText>,
     pub error: Option<String>,
     pub onboarding: StartupState,
@@ -253,6 +254,7 @@ impl State {
             capture_ui: Default::default(),
             chat: Default::default(),
             sandbox_ui: Default::default(),
+            generation_error: None,
             notice: None,
             error: None,
             onboarding,
@@ -683,6 +685,14 @@ impl State {
                 }
                 self.rebind_connection();
                 self.connection = Connection::Connected(addr);
+            }
+            Update::GameGeneration(event) => {
+                if event.issue.is_none() && self.generation_error.is_none_or(|old| old.session != event.session) {
+                    return false;
+                }
+                let next = event.issue.map(|_| event);
+                if self.generation_error == next { return false; }
+                self.generation_error = next;
             }
             Update::GameLinkSessions(v) => { if self.games_ui.link_sessions==v {return false;} self.games_ui.link_sessions=v; },
             Update::Stopped => {

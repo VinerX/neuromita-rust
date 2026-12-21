@@ -22,6 +22,23 @@ pub mod dataset;
 #[path = "contracts/game.rs"]
 pub mod game;
 
+#[cfg(feature = "rune-ui")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GenerationIssue {
+    Http(u16),
+    Connection,
+    Configuration,
+    Response,
+}
+
+#[cfg(feature = "rune-ui")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GameGeneration {
+    pub session: Uuid,
+    pub request: RequestId,
+    pub issue: Option<GenerationIssue>,
+}
+
 pub struct AdministrationSnapshot {
     pub settings: Arc<neuromita::settings::SettingsSnapshot>,
     pub presets: neuromita::presentation::PresetsView,
@@ -614,6 +631,8 @@ pub enum Update {
     Connections(std::sync::Arc<neuromita::server::ServerSnapshot>),
     #[cfg(feature = "rune-ui")]
     GameLinkSessions(Option<usize>),
+    #[cfg(feature = "rune-ui")]
+    GameGeneration(GameGeneration),
     Administration(Box<AdministrationSnapshot>),
     CharacterDebug {
         character: CharacterId,

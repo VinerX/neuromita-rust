@@ -5,6 +5,8 @@ pub mod runtime;
 pub mod dataset;
 pub(crate) mod receipt_task;
 mod observations;
+#[cfg(feature = "rune-ui")]
+mod game_generation;
 pub mod contracts;
 mod native_jobs;
 mod updater_jobs;

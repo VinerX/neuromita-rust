@@ -16,6 +16,7 @@ mod engine_state;
 mod file_work;
 mod hub_fixture;
 mod game_windows;
+mod game_generation;
 mod gallery_state;
 mod guide_window;
 mod hub_state;
@@ -85,14 +86,15 @@ fn shell(s: &State, page: El) -> El {
         .child(rune::memo("sidebar", (s.page.key(), s.locale.as_str()), || components::sidebar(s, page_registry::navigation())))
         .child(el().w(1.0).h_full().fill(c(BORDER)))
         .child(
-            el().key("page-host")
+            rune::col().key("page-host")
                 .grow(1.0)
                 .min_w(0.0)
                 .h_full()
                 .clip_rounded(0.0)
                 .dissolve()
                 .child(navigation_content(format!("active-page-{}", s.page.key()), page)
-                    .h_full().fill(c(BACKGROUND))),
+                    .grow(1.0).fill(c(BACKGROUND)))
+                .children(game_generation::status(s)),
         )
 }
 

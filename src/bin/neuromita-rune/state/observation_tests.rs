@@ -25,6 +25,46 @@ fn contains(rt: &Runtime<State>, text: &str) -> bool {
 }
 
 #[test]
+fn game_generation_lower_status_localizes_dismisses_and_recovers_by_session() {
+    use crate::desktop_common::contracts::{GameGeneration, GenerationIssue};
+    use neuromita::request::RequestId;
+    use uuid::Uuid;
+
+    let mut rt = runtime(State::fixture());
+    let failure = GameGeneration {
+        session: Uuid::new_v4(),
+        request: RequestId(Uuid::new_v4()),
+        issue: Some(GenerationIssue::Http(503)),
+    };
+    publish(&mut rt, Update::GameGeneration(failure));
+    settle(&mut rt);
+    assert!(contains(&rt, "HTTP 503") && contains(&rt, "Повторите позже"));
+    let (rect, _) = rt.presented("game-generation-status").unwrap();
+    assert!(rect[1] > 800.0 && rect[1] + rect[3] <= 900.5, "{rect:?}");
+    assert!(rt.state.error.is_none());
+    rt.update_if(|s, _| {
+        s.locale = LocaleId::english();
+        s.navigate(Page::Sandbox);
+        true
+    });
+    settle(&mut rt);
+    assert!(contains(&rt, "Retry later"));
+    let recovered = GameGeneration { request: RequestId(Uuid::new_v4()), issue: None, ..failure };
+    publish(&mut rt, Update::GameGeneration(GameGeneration { session: Uuid::new_v4(), ..recovered }));
+    assert_eq!(rt.state.generation_error, Some(failure));
+    let (x, y) = rt.find("game-generation-dismiss").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle(&mut rt);
+    assert!(rt.state.generation_error.is_none());
+    publish(&mut rt, Update::GameGeneration(GameGeneration { request: RequestId(Uuid::new_v4()), ..failure }));
+    assert!(rt.state.generation_error.is_some());
+    publish(&mut rt, Update::GameGeneration(recovered));
+    settle(&mut rt);
+    assert!(rt.find("game-generation-status").is_none());
+}
+
+#[test]
 fn rune_reactivity_runtime_observation_is_consumer_specific() {
     let mut rt = runtime(State::fixture());
     let mut snapshot = RuntimeSnapshot::default();
