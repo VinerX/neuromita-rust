@@ -99,6 +99,82 @@ pub(crate) fn select_lexical_generation(
     history_method: RetrievalMethod,
     topic: Option<&mut super::continuity::Topic>,
 ) -> Result<Option<String>, GenerationFusionError> {
+    let combined = lexical_candidates(retrieval, history, history_method)?;
+    render_generation_selection(retrieval, combined, topic, None)
+}
+
+/// Use only the admitted actor snapshot. Shared continuity and embedding caches
+/// cannot distinguish two live owners of the same template.
+pub(crate) fn select_private_generation(
+    context: &crate::character::CharacterContext,
+    window: &HistoryWindow,
+    query: &str,
+    policy: crate::settings::HistoryGenerationSettings,
+) -> Result<Option<String>, GenerationFusionError> {
+    use crate::settings::HistoryGenerationMode;
+
+    if window.archived_count() == 0 || tokens(query).is_empty() {
+        return Ok(None);
+    }
+    let character = context.character_id;
+    let view = &context.view;
+    let bounds = HistorySearchConfig {
+        limit: usize::from(policy.max_results),
+        max_content_chars: usize::from(policy.max_content_chars),
+    };
+    if policy.mode == HistoryGenerationMode::Fts
+        && (window.archived_count() > super::scoped_fts::MAX_SCOPED_FTS_ROWS
+            || active_retrieval_facts(&context.memories).count()
+                > super::scoped_fts::MAX_SCOPED_FTS_ROWS)
+    {
+        return Ok(None);
+    }
+    let candidates = HistorySearchConfig {
+        limit: 32,
+        ..bounds
+    };
+    let (history, method) = match policy.mode {
+        HistoryGenerationMode::Keyword => (
+            history_retrieval::search_archived_history(character, view, window, query, candidates)?,
+            RetrievalMethod::Keyword,
+        ),
+        HistoryGenerationMode::Fts => (
+            history_retrieval::search_archived_history_fts(
+                character, view, window, query, candidates,
+            )?,
+            RetrievalMethod::Fts,
+        ),
+        _ => return Ok(None),
+    };
+    if history.hits.is_empty() {
+        return Ok(None);
+    }
+    let retrieval = GenerationRetrieval {
+        character,
+        memories: &context.memories,
+        islands: &context.memory_islands,
+        relations: &context.memory_relations,
+        view,
+        window,
+        query,
+        bounds,
+    };
+    let combined = lexical_candidates(retrieval, &history, method)?;
+    // A memory-only result must never authorize dropping older dialogue.
+    if !combined
+        .iter()
+        .any(|hit| hit.key.source == RetrievalSource::History)
+    {
+        return Ok(None);
+    }
+    render_generation_selection(retrieval, combined, None, None)
+}
+
+fn lexical_candidates(
+    retrieval: GenerationRetrieval<'_>,
+    history: &HistorySearchResult,
+    history_method: RetrievalMethod,
+) -> Result<Vec<FusedHit>, GenerationFusionError> {
     let GenerationRetrieval {
         character,
         memories,
@@ -207,7 +283,7 @@ pub(crate) fn select_lexical_generation(
         },
     )?;
 
-    render_generation_selection(retrieval, combined, topic, None)
+    Ok(combined)
 }
 
 /// Single semantic admission: one embedding query, one cross-source RRF, and one

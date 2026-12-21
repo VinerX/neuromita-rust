@@ -2,6 +2,9 @@ use super::*;
 use std::sync::Arc;
 use tokio::io::AsyncBufReadExt;
 
+#[path = "private_history.rs"]
+mod private_history;
+
 fn player(binding: &Value, epoch: u64, message: &str) -> Value {
     let mut request = turn(binding, epoch);
     request["data"]["message"] = json!(message);
