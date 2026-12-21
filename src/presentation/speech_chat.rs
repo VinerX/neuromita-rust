@@ -792,7 +792,10 @@ mod tests {
         let provider:Arc<dyn GenerationProvider>=Arc::new(GeminiProvider::new().unwrap());
         let mut config=ApplicationConfig::persistent_unconfigured(ResponseGenerator::new([provider]).unwrap(),RuntimeLimits{request_queue:limit,discovery_buffer:limit,character_commands:limit,presenter_updates:limit,retained_finished:limit},"127.0.0.1:0".parse().unwrap(),&root).unwrap();
         let template = GeminiTemplate::new("http://127.0.0.1:1", "fixture", "fixture",
-            GenerationSettings::new(0.7, 64, Duration::from_secs(2)).unwrap()).unwrap();
+            GenerationSettings::new(0.7, 64, Duration::from_secs(2)).unwrap()).unwrap()
+            .with_options(crate::generation::gemini::GeminiRequestOptions {
+                max_retries: 0, ..Default::default()
+            }).unwrap();
         config.presets = PresetCatalog::single(GenerationPreset::new(ProviderTemplate::Gemini(template)));
         let app=ApplicationLifecycle::start(config).await.unwrap();
         let gui=app.presenter();
