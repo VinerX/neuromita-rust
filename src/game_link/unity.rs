@@ -613,79 +613,6 @@ impl Task {
         })
     }
 
-    fn reaction_events(
-        &self,
-        audience: &ConversationAudience,
-    ) -> Result<Vec<SemanticEvent>, String> {
-        use crate::game_context::unity_prompt::{neutralize, visible_to};
-
-        if !visible_to(&self.data, self.character) {
-            return Err("reaction has no visible reason".into());
-        }
-        let batch = match self.data.get("reaction_events") {
-            Some(Value::Array(items)) if !items.is_empty() => Some(items),
-            None | Some(Value::Array(_)) => None,
-            _ => return Err("invalid reaction events".into()),
-        };
-        // A batch's outer reason repeats its latest entry, possibly for another observer.
-        let mut events = Vec::new();
-        let mut add = |item: &Map<String, Value>| {
-            let field = |key| {
-                item.get(key)
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            };
-            let Some(reason) = field("reason_content").or_else(|| field("reason")) else {
-                return;
-            };
-            let observers = audience
-                .seen_by
-                .iter()
-                .copied()
-                .filter(|&id| visible_to(&self.data, id) && visible_to(item, id));
-            let mut event = SemanticEvent::new(EventKind::UnityEvent, observers);
-            let mut text = neutralize(reason);
-            if let Some(kind) = field("reason_type") {
-                text = neutralize(&format!("[{kind}] {text}"));
-            }
-            let count = item
-                .get("count")
-                .and_then(Value::as_u64)
-                .unwrap_or(1)
-                .min(1000);
-            if count > 1 {
-                text.push_str(&format!(" (×{count})"));
-            }
-            event.payload.insert("text".into(), Value::String(text));
-            events.push(event);
-        };
-        if let Some(items) = batch {
-            for item in items
-                .iter()
-                .filter_map(Value::as_object)
-                .filter(|item| visible_to(item, self.character))
-                .take(24)
-            {
-                add(item);
-            }
-        } else {
-            add(&self.data);
-        }
-        let (last, earlier) = events
-            .split_last_mut()
-            .ok_or("reaction has no visible reason")?;
-        last.id = EventId(self.req_id);
-        for (index, event) in earlier.iter_mut().enumerate() {
-            let key = format!("unity:react:{}:{index}", self.req_id);
-            let digest = ring::digest::digest(&ring::digest::SHA256, key.as_bytes());
-            let mut id = [0; 16];
-            id.copy_from_slice(&digest.as_ref()[..16]);
-            event.id = EventId(Uuid::from_bytes(id));
-        }
-        Ok(events)
-    }
-
     fn is_player_reply(&self) -> bool {
         matches!(self.kind.as_str(), "answer" | "easel_drawing")
             && self.sender.eq_ignore_ascii_case("Player")
@@ -934,8 +861,8 @@ impl Task {
             let timeline = api.timeline.lock().map_err(|_| "timeline poisoned")?;
             timeline.for_game_scope(self.character, context.hardcore_scope.as_ref()).map_err(|error| error.to_string())?;
             timeline.assert_gameplay_ready().map_err(|error| error.to_string())?;
-            if self.kind == "answer" && context.executor == GameExecutor::Unity
-                && context.hardcore_scope.is_none() && self.context.contains_key("runtime_events")
+            if matches!(self.kind.as_str(), "answer" | "react") && context.executor == GameExecutor::Unity
+                && context.hardcore_scope.is_none() && (self.kind == "react" || self.context.contains_key("runtime_events"))
                 && !durable.is_some_and(|(_, exists)| exists)
             {
                 Some(timeline.capture_turn(self.character, None, timeline.anchor())
@@ -999,10 +926,17 @@ impl Task {
                 api.chat.send(reply)
             }
             "react" => {
-                let events = self.reaction_events(&audience)?;
                 let event_id = EventId(self.req_id);
-                self.attach_turn_observation(api, session, &mut context)?;
-                {
+                if let Some(turn) = runtime_turn {
+                    let batch = self.reaction_batch(&self.runtime_witnesses())?;
+                    if batch.has_trigger() {
+                        self.attach_turn_observation(api, session, &mut context)?;
+                    }
+                    let mut timeline = api.timeline.lock().map_err(|_| "timeline poisoned")?;
+                    self.record_reaction(&mut timeline, turn, batch)?;
+                } else {
+                    let events = self.reaction_events(&audience)?;
+                    self.attach_turn_observation(api, session, &mut context)?;
                     let mut timeline = api.timeline.lock().map_err(|_| "timeline poisoned")?;
                     let mut instance = timeline.for_game_scope(self.character, context.hardcore_scope.as_ref())
                         .map_err(|error| error.to_string())?;

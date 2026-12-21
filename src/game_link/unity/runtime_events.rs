@@ -1,4 +1,5 @@
 use super::*;
+use crate::timeline::ingress::UnityObservation;
 use crate::{
     game_context::unity_prompt::visible_to,
     timeline::{SessionTimeline, selection::TimelineTurn},
@@ -6,7 +7,7 @@ use crate::{
 use std::collections::BTreeSet;
 
 impl Task {
-    fn runtime_witnesses(&self) -> BTreeSet<CharacterId> {
+    pub(super) fn runtime_witnesses(&self) -> BTreeSet<CharacterId> {
         let Some(dialogue) = self.context.get("dialogue").and_then(Value::as_object) else {
             return self.audience().seen_by;
         };
@@ -46,35 +47,40 @@ impl Task {
         let witnesses = self.runtime_witnesses();
         items
             .iter()
-            .filter_map(|item| {
-                let field = |keys: &[&str]| {
-                    keys.iter()
-                        .find_map(|key| item.get(*key)?.as_str().filter(|s| !s.trim().is_empty()))
-                };
-                let name = field(&["name", "type", "reason_type"]).unwrap_or("UnityEvent");
-                let description = item
-                    .as_str()
-                    .or_else(|| field(&["text", "description", "reason_content", "reason"]))
-                    .unwrap_or("");
-                let data = item.get("data").filter(|v| v.is_object());
-                if description.trim().is_empty() && data.is_none() && name == "UnityEvent" {
-                    return None;
-                }
-                let observers = witnesses.iter().copied().filter(|&id| {
-                    visible_to(&self.data, id)
-                        && item.as_object().is_none_or(|obj| visible_to(obj, id))
-                });
-                let mut event = SemanticEvent::new(EventKind::UnityEvent, observers);
-                event.payload.insert("name".into(), name.into());
-                event
-                    .payload
-                    .insert("description".into(), description.into());
-                if let Some(data) = data {
-                    event.payload.insert("data".into(), data.clone());
-                }
-                Some(event)
-            })
+            .filter_map(|item| self.journal_event(item, &witnesses))
             .collect()
+    }
+
+    fn journal_event(
+        &self,
+        item: &Value,
+        witnesses: &BTreeSet<CharacterId>,
+    ) -> Option<SemanticEvent> {
+        let field = |keys: &[&str]| {
+            keys.iter()
+                .find_map(|key| item.get(*key)?.as_str().filter(|s| !s.trim().is_empty()))
+        };
+        let name = field(&["name", "type", "reason_type"]).unwrap_or("UnityEvent");
+        let description = item
+            .as_str()
+            .or_else(|| field(&["text", "description", "reason_content", "reason"]))
+            .unwrap_or("");
+        let data = item.get("data").filter(|v| v.is_object());
+        if description.trim().is_empty() && data.is_none() && name == "UnityEvent" {
+            return None;
+        }
+        let observers = witnesses.iter().copied().filter(|&id| {
+            visible_to(&self.data, id) && item.as_object().is_none_or(|obj| visible_to(obj, id))
+        });
+        let mut event = SemanticEvent::new(EventKind::UnityEvent, observers);
+        event.payload.insert("name".into(), name.into());
+        event
+            .payload
+            .insert("description".into(), description.into());
+        if let Some(data) = data {
+            event.payload.insert("data".into(), data.clone());
+        }
+        Some(event)
     }
 
     pub(super) fn record_runtime_events(
@@ -93,13 +99,149 @@ impl Task {
                 turn,
                 RequestId(self.req_id),
                 &self.kind,
-                self.runtime_events(),
+                self.runtime_events()
+                    .into_iter()
+                    .map(UnityObservation::Journal)
+                    .collect(),
             )
             .map_err(|error| error.to_string())?;
         Ok(TimelineFence {
             at: timeline.anchor(),
             selection: turn.selection,
         })
+    }
+}
+
+pub(super) struct ReactionBatch(Vec<UnityObservation>);
+
+impl ReactionBatch {
+    pub(super) fn has_trigger(&self) -> bool {
+        self.0
+            .iter()
+            .any(|e| matches!(e, UnityObservation::Reaction(_)))
+    }
+}
+
+impl Task {
+    fn reaction_event(
+        item: &Map<String, Value>,
+        observers: BTreeSet<CharacterId>,
+    ) -> Option<SemanticEvent> {
+        use crate::game_context::unity_prompt::neutralize;
+        let field = |key| {
+            item.get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        };
+        let reason = field("reason_content").or_else(|| field("reason"))?;
+        let mut event = SemanticEvent::new(EventKind::UnityEvent, observers);
+        let mut text = neutralize(reason);
+        if let Some(kind) = field("reason_type") {
+            text = neutralize(&format!("[{kind}] {text}"));
+        }
+        let count = item
+            .get("count")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .min(1000);
+        if count > 1 {
+            text.push_str(&format!(" (×{count})"));
+        }
+        event.payload.insert("text".into(), Value::String(text));
+
+        Some(event)
+    }
+
+    pub(super) fn reaction_batch(
+        &self,
+        witnesses: &BTreeSet<CharacterId>,
+    ) -> Result<ReactionBatch, String> {
+        let outer;
+        let items = match self.data.get("reaction_events") {
+            Some(Value::Array(items)) => items.as_slice(),
+            None => {
+                outer = Value::Object(self.data.clone());
+                std::slice::from_ref(&outer)
+            }
+            _ => return Err("invalid reaction events".into()),
+        };
+        let mut events = Vec::new();
+        let mut visible = 0;
+        let mut trigger = None;
+        for (index, item) in items.iter().enumerate() {
+            let Some(raw) = self.journal_event(item, witnesses) else {
+                continue;
+            };
+            if visible < 24
+                && raw.observers.contains(&self.character)
+                && let Some(obj) = item.as_object()
+                && let Some(mut event) = Self::reaction_event(obj, raw.observers.clone())
+            {
+                let key = format!("unity:react:{}:{index}", self.req_id);
+                let digest = ring::digest::digest(&ring::digest::SHA256, key.as_bytes());
+                let mut id = [0; 16];
+                id.copy_from_slice(&digest.as_ref()[..16]);
+                event.id = EventId(Uuid::from_bytes(id));
+                trigger = Some(events.len());
+                visible += 1;
+                events.push(UnityObservation::Reaction(event));
+            } else {
+                events.push(UnityObservation::Journal(raw));
+            }
+        }
+        if let Some(index) = trigger
+            && let UnityObservation::Reaction(event) = &mut events[index]
+        {
+            event.id = EventId(self.req_id);
+        }
+        Ok(ReactionBatch(events))
+    }
+
+    pub(super) fn reaction_events(
+        &self,
+        audience: &ConversationAudience,
+    ) -> Result<Vec<SemanticEvent>, String> {
+        let batch = self.reaction_batch(&audience.seen_by)?;
+        if !batch.has_trigger() {
+            return Err("reaction has no visible reason".into());
+        }
+        Ok(batch
+            .0
+            .into_iter()
+            .filter_map(|e| match e {
+                UnityObservation::Reaction(event) => Some(event),
+                UnityObservation::Journal(_) => None,
+            })
+            .collect())
+    }
+
+    pub(super) fn record_reaction(
+        &self,
+        timeline: &mut SessionTimeline,
+        turn: TimelineTurn,
+        batch: ReactionBatch,
+    ) -> Result<(), String> {
+        if self.kind != "react"
+            || turn.character != self.character
+            || self.context.contains_key("hardcore_actor_memory")
+        {
+            return Err("invalid Unity reaction scope".into());
+        }
+        let trigger = batch.has_trigger();
+        let events = self
+            .runtime_events()
+            .into_iter()
+            .map(UnityObservation::Journal)
+            .chain(batch.0)
+            .collect();
+        timeline
+            .ingest_unity_runtime(turn, RequestId(self.req_id), &self.kind, events)
+            .map_err(|e| e.to_string())?;
+        if !trigger {
+            return Err("reaction has no visible reason".into());
+        }
+        Ok(())
     }
 }
 
@@ -121,6 +263,88 @@ mod tests {
         timeline
             .capture_turn(CharacterId::Kind, None, timeline.anchor())
             .unwrap()
+    }
+
+    fn react(request: &Task, timeline: &mut SessionTimeline) -> Result<(), String> {
+        let batch = request.reaction_batch(&request.runtime_witnesses())?;
+        request.record_reaction(timeline, capture(timeline), batch)
+    }
+
+    #[test]
+    fn mixed_reactions_preserve_order_visibility_and_replay() {
+        let mut timeline = SessionTimeline::new();
+        let mut request = task(json!(["ambient"]));
+        request.kind = "react".into();
+        request.data = json!({"reason":"outer","reaction_events":[
+            {"reason":"private","observers":["Crazy"]},
+            {"reason":"hit","reason_type":"Combat","count":2,"observers":["Kind"]},
+            {"reason":"hidden","observers":[]}
+        ]})
+        .as_object()
+        .unwrap()
+        .clone();
+        react(&request, &mut timeline).unwrap();
+        let at = timeline.anchor();
+        let facts = timeline.read_prefix(at).unwrap();
+        assert_eq!(facts.len(), 4);
+        assert_eq!(facts[0].draft.payload["description"], "ambient");
+        assert_eq!(facts[1].draft.payload["description"], "private");
+        assert_eq!(facts[1].draft.observers, [CharacterId::Crazy].into());
+        assert_eq!(facts[2].draft.id, EventId(request.req_id));
+        assert_eq!(facts[2].draft.payload["text"], "[Combat] hit (×2)");
+        assert!(facts[3].draft.observers.is_empty());
+        for (actor, count) in [(CharacterId::Kind, 1), (CharacterId::Crazy, 0)] {
+            let prompt = timeline
+                .capture_context(actor, ContextPosition::Latest)
+                .ok()
+                .unwrap();
+            assert_eq!(prompt.view.world_events().len(), count);
+        }
+        react(&request, &mut timeline).unwrap();
+        assert_eq!(timeline.read_prefix(timeline.anchor()).unwrap(), facts);
+        request.data["reaction_events"][0]["reason"] = json!("changed");
+        assert!(react(&request, &mut timeline).is_err());
+        assert_eq!(timeline.anchor(), at);
+    }
+
+    #[test]
+    fn no_trigger_still_records_hidden_facts_and_never_uses_outer_summary() {
+        let mut timeline = SessionTimeline::new();
+        let mut request = task(json!([]));
+        request.kind = "react".into();
+        request.data.insert("reason".into(), json!("outer"));
+        for items in [json!([]), json!([{"reason":"other","observers":["Crazy"]}])] {
+            request.req_id = Uuid::new_v4();
+            request.data.insert("reaction_events".into(), items);
+            assert!(react(&request, &mut timeline).is_err());
+        }
+        let facts = timeline.read_prefix(timeline.anchor()).unwrap();
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].draft.observers, [CharacterId::Crazy].into());
+        assert_eq!(facts[0].draft.payload["description"], "other");
+    }
+
+    #[test]
+    fn reaction_budget_limits_only_the_prompt() {
+        let mut timeline = SessionTimeline::new();
+        let mut request = task(json!([]));
+        request.kind = "react".into();
+        let items = (0..26)
+            .map(|i| json!({"reason":format!("hit-{i}")}))
+            .collect();
+        request
+            .data
+            .insert("reaction_events".into(), Value::Array(items));
+        react(&request, &mut timeline).unwrap();
+        let facts = timeline.read_prefix(timeline.anchor()).unwrap();
+        assert_eq!(facts.len(), 26);
+        assert_eq!(facts[23].draft.id, EventId(request.req_id));
+        assert_eq!(facts[25].draft.payload["description"], "hit-25");
+        let prompt = timeline
+            .capture_context(CharacterId::Kind, ContextPosition::Latest)
+            .ok()
+            .unwrap();
+        assert_eq!(prompt.view.world_events().len(), 24);
     }
 
     #[test]
