@@ -2122,6 +2122,38 @@ mod api_acceptance {
     }
 
     #[test]
+    #[ignore = "requires an isolated populated profile with selected native retrieval workers"]
+    fn sandbox_startup_to_first_visible_history() {
+        let _exclusive = crate::CORE_TEST_MUTEX.blocking_lock();
+        let directory = std::path::PathBuf::from(std::env::var_os("NEUROMITA_TEST_STARTUP_COPY").unwrap());
+        assert!(directory.join(".startup-test-copy").is_file());
+        let (send, receive) = mpsc::channel();
+        let started = Instant::now();
+        let _runtime = DesktopRuntime::spawn_with_capture(directory, None, None, move |update| {
+            match &update {
+                Update::Connected(_) => eprintln!("core connected {:?}", started.elapsed()),
+                Update::Snapshot(_, snapshot) => eprintln!("history published {:?} count={}", started.elapsed(), snapshot.messages.len()),
+                _ => {}
+            }
+            let _ = send.send(update);
+        }).unwrap();
+        let mut state = State::fixture();
+        state.preview = false;
+        state.page = Page::Sandbox;
+        let mut rt = Runtime::new(state, super::super::view, (1120.0, 680.0), Env::new(true, 1.0));
+        rt.add_font(include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
+        wait_for(&mut rt, &receive, |state| state.chat.conversation().snapshot()
+            .is_some_and(|snapshot| !snapshot.messages.is_empty()));
+        let snapshot = rt.state.chat.conversation().snapshot().unwrap();
+        assert!(snapshot.messages.iter().any(|message| {
+            rt.presented(&message.event_id.0.to_string()).is_some_and(|(bounds, _)| {
+                bounds[3] > 0.0 && bounds[1] < 680.0 && bounds[1] + bounds[3] > 0.0
+            })
+        }));
+        eprintln!("history visible {:?}", started.elapsed());
+    }
+
+    #[test]
     fn desktop_publishes_settings_before_worker_catalog() {
         let _exclusive = crate::CORE_TEST_MUTEX.blocking_lock();
         let profile = Profile(std::env::temp_dir().join(format!(

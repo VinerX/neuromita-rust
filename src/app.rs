@@ -976,22 +976,7 @@ impl ApplicationLifecycle {
             .native_knowledge
             .0
             .clone();
-        let knowledge = match native_knowledge.clone() {
-            None => Ok(knowledge),
-            Some(selection) => {
-                let result = match ai_hub_native.as_ref() {
-                    Some(native) => native.knowledge_retrieval(selection).await,
-                    None => Err(EmbeddingError::Configuration(
-                        "Native AI Hub unavailable".into(),
-                    )),
-                };
-                if let Err(error) = &result {
-                    tracing::warn!(%error, "selected native knowledge unavailable at startup");
-                }
-                result
-            }
-        };
-        let knowledge = KnowledgeRuntime::new(knowledge, native_knowledge, {
+        let authority: Arc<crate::knowledge::semantic_memory::DispatchAuthority> = {
             let timeline = Arc::clone(&timeline);
             #[cfg(feature = "sqlite-system")]
             let repository = timeline
@@ -1021,7 +1006,11 @@ impl ApplicationLifecycle {
                     .map_err(|error| EmbeddingError::Transport(error.to_string()))?
                 })
             })
-        })?;
+        };
+        let knowledge = match native_knowledge.clone() {
+            Some(selection) => KnowledgeRuntime::pending(selection, authority),
+            None => KnowledgeRuntime::new(Ok(knowledge), None, authority)?,
+        };
         // A stable speech boundary is needed even if no worker was installed at
         // startup. The worker may appear or change after settings are edited.
         let live_speech = ai_hub_native.as_ref().map(|native| {
@@ -1107,6 +1096,15 @@ impl ApplicationLifecycle {
         }
         let generator = Arc::new(generator);
         let knowledge = Arc::new(knowledge);
+        if let Some(selection) = native_knowledge {
+            let native = ai_hub_native.clone();
+            owners.push(knowledge.start_loading(async move {
+                match native {
+                    Some(native) => native.knowledge_retrieval(selection).await,
+                    None => Err(EmbeddingError::Configuration("Native AI Hub unavailable".into())),
+                }
+            }).await);
+        }
         for id in CharacterId::ALL {
             let (memory_updates, context_updates) = {
                 let timeline = timeline.lock().expect("timeline lock poisoned");

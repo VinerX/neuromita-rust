@@ -59,6 +59,43 @@ impl KnowledgeRuntime {
         })
     }
 
+    pub(crate) fn pending(selection: NativeKnowledgeSelection, authority: Arc<DispatchAuthority>) -> Self {
+        Self {
+            state: RwLock::new(KnowledgeRuntimeState {
+                current: None,
+                selection: Some(selection),
+                failure: None,
+            }),
+            authority: Some(authority),
+            failure_view: watch::channel(None).0,
+        }
+    }
+
+    /// Hand off the write lease before publishing Core. Only retrieval consumers
+    /// wait for the models, including a request admitted during cold startup.
+    pub(crate) async fn start_loading(
+        self: &Arc<Self>,
+        load: impl Future<Output = Result<KnowledgeRetrieval, EmbeddingError>> + Send + 'static,
+    ) -> tokio::task::JoinHandle<()> {
+        let runtime = self.clone();
+        let (locked, acquired) = tokio::sync::oneshot::channel();
+        let worker = tokio::spawn(async move {
+            let mut state = runtime.transition().await;
+            if locked.send(()).is_err() {
+                return;
+            }
+            match load.await.and_then(|retrieval| runtime.bind(retrieval)) {
+                Ok(retrieval) => state.current = Some(retrieval),
+                Err(error) => {
+                    tracing::warn!(%error, "selected native knowledge unavailable at startup");
+                    state.failure = Some(error.to_string());
+                }
+            }
+        });
+        let _ = acquired.await;
+        worker
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test(initial: Arc<KnowledgeRetrieval>) -> Self {
         Self {
@@ -167,6 +204,38 @@ impl Drop for KnowledgeTransition<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cold_start_holds_only_retrieval_and_publishes_failure_without_fallback() {
+        use crate::{knowledge::retrieval_fusion::FusionMode, settings::InstalledWorkerReference};
+        let selected = NativeKnowledgeSelection {
+            embedding: InstalledWorkerReference { model_id: "missing".into(), package_id: "semantic".into() },
+            cache_entries: 128,
+            fusion: FusionMode::VectorOnly,
+            reranker: None,
+        };
+        let runtime = Arc::new(KnowledgeRuntime::pending(selected.clone(),
+            Arc::new(|_, _| Box::pin(async { Err(EmbeddingError::StaleKnowledge) }))));
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let worker = runtime.start_loading(async {
+            wait.await.unwrap();
+            Err(EmbeddingError::Configuration("cold failure".into()))
+        }).await;
+        assert!(runtime.native_failure().is_none());
+        assert!(runtime.try_read().is_none());
+        let readers = runtime.clone();
+        let read = tokio::spawn(async move { readers.read().await.is_err() });
+        let private = runtime.clone();
+        let private_read = tokio::spawn(async move { private.private_models().await.is_err() });
+        tokio::task::yield_now().await;
+        assert!(!read.is_finished() && !private_read.is_finished());
+        release.send(()).unwrap();
+        worker.await.unwrap();
+        assert!(read.await.unwrap() && private_read.await.unwrap());
+        let (failed, reason) = runtime.native_failure().unwrap();
+        assert_eq!(failed, selected);
+        assert!(reason.contains("cold failure"));
+    }
 
     #[tokio::test]
     async fn transition_waits_for_all_retrieval_leases_and_does_not_fallback() {
