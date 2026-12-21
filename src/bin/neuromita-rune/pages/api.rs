@@ -322,7 +322,12 @@ fn generation(s: &State, wide: bool, layer: &mut Vec<El>) -> El {
             "stream" => row().key(key).w_full().h(40.0).items_center().gap(8.0).child(checkbox(s,"api-stream-value".into(),Flag::Stream,enabled)).child(label(s.t(tr::settings_on()),12.0,400.0,TEXT)),
             _ => input(s,if p.id=="timeout" {Field::Timeout}else{Field::Retries},&key,&title,p.default_value.into(),enabled),
         };
-        rows = rows.child(row().key(format!("api-parameter-{}",p.id)).w_full().min_h(60.0).py(10.0).gap(16.0).items_center()
+        let hint = if p.id == "max_retries" {
+            s.t(neuromita::localization::i18n("rune.help.retries", "Число повторов после первой попытки. При значении 2 возможны три попытки. Повторяются временные сбои, например HTTP 503. Ошибка ключа повтором не исправляется."))
+        } else {
+            s.t(p.description.clone())
+        };
+        rows = rows.child(row().help(hint).key(format!("api-parameter-{}",p.id)).w_full().min_h(60.0).py(10.0).gap(16.0).items_center()
             .child(col().grow(1.0).min_w(0.0).gap(4.0).child(sk::ink(title).wrap()).child(sk::hint(s.t(p.description.clone()))))
             .child(col().w(180.0).child(field_control)));
     }

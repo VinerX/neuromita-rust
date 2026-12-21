@@ -3565,6 +3565,32 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
     }
 
     #[test]
+    fn rag_mode_hover_explains_fusion_without_selecting_it() {
+        let _exclusive = crate::CORE_TEST_MUTEX.blocking_lock();
+        let profile = Profile(std::env::temp_dir().join(format!("rune-rag-hover-{}", uuid::Uuid::new_v4())));
+        std::fs::create_dir(&profile.0).unwrap();
+        let (mut rt, rx) = open(&profile);
+        wait_for(&mut rt, &rx, |s| s.selection.is_some() && s.settings.is_some());
+        rt.update_if(|s, _| {
+            s.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Models));
+            s.set_settings_section_open("models-rag", true);
+            true
+        });
+        rt.frame(0.016);
+        rt.settle_all();
+        rt.frame(0.016);
+        rt.update_if(|_, tx| { tx.scroll_into_view("models-rag-Fusion"); true });
+        rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+        let before = rt.state.settings.as_ref().unwrap().values.history_generation.mode;
+        let (x, y) = rt.find("models-rag-Fusion").unwrap();
+        rt.pointer_move(x, y);
+        for _ in 0..24 { rt.frame(0.05); }
+        let (hint, _) = rt.help_tooltip().expect("Fusion help");
+        assert!(hint.contains("по смыслу") || hint.contains("semantic search"), "{hint}");
+        assert_eq!(rt.state.settings.as_ref().unwrap().values.history_generation.mode, before);
+    }
+
+    #[test]
     fn rag_topic_controls_survive_profile_reopen() {
         use neuromita::settings::{HistoryGenerationMode, SettingsArea};
 

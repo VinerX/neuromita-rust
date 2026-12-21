@@ -12,6 +12,8 @@
   "src/bin/neuromita-rune/pages/sandbox/messages.rs",
   "src/bin/neuromita-rune/pages/settings.rs",
   "src/bin/neuromita-rune/pages/standard.rs",
+  "src/bin/neuromita-rune/pages/standard/rag_help.rs",
+  "src/bin/neuromita-rune/pages/api.rs",
   "src/bin/neuromita-rune/sandbox_diagnostics.rs",
   "src/bin/neuromita-rune/sandbox_diagnostics/retrieval.rs",
   "src/bin/neuromita-rune/strings.rs",

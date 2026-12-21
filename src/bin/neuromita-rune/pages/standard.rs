@@ -3,6 +3,7 @@ use super::super::{settings_kit as sk, standard_state::{Number, ModelsEdit, Stan
 use neuromita::{localization::i18n, presentation::{ReleaseLoadState}, settings::{AppSettings,HistoryGenerationMode,HistoryQueryRole}, updater::check::{NativeUpdateResult as U,NativeDownloadResult as D}};
 use rune::{El,col,row};
 mod reminders;
+mod rag_help;
 mod beats;
 mod web_tools;
 pub(super) mod dataset;
@@ -26,7 +27,12 @@ fn models_toggle(s:&State,key:&str,title:String,on:bool,enabled:bool,edit:Models
 pub(super) fn number(s:&State,f:Number,title:String)->El{
     let Some(read)=s.number_read(f)else{return sk::hint(s.t(strings::settings_waiting()));};
     let stamp=read.stamp;
-    row().w_full().min_h(40.0).gap(10.0).items_center().child(sk::ink(title.clone()).grow(1.0).wrap())
+    let label = sk::ink(title.clone()).grow(1.0).wrap();
+    let label = match rag_help::number(s, f) {
+        Some(help) => label.help(help),
+        None => label,
+    };
+    row().w_full().min_h(40.0).gap(10.0).items_center().child(label)
         .child(sk::spinbox_scoped(read.editor,f.key(),&title,read.enabled,move|s:&mut State|s.standard_number_editor_at(stamp,f),move|s:&mut State,step|s.standard_number_at(stamp,f,step)))
 }
 fn dialogue_limit(s: &State, values: &AppSettings, field: Number, title: String) -> El {
@@ -243,7 +249,7 @@ fn knowledge_model(
         disabled:!picker.enabled, render_option:None,
     }.build(picker.picker, move|s:&mut State|s.knowledge_picker_at(stamp,service), move|s:&mut State,id,_| {
         if let Some(choice)=models.iter().find(|choice|choice.key==id) { s.choose_knowledge_model(stamp,service,&choice.reference); }
-    }, &super::super::theme::kit(), layer))
+    }, &super::super::theme::kit(), layer)).help(rag_help::model(s, reranker))
 
 }
 
@@ -264,7 +270,7 @@ fn knowledge_policy(s: &State, selection: &neuromita::settings::NativeKnowledgeS
             let selected = std::mem::discriminant(&selection.fusion) == std::mem::discriminant(&fusion);
             let expected = selection.clone();
             let next = neuromita::settings::NativeKnowledgeSelection { fusion, ..selection.clone() };
-            sk::button_enabled(&format!("rag-fusion-{key}"), title, None, selected, enabled && !selected, std::convert::identity)
+            sk::button_enabled(&format!("rag-fusion-{key}"), title, None, selected, enabled && !selected, |el| el.help(rag_help::policy(s, fusion)))
                 .on_press(move |s: &mut State| s.configure_knowledge_at(stamp, &expected, next.clone())).build()
         })))
         .child(number(s, Number::RagCache, s.t(i18n("rune.controls.cache-size", "Размер кеша эмбеддингов"))));
@@ -367,7 +373,7 @@ fn history_query_tail(s: &State, v: &AppSettings) -> El {
 
 pub fn models(s:&State,v:&AppSettings,layer:&mut Vec<El>)->El{
     let history=v.history_generation;let stamp=s.standard_stamp(StandardSurface::Rag);let modes=[(HistoryGenerationMode::Off,"Off"),(HistoryGenerationMode::Keyword,"Keyword"),(HistoryGenerationMode::Fts,"FTS"),(HistoryGenerationMode::Vector,"Vector"),(HistoryGenerationMode::Fusion,"Fusion")];
-    let rag=col().gap(8.0).child(sk::ink(local(s,"Режим поиска по истории","History retrieval mode"))).child(row().gap(6.0).children(modes.into_iter().map(|(mode,title)|{let available=s.standard_editable()&&super::super::features::knowledge::KnowledgeFeature::mode_available(mode,history.mode,v.native_knowledge.0.is_some());sk::button_enabled(&format!("models-rag-{title}"),title.into(),None,mode==history.mode,available, std::convert::identity).on_press(move|s:&mut State|if available{s.knowledge_mode_at(stamp,history.mode,mode);}).build()})))
+    let rag=col().gap(8.0).child(sk::ink(local(s,"Режим поиска по истории","History retrieval mode"))).child(row().gap(6.0).children(modes.into_iter().map(|(mode,title)|{let available=s.standard_editable()&&super::super::features::knowledge::KnowledgeFeature::mode_available(mode,history.mode,v.native_knowledge.0.is_some());sk::button_enabled(&format!("models-rag-{title}"),title.into(),None,mode==history.mode,available, std::convert::identity).on_press(move|s:&mut State|if available{s.knowledge_mode_at(stamp,history.mode,mode);}).build().help(rag_help::mode(s, mode))})))
         .child(number(s,Number::Results,local(s,"Макс. результатов RAG","Maximum RAG results")))
         .child(number(s,Number::Content,local(s,"Символов на результат","Characters per result")))
         .child(number(s,Number::Window,local(s,"Активные сообщения","Active messages")))
