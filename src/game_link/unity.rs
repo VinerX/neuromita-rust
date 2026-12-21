@@ -907,6 +907,13 @@ impl Task {
                     self.attach_turn_observation(api, session, &mut context)?;
                     text
                 };
+                let fence = {
+                    let mut timeline = api.timeline.lock().map_err(|_| "timeline poisoned")?;
+                    match runtime_turn {
+                        Some(turn) => self.record_runtime_events(&mut timeline, turn)?,
+                        None => TimelineFence { at: timeline.anchor(), selection: timeline.selection() },
+                    }
+                };
                 let mut message = ConversationMessage::new(
                     unity_id(self.req_id),
                     ConversationSpeaker::Player,
@@ -918,13 +925,6 @@ impl Task {
                 if drawing && !durable.is_some_and(|(_, exists)| exists) {
                     self.attach_easel_drawing(api, &mut message)?;
                 }
-                let fence = {
-                    let mut timeline = api.timeline.lock().map_err(|_| "timeline poisoned")?;
-                    match runtime_turn {
-                        Some(turn) => self.record_runtime_events(&mut timeline, turn)?,
-                        None => TimelineFence { at: timeline.anchor(), selection: timeline.selection() },
-                    }
-                };
                 let reply = ReplyRequest::new(self.character, message.id, source)
                     .with_audience(audience)
                     .with_game_context(context);
@@ -960,7 +960,7 @@ impl Task {
             "react" => {
                 let event_id = EventId(self.req_id);
                 if let Some(turn) = runtime_turn {
-                    let batch = self.reaction_batch(&self.runtime_witnesses())?;
+                    let batch = self.sandbox_reaction_batch()?;
                     if batch.has_trigger() {
                         self.attach_turn_observation(api, session, &mut context)?;
                     }

@@ -7,7 +7,7 @@ use crate::{
 use std::collections::BTreeSet;
 
 impl Task {
-    pub(super) fn runtime_witnesses(&self) -> BTreeSet<CharacterId> {
+    fn runtime_witnesses(&self) -> BTreeSet<CharacterId> {
         let Some(dialogue) = self.context.get("dialogue").and_then(Value::as_object) else {
             return self.audience().seen_by;
         };
@@ -153,9 +153,19 @@ impl Task {
         Some(event)
     }
 
-    pub(super) fn reaction_batch(
+    pub(super) fn sandbox_reaction_batch(&self) -> Result<ReactionBatch, String> {
+        let ambient = self
+            .runtime_events()
+            .into_iter()
+            .map(UnityObservation::Journal)
+            .collect();
+        self.reaction_batch(&self.runtime_witnesses(), ambient)
+    }
+
+    fn reaction_batch(
         &self,
         witnesses: &BTreeSet<CharacterId>,
+        mut events: Vec<UnityObservation>,
     ) -> Result<ReactionBatch, String> {
         let outer;
         let items = match self.data.get("reaction_events") {
@@ -166,7 +176,6 @@ impl Task {
             }
             _ => return Err("invalid reaction events".into()),
         };
-        let mut events = Vec::new();
         let mut visible = 0;
         let mut trigger = None;
         for (index, item) in items.iter().enumerate() {
@@ -202,7 +211,7 @@ impl Task {
         &self,
         audience: &ConversationAudience,
     ) -> Result<Vec<SemanticEvent>, String> {
-        let batch = self.reaction_batch(&audience.seen_by)?;
+        let batch = self.reaction_batch(&audience.seen_by, Vec::new())?;
         if !batch.has_trigger() {
             return Err("reaction has no visible reason".into());
         }
@@ -229,14 +238,8 @@ impl Task {
             return Err("invalid Unity reaction scope".into());
         }
         let trigger = batch.has_trigger();
-        let events = self
-            .runtime_events()
-            .into_iter()
-            .map(UnityObservation::Journal)
-            .chain(batch.0)
-            .collect();
         timeline
-            .ingest_unity_runtime(turn, RequestId(self.req_id), &self.kind, events)
+            .ingest_unity_runtime(turn, RequestId(self.req_id), &self.kind, batch.0)
             .map_err(|e| e.to_string())?;
         if !trigger {
             return Err("reaction has no visible reason".into());
@@ -266,7 +269,7 @@ mod tests {
     }
 
     fn react(request: &Task, timeline: &mut SessionTimeline) -> Result<(), String> {
-        let batch = request.reaction_batch(&request.runtime_witnesses())?;
+        let batch = request.sandbox_reaction_batch()?;
         request.record_reaction(timeline, capture(timeline), batch)
     }
 
@@ -287,6 +290,9 @@ mod tests {
         let at = timeline.anchor();
         let facts = timeline.read_prefix(at).unwrap();
         assert_eq!(facts.len(), 4);
+        assert!(facts.windows(2).all(|pair| {
+            pair[0].draft.occurred_at_unix_ms <= pair[1].draft.occurred_at_unix_ms
+        }));
         assert_eq!(facts[0].draft.payload["description"], "ambient");
         assert_eq!(facts[1].draft.payload["description"], "private");
         assert_eq!(facts[1].draft.observers, [CharacterId::Crazy].into());
