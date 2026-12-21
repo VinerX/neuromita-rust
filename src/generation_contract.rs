@@ -92,6 +92,7 @@ pub struct ProviderReply {
 /// Best-effort synchronous observation at the provider boundary. Observer
 /// failures are not represented here and cannot change the generation result.
 pub trait GenerationObserver: Send {
+    fn retry_scheduled(&mut self, _status: Option<u16>, _next: usize, _total: u8, _delay_ms: u64) {}
     fn request_prepared(&mut self, _request: PreparedRequest) {}
     fn response_received(&mut self, _response: ProviderReply) {}
     fn stream_body_started(&mut self) {}

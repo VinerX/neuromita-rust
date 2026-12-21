@@ -19,7 +19,7 @@ use crate::{
     knowledge::{
         document_generation::select_for_generation as select_document_generation,
         continuity::MailboxTopic,
-        generation_fusion::{GenerationRetrieval, select_lexical_generation},
+        generation_fusion::{GenerationRetrieval, select_lexical_generation, select_private_generation},
         history_generation::render_archived_history_evidence,
         history_retrieval::{
             HistorySearchConfig, SemanticHistorySearchConfig, search_archived_history,
@@ -298,13 +298,33 @@ impl MessageHandler {
                     TurnIntent::Reply(id) | TurnIntent::React(id) => Some(id),
                     TurnIntent::Initiate => None,
                 };
-                // Template indexes cannot authorize private Hardcore evidence.
-                let (history_window, selected) = if exact.is_some() || !profile.knowledge_enabled {
+                let history_policy = settings.values.history_generation;
+                let (history_window, selected) = if !profile.knowledge_enabled {
                     let window = profile.history_message_limit.map(|limit| HistoryWindow::capture(&context.view, focus, limit));
                     (window, None)
+                } else if let Some(scope) = exact {
+                    if context.actor_key() != owner.key() || owner.session() != scope.session_id
+                        || context.character_id != scope.character_id
+                        || context.turn.selection.branch_id != scope.branch_id
+                        || context.view.branch != scope.branch_id
+                        || context.view.through != context.turn.context_head
+                    {
+                        return Err(GenerationError::Response("Hardcore history scope changed".into()));
+                    }
+                    if matches!(history_policy.mode, HistoryGenerationMode::Keyword | HistoryGenerationMode::Fts) {
+                        let window = HistoryWindow::capture(&context.view, focus, usize::from(history_policy.active_messages));
+                        let tail = history_policy.query_tail.unwrap_or(crate::settings::HistoryQueryTail {
+                            messages: 0, ..Default::default()
+                        });
+                        let query = LlmConversation::history_query(&context, &window, focus, tail, None);
+                        let selected = select_private_generation(&context, &window, &query, history_policy)
+                            .map_err(|error| GenerationError::Response(format!("private history retrieval failed: {error}")))?;
+                        (selected.is_some().then_some(window), selected)
+                    } else {
+                        (None, None)
+                    }
                 } else {
                     let knowledge = self.knowledge.read().await.map_err(|error| GenerationError::Response(format!("knowledge runtime unavailable: {error}")))?;
-                    let history_policy = settings.values.history_generation;
                     let history_window = (history_policy.mode != HistoryGenerationMode::Off).then(|| {
                         HistoryWindow::capture(&context.view, focus, usize::from(history_policy.active_messages))
                     });
@@ -430,14 +450,6 @@ impl MessageHandler {
                             }
                         }
                     }
-                    if history_window.is_some() {
-                        let latest = character.memories().await.map_err(|error| {
-                            GenerationError::Response(format!("history selection check failed: {error}"))
-                        })?;
-                        if latest.anchor() != context.anchor {
-                            return Err(GenerationError::Response("history Timeline prefix changed during retrieval".into()));
-                        }
-                    }
                     drop(knowledge);
                     if let Some(source) = settings.values.document_generation.sources.get(&context.character_id) {
                         let source = source.clone();
@@ -464,6 +476,14 @@ impl MessageHandler {
                     }
                     (history_window, selected)
                 };
+                if profile.knowledge_enabled && history_window.is_some() {
+                    let latest = character.memories().await.map_err(|error| {
+                        GenerationError::Response(format!("history selection check failed: {error}"))
+                    })?;
+                    if latest.anchor() != context.anchor {
+                        return Err(GenerationError::Response("history Timeline prefix changed during retrieval".into()));
+                    }
+                }
                 let mut tools = settings.values.tools.clone();
                 if !profile.tools_enabled {
                     tools.enabled = false;
@@ -802,6 +822,14 @@ struct RecordObserver<'a> {
 }
 
 impl GenerationObserver for RecordObserver<'_> {
+    fn retry_scheduled(&mut self, status: Option<u16>, next: usize, total: u8, delay_ms: u64) {
+        tracing::warn!(
+            target: "neuromita::diagnostics::provider",
+            request_id = %self.record.snapshot().metadata.id, http_status = status, next_attempt = next,
+            max_attempts = total, delay_ms, "provider retry scheduled"
+        );
+    }
+
     fn request_prepared(&mut self, request: PreparedRequest) {
         if let Some(capture) = &mut self.capture {
             capture.request_prepared(request.clone());

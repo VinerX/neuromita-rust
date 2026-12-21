@@ -72,6 +72,7 @@ fn provider_request_error(error: reqwest::Error) -> GenerationError {
 async fn send_with_retry(
     request: reqwest::RequestBuilder,
     retries: u8,
+    observer: &mut dyn GenerationObserver,
     permission: Option<super::VirtualPrompt<'_>>,
 ) -> Result<reqwest::Response, GenerationError> {
     if retries > MAX_RETRIES {
@@ -101,13 +102,16 @@ async fn send_with_retry(
                     .map(|seconds| seconds.saturating_mul(1000).min(2000))
                     .unwrap_or(retry_delay(attempt));
                 drop(response);
+                observer.retry_scheduled(Some(status.as_u16()), attempt + 2, retries + 1, delay);
                 tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
             }
             Err(error) => {
                 if attempt == usize::from(retries) || !error.is_connect() {
                     return Err(provider_request_error(error));
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(retry_delay(attempt))).await;
+                let delay = retry_delay(attempt);
+                observer.retry_scheduled(None, attempt + 2, retries + 1, delay);
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
             }
         }
     }
@@ -122,7 +126,7 @@ pub(crate) async fn send_json(
     metadata: impl Fn(&[u8]) -> ResponseMetadata,
 ) -> Result<Vec<u8>, GenerationError> {
     let started = Instant::now();
-    let mut response = match send_with_retry(request, retries, permission).await {
+    let mut response = match send_with_retry(request, retries, observer, permission).await {
         Ok(response) => response,
         Err(error) => {
             observer.failed(&error);
@@ -244,7 +248,7 @@ pub(crate) async fn send_sse(
     requires_done: bool,
 ) -> Result<StreamResult, GenerationError> {
     let started = Instant::now();
-    let mut response = match send_with_retry(request, retries, None).await {
+    let mut response = match send_with_retry(request, retries, observer, None).await {
         Ok(response) => response,
         Err(error) => {
             observer.failed(&error);

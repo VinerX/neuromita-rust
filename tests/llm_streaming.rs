@@ -114,7 +114,8 @@ async fn run_stream(
     let endpoint = format!("http://{}/", listener.local_addr().unwrap());
     let selected = protocol;
     let server = tokio::spawn(async move {
-        for i in 0..(if retry { 2 } else { 1 }) {
+        let failures = if !retry { 0 } else if selected.is_none() { 2 } else { 1 };
+        for i in 0..=failures {
             let (socket, _) = timeout(Duration::from_secs(5), listener.accept())
                 .await
                 .unwrap()
@@ -126,7 +127,7 @@ async fn run_stream(
             } else {
                 assert_eq!(request["stream"], true);
             }
-            if retry && i == 0 {
+            if i < failures {
                 let status = if selected == Some(OpenAiProtocol::Responses) {
                     "429 Too Many Requests"
                 } else {
@@ -270,6 +271,11 @@ async fn chat_completions_responses_and_gemini_stream_to_request_snapshots() {
 #[tokio::test]
 async fn truncated_stream_rejects_response_without_acceptance() {
     run_stream(Some(OpenAiProtocol::Compatible), true, false, false, false).await;
+}
+
+#[tokio::test]
+async fn gemini_recovers_on_third_attempt_after_two_503s() {
+    run_stream(None, false, true, false, false).await;
 }
 
 #[tokio::test]

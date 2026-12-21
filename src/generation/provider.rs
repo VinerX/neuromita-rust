@@ -550,6 +550,10 @@ struct AttemptObserver<'a> {
     body_started: bool,
 }
 impl GenerationObserver for AttemptObserver<'_> {
+    fn retry_scheduled(&mut self, status: Option<u16>, next: usize, total: u8, delay_ms: u64) {
+        self.inner.retry_scheduled(status, next, total, delay_ms);
+    }
+
     fn request_prepared(&mut self, request: PreparedRequest) { self.inner.request_prepared(request); }
     fn response_received(&mut self, response: ProviderReply) { self.inner.response_received(response); }
     fn stream_body_started(&mut self) { self.body_started = true; self.inner.stream_body_started(); }
