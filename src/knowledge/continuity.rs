@@ -10,10 +10,6 @@ use crate::{
     timeline::{domain::MessageRole, selection::TimelineTurn, view::MitaView},
 };
 
-const TURNS: u8 = 4;
-const CAPACITY: usize = 4;
-const DECAY: f64 = 0.7;
-
 #[derive(Clone)]
 struct Reference {
     key: RetrievalKey,
@@ -109,10 +105,13 @@ impl Topic {
         retrieval: GenerationRetrieval<'_>,
         hits: &mut Vec<FusedHit>,
     ) -> Result<(), GenerationFusionError> {
+        let policy = self.policy.continuity;
+        let capacity = usize::from(policy.max_records);
+        let decay = f64::from(policy.decay_percent) / 100.0;
         let previous = std::mem::take(&mut self.refs);
         self.refs = hits
             .iter()
-            .take(CAPACITY)
+            .take(capacity)
             .map(|h| Reference {
                 key: h.key.clone(),
                 score: h.score,
@@ -127,11 +126,11 @@ impl Topic {
         let mut retained = 0;
         for mut old in previous {
             old.age += 1;
-            let quota = (CAPACITY as f64 * DECAY.powi(i32::from(old.age))).ceil() as usize;
-            if old.age >= TURNS
+            let quota = (capacity as f64 * decay.powi(i32::from(old.age))).ceil() as usize;
+            if old.age >= policy.turns
                 || retained >= quota
                 || hits.len() >= retrieval.bounds.limit
-                || self.refs.len() >= CAPACITY
+                || self.refs.len() >= capacity
                 || hits.iter().any(|h| h.key == old.key)
             {
                 continue;
@@ -170,7 +169,7 @@ impl Topic {
                 }
                 _ => continue,
             };
-            old.score *= DECAY;
+            old.score *= decay;
             hits.push(FusedHit {
                 key: old.key.clone(),
                 content,

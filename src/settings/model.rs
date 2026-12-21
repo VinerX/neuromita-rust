@@ -346,6 +346,44 @@ pub enum HistoryGenerationMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+pub struct HistoryContinuity {
+    pub enabled: bool,
+    pub turns: u8,
+    pub max_records: u8,
+    pub decay_percent: u8,
+}
+
+impl Default for HistoryContinuity {
+    fn default() -> Self {
+        Self { enabled: true, turns: 4, max_records: 4, decay_percent: 70 }
+    }
+}
+
+impl HistoryContinuity {
+    pub const MAX_TURNS: u8 = 20;
+    pub const MAX_RECORDS: u8 = 8;
+    pub const MIN_DECAY: u8 = 10;
+    pub const MAX_DECAY: u8 = 95;
+
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn validate(self) -> Result<(), SettingsError> {
+        if !(1..=Self::MAX_TURNS).contains(&self.turns)
+            || !(1..=Self::MAX_RECORDS).contains(&self.max_records)
+            || !(Self::MIN_DECAY..=Self::MAX_DECAY).contains(&self.decay_percent)
+        {
+            return Err(SettingsError::Validation(
+                "history continuity requires 1..=20 turns, 1..=8 references and 10..=95 percent retention".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct HistoryGenerationSettings {
     pub mode: HistoryGenerationMode,
     pub max_results: u8,
@@ -354,6 +392,8 @@ pub struct HistoryGenerationSettings {
     pub active_messages: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub query_tail: Option<HistoryQueryTail>,
+    #[serde(skip_serializing_if = "HistoryContinuity::is_default")]
+    pub continuity: HistoryContinuity,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -396,6 +436,7 @@ impl Default for HistoryGenerationSettings {
             max_content_chars: 600,
             active_messages: 8,
             query_tail: None,
+            continuity: HistoryContinuity::default(),
         }
     }
 }
@@ -410,6 +451,7 @@ impl HistoryGenerationSettings {
                 "history generation requires 1..=8 results, 64..=1200 characters and 1..=64 active messages".into(),
             ));
         }
+        self.continuity.validate()?;
         if let Some(tail) = self.query_tail
             && (tail.messages > HistoryQueryTail::MAX_MESSAGES
                 || !(1..=HistoryQueryTail::MAX_CHARS_PER_MESSAGE)

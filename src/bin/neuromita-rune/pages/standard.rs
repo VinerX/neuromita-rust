@@ -300,6 +300,33 @@ fn knowledge_policy(s: &State, selection: &neuromita::settings::NativeKnowledgeS
     body
 }
 
+fn history_continuity(s: &State, v: &AppSettings) -> El {
+    let history = v.history_generation;
+    let topic = history.continuity;
+    if history.mode == HistoryGenerationMode::Off {
+        return rune::el();
+    }
+    if !super::super::features::knowledge::KnowledgeFeature::joint_search(history.mode, v.native_knowledge.0.is_some()) {
+        return sk::hint(s.t(i18n("rune.controls.rag-topic-mode", "Для удержания темы выберите Vector или Fusion с моделью эмбеддингов либо Keyword или FTS без неё.")));
+    }
+    let mut body = col().w_full().gap(8.0).child(models_toggle(
+        s,
+        "rag-topic-enabled",
+        s.t(i18n("rune.controls.rag-topic", "Удерживать тему при уточнениях")),
+        topic.enabled,
+        true,
+        ModelsEdit::TopicEnabled { observed: topic.enabled },
+    ));
+    if topic.enabled {
+        body = body
+            .child(number(s, Number::RagTopicTurns, s.t(i18n("rune.controls.rag-topic-turns", "Ходов с учётом первого ответа"))))
+            .child(number(s, Number::RagTopicRecords, s.t(i18n("rune.controls.rag-topic-records", "Максимум источников по теме"))))
+            .child(number(s, Number::RagTopicDecay, s.t(i18n("rune.controls.rag-topic-decay", "Оставшийся вес после каждого хода, %"))))
+            .child(sk::hint(s.t(i18n("rune.controls.rag-topic-hint", "Сначала идут новые результаты. Для прежних источников действует общий лимит поиска."))));
+    }
+    body
+}
+
 fn history_query_tail(s: &State, v: &AppSettings) -> El {
     let history = v.history_generation;
     let enabled = history.mode != HistoryGenerationMode::Off;
@@ -345,6 +372,7 @@ pub fn models(s:&State,v:&AppSettings,layer:&mut Vec<El>)->El{
         .child(number(s,Number::Content,local(s,"Символов на результат","Characters per result")))
         .child(number(s,Number::Window,local(s,"Активные сообщения","Active messages")))
         .child(history_query_tail(s, v))
+        .child(history_continuity(s, v))
         .child(knowledge_model(s, v, neuromita::ai_runtime::AiService::Embedding, layer))
         .child(knowledge_model(s, v, neuromita::ai_runtime::AiService::Reranker, layer))
         .child(v.native_knowledge.0.as_ref().map(|selection| knowledge_policy(s, selection)).unwrap_or_else(rune::el))

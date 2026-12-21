@@ -3,7 +3,7 @@ use super::{settings_state::Edit, state::{Connection,State}, components::scoped_
 use neuromita::{
     ai_runtime::AiService,
     retrieval_contract::FusionMode,
-    settings::{HistoryQueryRole, HistoryQueryTail, NativeKnowledgeSelection},
+    settings::{HistoryContinuity, HistoryQueryRole, HistoryQueryTail, NativeKnowledgeSelection},
 };
 use neuromita::{presentation::StandardSettingsEdit as Section, settings::{AppSettings,HistoryGenerationMode,McpSettings}};
 use rune::TextEdit;
@@ -17,6 +17,7 @@ pub(super) enum Number {
     ScreenQuality, ScreenWidth, ScreenHeight,
     WebcamQuality, WebcamWidth, WebcamHeight,
     GameCameraFrames, GameCameraInterval, GameCameraBuffer, GameCameraQuality,
+    RagTopicTurns, RagTopicRecords, RagTopicDecay,
     RagTailMessages, RagTailChars, RagCache, RagRrfK, RagMinMethods, RagRerankWeight, RagRerankLimit,
 }
 
@@ -26,13 +27,14 @@ enum NumericChange {
 }
 
 impl Number {
-    const ALL: [Self; 29] = [
+    const ALL: [Self; 32] = [
         Self::ChatFont, Self::BubbleWidth, Self::ToolDepth, Self::Dedup,
         Self::Results, Self::Content, Self::Window,
         Self::DialogueRounds, Self::DialogueChainTurns, Self::DialogueContinuations, Self::GameMasterRepeat, Self::HistoryImageKeepRecent,
         Self::ScreenQuality, Self::ScreenWidth, Self::ScreenHeight,
         Self::WebcamQuality, Self::WebcamWidth, Self::WebcamHeight,
         Self::GameCameraFrames, Self::GameCameraInterval, Self::GameCameraBuffer, Self::GameCameraQuality,
+        Self::RagTopicTurns, Self::RagTopicRecords, Self::RagTopicDecay,
         Self::RagTailMessages, Self::RagTailChars, Self::RagCache, Self::RagRrfK, Self::RagMinMethods, Self::RagRerankWeight, Self::RagRerankLimit,
     ];
     pub fn key(self) -> &'static str {
@@ -51,6 +53,9 @@ impl Number {
             Self::GameCameraInterval => "game-camera-interval",
             Self::GameCameraBuffer => "game-camera-buffer",
             Self::GameCameraQuality => "game-camera-quality",
+            Self::RagTopicTurns => "rag-topic-turns",
+            Self::RagTopicRecords => "rag-topic-records",
+            Self::RagTopicDecay => "rag-topic-decay",
             Self::RagTailMessages => "rag-tail-messages", Self::RagTailChars => "rag-tail-chars",
             Self::RagCache => "rag-cache", Self::RagRrfK => "rag-rrf-k",
             Self::RagMinMethods => "rag-min-methods", Self::RagRerankWeight => "rag-reranker-weight",
@@ -62,7 +67,7 @@ impl Number {
             Self::ChatFont | Self::BubbleWidth => StandardSurface::Chat,
             Self::ToolDepth => StandardSurface::Request,
             Self::Dedup => StandardSurface::Memory,
-            Self::Results | Self::Content | Self::Window | Self::RagTailMessages | Self::RagTailChars
+            Self::Results | Self::Content | Self::Window | Self::RagTopicTurns | Self::RagTopicRecords | Self::RagTopicDecay | Self::RagTailMessages | Self::RagTailChars
                 | Self::RagCache | Self::RagRrfK
                 | Self::RagMinMethods | Self::RagRerankWeight | Self::RagRerankLimit => StandardSurface::Rag,
             Self::DialogueRounds | Self::DialogueChainTurns | Self::DialogueContinuations | Self::GameMasterRepeat | Self::HistoryImageKeepRecent => StandardSurface::Dialogue,
@@ -97,6 +102,9 @@ impl Number {
                 let range = neuromita::settings::GameCameraSettings::INTERVAL_MS;
                 (*range.start(), *range.end(), 500)
             },
+            Self::RagTopicTurns => (1, HistoryContinuity::MAX_TURNS.into(), 1),
+            Self::RagTopicRecords => (1, HistoryContinuity::MAX_RECORDS.into(), 1),
+            Self::RagTopicDecay => (HistoryContinuity::MIN_DECAY.into(), HistoryContinuity::MAX_DECAY.into(), 5),
             Self::RagTailMessages => (0, HistoryQueryTail::MAX_MESSAGES.into(), 1),
             Self::RagTailChars => (1, HistoryQueryTail::MAX_CHARS_PER_MESSAGE.into(), 50),
             Self::RagCache => (1, 32768, 128),
@@ -120,6 +128,9 @@ impl Number {
             Self::Results => v.history_generation.max_results.into(),
             Self::Content => v.history_generation.max_content_chars.into(),
             Self::Window => v.history_generation.active_messages.into(),
+            Self::RagTopicTurns => v.history_generation.continuity.turns.into(),
+            Self::RagTopicRecords => v.history_generation.continuity.max_records.into(),
+            Self::RagTopicDecay => v.history_generation.continuity.decay_percent.into(),
             Self::RagTailMessages => v.history_generation.query_tail.unwrap_or_default().messages.into(),
             Self::RagTailChars => v.history_generation.query_tail.unwrap_or_default().max_chars_per_message.into(),
             Self::ScreenQuality => v.capture.jpeg_quality.into(),
@@ -214,12 +225,15 @@ impl Number {
             Section::Dialogue(next)
         },
         Self::Dedup=>{let mut p=v.memory;p.threshold_per_mille=n as u16;Section::Memory(p)},
-        Self::Results | Self::Content | Self::Window | Self::RagTailMessages | Self::RagTailChars => {
+        Self::Results | Self::Content | Self::Window | Self::RagTopicTurns | Self::RagTopicRecords | Self::RagTopicDecay | Self::RagTailMessages | Self::RagTailChars => {
             let mut next = v.history_generation;
             match self {
                 Self::Results => next.max_results = n as u8,
                 Self::Content => next.max_content_chars = n as u16,
                 Self::Window => next.active_messages = n as u8,
+                Self::RagTopicTurns => next.continuity.turns = n as u8,
+                Self::RagTopicRecords => next.continuity.max_records = n as u8,
+                Self::RagTopicDecay => next.continuity.decay_percent = n as u8,
                 Self::RagTailMessages => next.query_tail.as_mut()?.messages = n as u8,
                 Self::RagTailChars => next.query_tail.as_mut()?.max_chars_per_message = n as u16,
                 _ => unreachable!(),
@@ -397,6 +411,7 @@ pub(super) enum ModelsEdit {
         next: neuromita::generation_contract::SkillLoadingMode,
     },
     MemoryDedup { observed: bool },
+    TopicEnabled { observed: bool },
     QueryTailEnabled { observed: bool },
     QueryTailRole { observed: HistoryQueryRole, next: HistoryQueryRole },
     Reminders(PolicyEdit),
@@ -407,7 +422,7 @@ impl ModelsEdit {
             Self::Tools { field: ToolToggle::LoadSkill, .. } | Self::SkillMode { .. } => StandardSurface::Skills,
             Self::Tools { .. } => StandardSurface::Request,
             Self::MemoryDedup { .. } => StandardSurface::Memory,
-            Self::QueryTailEnabled { .. } | Self::QueryTailRole { .. } => StandardSurface::Rag,
+            Self::TopicEnabled { .. } | Self::QueryTailEnabled { .. } | Self::QueryTailRole { .. } => StandardSurface::Rag,
             Self::Reminders(_) => StandardSurface::Reminders,
         }
     }
@@ -423,6 +438,14 @@ impl ModelsEdit {
                 let mut next = values.memory;
                 next.model_add_dedup_enabled = !observed;
                 Some(Section::Memory(next))
+            }
+            Self::TopicEnabled { observed }
+                if KnowledgeFeature::joint_search(values.history_generation.mode, values.native_knowledge.0.is_some())
+                    && values.history_generation.continuity.enabled == observed =>
+            {
+                let mut history = values.history_generation;
+                history.continuity.enabled = !observed;
+                Some(Section::History(history))
             }
             Self::QueryTailEnabled { observed }
                 if values.history_generation.mode != HistoryGenerationMode::Off
@@ -489,6 +512,10 @@ impl State {
                     camera.enabled && (camera.on_demand || camera.continuous)
                 },
                 Number::Results|Number::Content|Number::Window=>v.history_generation.mode!=HistoryGenerationMode::Off,
+                Number::RagTopicTurns | Number::RagTopicRecords | Number::RagTopicDecay => {
+                    KnowledgeFeature::joint_search(v.history_generation.mode, v.native_knowledge.0.is_some())
+                        && v.history_generation.continuity.enabled
+                },
                 Number::RagTailMessages | Number::RagTailChars => {
                     v.history_generation.mode != HistoryGenerationMode::Off
                         && v.history_generation.query_tail.is_some_and(|tail| {

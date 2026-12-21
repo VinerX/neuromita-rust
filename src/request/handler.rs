@@ -321,7 +321,7 @@ impl MessageHandler {
                         && matches!(history_policy.mode, HistoryGenerationMode::Vector | HistoryGenerationMode::Fusion);
                     let joint_lexical = knowledge.is_lexical()
                         && matches!(history_policy.mode, HistoryGenerationMode::Keyword | HistoryGenerationMode::Fts);
-                    if latest && (joint_lexical || joint_semantic)
+                    if latest && history_policy.continuity.enabled && (joint_lexical || joint_semantic)
                         && let TurnIntent::Reply(target) = context.focus.intent
                     {
                         topic = Some(mailbox.lock().expect("topic mailbox").prepare(

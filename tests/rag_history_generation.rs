@@ -2740,3 +2740,64 @@ async fn topic_is_invalidated_by_reselection_and_reset_drops_late_provider() {
     }
     app.shutdown().await.unwrap();
 }
+
+#[test]
+fn continuity_defaults_keep_old_history_profiles_roundtrippable() {
+    let old = serde_json::json!({
+        "mode": "keyword", "max_results": 4, "max_content_chars": 600, "active_messages": 8
+    });
+    let mut policy: HistoryGenerationSettings = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(serde_json::to_value(policy).unwrap(), old);
+    assert!(policy.continuity.enabled);
+    assert_eq!(policy.continuity.turns, 4);
+    assert_eq!(policy.continuity.max_records, 4);
+    assert_eq!(policy.continuity.decay_percent, 70);
+    for (turns, records, decay, valid) in [
+        (1, 1, 10, true), (20, 8, 95, true), (0, 1, 70, false), (21, 1, 70, false),
+        (4, 0, 70, false), (4, 9, 70, false), (4, 4, 9, false), (4, 4, 96, false),
+    ] {
+        policy.continuity.turns = turns;
+        policy.continuity.max_records = records;
+        policy.continuity.decay_percent = decay;
+        assert_eq!(policy.validate().is_ok(), valid);
+    }
+}
+
+#[tokio::test]
+async fn continuity_limits_decay_and_opt_out_apply_to_live_replies() {
+    let _lock = ONE_APP.lock().await;
+    let (tx, mut calls) = mpsc::unbounded_channel();
+    let app = ApplicationLifecycle::start(config(tx)).await.unwrap();
+    let actor = CharacterId::Crazy;
+    for text in ["Beryl Jade Agate location one", "Beryl Jade Agate location two", "Beryl Jade Agate location three", "Beryl Jade Agate location four"] {
+        ChatApi::publish_message(actor, UserInput::new(text.into()).unwrap()).unwrap();
+    }
+    let snapshot = SettingsApi::snapshot::<HistoryGenerationSettings>().unwrap();
+    let mut policy = HistoryGenerationSettings {
+        mode: HistoryGenerationMode::Keyword,
+        active_messages: 1,
+        query_tail: Some(HistoryQueryTail { messages: 0, ..Default::default() }),
+        ..snapshot.value
+    };
+    policy.continuity.max_records = 3;
+    policy.continuity.decay_percent = 50;
+    policy.continuity.turns = 3;
+    SettingsApi::replace(snapshot.revision, policy).unwrap();
+    for (i, (text, count)) in [
+        ("Beryl", 4), ("А потом?", 2), ("Дальше?", 1), ("Go on", 0),
+        ("Jade", 4), ("Tell me more", 0), ("Agate", 4), ("Продолжи", 0),
+    ].into_iter().enumerate() {
+        if i == 5 {
+            SettingsApi::edit::<HistoryGenerationSettings>(|s| s.continuity.enabled = false).unwrap();
+        }
+        let cue = ChatApi::publish_message(actor, UserInput::new(text.into()).unwrap()).unwrap();
+        let request = ChatApi::reply(ReplyRequest::new(actor, cue, RequestSource::Presenter)).unwrap();
+        let call = next_call(&mut calls).await;
+        let evidence = call.input.prepared_knowledge.as_deref().unwrap_or("");
+        assert_eq!(evidence.matches("Beryl Jade Agate location").count(), count, "step {i}: {evidence}");
+        call.reply.send("OK".into()).unwrap();
+        let finished = timeout(Duration::from_secs(5), request.wait()).await.unwrap().unwrap();
+        assert!(matches!(finished.state, RequestState::Finished(RequestOutcome::Success(_))));
+    }
+    app.shutdown().await.unwrap();
+}

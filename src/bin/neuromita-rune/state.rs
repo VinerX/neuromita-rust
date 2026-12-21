@@ -3555,6 +3555,51 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
     }
 
     #[test]
+    fn rag_topic_controls_survive_profile_reopen() {
+        use neuromita::settings::{HistoryGenerationMode, SettingsArea};
+
+        let _exclusive = crate::CORE_TEST_MUTEX.blocking_lock();
+        let profile = Profile(std::env::temp_dir().join(format!("rune-rag-topic-{}", uuid::Uuid::new_v4())));
+        std::fs::create_dir(&profile.0).unwrap();
+        let (mut rt, rx) = open(&profile);
+        wait_for(&mut rt, &rx, |s| s.selection.is_some() && s.settings.is_some());
+        rt.update_if(|s, _| {
+            s.select_settings_tab(super::super::settings_state::Tab::Section(SettingsArea::Models));
+            s.set_settings_section_open("models-rag", true);
+            true
+        });
+        tap_select_option(&mut rt, "models-rag-Keyword");
+        wait_for(&mut rt, &rx, |s| s.settings.as_ref().is_some_and(|v| {
+            v.values.history_generation.mode == HistoryGenerationMode::Keyword
+                && v.persisted_revision == Some(v.revision)
+        }) && !s.settings_locked());
+        for (control, turns, records, decay, enabled) in [
+            ("rag-topic-turns-up", 5, 4, 70, true),
+            ("rag-topic-records-down", 5, 3, 70, true),
+            ("rag-topic-decay-up", 5, 3, 75, true),
+            ("rag-topic-enabled", 5, 3, 75, false),
+        ] {
+            if !enabled {
+                Screenshots::new().capture_at(&mut rt, "rag-topic", Some("settings-rag-embedding-value-trigger"));
+            }
+            tap_select_option(&mut rt, control);
+            wait_for(&mut rt, &rx, |s| s.settings.as_ref().is_some_and(|v| {
+                let t = v.values.history_generation.continuity;
+                (t.turns, t.max_records, t.decay_percent, t.enabled) == (turns, records, decay, enabled)
+                    && v.persisted_revision == Some(v.revision)
+            }) && !s.settings_locked());
+        }
+        assert!(rt.find("rag-topic-decay-up").is_none());
+        drop(rt);
+        drop(rx);
+        let (mut rt, rx) = open(&profile);
+        wait_for(&mut rt, &rx, |s| s.settings.as_ref().is_some_and(|v| {
+            let t = v.values.history_generation.continuity;
+            (t.turns, t.max_records, t.decay_percent, t.enabled) == (5, 3, 75, false)
+        }));
+    }
+
+    #[test]
     fn rag_query_tail_controls_save_to_the_profile() {
         use neuromita::settings::{HistoryGenerationMode, HistoryQueryRole, SettingsArea};
 

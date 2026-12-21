@@ -13,6 +13,13 @@ impl KnowledgeFeature {
         self.last_mode.unwrap_or(HistoryGenerationMode::Keyword)
     }
     pub fn interrupt(&mut self) { self.last_mode = None; }
+    pub fn joint_search(mode: HistoryGenerationMode, has_embedding: bool) -> bool {
+        match mode {
+            HistoryGenerationMode::Off => false,
+            HistoryGenerationMode::Keyword | HistoryGenerationMode::Fts => !has_embedding,
+            HistoryGenerationMode::Vector | HistoryGenerationMode::Fusion => has_embedding,
+        }
+    }
     pub fn mode_available(mode: HistoryGenerationMode, current: HistoryGenerationMode, has_embedding: bool) -> bool {
         !matches!(mode, HistoryGenerationMode::Vector | HistoryGenerationMode::Fusion) || has_embedding || mode == current
     }

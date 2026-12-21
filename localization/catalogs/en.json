@@ -2710,6 +2710,30 @@
     "source": "Снимки по запросу",
     "translation": "On-demand snapshots"
   },
+  "rune.controls.rag-topic-mode": {
+    "source": "Для удержания темы выберите Vector или Fusion с моделью эмбеддингов либо Keyword или FTS без неё.",
+    "translation": "To keep the topic, select Vector or Fusion with an embedding model, or Keyword or FTS without one."
+  },
+  "rune.controls.rag-topic": {
+    "source": "Удерживать тему при уточнениях",
+    "translation": "Keep the topic for follow-up questions"
+  },
+  "rune.controls.rag-topic-turns": {
+    "source": "Ходов с учётом первого ответа",
+    "translation": "Turns including the first reply"
+  },
+  "rune.controls.rag-topic-records": {
+    "source": "Максимум источников по теме",
+    "translation": "Maximum sources per topic"
+  },
+  "rune.controls.rag-topic-decay": {
+    "source": "Оставшийся вес после каждого хода, %",
+    "translation": "Weight retained after each turn, %"
+  },
+  "rune.controls.rag-topic-hint": {
+    "source": "Сначала идут новые результаты. Для прежних источников действует общий лимит поиска.",
+    "translation": "New results come first. Earlier sources count toward the overall retrieval limit."
+  },
   "rune.controls.rag-tail": {
     "source": "Настраивать хвост запроса RAG",
     "translation": "Customize the RAG query tail"
