@@ -62,9 +62,10 @@ fn keyword_generation_facts<'a>(
     query: &str,
 ) -> Vec<&'a MemoryRecord> {
     let terms = tokens(query);
+    let names = super::memory_names::MemoryNames::from_query(query);
     let mut ranked = active_retrieval_facts(memories)
         .filter_map(|record| {
-            let overlap = tokens(&record.content).intersection(&terms).count();
+            let overlap = tokens(&names.document(&record.content, &record.entities)).intersection(&terms).count();
             (overlap > 0).then_some((record, overlap))
         })
         .collect::<Vec<_>>();
@@ -139,10 +140,11 @@ pub(crate) fn select_lexical_generation(
             .collect::<Vec<_>>(),
         RetrievalMethod::Fts => {
             let scoped = active_retrieval_facts(memories).collect::<Vec<_>>();
-            let content = scoped
-                .iter()
-                .map(|record| record.content.as_str())
-                .collect::<Vec<_>>();
+            let names = super::memory_names::MemoryNames::from_query(query);
+            let indexed = scoped.iter().map(|record| {
+                names.document(&record.content, &record.entities)
+            }).collect::<Vec<_>>();
+            let content = indexed.iter().map(|doc| doc.as_ref()).collect::<Vec<&str>>();
             rank_scoped_fts(query, &content)?
                 .into_iter()
                 .map(|(index, score)| {

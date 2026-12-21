@@ -52,6 +52,7 @@ pub(super) fn lexical_ranked_scoped<'a>(
     include_forgotten: bool,
 ) -> Vec<&'a MemoryRecord> {
     let query_tokens = tokens(query);
+    let names = super::memory_names::MemoryNames::from_query(query);
     let mut candidates: Vec<_> = memories
         .iter()
         .filter(|record| {
@@ -60,7 +61,7 @@ pub(super) fn lexical_ranked_scoped<'a>(
                     || (include_forgotten && record.state == MemoryState::Forgotten))
         })
         .map(|record| {
-            let matches = tokens(&record.content).intersection(&query_tokens).count();
+            let matches = tokens(&names.document(&record.content, &record.entities)).intersection(&query_tokens).count();
             (record, matches, priority_rank(record.priority))
         })
         .collect();
@@ -185,16 +186,17 @@ pub(crate) fn render_relation_context(
     query: &str,
 ) -> Option<String> {
     let query_terms = tokens(query);
+    let names = super::memory_names::MemoryNames::from_query(query);
     if query_terms.is_empty() {
         return None;
     }
     let mut matches = relations
         .iter()
         .filter_map(|relation| {
-            let relation_terms = tokens(&format!(
+            let relation_terms = tokens(&names.document(&format!(
                 "{} {} {}",
                 relation.subject, relation.predicate, relation.object
-            ));
+            ), &[]));
             let score = query_terms.intersection(&relation_terms).count();
             (score > 0).then_some((score, relation))
         })

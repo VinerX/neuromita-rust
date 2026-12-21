@@ -16,6 +16,7 @@ pub mod history_retrieval;
 pub mod history_window;
 pub mod maintenance;
 pub mod memory_context;
+mod memory_names;
 pub mod memory_transfer;
 pub mod portable_transfer;
 pub mod reranking;

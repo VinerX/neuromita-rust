@@ -380,9 +380,23 @@ impl LlmConversation {
         window: &HistoryWindow,
         focus: Option<EventId>,
         tail: HistoryQueryTail,
+        question: Option<EventId>,
     ) -> String {
         let mut query = Self::memory_query_base(context);
-        let recent = context.view.messages().into_iter().rev().filter_map(|message| {
+        const QUERY_LIMIT: usize = 2048;
+        let mut messages = context.view.messages();
+        messages.reverse();
+        if let Some(origin) = question
+            && tail.messages > 0 && tail.role != HistoryQueryRole::Assistant
+            && let Some(index) = messages.iter().position(|m| m.event_id == origin && window.is_active(origin))
+        {
+            // The question consumes one configured slot and never appears twice.
+            messages[..=index].rotate_right(1);
+            let reserve = messages[0].content.trim().chars()
+                .take(usize::from(tail.max_chars_per_message)).count().min(QUERY_LIMIT / 2);
+            query = query.chars().take(QUERY_LIMIT - reserve - 1).collect();
+        }
+        let recent = messages.into_iter().filter_map(|message| {
             let role_matches = match (tail.role, message.role) {
                 (HistoryQueryRole::Conversation, MessageRole::User | MessageRole::Assistant)
                 | (HistoryQueryRole::Player, MessageRole::User)
@@ -407,7 +421,7 @@ impl LlmConversation {
         if query.trim().is_empty() {
             query.push_str(&context.description);
         }
-        query.chars().take(2048).collect()
+        query.chars().take(QUERY_LIMIT).collect()
     }
 
     fn memory_query_base(context: &CharacterContext) -> String {

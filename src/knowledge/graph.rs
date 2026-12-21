@@ -119,6 +119,7 @@ pub fn query_extracted_graph(
     limit: usize,
 ) -> Result<Vec<GraphHit>, GraphError> {
     let terms = tokens(query);
+    let names = super::memory_names::MemoryNames::from_query(query);
     if terms.is_empty() || !(1..=64).contains(&limit) {
         return Err(GraphError::InvalidQuery);
     }
@@ -130,7 +131,7 @@ pub fn query_extracted_graph(
                 "{} {} {}",
                 relation.relation.subject, relation.relation.predicate, relation.relation.object
             );
-            let matching_terms = terms.intersection(&tokens(&combined)).count();
+            let matching_terms = terms.intersection(&tokens(&names.document(&combined, &[]))).count();
             (matching_terms > 0).then_some(GraphHit {
                 provenance: relation,
                 matching_terms,

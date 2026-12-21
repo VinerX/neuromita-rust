@@ -23,6 +23,7 @@ pub(crate) struct Topic {
     turn: TimelineTurn,
     policy: HistoryGenerationSettings,
     refs: Vec<Reference>,
+    question: Option<(EventId, u8)>,
 }
 
 #[derive(Default)]
@@ -44,7 +45,21 @@ impl MailboxTopic {
             turn,
             policy,
             refs: Vec::new(),
+            question: None,
         };
+        let messages = view.messages();
+        let mut dialogue = messages.iter().rev().filter(|m| {
+            matches!(m.role, MessageRole::User | MessageRole::Assistant)
+                && m.unity_action_receipt().is_none()
+        });
+        let Some(current) = dialogue.next().filter(|m| {
+            m.event_id == target && m.role == MessageRole::User
+                && m.speaker.as_deref() != Some("World")
+        }) else { return next };
+        if !followup(&current.content) {
+            next.question = Some((target, 0));
+            return next;
+        }
         let Some((accepted, prior)) = &self.0 else {
             return next;
         };
@@ -54,26 +69,22 @@ impl MailboxTopic {
             || prior.turn.character != turn.character
             || prior.turn.context_epoch != turn.context_epoch
             || prior.turn.context_head >= turn.context_head
-            || prior.refs.is_empty()
+            || !dialogue.next().is_some_and(|m| {
+                m.event_id == *accepted && m.role == MessageRole::Assistant
+            })
         {
             return next;
         }
-        let messages = view.messages();
-        let mut dialogue = messages.iter().rev().filter(|m| {
-            matches!(m.role, MessageRole::User | MessageRole::Assistant)
-                && m.unity_action_receipt().is_none()
-        });
-        if dialogue.next().is_some_and(|m| {
-            m.event_id == target
-                && m.role == MessageRole::User
-                && m.speaker.as_deref() != Some("World")
-                && followup(&m.content)
-        }) && dialogue
-            .next()
-            .is_some_and(|m| m.event_id == *accepted && m.role == MessageRole::Assistant)
-        {
-            next.refs.clone_from(&prior.refs);
+        if let Some((origin, age)) = prior.question {
+            // Keep only identity in the mailbox. The current projection decides visibility.
+            if age + 1 >= policy.continuity.turns || !dialogue.any(|m| {
+                m.event_id == origin && m.role == MessageRole::User && m.speaker == current.speaker
+            }) {
+                return next;
+            }
+            next.question = Some((origin, age + 1));
         }
+        next.refs.clone_from(&prior.refs);
         next
     }
 }
@@ -100,6 +111,10 @@ fn followup(text: &str) -> bool {
 }
 
 impl Topic {
+    pub fn previous_question(&self) -> Option<EventId> {
+        self.question.filter(|(_, age)| *age > 0).map(|(id, _)| id)
+    }
+
     pub fn supplement(
         &mut self,
         retrieval: GenerationRetrieval<'_>,

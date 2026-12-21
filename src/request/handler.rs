@@ -308,10 +308,6 @@ impl MessageHandler {
                     let history_window = (history_policy.mode != HistoryGenerationMode::Off).then(|| {
                         HistoryWindow::capture(&context.view, focus, usize::from(history_policy.active_messages))
                     });
-                    let query = match (history_window.as_ref(), history_policy.query_tail) {
-                        (Some(window), Some(tail)) => LlmConversation::history_query(&context, window, focus, tail),
-                        _ => LlmConversation::memory_query(&context),
-                    };
                     let checks_knowledge = !knowledge.is_lexical() || history_policy.mode != HistoryGenerationMode::Off;
                     let latest = matches!(message.at(), crate::timeline::ContextPosition::Latest);
                     if checks_knowledge {
@@ -328,6 +324,14 @@ impl MessageHandler {
                             context.turn, history_policy, &context.view, target,
                         ));
                     }
+                    let question = topic.as_ref().and_then(|topic| topic.previous_question());
+                    let tail = history_policy.query_tail.or_else(|| question.map(|_| Default::default()));
+                    let query = match (history_window.as_ref(), tail) {
+                        (Some(window), Some(tail)) => LlmConversation::history_query(
+                            &context, window, focus, tail, question,
+                        ),
+                        _ => LlmConversation::memory_query(&context),
+                    };
                     let mut selected = if joint_lexical || joint_semantic {
                         None
                     } else {
@@ -339,7 +343,7 @@ impl MessageHandler {
                             ))?
                     };
                     if let Some(window) = history_window.as_ref() {
-                        let history_query = if history_policy.query_tail.is_some() {
+                        let history_query = if tail.is_some() {
                             query.clone()
                         } else {
                             query.chars().take(512).collect()

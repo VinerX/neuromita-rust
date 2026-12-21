@@ -2801,3 +2801,98 @@ async fn continuity_limits_decay_and_opt_out_apply_to_live_replies() {
     }
     app.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn followup_uses_original_question_for_new_facts_within_the_authorized_tail() {
+    use neuromita::{
+        api::CharacterApi,
+        memory::{MemoryCommand, MemoryId, MemoryPriority, MemoryRecord},
+        settings::HistoryQueryRole,
+    };
+    let _lock = ONE_APP.lock().await;
+    let (tx, mut calls) = mpsc::unbounded_channel();
+    let app = ApplicationLifecycle::start(config(tx)).await.unwrap();
+    let actor = CharacterId::Kind;
+    let owner = CharacterApi::get(actor).unwrap();
+    for (mode, role, count, enabled, subject, expected) in [
+        (HistoryGenerationMode::Keyword, HistoryQueryRole::Conversation, 1, true, "Кварцит", true),
+        (HistoryGenerationMode::Fts, HistoryQueryRole::Player, 1, true, "Амазонит", true),
+        (HistoryGenerationMode::Keyword, HistoryQueryRole::Assistant, 1, true, "Малахит", false),
+        (HistoryGenerationMode::Fts, HistoryQueryRole::Conversation, 0, true, "Селенит", false),
+        (HistoryGenerationMode::Keyword, HistoryQueryRole::Conversation, 1, false, "Аметист", false),
+    ] {
+        SettingsApi::edit::<HistoryGenerationSettings>(|settings| {
+            settings.mode = mode;
+            settings.active_messages = 16;
+            settings.query_tail = Some(HistoryQueryTail { messages: count, role, ..Default::default() });
+            settings.continuity.enabled = enabled;
+            settings.continuity.turns = 3;
+        }).unwrap();
+        let fact = format!("{subject} — найденный минерал");
+        for (index, text) in [subject, "А потом?", "Tell me more", "Дальше?"].into_iter().enumerate() {
+            if index == 2 {
+                owner.edit_memories(owner.memories().await.unwrap(), vec![MemoryCommand::ImportRecord {
+                    record: MemoryRecord::fact(MemoryId::new(), MemoryPriority::Critical, fact.clone()),
+                }]).await.unwrap();
+            }
+            let cue = ChatApi::publish_message(actor, UserInput::new(text.into()).unwrap()).unwrap();
+            let request = ChatApi::reply(ReplyRequest::new(actor, cue, RequestSource::Presenter)).unwrap();
+            let call = next_call(&mut calls).await;
+            let evidence = call.input.prepared_knowledge.as_deref().unwrap_or("");
+            assert_eq!(evidence.contains(&fact), index == 2 && expected, "{subject} {text}: {evidence}");
+            call.reply.send("OK".into()).unwrap();
+            let done = timeout(Duration::from_secs(5), request.wait()).await.unwrap().unwrap();
+            assert!(matches!(done.state, RequestState::Finished(RequestOutcome::Success(_))));
+        }
+    }
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn bilingual_names_reach_memory_entities_and_relations_without_exposing_other_actors() {
+    use neuromita::{
+        api::CharacterApi,
+        memory::{MemoryCommand, MemoryId, MemoryPriority, MemoryRecord, MemoryRelation},
+    };
+    let _lock = ONE_APP.lock().await;
+    let (tx, mut calls) = mpsc::unbounded_channel();
+    let app = ApplicationLifecycle::start(config(tx)).await.unwrap();
+    let actor = CharacterId::Kind;
+    let owner = CharacterApi::get(actor).unwrap();
+    let mut tag = MemoryRecord::fact(MemoryId::new(), MemoryPriority::Normal, "Hidden notebook");
+    tag.entities = vec!["Cappie".into()];
+    owner.edit_memories(owner.memories().await.unwrap(), vec![
+        MemoryCommand::ImportRecord { record: tag },
+        MemoryCommand::ImportRecord { record: MemoryRecord::fact(
+            MemoryId::new(), MemoryPriority::Normal, "Мила вернула книгу",
+        )},
+        MemoryCommand::LinkEntities(MemoryRelation {
+            subject: "Cappie".into(), predicate: "owns".into(), object: "Compass".into(),
+        }),
+    ]).await.unwrap();
+    for mode in [HistoryGenerationMode::Keyword, HistoryGenerationMode::Fts] {
+        SettingsApi::edit::<HistoryGenerationSettings>(|settings| {
+            settings.mode = mode;
+            settings.active_messages = 16;
+            settings.query_tail = Some(HistoryQueryTail { messages: 0, ..Default::default() });
+        }).unwrap();
+        for (speaker, query, notebook, book) in [
+            (actor, "С Кепочкой", true, false),
+            (actor, "Mila", false, true),
+            (actor, "Милан", false, false),
+            (CharacterId::Crazy, "С Кепочкой", false, false),
+        ] {
+            let cue = ChatApi::publish_message(speaker, UserInput::new(query.into()).unwrap()).unwrap();
+            let request = ChatApi::reply(ReplyRequest::new(speaker, cue, RequestSource::Presenter)).unwrap();
+            let call = next_call(&mut calls).await;
+            let evidence = call.input.prepared_knowledge.as_deref().unwrap_or("");
+            assert_eq!(evidence.contains("Hidden notebook"), notebook, "{query}: {evidence}");
+            assert_eq!(evidence.contains("Cappie -> owns -> Compass"), notebook, "{query}: {evidence}");
+            assert_eq!(evidence.contains("Мила вернула книгу"), book, "{query}: {evidence}");
+            call.reply.send("OK".into()).unwrap();
+            let done = timeout(Duration::from_secs(5), request.wait()).await.unwrap().unwrap();
+            assert!(matches!(done.state, RequestState::Finished(RequestOutcome::Success(_))));
+        }
+    }
+    app.shutdown().await.unwrap();
+}
