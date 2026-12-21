@@ -11,6 +11,7 @@ use std::{
 const ORIGINALS: &str = include_str!("portable-26cca3cb7.sha256");
 const ROLEPLAY_ORIGINALS: &str = include_str!("portable-roleplay-9f079bc44.sha256");
 const LORE_ORIGINALS: &str = include_str!("portable-9f079bc44.sha256");
+const WORLD_ORIGINALS: &str = include_str!("portable-world-f7d54b486.sha256");
 const ROLEPLAY: &str = "Common/roleplay_actions.script";
 const TEXT_POLICY: &str = "Common/roleplay_text_policy.script";
 
@@ -18,7 +19,7 @@ pub(super) fn apply(
     root: &Path,
     files: &mut BTreeMap<PathBuf, Arc<str>>,
 ) -> Result<(), PromptError> {
-    for line in ORIGINALS.lines().chain(LORE_ORIGINALS.lines()).chain(ROLEPLAY_ORIGINALS.lines()) {
+    for line in ORIGINALS.lines().chain(LORE_ORIGINALS.lines()).chain(ROLEPLAY_ORIGINALS.lines()).chain(WORLD_ORIGINALS.lines()) {
         let (expected, path) = line.split_once("  ").expect("bundled prompt fingerprint");
         let Some(current) = files.get_mut(&root.join(path)) else {
             continue;
@@ -50,6 +51,15 @@ pub(super) fn apply(
             files.insert(root.join(&shared), super::portable_bundle::source(&shared)?);
         }
     }
+    let lore = "Common/InitialMemories/cartridges_and_exploits.script";
+    if !files.contains_key(&root.join(lore))
+        && files.get(&root.join("Common/world_knowledge.script"))
+            .is_some_and(|text| text.lines().any(|line| {
+                line.trim() == "RUN ./InitialMemories/cartridges_and_exploits.script"
+            }))
+    {
+        files.insert(root.join(lore), super::portable_bundle::source(lore)?);
+    }
     let main = "TwoD/Default/main_template.txt";
     let reaction = "TwoD/Default/react_template.txt";
     if let Some(current) = files.get(&root.join(main))
@@ -79,7 +89,16 @@ mod tests {
     #[test]
     fn missing_reaction_is_supplied_only_for_stock_twod_templates() {
         let root = Path::new("Prompts");
-        let main = "TwoD/Default/main_template.txt";
+        let lore = "Common/InitialMemories/cartridges_and_exploits.script";
+    if !files.contains_key(&root.join(lore))
+        && files.get(&root.join("Common/world_knowledge.script"))
+            .is_some_and(|text| text.lines().any(|line| {
+                line.trim() == "RUN ./InitialMemories/cartridges_and_exploits.script"
+            }))
+    {
+        files.insert(root.join(lore), super::portable_bundle::source(lore)?);
+    }
+    let main = "TwoD/Default/main_template.txt";
         let reaction = root.join("TwoD/Default/react_template.txt");
         let mut files = BTreeMap::from([(root.join(main), super::super::portable_bundle::source(main).unwrap())]);
         apply(root, &mut files).unwrap();

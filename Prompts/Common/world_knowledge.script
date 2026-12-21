@@ -68,6 +68,7 @@ SEED_RAG_MEMORY Normal | Other character prompts were written by additional cont
 // (незаданный флаг != False => грузим). Пути с ./ резолвятся от папки этого файла.
 IF SEED_INITIAL_MEMORIES != False and SEED_WORLD_LORE != False THEN
 	RUN ./InitialMemories/game_reality_knowledge_v0.03.script
+	RUN ./InitialMemories/cartridges_and_exploits.script
 ENDIF
 IF SEED_INITIAL_MEMORIES != False and SEED_ROOMS_LORE != False THEN
 	RUN ./InitialMemories/rooms_knowledge.script
