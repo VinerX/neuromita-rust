@@ -44,6 +44,9 @@ impl<'a> ApiWorkspaceRead<'a> {
     pub fn checking(&self) -> Option<u64> { self.ui.checking() }
     pub fn can_check(&self) -> bool { self.ui.can_check() }
     pub fn can_save(&self) -> bool { !self.ui.conflict() && self.ui.edit().is_ok() }
+    pub fn vision_route(&self) -> Option<(u64, Option<PresetId>)> {
+        self.ui.catalog.as_ref().map(|catalog| (catalog.revision, catalog.assignments.vision))
+    }
     pub fn menu(&self) -> Option<PresetId> { self.ui.menu() }
     pub fn delete(&self) -> Option<PresetId> { self.ui.delete() }
     pub fn delete_checked(&self) -> bool { self.ui.delete_checked() }

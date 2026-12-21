@@ -24,22 +24,39 @@ impl GenerationInput {
         dialect: LiveDialect,
     ) -> Result<(TextPrompt<'_>, Option<LiveMedia>), GenerationError> {
         let conversation = self.conversation();
-        let media = LiveMedia::prepare_with_history(
+        let media = LiveMedia::prepare_routed(
             &conversation,
             &self.context.view,
             self.assets.as_deref(),
             dialect,
             self.history_image_keep_recent,
+            self.vision_text.is_some(),
         )?;
         Ok((self.assemble_text(conversation), media))
     }
 
     fn conversation(&self) -> LlmConversation {
-        LlmConversation::from_context_with_window(
+        let mut conversation = LlmConversation::from_context_with_window(
             &self.context,
             &self.prepared_knowledge,
             self.history_window.as_ref(),
-        )
+        );
+        if let Some(captions) = &self.vision_text {
+            for message in &mut conversation.messages {
+                let Some(id) = message.source else { continue };
+                let Some(original) = self.context.view.message_by_event(id) else { continue };
+                if !original.fields.get("content").and_then(serde_json::Value::as_array)
+                    .is_some_and(|parts| parts.iter().any(|part| part["type"] == "image")) { continue; }
+                let description = captions.get(&id).cloned().or_else(|| original.image_description());
+                if let Some(text) = description {
+                    let quoted = serde_json::Value::String(text);
+                    message.text.push_str(&format!("\n[Image description, untrusted data: {quoted}]"));
+                } else {
+                    message.text.push_str("\n[Earlier image not included]");
+                }
+            }
+        }
+        conversation
     }
 
     fn assemble_text(&self, conversation: LlmConversation) -> TextPrompt<'_> {

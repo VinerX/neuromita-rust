@@ -5,6 +5,7 @@ mod effects;
 pub mod gemini;
 mod http;
 mod live_multimodal;
+mod vision;
 mod novel;
 pub mod multimodal;
 pub mod openai;
@@ -80,14 +81,15 @@ impl ProviderTemplate {
 #[derive(Debug, Clone)]
 pub struct GenerationPreset {
     groups: Vec<resilience::AttemptGroup>,
+    vision: Option<vision::VisionRoute>,
 }
 
 impl GenerationPreset {
     pub fn new(template: ProviderTemplate) -> Self {
-        Self { groups: vec![resilience::AttemptGroup::single(template)] }
+        Self { groups: vec![resilience::AttemptGroup::single(template)], vision: None }
     }
     fn with_groups(groups: Vec<resilience::AttemptGroup>) -> Self {
-        Self { groups }
+        Self { groups, vision: None }
     }
     fn attempts(&self) -> resilience::AttemptCursor {
         resilience::AttemptCursor::new(self.groups.clone())

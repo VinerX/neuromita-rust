@@ -139,6 +139,7 @@ pub struct GenerationInput {
     pub history_window: Option<HistoryWindow>,
     pub tool_history: Vec<PromptMessage>,
     pub(crate) history_image_keep_recent: u8,
+    pub(crate) vision_text: Option<HashMap<crate::identity::EventId, String>>,
     pub(crate) image_target: Option<crate::timeline::domain::ImageDescriptionTarget>,
     pub(crate) native_tool_history: Vec<NativeToolExchange>,
     pub tool_settings: ToolSettings,
@@ -321,18 +322,27 @@ impl ResponseGenerator {
                     .into(),
             ));
         }
+        request.tools.validate()?;
+        let vision_text = match &request.preset.vision {
+            Some(route) => Some(route.describe(self, &request).await?),
+            None => None,
+        };
         let mut attempts = request.preset.attempts();
         let mut deadline = attempt_deadline(attempts.template())?;
         let post_dsl = request.post_dsl;
         let model_memory_policy = request.model_memory_policy;
         let prompt_variables = request.prompt_variables;
         let context_variables = request.context.variables.clone();
-        request.tools.validate()?;
         let tools = request.tools;
         let image_target = (request.image_descriptions && request.assets.is_some())
             .then(|| super::live_multimodal::description_target(captured)).flatten();
+        let external_caption = vision_text.as_ref().and_then(|captions| {
+            let target = image_target.as_ref()?;
+            Some((target.clone(), captions.get(&target.event)?.clone()))
+        });
         let mut input = GenerationInput {
-            image_target,
+            image_target: image_target.filter(|_| vision_text.is_none()),
+            vision_text,
             history_image_keep_recent: request.history_image_keep_recent,
             context: request.context,
             prompt: request.prompt,
@@ -510,6 +520,10 @@ impl ResponseGenerator {
         let mut variables = prompt_variables;
         variables.extend(post_variables);
         let executor = GameExecutor::for_context(&input.context);
+        if let Some((target, caption)) = external_caption {
+            structured.image_description = Some(caption);
+            input.image_target = Some(target);
+        }
         match ProposedResponse::from_structured_for(
             structured,
             model_memory_policy,

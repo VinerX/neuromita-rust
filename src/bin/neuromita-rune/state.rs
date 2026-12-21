@@ -4824,6 +4824,44 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
     }
 
     #[test]
+    fn vision_route_survives_restart_and_can_be_revoked() {
+        use super::super::api_state::PresetMenuAction;
+        let _exclusive = crate::CORE_TEST_MUTEX.blocking_lock();
+        let profile = Profile(std::env::temp_dir().join(format!("rune-vision-route-{}",uuid::Uuid::new_v4())));
+        std::fs::create_dir(&profile.0).unwrap();
+        let (mut rt, rx) = open(&profile);
+        wait_for(&mut rt, &rx, |s| s.selection.is_some() && s.api_ui.catalog.is_some());
+        tap(&mut rt, "api-add");
+        wait_for(&mut rt, &rx, |s| s.api_ui.selected.is_some() && !s.api_ui.busy());
+        let id = rt.state.api_ui.selected.unwrap();
+        tap(&mut rt, "api-provider-trigger");
+        tap_select_option(&mut rt, "api-provider-option-ollama");
+        tap(&mut rt, "api-save");
+        wait_for(&mut rt, &rx, |s| !s.api_ui.busy() && s.api_ui.record().is_some_and(|r| r.configured));
+        let active = rt.state.api_workspace_read().active;
+        let toggle = |rt: &mut Runtime<State>| {
+            rt.update_if(|s, _| {
+                let (revision, _) = s.api_workspace_read().vision_route().unwrap();
+                s.api_open_menu(s.api_action_scope(), id);
+                s.api_menu_choose(s.api_action_scope(), id, PresetMenuAction::Vision(revision));
+                true
+            });
+        };
+        toggle(&mut rt);
+        wait_for(&mut rt, &rx, |s| !s.api_ui.busy() && s.api_workspace_read().vision_route().unwrap().1 == Some(id));
+        assert_eq!(rt.state.api_workspace_read().active, active);
+        drop(rt);
+        drop(rx);
+        let (mut rt, rx) = open(&profile);
+        wait_for(&mut rt, &rx, |s| s.selection.is_some() &&
+            s.api_workspace_read().vision_route().is_some_and(|(_, vision)| vision == Some(id)));
+        assert!(rt.find(&format!("api-vision-{}", id.0)).is_some());
+        toggle(&mut rt);
+        wait_for(&mut rt, &rx, |s| !s.api_ui.busy() && s.api_workspace_read().vision_route().unwrap().1.is_none());
+        assert_eq!(rt.state.api_workspace_read().active, active);
+    }
+
+    #[test]
     fn character_workspace_saves_independent_profile_and_refreshes_prompt_inventory() {
         let _exclusive=crate::CORE_TEST_MUTEX.blocking_lock();
         use neuromita::{character::CharacterId,settings::PresetSelection};

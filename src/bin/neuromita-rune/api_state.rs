@@ -25,7 +25,7 @@ pub(super) struct PresetCompletion { pub follow_up: Option<Target> }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct ApiActionScope { navigation: u64, draft: u64, parameters: u64, actions: u64 }
 #[derive(Clone, Copy)]
-pub(super) enum PresetMenuAction { Activate, Move(i32), RequestDelete }
+pub(super) enum PresetMenuAction { Activate, Vision(u64), Move(i32), RequestDelete }
 
 pub struct ApiUi {
     pub catalog: Option<PresetsView>,
@@ -73,7 +73,7 @@ impl ApiUi {
     fn contains(&self, id: PresetId) -> bool {
         self.catalog.as_ref().is_some_and(|c| c.records.iter().any(|r| r.id == id))
     }
-    fn can_delete(&self, id: PresetId) -> bool { self.contains(id) && !(self.selected == Some(id) && self.dirty()) }
+    fn can_delete(&self, id: PresetId) -> bool { self.catalog.as_ref().is_some_and(|c| c.assignments.vision != Some(id)) && self.contains(id) && !(self.selected == Some(id) && self.dirty()) }
     fn can_move(&self, id: PresetId, step: i32) -> bool {
         self.catalog.as_ref().is_some_and(|c| c.records.iter().position(|r| r.id == id).is_some_and(|i| match step {
             -1 => i > 0, 1 => i + 1 < c.records.len(), _ => false,
@@ -265,6 +265,15 @@ impl State {
         if !self.api_action_current(scope) || !self.api_live() || self.api_ui.menu() != Some(id) { return; }
         self.api_ui.set_menu(None);
         match action {
+            PresetMenuAction::Vision(revision) => {
+                if let Some(catalog) = self.api_ui.catalog.as_ref()
+                    && catalog.revision == revision && !self.api_ui.dirty()
+                    && catalog.records.iter().any(|r| r.id == id && r.configured)
+                {
+                    let next = (catalog.assignments.vision != Some(id)).then_some(id);
+                    self.api_mutate(Action::Vision(revision, next));
+                }
+            }
             PresetMenuAction::Activate => {
                 let active = self.character_active_preset();
                 if active != Some(id) && self.api_ui.catalog.as_ref().is_some_and(|c| c.records.iter().any(|r| r.id == id && r.configured)) {
@@ -380,6 +389,7 @@ impl State {
             Action::Delete(plan) => Mutation::Delete(plan.id),
             Action::Move(id, step) => Mutation::Move(*id, *step),
             Action::Activate(id) => Mutation::Activate(*id),
+            Action::Vision(..) => Mutation::Vision,
         };
         let Some(ticket) = self.api_ui.begin(kind) else { return; };
         if !self.dispatch(Command::PresetEditor(ticket, action)) { self.api_ui.operations.reject_dispatch(ticket); }

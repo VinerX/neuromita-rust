@@ -143,7 +143,10 @@ impl GenerationProvider for GeminiProvider {
             super::VirtualPrompt::check_parameters(
                 "gemini", template.model(), template.options().parameters.as_ref(),
             )?;
-            let encoded = wire::encode_virtual(prompt.messages(), &template)?;
+            let mut encoded = wire::encode_virtual(prompt.messages(), &template)?;
+            if let Some(frame) = prompt.frame {
+                encoded.attach_frame(frame)?;
+            }
             self.send_encoded(encoded, template, ResponseMode::Speech, Some(prompt), observer).await
         })
     }

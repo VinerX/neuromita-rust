@@ -10,6 +10,8 @@ use crate::{
 pub struct PresetAssignments {
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub active: Option<PresetId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision: Option<PresetId>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub prompt_sets: BTreeMap<CharacterId, String>,
     pub characters: BTreeMap<CharacterId, OperationPresets>,
@@ -53,6 +55,7 @@ impl PresetAssignments {
     fn ids(&self) -> impl Iterator<Item = PresetId> + '_ {
         self.active
             .into_iter()
+            .chain(self.vision)
             .chain(self.characters.values().flat_map(|slots| {
                 [slots.reply, slots.react, slots.initiate]
                     .into_iter()
@@ -138,10 +141,29 @@ impl PresetCatalog {
                 .get(&character)
                 .cloned(),
             match id {
-                Some(id) => self.materialize(&state, id),
+                Some(id) => self.materialize(&state, id).map(|mut model| {
+                    if let (Some(model), Some(vision)) = (&mut model, state.stored.assignments.vision) {
+                        // Never route images through the fallback list of another provider.
+                        let template = state.runtime.get(&vision).map(|p| p.template().clone())
+                            .or_else(|| state.stored.entries.get(&vision)
+                                .and_then(|r| r.definition.materialize(self.credentials.as_ref()).ok()));
+                        model.vision = Some(crate::generation::vision::VisionRoute::new(
+                            template, self.observe(), state.revision,
+                        ));
+                    }
+                    model
+                }),
                 None => Ok(None),
             },
         )
+    }
+
+    pub fn select_vision(
+        &self,
+        expected: u64,
+        vision: Option<PresetId>,
+    ) -> Result<u64, PresetCatalogError> {
+        self.edit_assignments(Some(expected), None, |routes| routes.vision = vision)
     }
 
     pub fn select_active(

@@ -86,10 +86,11 @@ fn visible_multimodal_messages_selected(
         .collect()
 }
 
-struct MediaBudget(u64);
+#[derive(Default)]
+pub(super) struct MediaBudget(u64);
 
 impl MediaBudget {
-    fn read(
+    pub(super) fn read(
         &mut self,
         store: &TimelineAssetStore,
         view: &MitaView,

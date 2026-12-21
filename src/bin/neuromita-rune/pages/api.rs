@@ -114,8 +114,18 @@ fn preset_card(s: &State, p: PresetCardRead<'_>, index: usize, total: usize, act
     let id = p.id;
     let scope = s.api_action_scope();
     let current = s.api_workspace_read().selected == Some(id);
+    let Some((revision, vision)) = s.api_workspace_read().vision_route() else { return el(); };
+    let is_vision = vision == Some(id);
+    let route_title = if is_vision {
+        s.t(tr::api_vision_direct())
+    } else {
+        s.t(tr::api_vision_assign())
+    };
     let mut name = row().w_full().items_center().gap(6.0)
         .child(label(p.name.to_owned(), 14.0, 700.0, TEXT).truncate());
+    if is_vision {
+        name = name.child(label("Vision", 11.0, 700.0, ACCENT_HOVER).key(format!("api-vision-{}", id.0)));
+    }
     if active == Some(id) { name = name.child(el().key(format!("api-active-dot-{}", id.0)).size(9.0,9.0).radius(4.5).fill(c(SUCCESS))); }
     if current && s.api_workspace_read().dirty() { name = name.child(label("•", 14.0, 700.0, ACCENT_HOVER)); }
     let icon = p.icon;
@@ -124,11 +134,13 @@ fn preset_card(s: &State, p: PresetCardRead<'_>, index: usize, total: usize, act
             .child(sk::glyph('\u{f142}', 15.0, MUTED)))
             .label(s.t(tr::api_actions())).disabled(s.api_workspace_read().busy)
             .on_press(move |s: &mut State| s.api_open_menu(scope,id)).build())
-        .min_width(190.0).open(s.api_workspace_read().menu() == Some(id)).on_close(move |s: &mut State| s.api_close_menu(scope,id))
+        .min_width(300.0).open(s.api_workspace_read().menu() == Some(id)).on_close(move |s: &mut State| s.api_close_menu(scope,id))
         .item(MenuItem::new(s.t(tr::api_use())).disabled(!live(s) || !p.configured || active == Some(id)).on_select(move |s: &mut State| s.api_menu_choose(scope,id,PresetMenuAction::Activate)))
+        .item(MenuItem::new(route_title).disabled(!live(s) || !p.configured || s.api_workspace_read().dirty())
+            .on_select(move |s: &mut State| s.api_menu_choose(scope, id, PresetMenuAction::Vision(revision))))
         .item(MenuItem::new(s.t(tr::api_move_up())).disabled(!live(s) || index == 0).on_select(move |s: &mut State| s.api_menu_choose(scope,id,PresetMenuAction::Move(-1))))
         .item(MenuItem::new(s.t(tr::api_move_down())).disabled(!live(s) || index + 1 == total).on_select(move |s: &mut State| s.api_menu_choose(scope,id,PresetMenuAction::Move(1))))
-        .item(MenuItem::new(s.t(tr::api_delete())).danger(true).disabled(!live(s) || (current && s.api_workspace_read().dirty())).on_select(move |s: &mut State| s.api_menu_choose(scope,id,PresetMenuAction::RequestDelete)))
+        .item(MenuItem::new(s.t(tr::api_delete())).danger(true).disabled(!live(s) || is_vision || (current && s.api_workspace_read().dirty())).on_select(move |s: &mut State| s.api_menu_choose(scope,id,PresetMenuAction::RequestDelete)))
         .build(&sk::form_kit(), layer);
     row().key(format!("api-preset-{}", id.0)).w_full().h(56.0).radius(10.0)
         .border(1.0, c(if current { ACCENT } else { SETTINGS_BORDER })).fill(c(if current { SETTINGS_HEADING_BG } else { SETTINGS_FIELD }))

@@ -19,6 +19,13 @@ pub async fn edit_preset(
         }
         Action::Delete(plan) => { api.settings.presets.delete_confirmed(plan).await?; None }
         Action::Move(id, step) => { execute(api, Command::MovePreset(id, step))?; None }
+        Action::Vision(revision, id) => {
+            if let Some(id) = id {
+                api.presets.require_configured(id).map_err(|e| e.to_string())?;
+            }
+            api.settings.presets.save_vision(revision, id).map_err(|e| e.to_string())?;
+            None
+        }
         Action::Activate(id) => {
             api.presets.require_configured(id).map_err(|e| e.to_string())?;
             api.settings.presets.save_active(id).await.map_err(|e| e.to_string())?;

@@ -452,7 +452,19 @@ impl GenerationProvider for OpenAiProvider {
             super::VirtualPrompt::check_parameters(
                 config.protocol.template_id(), &config.model, config.options.parameters.as_ref(),
             )?;
-            let encoded = encode_virtual(prompt.messages(), &mut template);
+            let mut encoded = encode_virtual(prompt.messages(), &mut template);
+            if let Some(frame) = prompt.frame {
+                let responses = template.definition.protocol == OpenAiProtocol::Responses;
+                let key = if responses { "input" } else { "messages" };
+                let dialect = if responses {
+                    super::live_multimodal::LiveDialect::OpenAiResponses
+                } else {
+                    super::live_multimodal::LiveDialect::OpenAiChat
+                };
+                frame.attach(encoded.body[key].as_array_mut().ok_or_else(||
+                    GenerationError::Response("invalid caption prompt container".into()))?, dialect)?;
+                encoded.media_present = true;
+            }
             self.send_encoded(encoded, template, ResponseMode::Speech, Some(prompt), observer).await
         })
     }

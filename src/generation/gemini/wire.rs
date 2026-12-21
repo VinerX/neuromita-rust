@@ -120,6 +120,7 @@ fn fixture_input(context: CharacterContext) -> GenerationInput {
         tool_history: Vec::new(),
         history_image_keep_recent: 1,
         image_target: None,
+        vision_text: None,
         native_tool_history: Vec::new(),
         tool_settings: Default::default(),
         assets: None,
@@ -130,6 +131,14 @@ pub(super) struct EncodedRequest {
     pub(super) body: GenerateContent,
     pub(super) prompt: Vec<PromptMessage>,
     pub(super) media_present: bool,
+}
+
+impl EncodedRequest {
+    pub(super) fn attach_frame(&mut self, frame: &crate::generation::vision::Frame) -> Result<(), GenerationError> {
+        frame.attach(&mut self.body.contents, crate::generation::live_multimodal::LiveDialect::Gemini)?;
+        self.media_present = true;
+        Ok(())
+    }
 }
 
 pub(super) fn encode_observed(

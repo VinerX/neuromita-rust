@@ -116,12 +116,24 @@ impl LiveMedia {
         Self::prepare_with_history(conversation, view, assets, dialect, 1)
     }
 
+    #[cfg(test)]
     pub(crate) fn prepare_with_history(
         conversation: &LlmConversation,
         view: &MitaView,
         assets: Option<&TimelineAssetStore>,
         dialect: LiveDialect,
         keep_recent: u8,
+    ) -> Result<Option<Self>, GenerationError> {
+        Self::prepare_routed(conversation, view, assets, dialect, keep_recent, false)
+    }
+
+    pub(super) fn prepare_routed(
+        conversation: &LlmConversation,
+        view: &MitaView,
+        assets: Option<&TimelineAssetStore>,
+        dialect: LiveDialect,
+        keep_recent: u8,
+        external_captions: bool,
     ) -> Result<Option<Self>, GenerationError> {
         if conversation.source_observer != view.observer()
             || conversation.source_anchor.branch_id != view.branch.0
@@ -169,6 +181,12 @@ impl LiveMedia {
                 crate::timeline::domain::parse_message_content(content).map_err(|error| {
                     GenerationError::Response(format!("invalid visible message: {error}"))
                 })?;
+            if external_captions && parts.iter().any(|p| matches!(p, TimelineMessagePart::Image { .. })) {
+                if parts.iter().any(|p| matches!(p, TimelineMessagePart::Audio { .. } | TimelineMessagePart::File { .. })) {
+                    return Err(GenerationError::Response("mixed image attachments cannot be routed separately".into()));
+                }
+                continue;
+            }
             if parts.iter().any(|part| part.asset().is_some()) {
                 let raw = parts
                     .iter()
@@ -1268,6 +1286,11 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+        let routed = LiveMedia::prepare_routed(&c, &view, Some(&store), LiveDialect::Gemini, 1, true)
+            .unwrap().expect("separate image routing must preserve audio");
+        assert!(routed.entries.values().any(|entry| entry.parts.iter()
+            .any(|part| part["inlineData"]["mimeType"] == "audio/ogg")));
+        assert!(LiveMedia::prepare_routed(&c, &view, Some(&store), LiveDialect::OpenAiChat, 1, true).is_err());
         fs::remove_dir_all(path).ok();
         fs::remove_dir_all(root).ok();
     }
@@ -1549,6 +1572,8 @@ mod live_http_tests {
         server.await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    mod vision_routing { include!("vision_routing.rs"); }
 
     #[tokio::test]
     async fn live_provider_payloads_contain_image_once_and_observer_never_sees_binary() {

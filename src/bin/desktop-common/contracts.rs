@@ -68,6 +68,7 @@ pub enum PresetEditorAction {
     Delete(neuromita::settings::PresetDeletion),
     Move(PresetId, i32),
     Activate(PresetId),
+    Vision(u64, Option<PresetId>),
 }
 
 pub struct PresetEditorOutcome {

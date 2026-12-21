@@ -1635,6 +1635,21 @@ mod tests {
     }
 
     #[test]
+    fn vision_route_cannot_be_silently_reassigned_on_deletion() {
+        let catalog = PresetCatalog::new(BTreeMap::new());
+        let vision = catalog.create(example("vision")).unwrap();
+        let other = catalog.create(example("other")).unwrap();
+        let revision = catalog.observe().borrow().revision;
+        let selected = catalog.select_vision(revision, Some(vision)).unwrap();
+        assert!(catalog.delete(vision).is_err());
+        assert_eq!(catalog.observe().borrow().assignments.vision, Some(vision));
+        assert!(catalog.select_vision(revision, Some(other)).is_err());
+        catalog.select_vision(selected, None).unwrap();
+        catalog.delete(vision).unwrap();
+        assert!(catalog.observe().borrow().assignments.vision.is_none());
+    }
+
+    #[test]
     fn catalog_crud_reopen_and_secret_free_storage() {
         let path =
             std::env::temp_dir().join(format!("neuromita-presets-{}.json", uuid::Uuid::new_v4()));

@@ -99,6 +99,9 @@ impl PresetsSettingsPresenter {
             .delete_confirmed(plan)
             .map_err(|error| error.to_string())
     }
+    pub fn save_vision(&self, revision: u64, id: Option<PresetId>) -> Result<(), SettingsError> {
+        self.catalog.select_vision(revision, id).map(|_| ()).map_err(catalog_error)
+    }
     pub async fn save_active(&self, id: PresetId) -> Result<(), SettingsError> {
         self.active.set(Some(id))
     }

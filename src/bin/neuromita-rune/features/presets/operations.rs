@@ -11,6 +11,7 @@ pub(crate) enum Mutation {
     Delete(PresetId),
     Move(PresetId, i32),
     Activate(PresetId),
+    Vision,
 }
 impl Mutation {
     fn matches_selection(self, selected: Option<PresetId>) -> bool {

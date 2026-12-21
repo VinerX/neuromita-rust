@@ -2710,6 +2710,14 @@
     "source": "Снимки по запросу",
     "translation": "On-demand snapshots"
   },
+  "rune.api.vision.direct": {
+    "source": "Вернуть кадры основной модели",
+    "translation": "Send images to the main model again"
+  },
+  "rune.api.vision.assign": {
+    "source": "Отправлять кадры сюда для описания",
+    "translation": "Send images here for descriptions"
+  },
   "rune.controls.rag-topic-mode": {
     "source": "Для удержания темы выберите Vector или Fusion с моделью эмбеддингов либо Keyword или FTS без неё.",
     "translation": "To keep the topic, select Vector or Fusion with an embedding model, or Keyword or FTS without one."

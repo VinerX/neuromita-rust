@@ -1,5 +1,5 @@
-//! Child of generation::provider. The provider entry accepts only a prepared
-//! text prompt. No CharacterContext, Timeline view, tool loop or effect proposal.
+//! Isolated provider requests never receive CharacterContext, Timeline or tools.
+//! Virtual actors remain text-only. Only the caption path can supply a frame.
 use super::{
     AttemptObserver, GenerationError, GenerationPreset, NoopObserver, PromptMessage,
     ResponseGenerator, StructuredResponse, attempt_deadline,
@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 #[derive(Clone, Copy)]
 pub struct VirtualPrompt<'a> {
     messages: &'a [PromptMessage],
+    pub(in crate::generation) frame: Option<&'a crate::generation::vision::Frame>,
     allowed: &'a (dyn Fn() -> bool + Sync),
 }
 
@@ -100,11 +101,22 @@ impl ResponseGenerator {
         messages: Vec<PromptMessage>,
         allowed: impl Fn() -> bool + Sync,
     ) -> Result<StructuredResponse, GenerationError> {
+        self.generate_isolated(preset, messages, None, allowed).await
+    }
+
+    pub(in crate::generation) async fn generate_isolated(
+        &self,
+        preset: GenerationPreset,
+        messages: Vec<PromptMessage>,
+        frame: Option<&crate::generation::vision::Frame>,
+        allowed: impl Fn() -> bool + Sync,
+    ) -> Result<StructuredResponse, GenerationError> {
         if messages.is_empty() {
             return Err(GenerationError::Response("empty virtual prompt".into()));
         }
         let prompt = VirtualPrompt {
             messages: &messages,
+            frame,
             allowed: &allowed,
         };
         prompt.authorize()?;

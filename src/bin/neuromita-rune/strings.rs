@@ -2042,6 +2042,12 @@ pub fn api_no_template() -> LocalizedText {
 pub fn api_toggle_key() -> LocalizedText {
     i18n("settings.preset.toggle-key", "Показать/скрыть ключ")
 }
+pub fn api_vision_direct() -> LocalizedText {
+    i18n("rune.api.vision.direct", "Вернуть кадры основной модели")
+}
+pub fn api_vision_assign() -> LocalizedText {
+    i18n("rune.api.vision.assign", "Отправлять кадры сюда для описания")
+}
 pub fn api_use() -> LocalizedText {
     i18n("settings.preset.use", "Сделать активным")
 }
