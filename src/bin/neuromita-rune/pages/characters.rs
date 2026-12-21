@@ -452,18 +452,18 @@ fn history_dialog(s: &State, layer: &mut Vec<El>) {
         .or_else(|| busy.then(|| (s.t(strings::characters_history_loading()), MUTED)));
     content = content.child(sk::operation_feedback("characters-history-feedback", feedback));
     if let Some(page) = history.page() {
-        use crate::desktop::timeline_record::{detail, local, matches};
+        use crate::desktop::timeline_record::{detail, matches};
         let messages = &page.messages;
         let query = history.filter.text.trim().to_lowercase();
         let detailed = history.detailed;
-        let toggle = sk::button_enabled("history-details", local(s, "Поля и связи", "Fields and links"),
+        let toggle = sk::button_enabled("history-details", s.t(i18n("rune.history.fields", "Поля и связи")),
             None, detailed, browse, std::convert::identity)
             .on_press(move |s: &mut State| {
                 if let Some(h) = s.history_at(scope) { h.toggle_details(); }
             }).build();
         let mut tools = row().w_full().items_center().gap(8.0).child(toggle);
         if detailed {
-            let title = local(s, "Фильтр этой страницы по ID, полям и тексту", "Filter this page by ID, fields and text");
+            let title = s.t(i18n("rune.history.filter", "Фильтр этой страницы по ID, полям и тексту"));
             tools = tools.child(rune::text_input(&history.filter, TextStyle::new(13.0, 400.0))
                 .key("history-filter").single_line().label(title.clone()).placeholder(title, c(MUTED))
                 .grow(1.0).min_w(0.0).padding(7.0).fill(c(SETTINGS_FIELD)).color(c(TEXT))
@@ -475,11 +475,11 @@ fn history_dialog(s: &State, layer: &mut Vec<El>) {
         content = content.child(tools);
         if !s.history_writable() {
             let note = if detailed {
-                local(s, "Только просмотр. Выберите строку для просмотра полей. Экспорт охватывает всю видимую историю персонажа.", "Read only. Select a row to inspect fields. Export includes all visible history for this character.")
+                s.t(i18n("rune.history.preview-info", "Только просмотр. Выберите строку для просмотра полей. Экспорт охватывает всю видимую историю персонажа."))
             } else if s.game_history_read_only() {
-                local(s, "Игровая история доступна только для чтения. Режим задаёт Unity.", "Game history is read-only. Unity sets the mode.")
+                s.t(i18n("rune.history.game-readonly", "Игровая история доступна только для чтения. Режим задаёт Unity."))
             } else {
-                local(s, "Для этой ветки сейчас доступен только просмотр.", "This branch is currently read-only.")
+                s.t(i18n("rune.history.branch-readonly", "Для этой ветки сейчас доступен только просмотр."))
             };
             content = content.child(sk::hint(note).wrap());
         }
@@ -500,10 +500,10 @@ fn history_dialog(s: &State, layer: &mut Vec<El>) {
         if detailed {
             rows = rows.child(row().w_full().px(8.0).gap(10.0)
                 .child(sk::hint("seq").w(55.0))
-                .child(sk::hint(local(s, "Автор", "Speaker")).w(112.0))
+                .child(sk::hint(s.t(i18n("rune.history.speaker", "Автор"))).w(112.0))
                 .child(sk::hint("event_id").w(110.0))
                 .child(sk::hint("request_id").w(110.0))
-                .child(sk::hint(local(s, "Текст", "Content"))));
+                .child(sk::hint(s.t(i18n("rune.history.content", "Текст")))));
         }
         for (i, m) in messages.iter().enumerate() {
             if detailed && !matches(m, &query) { continue; }
@@ -562,11 +562,11 @@ fn history_dialog(s: &State, layer: &mut Vec<El>) {
                 .child(rows),
         );
         if detailed {
-            content = content.child(sk::hint(format!("{} {count} / {}", local(s, "На странице", "On page"), messages.len())));
+            content = content.child(sk::hint(format!("{} {count} / {}", s.t(i18n("rune.history.on-page", "На странице")), messages.len())));
             if let Some(m) = selected {
                 content = content.child(detail(s, page.at.branch_id, m).h(240.0));
                 if let Some(request) = m.request_id {
-                    content = content.child(sk::button("history-related", local(s, "Показать записи этого запроса на странице", "Show records for this request on the page"), None, false, std::convert::identity)
+                    content = content.child(sk::button("history-related", s.t(i18n("rune.history.related", "Показать записи этого запроса на странице")), None, false, std::convert::identity)
                         .on_press(move |s: &mut State| {
                             if let Some(h) = s.history_at(scope) && h.detailed {
                                 h.filter.replace_text(&format!("request_id={}", request.0));

@@ -206,6 +206,7 @@ impl State {
     /// One ingress for conversation observations. Domain identity remains in Presenter.
     pub(in crate::desktop) fn observe_conversation(&mut self, origin: ChatOrigin, next: Box<neuromita::presentation::ConversationSnapshot>) -> Option<ConversationObservation> {
         if self.origin() != Some(origin) { return None; }
+        if self.global_access() != Some((next.selection, next.read_only)) { self.characters_ui.global.dismiss(); }
         let scope_changed = self.chat.conversation().snapshot().is_some_and(|old| old.selection != next.selection || old.character != next.character || old.group.as_ref().map(|g| g.roster) != next.group.as_ref().map(|g| g.roster));
         let ui = &mut self.sandbox_ui;
         if scope_changed { ui.dismiss_menus(); ui.diagnostics = Default::default(); }

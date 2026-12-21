@@ -17,7 +17,7 @@ fn request(id: u128, character: CharacterId, intent: TurnIntent, state: RequestS
     }) }
 }
 
-fn snapshot(revision: u64, head: u64, requests: Vec<RequestView>, messages: Vec<ProjectedMessage>) -> Box<ConversationSnapshot> {
+pub(super) fn snapshot(revision: u64, head: u64, requests: Vec<RequestView>, messages: Vec<ProjectedMessage>) -> Box<ConversationSnapshot> {
     Box::new(ConversationSnapshot {
         group: None, read_only: false, character: CharacterId::Crazy, at: ContextAnchor { branch_id: uuid::Uuid::nil(), through: head },
         selection: TimelineSelection { branch_id: BranchId(uuid::Uuid::nil()), generation: 1 },

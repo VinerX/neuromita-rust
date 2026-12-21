@@ -2,7 +2,7 @@
 //! can take input immediately, but only an exact retry can move a task to it.
 use super::*;
 use crate::{
-    generation::GenerationRequest, presentation::speech_capture::SharedSpeechCapture,
+    request::unity_service::Observation, presentation::speech_capture::SharedSpeechCapture,
     timeline::selection::TimelineTurn,
 };
 use std::{
@@ -65,6 +65,7 @@ impl Access {
         if settings.closed
             || !settings.values.game_link.enabled
             || settings.values.game_link.ignore_requests
+            || (character == CharacterId::GameMaster && !settings.values.dialogue.game_master_enabled)
         {
             return Err("Blocked by settings".into());
         }
@@ -470,8 +471,8 @@ impl Hub {
                         if !self.state().requests.get(&id).is_some_and(|e| e.available(&api)) {
                             return Completion::Frame(route.frame(uid,1,"ABORTED",json!({}),Some("GameMaster observation expired")));
                         }
-                        match api.generator.generate(*request).await {
-                            Ok(proposal) => route.frame(uid, 1, "SUCCESS", service::control_reply(&proposal), None),
+                        match request.generate(&api.generator).await {
+                            Ok(proposal) => route.frame(uid, 1, "SUCCESS", service::control_reply(proposal), None),
                             Err(_) => route.frame(uid, 1, "FAILED_ON_GENERATION",json!({}),Some("GameMaster observation failed")),
                         }
                     }
@@ -565,7 +566,7 @@ impl Completion {
 pub(super) enum Job {
     Request(RequestHandle),
     Cartridge(Box<cartridge_link::Generation>),
-    Observe(Box<GenerationRequest>, OwnedMutexGuard<()>),
+    Observe(Box<Observation>, OwnedMutexGuard<()>),
     Recovered(Value),
 }
 

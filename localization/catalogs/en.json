@@ -2553,5 +2553,685 @@
   "rune.worker.recovery-exhausted": {
     "source": "Восстановление исчерпано ({attempted}/{maximum})",
     "translation": "Recovery exhausted ({attempted}/{maximum})"
+  },
+  "rune.controls.attach-screen": {
+    "source": "Прикладывать снимок экрана к сообщению",
+    "translation": "Attach a screenshot when sending"
+  },
+  "rune.controls.attach-screen-help": {
+    "source": "При отправке текста из песочницы свежий снимок передаётся выбранной модели.",
+    "translation": "When you send text from Sandbox, a fresh screenshot is sent to the selected model."
+  },
+  "rune.controls.buffer": {
+    "source": "Макс. кадров в буфере",
+    "translation": "Maximum buffered frames"
+  },
+  "rune.controls.cache-size": {
+    "source": "Размер кеша эмбеддингов",
+    "translation": "Embedding cache entries"
+  },
+  "rune.controls.camera": {
+    "source": "Камера Миты",
+    "translation": "Mita camera"
+  },
+  "rune.controls.continue-help": {
+    "source": "В Sandbox продолжения одной реплики считаются отдельно от ходов. 0 отключает продолжения, но другие Миты по-прежнему могут ответить. Выключение автодиалогов не запрещает продолжения.",
+    "translation": "In Sandbox, continuations of a reply are counted separately from turns. At 0, other Mitas can still reply. Disabling automatic dialogue does not disable continuations."
+  },
+  "rune.controls.continuous": {
+    "source": "Непрерывный захват",
+    "translation": "Continuous capture"
+  },
+  "rune.controls.dialogue-apply": {
+    "source": "Сейчас в настройках {current}. Нажмите Enter, чтобы применить ввод.",
+    "translation": "Current setting is {current}. Press Enter to apply your edit."
+  },
+  "rune.controls.dialogue-auto": {
+    "source": "Автодиалоги между персонажами",
+    "translation": "Automatic dialogues between characters"
+  },
+  "rune.controls.dialogue-auto-help": {
+    "source": "Разрешать Unity планировать следующие ходы после ответа Миты.",
+    "translation": "Allow Unity to schedule follow-up turns after a Mita reply."
+  },
+  "rune.controls.dialogue-chainturns": {
+    "source": "Предельное число ходов в цепочке",
+    "translation": "Maximum turns in chain"
+  },
+  "rune.controls.dialogue-continuations": {
+    "source": "Продолжения одной Миты подряд",
+    "translation": "Consecutive continuations by one Mita"
+  },
+  "rune.controls.dialogue-draft": {
+    "source": "В настройках осталось {current}. Ввод не применён.",
+    "translation": "The setting remains {current}. Your edit has not been applied."
+  },
+  "rune.controls.dialogue-rounds": {
+    "source": "Минимум кругов разговора",
+    "translation": "Minimum conversation rounds"
+  },
+  "rune.controls.dialogues": {
+    "source": "Диалоги",
+    "translation": "Dialogues"
+  },
+  "rune.controls.dialogues-help": {
+    "source": "Автоматические разговоры персонажей и продолжения.",
+    "translation": "Automatic character dialogue and continuations."
+  },
+  "rune.controls.frame-height": {
+    "source": "Макс. высота кадра",
+    "translation": "Maximum frame height"
+  },
+  "rune.controls.frame-width": {
+    "source": "Макс. ширина кадра",
+    "translation": "Maximum frame width"
+  },
+  "rune.controls.frames": {
+    "source": "Макс. кадров на запрос",
+    "translation": "Maximum frames per request"
+  },
+  "rune.controls.fusion": {
+    "source": "Стратегия объединения результатов",
+    "translation": "Result fusion strategy"
+  },
+  "rune.controls.fusionmode-intersect": {
+    "source": "Пересечение",
+    "translation": "Intersection"
+  },
+  "rune.controls.fusionmode-rrf": {
+    "source": "RRF",
+    "translation": "RRF"
+  },
+  "rune.controls.fusionmode-two-stage": {
+    "source": "Два этапа",
+    "translation": "Two-stage"
+  },
+  "rune.controls.fusionmode-union": {
+    "source": "Объединение",
+    "translation": "Union"
+  },
+  "rune.controls.fusionmode-vector": {
+    "source": "Векторный",
+    "translation": "Vector"
+  },
+  "rune.controls.game-images": {
+    "source": "Разрешить игровые изображения",
+    "translation": "Allow game images"
+  },
+  "rune.controls.historyqueryrole-assistant": {
+    "source": "Мита",
+    "translation": "Mita"
+  },
+  "rune.controls.historyqueryrole-conversation": {
+    "source": "Игрок и Мита",
+    "translation": "Player and Mita"
+  },
+  "rune.controls.historyqueryrole-player": {
+    "source": "Игрок",
+    "translation": "Player"
+  },
+  "rune.controls.images": {
+    "source": "Игровые изображения",
+    "translation": "Game images"
+  },
+  "rune.controls.images-help": {
+    "source": "Кадры телевизора и камера Миты.",
+    "translation": "TV frames and Mita camera."
+  },
+  "rune.controls.interval": {
+    "source": "Интервал захвата (мс)",
+    "translation": "Capture interval (ms)"
+  },
+  "rune.controls.jpeg": {
+    "source": "Качество JPEG (%)",
+    "translation": "JPEG quality (%)"
+  },
+  "rune.controls.load-skill": {
+    "source": "Разрешить load_skill",
+    "translation": "Enable load_skill"
+  },
+  "rune.controls.message-chars": {
+    "source": "Символов на реплику",
+    "translation": "Characters per message"
+  },
+  "rune.controls.message-filter": {
+    "source": "Чьи реплики добавлять",
+    "translation": "Which messages to include"
+  },
+  "rune.controls.min-methods": {
+    "source": "Минимум совпавших методов",
+    "translation": "Minimum matching methods"
+  },
+  "rune.controls.model-applying": {
+    "source": "Применение модели или параметров…",
+    "translation": "Applying model or settings…"
+  },
+  "rune.controls.on-demand": {
+    "source": "Снимки по запросу",
+    "translation": "On-demand snapshots"
+  },
+  "rune.controls.rag-tail": {
+    "source": "Настраивать хвост запроса RAG",
+    "translation": "Customize the RAG query tail"
+  },
+  "rune.controls.recent-messages": {
+    "source": "Недавние реплики в запросе",
+    "translation": "Recent messages in query"
+  },
+  "rune.controls.rerank-count": {
+    "source": "Кандидатов для reranker",
+    "translation": "Reranker candidates"
+  },
+  "rune.controls.rerank-off": {
+    "source": "Отключить reranker",
+    "translation": "Disable reranker"
+  },
+  "rune.controls.rerank-weight": {
+    "source": "Вес reranker (0–1)",
+    "translation": "Reranker weight (0–1)"
+  },
+  "rune.controls.rounds-help": {
+    "source": "Круг задаёт по одному ходу каждой активной Мите. Прямые обращения между Митами могут добавить ходы. Общий предел включает первый ответ и завершает цепочку даже посреди круга. При 1 следующего автоматического хода нет.",
+    "translation": "Each round aims for one turn per active Mita. Direct addresses can add turns. The chain limit includes the first reply and can end a round early. At 1, no automatic turn follows."
+  },
+  "rune.controls.rrf-k": {
+    "source": "Константа ранжирования RRF",
+    "translation": "RRF rank constant"
+  },
+  "rune.controls.screen": {
+    "source": "Экран",
+    "translation": "Screen"
+  },
+  "rune.controls.screen-help": {
+    "source": "Параметры снимков экрана в Песочнице.",
+    "translation": "Screenshot options in Sandbox."
+  },
+  "rune.controls.screenshots": {
+    "source": "Разрешить снимки экрана",
+    "translation": "Allow screenshots"
+  },
+  "rune.controls.skill-help": {
+    "source": "Unity передаёт навыки текущей сцены. Загрузка по запросу требует включённых инструментов.",
+    "translation": "Unity supplies skills for the active scene. On-demand loading requires tool calls."
+  },
+  "rune.controls.skillloadingmode-models-skills-eager": {
+    "source": "Всегда в промпте",
+    "translation": "Always in prompt"
+  },
+  "rune.controls.skillloadingmode-models-skills-on-demand": {
+    "source": "По запросу",
+    "translation": "On demand"
+  },
+  "rune.controls.skills": {
+    "source": "Навыки (Skills)",
+    "translation": "Skills"
+  },
+  "rune.controls.skills-help": {
+    "source": "Инструкции для игровых механик текущей сцены.",
+    "translation": "Instructions for active scene mechanics."
+  },
+  "rune.controls.vector-required": {
+    "source": "Требовать совпадение в векторном поиске",
+    "translation": "Require a vector match"
+  },
+  "rune.controls.webcam": {
+    "source": "Разрешить снимки камеры",
+    "translation": "Allow webcam snapshots"
+  },
+  "rune.conversation.cache": {
+    "source": "кэш",
+    "translation": "cache"
+  },
+  "rune.conversation.confirm": {
+    "source": "Подтвердить",
+    "translation": "Confirm"
+  },
+  "rune.conversation.context": {
+    "source": "Контекст",
+    "translation": "Context"
+  },
+  "rune.conversation.empty": {
+    "source": "История пуста",
+    "translation": "No messages"
+  },
+  "rune.conversation.game-readonly": {
+    "source": "Игровая история доступна только для чтения. Режим задаёт Unity. Выбор персонажа меняет только просмотр.",
+    "translation": "Game history is read-only. Unity sets the mode. Selecting a character only changes the view."
+  },
+  "rune.conversation.hide-confirm": {
+    "source": "Скрыть сообщение?",
+    "translation": "Hide message?"
+  },
+  "rune.conversation.last-context": {
+    "source": "Контекст последнего запроса",
+    "translation": "Last request context"
+  },
+  "rune.conversation.last-tokens": {
+    "source": "Токены последней реплики. ~ — расчётная оценка.",
+    "translation": "Tokens for the last reply. ~ denotes an estimate."
+  },
+  "rune.conversation.reply": {
+    "source": "ответ",
+    "translation": "reply"
+  },
+  "rune.conversation.reset-confirm": {
+    "source": "Сбросить контекст персонажа?",
+    "translation": "Reset character context?"
+  },
+  "rune.conversation.save-confirm": {
+    "source": "Сохранить изменения сообщения?",
+    "translation": "Save message changes?"
+  },
+  "rune.conversation.stale": {
+    "source": "Диалог или права изменились. Отмените операцию и проверьте историю.",
+    "translation": "Conversation or permissions changed. Cancel and review the history."
+  },
+  "rune.conversation.total": {
+    "source": "всего",
+    "translation": "total"
+  },
+  "rune.diagnostics.actual-input": {
+    "source": "Факт. input (провайдер)",
+    "translation": "Actual input (provider)"
+  },
+  "rune.diagnostics.by-section": {
+    "source": "Оценка по разделам (доля контекста)",
+    "translation": "Estimated by section (context share)"
+  },
+  "rune.diagnostics.cached": {
+    "source": "Из кэша (провайдер)",
+    "translation": "Cached input (provider)"
+  },
+  "rune.diagnostics.chars": {
+    "source": "симв.",
+    "translation": "chars"
+  },
+  "rune.diagnostics.close": {
+    "source": "Закрыть",
+    "translation": "Close"
+  },
+  "rune.diagnostics.collapse-group": {
+    "source": "Свернуть раздел",
+    "translation": "Collapse group"
+  },
+  "rune.diagnostics.complete": {
+    "source": "Завершён",
+    "translation": "Complete"
+  },
+  "rune.diagnostics.context": {
+    "source": "Активный контекст",
+    "translation": "Active context"
+  },
+  "rune.diagnostics.context-snapshot": {
+    "source": "Снимок контекста",
+    "translation": "Context snapshot"
+  },
+  "rune.diagnostics.copy": {
+    "source": "Копировать",
+    "translation": "Copy"
+  },
+  "rune.diagnostics.copy-json": {
+    "source": "Копировать JSON",
+    "translation": "Copy JSON"
+  },
+  "rune.diagnostics.copy-messages": {
+    "source": "Копировать сообщения",
+    "translation": "Copy messages"
+  },
+  "rune.diagnostics.copy-response": {
+    "source": "Копировать ответ",
+    "translation": "Copy response"
+  },
+  "rune.diagnostics.delta": {
+    "source": "Расхождение",
+    "translation": "Difference"
+  },
+  "rune.diagnostics.estimated": {
+    "source": "Оценка input (локально)",
+    "translation": "Estimated input (local)"
+  },
+  "rune.diagnostics.expand": {
+    "source": "Развернуть",
+    "translation": "Expand"
+  },
+  "rune.diagnostics.expand-group": {
+    "source": "Раскрыть раздел",
+    "translation": "Expand group"
+  },
+  "rune.diagnostics.format": {
+    "source": "Форматировать ответ",
+    "translation": "Format response"
+  },
+  "rune.diagnostics.highlight": {
+    "source": "Подсветка",
+    "translation": "Highlight"
+  },
+  "rune.diagnostics.history": {
+    "source": "История",
+    "translation": "History"
+  },
+  "rune.diagnostics.in-progress": {
+    "source": "В процессе",
+    "translation": "In progress"
+  },
+  "rune.diagnostics.incomplete": {
+    "source": "Часть сообщений не сохранена.",
+    "translation": "Some messages were not retained."
+  },
+  "rune.diagnostics.input": {
+    "source": "Ввод игрока",
+    "translation": "Player input"
+  },
+  "rune.diagnostics.instruction": {
+    "source": "Инструкция",
+    "translation": "Instruction"
+  },
+  "rune.diagnostics.lifecycle": {
+    "source": "События и время",
+    "translation": "Lifecycle and timing"
+  },
+  "rune.diagnostics.limit": {
+    "source": "Ограничение",
+    "translation": "Retention limit"
+  },
+  "rune.diagnostics.lines": {
+    "source": "стр.",
+    "translation": "lines"
+  },
+  "rune.diagnostics.messages": {
+    "source": "Сообщения",
+    "translation": "Messages"
+  },
+  "rune.diagnostics.original-input": {
+    "source": "Исходный ввод",
+    "translation": "Original input"
+  },
+  "rune.diagnostics.outcome": {
+    "source": "Результат обработки",
+    "translation": "Processed outcome"
+  },
+  "rune.diagnostics.output": {
+    "source": "Выходные токены (провайдер)",
+    "translation": "Output tokens (provider)"
+  },
+  "rune.diagnostics.parameters": {
+    "source": "Параметры",
+    "translation": "Parameters"
+  },
+  "rune.diagnostics.partial": {
+    "source": "Сохранён неполный фрагмент",
+    "translation": "Retained partial prefix"
+  },
+  "rune.diagnostics.player": {
+    "source": "Игрок",
+    "translation": "Player"
+  },
+  "rune.diagnostics.prompt": {
+    "source": "Промпт",
+    "translation": "Prompt"
+  },
+  "rune.diagnostics.provider-error": {
+    "source": "Ошибка провайдера",
+    "translation": "Provider error"
+  },
+  "rune.diagnostics.reading": {
+    "source": "Чтение диагностики…",
+    "translation": "Reading diagnostics…"
+  },
+  "rune.diagnostics.receipt": {
+    "source": "Квитанция Unity",
+    "translation": "Unity action receipt"
+  },
+  "rune.diagnostics.request-body": {
+    "source": "Тело запроса провайдеру",
+    "translation": "Provider request body"
+  },
+  "rune.diagnostics.resize": {
+    "source": "Изменить ширину панелей",
+    "translation": "Resize panels"
+  },
+  "rune.diagnostics.response": {
+    "source": "Ответ модели",
+    "translation": "Model response"
+  },
+  "rune.diagnostics.response-body": {
+    "source": "Тело ответа провайдера",
+    "translation": "Provider response body"
+  },
+  "rune.diagnostics.restore-size": {
+    "source": "Обычный размер",
+    "translation": "Restore size"
+  },
+  "rune.diagnostics.search": {
+    "source": "Поиск",
+    "translation": "Search"
+  },
+  "rune.diagnostics.search-hint": {
+    "source": "Поиск… (Ctrl+F)",
+    "translation": "Search… (Ctrl+F)"
+  },
+  "rune.diagnostics.summary": {
+    "source": "Расход токенов",
+    "translation": "Usage summary"
+  },
+  "rune.diagnostics.tab-request": {
+    "source": "Запрос",
+    "translation": "Request"
+  },
+  "rune.diagnostics.tab-response": {
+    "source": "Ответ",
+    "translation": "Response"
+  },
+  "rune.diagnostics.tab-retrieval": {
+    "source": "RAG и память",
+    "translation": "RAG and memory"
+  },
+  "rune.diagnostics.tab-usage": {
+    "source": "Токены",
+    "translation": "Tokens"
+  },
+  "rune.diagnostics.title": {
+    "source": "Просмотр контекста запроса и ответа",
+    "translation": "Request / response context viewer"
+  },
+  "rune.diagnostics.token-json": {
+    "source": "Расход токенов (JSON)",
+    "translation": "Token usage (JSON)"
+  },
+  "rune.diagnostics.total": {
+    "source": "Всего токенов (провайдер)",
+    "translation": "Total tokens (provider)"
+  },
+  "rune.diagnostics.total-messages": {
+    "source": "Всего сообщений",
+    "translation": "Messages"
+  },
+  "rune.diagnostics.unavailable": {
+    "source": "Сохранённая трасса запроса недоступна.",
+    "translation": "The saved request trace is unavailable."
+  },
+  "rune.display.expanded": {
+    "source": "Разворачивать детали ответа по умолчанию",
+    "translation": "Expand response details by default"
+  },
+  "rune.display.mode-brief": {
+    "source": "Кратко",
+    "translation": "Brief"
+  },
+  "rune.display.mode-json": {
+    "source": "JSON",
+    "translation": "JSON"
+  },
+  "rune.display.mode-off": {
+    "source": "Выключен",
+    "translation": "Off"
+  },
+  "rune.display.structured": {
+    "source": "Структурированный вывод",
+    "translation": "Structured output"
+  },
+  "rune.history.branch-readonly": {
+    "source": "Для этой ветки сейчас доступен только просмотр.",
+    "translation": "This branch is currently read-only."
+  },
+  "rune.history.content": {
+    "source": "Текст",
+    "translation": "Content"
+  },
+  "rune.history.fields": {
+    "source": "Поля и связи",
+    "translation": "Fields and links"
+  },
+  "rune.history.filter": {
+    "source": "Фильтр этой страницы по ID, полям и тексту",
+    "translation": "Filter this page by ID, fields and text"
+  },
+  "rune.history.game-readonly": {
+    "source": "Игровая история доступна только для чтения. Режим задаёт Unity.",
+    "translation": "Game history is read-only. Unity sets the mode."
+  },
+  "rune.history.on-page": {
+    "source": "На странице",
+    "translation": "On page"
+  },
+  "rune.history.preview-info": {
+    "source": "Только просмотр. Выберите строку для просмотра полей. Экспорт охватывает всю видимую историю персонажа.",
+    "translation": "Read only. Select a row to inspect fields. Export includes all visible history for this character."
+  },
+  "rune.history.related": {
+    "source": "Показать записи этого запроса на странице",
+    "translation": "Show records for this request on the page"
+  },
+  "rune.history.speaker": {
+    "source": "Автор",
+    "translation": "Speaker"
+  },
+  "rune.history.visible-data": {
+    "source": "Видимые данные Timeline · только чтение",
+    "translation": "Visible Timeline data · read only"
+  },
+  "rune.inspector.all": {
+    "source": "Все Миты",
+    "translation": "All Mitas"
+  },
+  "rune.inspector.all-readonly": {
+    "source": "Все Миты · только просмотр",
+    "translation": "All Mitas · view only"
+  },
+  "rune.inspector.clear-screen": {
+    "source": "Скрыть с экрана без изменения истории",
+    "translation": "Clear screen and keep history"
+  },
+  "rune.inspector.display": {
+    "source": "Отображение сообщений",
+    "translation": "Message display"
+  },
+  "rune.inspector.game-readonly": {
+    "source": "Игровая история · только чтение",
+    "translation": "Game history · read only"
+  },
+  "rune.inspector.history": {
+    "source": "История диалога",
+    "translation": "Conversation history"
+  },
+  "rune.inspector.last-request": {
+    "source": "Последний запрос",
+    "translation": "Last request"
+  },
+  "rune.inspector.refresh": {
+    "source": "Обновить диалог",
+    "translation": "Refresh conversation"
+  },
+  "rune.inspector.sandbox": {
+    "source": "Песочница",
+    "translation": "Sandbox"
+  },
+  "rune.media.camera": {
+    "source": "Камера Миты",
+    "translation": "Mita camera"
+  },
+  "rune.media.continuous": {
+    "source": "Кадры непрерывного захвата",
+    "translation": "Continuous capture frames"
+  },
+  "rune.media.hide": {
+    "source": "Скрыть из истории",
+    "translation": "Hide from history"
+  },
+  "rune.media.on-demand": {
+    "source": "Снимок по запросу",
+    "translation": "On-demand capture"
+  },
+  "rune.media.request": {
+    "source": "Контекст запроса",
+    "translation": "Request context"
+  },
+  "rune.media.response": {
+    "source": "Контекст ответа",
+    "translation": "Response context"
+  },
+  "rune.media.retrieval": {
+    "source": "RAG и память",
+    "translation": "RAG and memory"
+  },
+  "rune.media.seconds": {
+    "source": "с",
+    "translation": "s"
+  },
+  "rune.media.timeline": {
+    "source": "Запись Timeline",
+    "translation": "Timeline record"
+  },
+  "rune.media.tokens": {
+    "source": "Расход токенов",
+    "translation": "Token usage"
+  },
+  "rune.media.tv": {
+    "source": "Телевизор",
+    "translation": "TV"
+  },
+  "rune.retrieval.empty": {
+    "source": "В сохранённой части запроса метки RAG и памяти не найдены.",
+    "translation": "No RAG or memory markers in the retained prompt."
+  },
+  "rune.retrieval.incomplete": {
+    "source": "Сохранены не все сообщения или разделы. Выборка может быть неполной.",
+    "translation": "Some messages or sections are incomplete. Results may be partial."
+  },
+  "rune.retrieval.markers": {
+    "source": "Разделы по меткам в сохранённом запросе. Оценки поиска и порядок до повторного ранжирования в трассе отсутствуют.",
+    "translation": "Sections identified by markers in the saved prompt. Retrieval scores and pre-reranking order are unavailable."
+  },
+  "rune.retrieval.missing": {
+    "source": "Запрос не сохранён.",
+    "translation": "Prompt unavailable."
+  },
+  "rune.retrieval.open": {
+    "source": "Открыть сообщение",
+    "translation": "Open prompt message"
+  },
+  "rune.controls.game-master": {
+    "source": "Режиссёр диалога",
+    "translation": "Dialogue director"
+  },
+  "rune.controls.game-master-help": {
+    "source": "После нескольких ответов Мит игра запрашивает у модели подсказку для персонажей.",
+    "translation": "After several replies from the Mitas, the game asks the model for guidance for the characters."
+  },
+  "rune.controls.game-master-repeat": {
+    "source": "Ответов Мит между запросами",
+    "translation": "Mita replies between requests"
+  },
+  "rune.controls.webcam-title": {
+    "source": "Веб-камера",
+    "translation": "Webcam"
+  },
+  "rune.controls.image-options": {
+    "source": "Расширенные настройки",
+    "translation": "Advanced settings"
+  },
+  "rune.controls.image-options-help": {
+    "source": "Снимок при отправке текста, размеры, качество и буфер кадров.",
+    "translation": "Screenshot on send, dimensions, quality and frame buffer."
   }
 }

@@ -752,6 +752,7 @@ async fn hardcore_rejects_unscoped_service_turns_before_generation() {
     let _lock = TEST_LOCK.lock().await;
     let db = Database::new();
     let mut game = db.start().await;
+    neuromita::settings::SettingsApi::edit::<neuromita::settings::DialogueSettings>(|s| s.game_master_enabled = true).unwrap();
     game.ironman().await;
     for (kind, character) in [("system_info_flush", "Kind"), ("game_master_observe", "GameMaster")] {
         game.blocked(json!({"action":"create_task","req_id":uid(),"type":kind,

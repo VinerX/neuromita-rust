@@ -22,8 +22,7 @@ Python: `5124a7c3` (`codex/consolidated-20261212`).
 | E4 | Интеграционный тест пройден с реальными подсистемами, хранилищем и адаптерами |
 | E5 | Сквозная приёмка через UI, Unity или целевое окружение |
 
-E2 не равно E3. Наличие теста в дереве не равно его прохождению. Все строки ниже
-находятся на E0-E2: тесты не запускались в этой сессии.
+E2 не равно E3. Наличие теста в дереве не равно его прохождению. Исходный срез 12 декабря содержал уровни E0–E2. Для более поздних проверок указываем дату и конкретный сценарий.
 
 Disposition: `Equivalent` (тот же контракт), `Redesigned` (другая реализация, тот же
 контракт), `IntentionalChange` (поведение изменено осознанно), `Deferred`, `Removed`,
@@ -145,7 +144,7 @@ NEW-SES-007 (изоляция Sandbox и Hardcore), NEW-GL-002 и NEW-GL-003 (д
 | NEW-DLG-003 | Временные системные сведения читаются при сборке промпта и потребляются при принятии ответа | `ModelController::_on_add_temporary_system_info` | Нет контракта в пути `ReplyRequest` -> `PromptPreparation` -> `LlmConversation` | Отсутствует | E1 | Unknown | Сценарий 14 | NEW-DLG-002 |
 | NEW-DLG-004 | Инициативная реплика персонажа | `ChatAPI.initiate` | `TurnIntent::Initiate`, `src/interaction.rs:50-55` | Реализовано | E2 | Equivalent | Сценарий 5 | - |
 | NEW-DLG-005 | Реакция с полной семантикой ответа | `resolve_policy` ветка `react_level=2` | `TurnIntent::React`, `react_template.txt` `prompt_preparation.rs:76` | Реализовано | E2 | Equivalent | Сценарий 4 | - |
-| NEW-DLG-006 | Режимы GameMaster observe и command | `resolve_policy` ветки `game_master_*` | В `TurnIntent` режима нет | Отсутствует | E1 | Unknown | Наблюдатель не влияет на историю | NEW-DLG-007 |
+| NEW-DLG-006 | Режимы GameMaster observe и command | Python `ca26cd26`, `create_task.py` и `prompt_controller.py` | [Проверка #32 от 21 декабря](game-master-acceptance.md), `request::unity_service` | Частично | E3 | Unknown | Приватное наблюдение, отключение и отзыв. Команда и живая игра отдельно | NEW-DLG-007 |
 | NEW-DLG-007 | Переход источника сообщения (приложение или игра) сохраняется в контексте | `ChatController::_resolve_player_message_source_transition` | Не исследовано | Неизвестно | E0 | Unknown | Смена источника не меняет смысл реплики | - |
 | NEW-DLG-008 | Скрытые подсказки игрока передаются отдельным типом источника | `PromptBuildRequest.hidden_user_context` | Не исследовано | Неизвестно | E0 | Unknown | Подсказка не попадает в видимую историю | - |
 | NEW-DLG-009 | Контекст мира не содержит чужих локаций | `ModelController`, строки 1698-1710 | Не исследовано | Неизвестно | E0 | Unknown | Персонаж не знает недоступную локацию | NEW-ID-005 |

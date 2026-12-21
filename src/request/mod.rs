@@ -1,6 +1,7 @@
 mod game_actions;
 pub use game_actions::{GameActions, GameOutcome};
 mod admission;
+pub(crate) mod unity_service;
 mod diagnostics;
 mod handler;
 mod model;

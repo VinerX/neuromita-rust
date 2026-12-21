@@ -1028,18 +1028,27 @@ async fn unity_dialogue_settings_reach_the_game_and_preserve_direct_replies() {
     write.write_all(b"{\"action\":\"hello\",\"client_role\":\"game\"}\n").await.unwrap();
     receive_unity(&mut reader, "hello_ack", false).await;
     let initial = receive_unity(&mut reader, "loaded_settings", false).await;
+    assert_eq!(initial["body"]["GM_ON"], false);
+    assert_eq!(initial["body"]["GM_REPEAT"], 2);
     assert_eq!(initial["body"]["MITA_DIALOGUE_AUTO"], true);
     assert_eq!(initial["body"]["DIALOGUE_AUTO_ROUNDS"], 1);
     assert_eq!(initial["body"]["DIALOGUE_MAX_CHAIN_TURNS"], 24);
     assert_eq!(initial["body"]["DIALOGUE_MAX_CONTINUES"], 3);
 
     let edited = SettingsApi::edit::<DialogueSettings>(|settings| {
+        settings.game_master_enabled = true;
+        settings.game_master_repeat = 100;
         settings.automatic = false;
         settings.minimum_rounds = 2;
         settings.maximum_chain_turns = 5;
         settings.maximum_continuations = 0;
     }).unwrap();
     let changed = receive_settings_revision(&mut reader, edited.revision).await;
+    assert_eq!(changed["body"]["GM_ON"], true);
+    assert_eq!(changed["body"]["GM_REPEAT"], 100);
+    for invalid in [0, 101] {
+        assert!(SettingsApi::edit::<DialogueSettings>(|settings| settings.game_master_repeat = invalid).is_err());
+    }
     assert_eq!(changed["body"]["MITA_DIALOGUE_AUTO"], false);
     assert_eq!(changed["body"]["DIALOGUE_AUTO_ROUNDS"], 2);
     assert_eq!(changed["body"]["DIALOGUE_MAX_CHAIN_TURNS"], 5);

@@ -38,6 +38,12 @@ impl GlobalUi {
     }
 }
 
+impl State {
+    pub(in crate::desktop) fn global_access(&self) -> Option<(neuromita::timeline::selection::TimelineSelection, bool)> {
+        self.chat().conversation().snapshot().map(|view| (view.selection, view.read_only))
+    }
+}
+
 fn submit(s: &mut State, intent: GlobalIntent) {
     let ticket = Uuid::new_v4();
     let applying = matches!(intent, GlobalIntent::Confirm(_));
@@ -49,18 +55,24 @@ fn submit(s: &mut State, intent: GlobalIntent) {
 
 pub(in crate::desktop) fn panel(s: &State, layer: &mut Vec<El>) -> El {
     let ui = &s.characters_ui.global;
+    let access = s.global_access();
     let version = ui.version;
     let epoch = s.character_surface_epoch();
     let section = s.settings_section_read("characters-danger", false).binding;
     let current = move |s: &State| {
         s.character_workspace_current(epoch)
             && s.characters_live()
+            && access.is_some_and(|(_, read_only)| !read_only)
+            && s.global_access() == access
             && s.characters_ui.global.version == version
             && s.characters_ui.global.pending.is_none()
             && section.is_some_and(|b| b.open && s.admits_section(b))
     };
     let enabled = current(s);
     let mut body=col().w_full().gap(10.0).child(label(s.t(i18n("settings.characters.danger-note","Действия затрагивают всех персонажей активной ветки. Журнал событий и другие ветки сохраняются.")),12.0,400.0,DANGER).wrap());
+    if s.game_history_read_only() {
+        body = body.child(label(s.t(i18n("rune.conversation.game-readonly", "Игровая история доступна только для чтения. Режим задаёт Unity. Выбор персонажа меняет только просмотр.")), 12.0, 500.0, MUTED).wrap());
+    }
     for (key, title, action) in [
         (
             "global-reset",

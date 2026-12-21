@@ -1,4 +1,5 @@
 //! Inspect retained prompt text only. Marker matches carry no authority.
+use neuromita::localization::i18n;
 use super::*;
 
 struct Fragment<'a> {
@@ -56,15 +57,9 @@ fn fragments<'a>(role: &str, text: &'a str) -> Vec<Fragment<'a>> {
 pub(super) fn view(s: &State, v: &DiagnosticView, binding: DiagnosticBinding) -> El {
     let mut body=col().key("diagnostic-retrieval").w_full().grow(1.0).min_h(0.0).padding(12.0).gap(10.0)
         .scroll(ScrollSpec::default())
-        .child(sk::hint(local(s,
-            "Разделы по меткам в сохранённом запросе. Оценки поиска и порядок до повторного ранжирования в трассе отсутствуют.",
-            "Sections identified by markers in the saved prompt. Retrieval scores and pre-reranking order are unavailable.")).wrap());
+        .child(sk::hint(s.t(i18n("rune.retrieval.markers", "Разделы по меткам в сохранённом запросе. Оценки поиска и порядок до повторного ранжирования в трассе отсутствуют."))).wrap());
     let Some(prompt) = &v.prompt else {
-        return body.child(sk::hint(local(
-            s,
-            "Запрос не сохранён.",
-            "Prompt unavailable.",
-        )));
+        return body.child(sk::hint(s.t(i18n("rune.retrieval.missing", "Запрос не сохранён."))));
     };
     let mut found = false;
     let mut partial = prompt.messages_truncated;
@@ -79,7 +74,7 @@ pub(super) fn view(s: &State, v: &DiagnosticView, binding: DiagnosticBinding) ->
         let index = message.index + usize::from(prompt.system_instruction.is_some());
         let title = format!(
             "{} #{} · {}",
-            local(s, "Открыть сообщение", "Open prompt message"),
+            s.t(i18n("rune.retrieval.open", "Открыть сообщение")),
             index + 1,
             message.role
         );
@@ -122,21 +117,13 @@ pub(super) fn view(s: &State, v: &DiagnosticView, binding: DiagnosticBinding) ->
     }
     if partial {
         body = body.child(
-            sk::hint(local(
-                s,
-                "Сохранены не все сообщения или разделы. Выборка может быть неполной.",
-                "Some messages or sections are incomplete. Results may be partial.",
-            ))
+            sk::hint(s.t(i18n("rune.retrieval.incomplete", "Сохранены не все сообщения или разделы. Выборка может быть неполной.")))
             .wrap(),
         );
     }
     if !found {
         body = body.child(
-            sk::hint(local(
-                s,
-                "В сохранённой части запроса метки RAG и памяти не найдены.",
-                "No RAG or memory markers in the retained prompt.",
-            ))
+            sk::hint(s.t(i18n("rune.retrieval.empty", "В сохранённой части запроса метки RAG и памяти не найдены.")))
             .wrap(),
         );
     }

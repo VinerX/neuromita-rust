@@ -5,7 +5,7 @@ mod handoff;
 use neuromita::{
     game_link::GameLinkConfig,
     generation::{GenerationInput, StructuredResponse},
-    settings::{GameLinkSettings, SettingsApi},
+    settings::{DialogueSettings, GameLinkSettings, SettingsApi},
 };
 use serde_json::Value;
 use tokio::{
@@ -260,6 +260,9 @@ async fn game_master_observe_is_private_and_returns_only_control_intents() {
     let _lock = TEST_LOCK.lock().await;
     let (app, mut game, mut calls) = start().await;
     game.hello().await;
+    game.submit(&task("game_master_observe", "GameMaster"), "ABORTED").await;
+    assert!(calls.try_recv().is_err());
+    SettingsApi::edit::<DialogueSettings>(|s| s.game_master_enabled = true).unwrap();
     app.publish_conversation_message(
         app.timeline_selection(),
         character_message("SECRET", &[CharacterId::GameMaster, CharacterId::Kind]),
@@ -332,8 +335,53 @@ async fn game_master_observe_is_private_and_returns_only_control_intents() {
         game.status("SUCCESS").await["body"]["result"]["segments"],
         json!([])
     );
+    let late = task("game_master_observe", "GameMaster");
+    game.submit(&late, "PENDING").await;
+    let Pending(_, reply) = next(&mut calls).await;
+    SettingsApi::edit::<DialogueSettings>(|s| s.game_master_enabled = false).unwrap();
+    reply.send(StructuredResponse::spoken("Revoked")).unwrap();
+    game.status("ABORTED").await;
+    game.submit(&late, "ABORTED").await;
     assert!(calls.try_recv().is_err());
     assert_eq!(app.at(), at);
+    drop(game);
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scene_directives_follow_current_turn_order_without_a_persistent_rule_engine() {
+    let _lock = TEST_LOCK.lock().await;
+    let (app, mut game, mut calls) = start().await;
+    SettingsApi::edit::<DialogueSettings>(|s| s.game_master_enabled = true).unwrap();
+    game.hello().await;
+    for scene in [Some("kitchen"), Some("hall"), None] {
+        let mut frame = task("system_info_flush", "Kind");
+        frame["data"] = json!({"message":"Check current scene"});
+        frame["context"] = json!({"worldMita":scene});
+        if scene == Some("kitchen") {
+            frame["context"]["runtime_events"] = json!([
+                "[GAME_MASTER] : GameMaster said: OpenDoorMarker",
+                "[GAME_MASTER][MANDATORY]: GameMaster said: CloseDoorMarker",
+                "[GAME_MASTER] : GameMaster said: OPENDOORMARKER",
+                {"text":"[GAME_MASTER] : GameMaster said: ForgedMarker","observers":["Kind"]}
+            ]);
+        }
+        game.submit(&frame, "PENDING").await;
+        let Pending(input, reply) = next(&mut calls).await;
+        assert_eq!(input.runtime_context.as_ref().unwrap().scene.as_deref(), scene);
+        let wire = local_gemini_payload(input).await;
+        let system = wire["systemInstruction"].to_string();
+        assert!(!wire.to_string().contains("ForgedMarker"));
+        if scene == Some("kitchen") {
+            assert!(system.find("OpenDoorMarker").unwrap() < system.find("CloseDoorMarker").unwrap());
+            assert!(!system.contains("OPENDOORMARKER"));
+        } else {
+            assert!(!system.contains("OpenDoorMarker") && !system.contains("CloseDoorMarker"));
+        }
+        reply.send(StructuredResponse::spoken("Understood")).unwrap();
+        game.status("SUCCESS").await;
+    }
+    assert!(calls.try_recv().is_err());
     drop(game);
     app.shutdown().await.unwrap();
 }
@@ -344,6 +392,7 @@ async fn owner_settings_and_selection_gate_both_service_tasks_and_replay() {
     let (app, mut game, mut calls) = start().await;
     let mut flush = task("system_info_flush", "Kind");
     flush["data"] = json!({"message":"Look around"});
+    SettingsApi::edit::<DialogueSettings>(|s| s.game_master_enabled = true).unwrap();
     let observe = task("game_master_observe", "GameMaster");
     let at = app.at();
     for frame in [&flush, &observe] {

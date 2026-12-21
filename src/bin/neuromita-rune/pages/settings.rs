@@ -1,3 +1,4 @@
+use neuromita::localization::i18n;
 use super::super::{
     components::{error_message, scoped_combobox},
     features::{local_voice::Toggle as VoiceToggle, standard_controls::ControlEdit},
@@ -115,17 +116,16 @@ pub(super) fn structured_display(s: &State, v: &AppSettings, key_prefix: &str) -
     let enabled = s.standard_editable() && binding.is_some();
     let observed = v.interface.structured_display;
     let expanded = v.interface.chat_presentation.structured_expanded_by_default;
-    let ru=s.locale.as_str()=="ru";
-    let expanded_label = if ru { "Разворачивать детали ответа по умолчанию" } else { "Expand response details by default" };
+    let expanded_label = s.t(i18n("rune.display.expanded", "Разворачивать детали ответа по умолчанию"));
     col().w_full().gap(6.0)
-        .child(sk::ink(if ru {"Структурированный вывод"} else {"Structured output"}))
-        .child(row().w_full().gap(6.0).children([(Mode::Off,"off","Выключен","Off"),(Mode::Brief,"brief","Кратко","Brief"),(Mode::Json,"json","JSON","JSON")].into_iter().map(|(mode,key,rus,eng)|
-            sk::button_enabled(&format!("{prefix}-{key}", prefix = key_prefix),if ru {rus.into()}else{eng.into()},None,v.interface.structured_display==mode,enabled, |visual| visual
+        .child(sk::ink(s.t(i18n("rune.display.structured", "Структурированный вывод"))))
+        .child(row().w_full().gap(6.0).children([(Mode::Off,"off",s.t(i18n("rune.display.mode-off", "Выключен"))),(Mode::Brief,"brief",s.t(i18n("rune.display.mode-brief", "Кратко"))),(Mode::Json,"json",s.t(i18n("rune.display.mode-json", "JSON")))].into_iter().map(|(mode,key,title)|
+            sk::button_enabled(&format!("{prefix}-{key}", prefix = key_prefix),title,None,v.interface.structured_display==mode,enabled, |visual| visual
                 .grow(1.0).min_w(0.0)).on_press(move |s:&mut State|s.chat_visibility_at(binding,ControlEdit::Structured{observed,desired:mode})).build())))
         .child(row().w_full().min_h(26.0).items_center().gap(10.0)
-            .child(col().grow(1.0).min_w(0.0).child(sk::ink(expanded_label).wrap()))
+            .child(col().grow(1.0).min_w(0.0).child(sk::ink(expanded_label.clone()).wrap()))
             .child(sk::switch_control(
-                &format!("{key_prefix}-expanded"), expanded_label.into(), expanded,
+                &format!("{key_prefix}-expanded"), expanded_label, expanded,
                 enabled && observed != Mode::Off,
                 move |s| s.chat_visibility_at(binding, ControlEdit::StructuredExpanded { observed: expanded }),
             )))

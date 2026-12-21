@@ -149,6 +149,7 @@ async fn observer_and_old_owner_cannot_dispatch_poll_or_steal_back_input() {
 async fn reconnect_replays_services_and_opaque_requests_without_crossing_epochs_or_roles() {
     let _lock = TEST_LOCK.lock().await;
     let (app, mut game, mut calls) = start().await;
+    neuromita::settings::SettingsApi::edit::<neuromita::settings::DialogueSettings>(|s| s.game_master_enabled = true).unwrap();
     game.hello().await;
     for (event, character) in [
         ("answer", "Kind"),

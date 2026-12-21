@@ -6,8 +6,16 @@
   "src/bin/neuromita-rune/game_windows/chess.rs",
   "src/bin/neuromita-rune/pages/characters.rs",
   "src/bin/neuromita-rune/pages/engine.rs",
+  "src/bin/neuromita-rune/pages/sandbox.rs",
+  "src/bin/neuromita-rune/pages/sandbox/inspector.rs",
+  "src/bin/neuromita-rune/pages/sandbox/message_media.rs",
+  "src/bin/neuromita-rune/pages/sandbox/messages.rs",
+  "src/bin/neuromita-rune/pages/settings.rs",
   "src/bin/neuromita-rune/pages/standard.rs",
+  "src/bin/neuromita-rune/sandbox_diagnostics.rs",
+  "src/bin/neuromita-rune/sandbox_diagnostics/retrieval.rs",
   "src/bin/neuromita-rune/strings.rs",
+  "src/bin/neuromita-rune/timeline_record.rs",
   "src/character/model.rs",
   "src/presentation/presets.rs"
 ]

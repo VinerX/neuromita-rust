@@ -417,6 +417,8 @@ pub(super) fn settings_frame(snapshot: &SettingsSnapshot) -> Value {
         "body": {
             "settings_revision": snapshot.revision,
             "IGNORE_GAME_REQUESTS": snapshot.values.game_link.ignore_requests,
+            "GM_ON": snapshot.values.dialogue.game_master_enabled,
+            "GM_REPEAT": snapshot.values.dialogue.game_master_repeat,
             "MITA_DIALOGUE_AUTO": snapshot.values.dialogue.automatic,
             "DIALOGUE_AUTO_ROUNDS": snapshot.values.dialogue.minimum_rounds,
             "DIALOGUE_MAX_CHAIN_TURNS": snapshot.values.dialogue.maximum_chain_turns,

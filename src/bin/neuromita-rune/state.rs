@@ -602,12 +602,15 @@ impl State {
                 return false;
             }
             Update::Snapshot(origin,snapshot)=>{
+                let global_access = self.global_access();
                 let history_access = self.character_history_read().map(|_| (self.history_writable(), self.game_history_read_only()));
                 let Some(observation)=self.observe_conversation(origin,snapshot) else {return false;};
+                let global_changed = self.global_access() != global_access;
                 self.queue_thumbnail();
                 self.reconcile_camera_picker_scope();
                 if self.mount().page() != Some(Page::Sandbox) {
                     return camera_ready_before.is_some_and(|before| before != self.camera_controls_ready())
+                        || (global_changed && self.settings_observe(&[neuromita::settings::SettingsArea::Characters]) && self.settings_section_open("characters-danger", false))
                         || history_access.is_some_and(|before| before != (self.history_writable(), self.game_history_read_only()));
                 }
                 if !observation.changed { return false; }
@@ -3619,6 +3622,17 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
             rt.update_if(move|_,tx|{tx.scroll_into_view(&key);true});
             rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         };
+        scroll(&mut rt,"settings-section-images-options");
+        assert!(rt.find("images-screen-on-send").is_none());
+        tap(&mut rt,"settings-section-images-options");
+        scroll(&mut rt,"images-screen-on-send");
+        assert!(!rt.state.settings.as_ref().unwrap().values.capture.screen_on_send);
+        for enabled in [true, false] {
+            tap(&mut rt,"images-screen-on-send");
+            wait_for(&mut rt,&rx,|s|s.settings.as_ref().is_some_and(|v|v.values.capture.screen_on_send == enabled && v.persisted_revision==Some(v.revision)) && !s.settings_locked());
+        }
+        scroll(&mut rt,"settings-section-images-options");
+        tap(&mut rt,"settings-section-images-options");
         scroll(&mut rt,"game-images-enable");
         tap(&mut rt,"game-images-enable");
         wait_for(&mut rt,&rx,|s|s.settings.as_ref().is_some_and(|v|!v.values.capture.game_images_allowed && v.persisted_revision==Some(v.revision)) && !s.settings_locked());
@@ -4298,8 +4312,13 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         assert!(!rt.state.standard_number_enabled(Number::DialogueRounds));
         assert!(!rt.state.standard_number_enabled(Number::DialogueChainTurns));
         assert!(rt.state.standard_number_enabled(Number::DialogueContinuations));
+        assert!(!rt.state.standard_number_enabled(Number::GameMasterRepeat));
+        click(&mut rt, "game-master");
+        wait_for(&mut rt, &rx, |s| s.standard_number_enabled(Number::GameMasterRepeat));
+        click(&mut rt, "game-master-repeat-up");
+        wait_for(&mut rt, &rx, |s| s.standard_editable() && s.settings.as_ref().unwrap().values.dialogue.game_master_repeat == 3);
         click(&mut rt, "dialogue-continuations-down");
-        let expected = DialogueSettings { automatic: false, minimum_rounds: 2, maximum_chain_turns: 25, maximum_continuations: 2 };
+        let expected = DialogueSettings { game_master_enabled: true, game_master_repeat: 3, automatic: false, minimum_rounds: 2, maximum_chain_turns: 25, maximum_continuations: 2 };
         wait_for(&mut rt, &rx, |s| s.standard_editable() && s.settings.as_ref().is_some_and(|v| v.values.dialogue == expected && v.persisted_revision == Some(v.revision)));
         Screenshots::new().capture_at(&mut rt, "dialogue-settings", Some("dialogue-automatic"));
         drop(rt); drop(rx);

@@ -3438,6 +3438,9 @@ fn global_maintenance_buttons_only_request_preview_and_retire_late_answers() {
     use neuromita::timeline::GlobalAction;
     let (mut state, mut rx) = State::fixture_with_command_channel();
     state.connection = Connection::Connected("fixture".into());
+    state.selection = Some(ChatSelection { character: neuromita::character::CharacterId::Crazy, revision: 1 });
+    let origin = state.origin().unwrap();
+    state.observe_conversation(origin, super::sandbox_reactivity::snapshot(1, 0, vec![], vec![])).unwrap();
     let mut rt = runtime(state);
     tab(&mut rt, Tab::Section(SettingsArea::Characters));
     for (key, action) in [
@@ -3463,6 +3466,20 @@ fn global_maintenance_buttons_only_request_preview_and_retire_late_answers() {
         assert!(rt.find("global-apply").is_none());
         assert!(rt.find("global-dialog-content").is_some());
         assert_eq!(rt.find(key), Some((x,y)), "opening a dialog must not move the trigger");
+        if key == "global-purge" {
+            let mut locked = super::sandbox_reactivity::snapshot(2, 0, vec![], vec![]);
+            locked.read_only = true;
+            rt.update_if(move |s, tx| s.apply_rendered(Update::Snapshot(origin, locked), tx));
+            settle(&mut rt);
+            assert!(rt.find("global-dialog-content").is_none());
+            assert!(rt.state.game_history_read_only());
+            let (x, y) = rt.find(key).unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            settle(&mut rt);
+            assert!(!std::iter::from_fn(|| rx.try_recv().ok()).any(|c| matches!(c, Command::GlobalMaintenance(..))));
+            assert!(!rt.state.apply(Update::GlobalMaintenance(ticket, Err("revoked".into()))));
+        }
         rt.update(|s, _| s.set_settings_section_open("characters-danger", false));
         settle(&mut rt);
         assert!(!rt.state.apply(Update::GlobalMaintenance(ticket, Err("retired".into()))));

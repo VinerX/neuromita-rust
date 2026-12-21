@@ -1,3 +1,4 @@
+use neuromita::localization::i18n;
 use super::super::strings;
 use super::super::{
     components::error_message,
@@ -49,7 +50,7 @@ fn header_bar(s: &State, layer: &mut Vec<El>) -> El {
             .child(col().key("sandbox-active-model").grow(1.0).min_w(0.0).gap(2.0).items_end()
                 .child(label(&model,12.0,550.0,MUTED).w_full().truncate().help(model).align(rune::Align::End))
                 .children(token_usage(s)))
-            .child(icon_button("sandbox-request-context", local(s,"Контекст последнего запроса","Last request context"), '\u{f121}', 36.0, s.sandbox_connected(), false)
+            .child(icon_button("sandbox-request-context", s.t(i18n("rune.conversation.last-context", "Контекст последнего запроса")), '\u{f121}', 36.0, s.sandbox_connected(), false)
                 .on_press(move |s: &mut State| if s.chat_surface_current(stamp) { s.sandbox_diagnostics(); }).build())
             .child(inspector::trigger(s)))
 }
@@ -66,10 +67,10 @@ fn token_usage(s: &State) -> Option<El> {
     let input = count(actual.and_then(|v| v.input_tokens), estimate.input_tokens);
     let output = count(actual.and_then(|v| v.output_tokens), estimate.output_tokens);
     let total = count(actual.and_then(|v| v.total_tokens), estimate.total_tokens);
-    let cache = actual.and_then(|v| v.cached_input_tokens).map(|n| format!(" · {} {n}", local(s, "кэш", "cache"))).unwrap_or_default();
+    let cache = actual.and_then(|v| v.cached_input_tokens).map(|n| format!(" · {} {n}", s.t(i18n("rune.conversation.cache", "кэш")))).unwrap_or_default();
     let text = format!("{} {input} · {} {output} · {} {total}{cache}",
-        local(s, "Контекст", "Context"), local(s, "ответ", "reply"), local(s, "всего", "total"));
-    let hint = local(s, "Токены последней реплики. ~ — расчётная оценка.", "Tokens for the last reply. ~ denotes an estimate.");
+        s.t(i18n("rune.conversation.context", "Контекст")), s.t(i18n("rune.conversation.reply", "ответ")), s.t(i18n("rune.conversation.total", "всего")));
+    let hint = s.t(i18n("rune.conversation.last-tokens", "Токены последней реплики. ~ — расчётная оценка."));
     Some(label(&text, 11.0, 500.0, MUTED).key("sandbox-token-usage").w_full().truncate()
         .align(rune::Align::End).help(format!("{text}\n{hint}")))
 }
@@ -186,10 +187,10 @@ fn composer(s: &State) -> El {
 fn confirmation(s: &State) -> Option<El> {
     let binding = s.chat_change_read()?;
     let flow = binding.flow;
-    let title=match flow.kind {ChangeKind::Reset=>local(s,"Сбросить контекст персонажа?","Reset character context?"),ChangeKind::Hide(_)=>local(s,"Скрыть сообщение?","Hide message?"),ChangeKind::Revise(_)=>local(s,"Сохранить изменения сообщения?","Save message changes?")};
+    let title=match flow.kind {ChangeKind::Reset=>s.t(i18n("rune.conversation.reset-confirm", "Сбросить контекст персонажа?")),ChangeKind::Hide(_)=>s.t(i18n("rune.conversation.hide-confirm", "Скрыть сообщение?")),ChangeKind::Revise(_)=>s.t(i18n("rune.conversation.save-confirm", "Сохранить изменения сообщения?"))};
     let detail=match flow.phase {
         ChangePhase::Preview=>local(s,"Подготовка операции…","Preparing operation…"),
-        ChangePhase::Confirm(_) if !s.can_confirm_change(flow) => local(s,"Диалог или права изменились. Отмените операцию и проверьте историю.","Conversation or permissions changed. Cancel and review the history."),
+        ChangePhase::Confirm(_) if !s.can_confirm_change(flow) => s.t(i18n("rune.conversation.stale", "Диалог или права изменились. Отмените операцию и проверьте историю.")),
         ChangePhase::Confirm(count)=>format!("{}: {count}",local(s,"Сообщений в предварительном просмотре","Messages in preview")),
         ChangePhase::Finishing{..}=>local(s,"Ожидание результата…","Waiting for the result…"),
     };
@@ -198,7 +199,7 @@ fn confirmation(s: &State) -> Option<El> {
         .children(matches!(flow.kind,ChangeKind::Hide(_)).then(||sk::hint(if s.group_mode(){local(s,"Сообщение скрывается для участников текущего диалога. Исходное событие сохраняется.","The message is hidden for current participants. The original event is retained.")}else{local(s,"Сообщение скрывается только для выбранного персонажа. Исходное событие сохраняется.","The message is hidden only for the selected character. The original event is retained.")})))
         .child(row().gap(8.0).child(spacer())
             .child(sk::button_enabled("sandbox-change-abort",local(s,"Отмена","Cancel"),None,false,!matches!(flow.phase,ChangePhase::Finishing{..}), |visual| visual.h(32.0)).on_press(move |s: &mut State|s.chat_decide_change_at(binding, false)).build())
-            .child(sk::button_enabled("sandbox-change-confirm",local(s,"Подтвердить","Confirm"),None,true,s.can_confirm_change(flow), |visual| visual.h(32.0)).on_press(move |s: &mut State|s.chat_decide_change_at(binding, true)).build())))
+            .child(sk::button_enabled("sandbox-change-confirm",s.t(i18n("rune.conversation.confirm", "Подтвердить")),None,true,s.can_confirm_change(flow), |visual| visual.h(32.0)).on_press(move |s: &mut State|s.chat_decide_change_at(binding, true)).build())))
 }
 
 pub fn view(s: &State) -> El {
@@ -210,7 +211,7 @@ pub fn view(s: &State) -> El {
         .child(chat_history(s,empty,centered))
         .children(confirmation(s))
         .child(sk::operation_feedback("sandbox-operation-feedback", s.group_action_error().or_else(|| error_message(s)).map(|error| (error.to_owned(), DANGER))))
-        .children(s.game_history_read_only().then(|| label(local(s,"Игровая история доступна только для чтения. Режим задаёт Unity. Выбор персонажа меняет только просмотр.","Game history is read-only. Unity sets the mode. Selecting a character only changes the view."), 12.0, 500.0, MUTED).wrap()))
+        .children(s.game_history_read_only().then(|| label(s.t(i18n("rune.conversation.game-readonly", "Игровая история доступна только для чтения. Режим задаёт Unity. Выбор персонажа меняет только просмотр.")), 12.0, 500.0, MUTED).wrap()))
         .children((!s.all_mitas_history() && !s.game_history_read_only()).then(|| composer(s)))
         .children(centered.then(||el().key("sandbox-empty-bottom-space").grow(1.0).min_h(0.0)));
     attachments(s,&mut layer);
@@ -233,7 +234,7 @@ pub fn view(s: &State) -> El {
 fn empty_conversation(s: &State, centered: bool) -> El {
     if s.all_mitas_history() || s.game_history_read_only() {
         return col().key("sandbox-empty-state").w_full().grow(1.0).center()
-            .child(label(local(s, "История пуста", "No messages"), 14.0, 450.0, MUTED));
+            .child(label(s.t(i18n("rune.conversation.empty", "История пуста")), 14.0, 450.0, MUTED));
     }
     let selected = s.selection.map(|selection| selection.character);
     let name = inspector::roster_name(s);

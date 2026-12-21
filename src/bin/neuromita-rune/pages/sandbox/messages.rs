@@ -1,4 +1,5 @@
 //! PyQt MessageWidget, BubbleFrame and StructuredOutputPanel presentation.
+use neuromita::localization::i18n;
 use super::{local, message_media, structured_effects, character_avatar, letter_avatar};
 use crate::desktop::{sandbox_messages::{MessageScope, MessageMenuIntent, segments, speech_groups}, settings_kit as sk, state::State, strings, theme::*};
 use neuromita::{character::{AcceptedReplyDetails, CharacterId, character_definition}, presentation::ConversationSnapshot, settings::StructuredDisplayMode, timeline::domain::{MessageRole, ProjectedMessage, TimelineMessagePart, parse_message_content}, turn::ResponseSegment};
@@ -62,9 +63,9 @@ fn character_name(s: &State, id: &str) -> String {
 }
 
 fn sender(s: &State, snapshot: &ConversationSnapshot, message: &ProjectedMessage) -> String {
-    if message.fields.contains_key("tv_observation") { return local(s,"Телевизор","TV"); }
+    if message.fields.contains_key("tv_observation") { return s.t(i18n("rune.media.tv", "Телевизор")); }
     if message.fields.get("provenance").is_some_and(|p| p["source"] == "mita_camera") {
-        return local(s,"Камера Миты","Mita camera");
+        return s.t(i18n("rune.media.camera", "Камера Миты"));
     }
     if message.role == MessageRole::System { return local(s,"ⓘ Система","ⓘ System"); }
     match message.speaker.as_deref() {
@@ -167,13 +168,13 @@ pub(super) fn view(s: &State, snapshot: &ConversationSnapshot, message: &Project
             let title = tv["title"].as_str().unwrap_or_default();
             let author = tv["author"].as_str().unwrap_or_default();
             let subtitles = tv["subtitles"].as_str().unwrap_or_default();
-            [title.to_owned(), format!("{author} · {:.1} {}", time, local(s,"с","s")), subtitles.to_owned()]
+            [title.to_owned(), format!("{author} · {:.1} {}", time, s.t(i18n("rune.media.seconds", "с"))), subtitles.to_owned()]
                 .into_iter().filter(|part| !part.trim().is_empty()).collect::<Vec<_>>().join("\n")
         } else if let Some(camera) = message.fields.get("provenance").filter(|p| p["source"] == "mita_camera") {
             if camera["mode"] == "continuous" {
-                local(s,"Кадры непрерывного захвата","Continuous capture frames")
+                s.t(i18n("rune.media.continuous", "Кадры непрерывного захвата"))
             } else {
-                local(s,"Снимок по запросу","On-demand capture")
+                s.t(i18n("rune.media.on-demand", "Снимок по запросу"))
             }
         } else { message.content.clone() };
         root=root.child(bubble(s,snapshot,message,0,true,name,text));
@@ -194,7 +195,7 @@ pub(super) fn view(s: &State, snapshot: &ConversationSnapshot, message: &Project
 /// the window's overlay layer, outside the clipped virtual scrollport.
 pub(super) fn menu_overlay(s: &State, layer: &mut Vec<El>) {
     if let Some((binding, branch, message)) = s.message_record_read() {
-        Dialog::new("sandbox-record", local(s, "Запись Timeline", "Timeline record"))
+        Dialog::new("sandbox-record", s.t(i18n("rune.media.timeline", "Запись Timeline")))
             .open(true).width(820.0).height(560.0)
             .on_close(move |s: &mut State| s.message_record_close(binding))
             .child(crate::desktop::timeline_record::detail(s, branch, message).grow(1.0).min_h(0.0))
@@ -208,25 +209,25 @@ pub(super) fn menu_overlay(s: &State, layer: &mut Vec<El>) {
         .item(MenuItem::new(local(s,"Копировать всё","Copy all")).key("sandbox-message-copy").on_select_tx(move |s:&mut State,tx| {
             if let Some(text)=s.message_menu_intent(binding,MessageMenuIntent::Copy(read.copy_text.clone())) {tx.copy(text);}
         }));
-    menu = menu.item(MenuItem::new(local(s,"Запись Timeline","Timeline record")).key("sandbox-message-record")
+    menu = menu.item(MenuItem::new(s.t(i18n("rune.media.timeline", "Запись Timeline"))).key("sandbox-message-record")
         .on_select(move |s:&mut State| {s.message_menu_intent(binding,MessageMenuIntent::Record);}));
     if let Some(request) = read.diagnostic_request {
         use crate::desktop::sandbox_diagnostics::Section;
         menu = menu
-            .item(MenuItem::new(local(s,"Контекст запроса","Request context")).key("sandbox-message-context")
+            .item(MenuItem::new(s.t(i18n("rune.media.request", "Контекст запроса"))).key("sandbox-message-context")
                 .on_select(move |s:&mut State| {s.message_menu_intent(binding,MessageMenuIntent::Diagnostics(request, Section::Prompt));}))
-            .item(MenuItem::new(local(s,"Контекст ответа","Response context")).key("sandbox-message-response")
+            .item(MenuItem::new(s.t(i18n("rune.media.response", "Контекст ответа"))).key("sandbox-message-response")
                 .on_select(move |s:&mut State| {s.message_menu_intent(binding,MessageMenuIntent::Diagnostics(request, Section::Response));}))
-            .item(MenuItem::new(local(s,"Расход токенов","Token usage")).key("sandbox-message-usage")
+            .item(MenuItem::new(s.t(i18n("rune.media.tokens", "Расход токенов"))).key("sandbox-message-usage")
                 .on_select(move |s:&mut State| {s.message_menu_intent(binding,MessageMenuIntent::Diagnostics(request, Section::Usage));}))
-            .item(MenuItem::new(local(s,"RAG и память","RAG and memory")).key("sandbox-message-retrieval")
+            .item(MenuItem::new(s.t(i18n("rune.media.retrieval", "RAG и память"))).key("sandbox-message-retrieval")
                 .on_select(move |s:&mut State| {s.message_menu_intent(binding,MessageMenuIntent::Diagnostics(request, Section::Retrieval));}));
     }
     if read.can_edit {
         menu=menu.item(MenuItem::new(local(s,"Редактировать","Edit")).key("sandbox-message-edit").on_select(move |s:&mut State| {s.message_menu_intent(binding,MessageMenuIntent::Edit);}));
     }
     if read.can_hide {
-        menu=menu.item(MenuItem::new(local(s,"Скрыть из истории","Hide from history")).key("sandbox-message-delete").on_select(move |s:&mut State| {s.message_menu_intent(binding,MessageMenuIntent::Hide);}));
+        menu=menu.item(MenuItem::new(s.t(i18n("rune.media.hide", "Скрыть из истории"))).key("sandbox-message-delete").on_select(move |s:&mut State| {s.message_menu_intent(binding,MessageMenuIntent::Hide);}));
     }
     menu.build_overlay(&sk::form_kit(),layer);
 }

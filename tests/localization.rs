@@ -262,6 +262,7 @@ fn extraction_skips_comments_and_preserves_unicode_raw_strings_and_conflict_erro
     let mut messages = BTreeMap::new();
     extract::extract_text(
         r###"
+        fn read<'a>(input: &'a str) { let quote = b'"'; }
         // i18n("ignored", "Ignored")
         /* outer /* i18n("ignored", "Ignored") */ */
         let a = i18n("menu.more", "Дополнительно");

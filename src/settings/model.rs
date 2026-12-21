@@ -52,7 +52,10 @@ impl Default for CameraCaptureSettings {
 #[serde(default, deny_unknown_fields)]
 pub struct GameCameraSettings {
     pub enabled: bool,
+    #[serde(rename = "continuous_opt_in")]
     pub continuous: bool,
+    #[serde(default, rename = "continuous", skip_serializing, deserialize_with = "discard_retired_capture_flag")]
+    retired_continuous: (),
     pub on_demand: bool,
     pub interval_ms: u32,
     pub max_frames: u8,
@@ -71,6 +74,7 @@ impl Default for GameCameraSettings {
         Self {
             enabled: false,
             continuous: false,
+            retired_continuous: (),
             on_demand: true,
             interval_ms: 5000,
             max_frames: 8,
@@ -559,6 +563,8 @@ impl Default for GameLinkSettings {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DialogueSettings {
+    pub game_master_enabled: bool,
+    pub game_master_repeat: u8,
     pub automatic: bool,
     pub minimum_rounds: u8,
     pub maximum_chain_turns: u8,
@@ -568,6 +574,8 @@ pub struct DialogueSettings {
 impl Default for DialogueSettings {
     fn default() -> Self {
         Self {
+            game_master_enabled: false,
+            game_master_repeat: 2,
             automatic: true,
             minimum_rounds: 1,
             maximum_chain_turns: 24,
@@ -577,12 +585,14 @@ impl Default for DialogueSettings {
 }
 
 impl DialogueSettings {
+    pub const GAME_MASTER_REPEAT: std::ops::RangeInclusive<u8> = 1..=100;
     pub const ROUNDS: std::ops::RangeInclusive<u8> = 1..=24;
     pub const CHAIN_TURNS: std::ops::RangeInclusive<u8> = 1..=200;
     pub const CONTINUATIONS: std::ops::RangeInclusive<u8> = 0..=12;
 
     pub fn validate(&self) -> Result<(), SettingsError> {
-        if !Self::ROUNDS.contains(&self.minimum_rounds)
+        if !Self::GAME_MASTER_REPEAT.contains(&self.game_master_repeat)
+            || !Self::ROUNDS.contains(&self.minimum_rounds)
             || !Self::CHAIN_TURNS.contains(&self.maximum_chain_turns)
             || !Self::CONTINUATIONS.contains(&self.maximum_continuations)
         {
@@ -827,14 +837,18 @@ mod structured_display_tests {
         capture.insert("enabled".into(), serde_json::json!(true));
         capture.insert("auto_attach_screen".into(), serde_json::json!(true));
         capture.remove("screen_on_send");
-        capture.get_mut("game_camera").unwrap()["continuous"] = serde_json::json!(true);
+        let camera = capture.get_mut("game_camera").unwrap().as_object_mut().unwrap();
+        camera.remove("continuous_opt_in");
+        camera.insert("continuous".into(), serde_json::json!(true));
         let compat: AppSettings = serde_json::from_value(serialized.clone()).unwrap();
         let rewritten = serde_json::to_value(&compat).unwrap();
         assert!(rewritten["capture"].get("enabled").is_none());
         assert!(rewritten["capture"].get("auto_attach_screen").is_none());
         assert!(!compat.capture.screen_on_send);
-        assert!(compat.capture.game_camera.continuous);
-        assert_eq!(rewritten["capture"]["game_camera"]["continuous"], true);
+        assert!(!compat.capture.game_camera.continuous);
+        assert!(compat.capture.game_camera.on_demand);
+        assert!(rewritten["capture"]["game_camera"].get("continuous").is_none());
+        assert_eq!(rewritten["capture"]["game_camera"]["continuous_opt_in"], false);
         let capture=serialized["capture"].as_object_mut().unwrap();
         capture.remove("screen_size"); capture.remove("camera"); capture.remove("game_camera"); capture.remove("game_images_allowed");
         let mut restored:AppSettings=serde_json::from_value(serialized).unwrap();
@@ -844,6 +858,7 @@ mod structured_display_tests {
         restored.capture.camera.size=CaptureSize{width:320,height:240};
         restored.capture.screen_on_send = true;
         restored.capture.game_camera.enabled=true;
+        restored.capture.game_camera.continuous=true;
         restored.capture.game_camera.frames_to_send=2;
         restored.capture.validate().unwrap();
         for invalid in [0, GameCameraSettings::MAX_FRAMES + 1] {

@@ -1,4 +1,5 @@
 //! PyQt ImageWidget and ImageSeriesWidget counterparts.
+use neuromita::localization::i18n;
 use super::local;
 use crate::desktop::{sandbox_messages::MessageScope, features::chat::media::{ThumbnailKey, image_keys}, settings_kit as sk, state::State, theme::*};
 use neuromita::{presentation::ConversationSnapshot, timeline::domain::{MessageRole, ProjectedMessage}};
@@ -75,7 +76,7 @@ pub(super) fn series_card(s:&State,snapshot:&ConversationSnapshot,message:&Proje
             let caption = message.fields.get("tv_observation")
                 .and_then(|tv| tv["frame_times_seconds"].get(i))
                 .and_then(serde_json::Value::as_f64)
-                .map_or_else(|| (i+1).to_string(), |time| format!("{time:.1} {}",local(s,"с","s")));
+                .map_or_else(|| (i+1).to_string(), |time| format!("{time:.1} {}",s.t(i18n("rune.media.seconds", "с"))));
             col().w(128.0).gap(4.0).items_center().child(tile(s,snapshot,key,true))
                 .child(label(caption,11.0,500.0,"#e4dce9"))
         }));

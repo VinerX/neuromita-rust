@@ -94,6 +94,9 @@ fn tokens(text: &str) -> Result<Vec<Token>, String> {
             if depth != 0 {
                 return Err("unterminated block comment".into());
             }
+        } else if bytes[pos] == b'\'' && let Some(end) = char_literal_end(text, pos) {
+            result.push(Token::Punct('\''));
+            pos = end;
         } else if bytes[pos] == b'r' && raw_string_end(bytes, pos).is_some() {
             let (start, end, next) = raw_string_end(bytes, pos).unwrap();
             result.push(Token::String(text[start..end].into()));
@@ -130,6 +133,18 @@ fn tokens(text: &str) -> Result<Vec<Token>, String> {
         }
     }
     Ok(result)
+}
+
+// A lifetime has no closing apostrophe after its first scalar.
+fn char_literal_end(text: &str, pos: usize) -> Option<usize> {
+    let tail = text.get(pos + 1..)?;
+    let len = match tail.as_bytes() {
+        [b'\\', b'u', b'{', ..] => tail.find('}')? + 1,
+        [b'\\', b'x', ..] => 4,
+        [b'\\', _, ..] => 2,
+        _ => tail.chars().next()?.len_utf8(),
+    };
+    (tail.as_bytes().get(len) == Some(&b'\'')).then_some(pos + len + 2)
 }
 
 fn raw_string_end(bytes: &[u8], pos: usize) -> Option<(usize, usize, usize)> {

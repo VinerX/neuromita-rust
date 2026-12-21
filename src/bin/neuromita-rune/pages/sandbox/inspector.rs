@@ -1,3 +1,4 @@
+use neuromita::localization::i18n;
 use super::{local, icon_button, character_avatar};
 use crate::desktop::{features::{chat::ChangeKind, standard_controls::ControlEdit}, sandbox_state::{InspectorTab, InspectorIntent, RosterIntent}, settings_kit as sk, state::State, theme::*};
 use neuromita::{character::{CharacterId, character_definition}, audio::controller::SpeechSessionPhase, ai_runtime::runtime_status::RuntimePhase, settings::{TtsBackend, HistoryGenerationMode}};
@@ -81,7 +82,7 @@ fn action(s: &State, key: &str, title: String, icon: Option<char>, enabled: bool
 }
 
 pub(super) fn roster_name(s:&State)->String {
-    if s.all_mitas_history() { return local(s, "Все Миты", "All Mitas"); }
+    if s.all_mitas_history() { return s.t(i18n("rune.inspector.all", "Все Миты")); }
     if let Some(roster)=s.chat_roster().filter(|r|r.is_group()) {
         let count=roster.len();
         if s.locale.as_str()=="ru" {format!("{count} {}",if count<=4{"Миты"}else{"Мит"})} else {format!("{count} Mitas")}
@@ -162,7 +163,7 @@ pub(super) fn character_choice(s: &State, layer: &mut Vec<El>) -> El {
         .w(240.0).max_h(400.0).padding(5.0).gap(4.0).radius(10.0).fill(c(PANEL)).border(1.0,c(BORDER)).shadow(5.0,20.0,c("#00000066"))
         .child(col().w_full().shrink().min_h(0.0).scroll(ScrollSpec::default()).child(list))
         .child(divider())
-        .child(sk::button("sandbox-all-mitas", local(s,"Все Миты","All Mitas"), Some('\u{f500}'), s.all_mitas_history(), |visual| visual.w_full())
+        .child(sk::button("sandbox-all-mitas", s.t(i18n("rune.inspector.all", "Все Миты")), Some('\u{f500}'), s.all_mitas_history(), |visual| visual.w_full())
             .on_press(move |s: &mut State| s.roster_intent(binding, RosterIntent::AllHistory)).build())
         .children((!s.all_mitas_history()).then_some(toggle))
         .focus_return("sandbox-character-trigger").modal(true,move |s: &mut State| s.roster_intent(binding, RosterIntent::Finish))
@@ -356,12 +357,12 @@ fn actions(s: &State) -> El {
     let live=s.sandbox_live();
     let can_change=live && !s.group_busy() && s.chat().conversation().snapshot().is_some() && s.media_idle() && s.staged_file().is_none();
     col().w_full().gap(6.0)
-        .child(action(s,"sandbox-history",local(s,"История диалога","Conversation history"),Some('\u{f1c0}'),s.sandbox_connected() && !s.group_mode(),InspectorIntent::History))
-        .child(action(s,"sandbox-refresh",local(s,"Обновить диалог","Refresh conversation"),Some('\u{f021}'),s.sandbox_connected(),InspectorIntent::Refresh))
-        .child(action(s,"sandbox-last-request",local(s,"Последний запрос","Last request"),Some('\u{f188}'),s.sandbox_connected(),InspectorIntent::Diagnostics))
+        .child(action(s,"sandbox-history",s.t(i18n("rune.inspector.history", "История диалога")),Some('\u{f1c0}'),s.sandbox_connected() && !s.group_mode(),InspectorIntent::History))
+        .child(action(s,"sandbox-refresh",s.t(i18n("rune.inspector.refresh", "Обновить диалог")),Some('\u{f021}'),s.sandbox_connected(),InspectorIntent::Refresh))
+        .child(action(s,"sandbox-last-request",s.t(i18n("rune.inspector.last-request", "Последний запрос")),Some('\u{f188}'),s.sandbox_connected(),InspectorIntent::Diagnostics))
         .child(action(s,"sandbox-header-guide",s.t(super::super::super::strings::ref_sandbox_header_guide()),Some('\u{f05a}'),live && !s.guide_pending(),InspectorIntent::Guide))
         .child(divider())
-        .child(action(s,"sandbox-clear",local(s,"Скрыть с экрана без изменения истории","Clear screen and keep history"),Some('\u{f1f8}'),s.chat().conversation().snapshot().is_some_and(|snapshot| !snapshot.messages.is_empty()),InspectorIntent::ClearDisplay))
+        .child(action(s,"sandbox-clear",s.t(i18n("rune.inspector.clear-screen", "Скрыть с экрана без изменения истории")),Some('\u{f1f8}'),s.chat().conversation().snapshot().is_some_and(|snapshot| !snapshot.messages.is_empty()),InspectorIntent::ClearDisplay))
         .child(action(s,"sandbox-reset-character",local(s,"Сбросить контекст","Reset context"),Some('\u{f0e2}'),can_change&&!s.group_mode(),InspectorIntent::Change(ChangeKind::Reset)))
 }
 
@@ -395,9 +396,9 @@ fn debug(s: &State) -> El {
     let snapshot = s.chat().conversation().snapshot();
     let access = match snapshot {
         None => "—".into(),
-        Some(v) if v.read_only => local(s, "Игровая история · только чтение", "Game history · read only"),
-        Some(_) if s.all_mitas_history() => local(s, "Все Миты · только просмотр", "All Mitas · view only"),
-        Some(_) => local(s, "Песочница", "Sandbox"),
+        Some(v) if v.read_only => s.t(i18n("rune.inspector.game-readonly", "Игровая история · только чтение")),
+        Some(_) if s.all_mitas_history() => s.t(i18n("rune.inspector.all-readonly", "Все Миты · только просмотр")),
+        Some(_) => s.t(i18n("rune.inspector.sandbox", "Песочница")),
     };
     let diagnostics = [
         action(s,"sandbox-debug-request", local(s,"Посмотреть последний запрос","View last request"),
@@ -407,7 +408,7 @@ fn debug(s: &State) -> El {
     ];
     let display = s.settings.as_ref().map(|v| {
         use super::super::settings::{chat_visibility, structured_display};
-        strip(local(s,"Отображение сообщений","Message display"), '\u{f06e}', "sandbox-debug-display",
+        strip(s.t(i18n("rune.inspector.display", "Отображение сообщений")), '\u{f06e}', "sandbox-debug-display",
             col().w_full().gap(6.0)
                 .child(chat_visibility(s, &v.values, "sandbox-debug-timestamps", true))
                 .child(chat_visibility(s, &v.values, "sandbox-debug-system", false))

@@ -29,9 +29,9 @@ pub(super) fn number(s:&State,f:Number,title:String)->El{
     row().w_full().min_h(40.0).gap(10.0).items_center().child(sk::ink(title.clone()).grow(1.0).wrap())
         .child(sk::spinbox_scoped(read.editor,f.key(),&title,read.enabled,move|s:&mut State|s.standard_number_editor_at(stamp,f),move|s:&mut State,step|s.standard_number_at(stamp,f,step)))
 }
-fn dialogue_limit(s: &State, values: &AppSettings, field: Number, ru: &str, en: &str) -> El {
+fn dialogue_limit(s: &State, values: &AppSettings, field: Number, title: String) -> El {
     let (min, max, _) = field.bounds();
-    let title = format!("{} ({min}–{max})", local(s, ru, en));
+    let title = format!("{title} ({min}–{max})");
     let control = col().w_full().child(number(s, field, title));
     let Some(read) = s.number_read(field) else { return control; };
     if !s.standard_editable() || !field.has_dialogue_draft(&read.editor.text, values) {
@@ -39,11 +39,9 @@ fn dialogue_limit(s: &State, values: &AppSettings, field: Number, ru: &str, en: 
     }
     let current = field.value(values);
     let hint = if read.enabled {
-        local(s, &format!("Сейчас в настройках {current}. Нажмите Enter, чтобы применить ввод."),
-            &format!("Current setting is {current}. Press Enter to apply your edit."))
+        s.t(i18n("rune.controls.dialogue-apply", "Сейчас в настройках {current}. Нажмите Enter, чтобы применить ввод.").arg("current",current.to_string()))
     } else {
-        local(s, &format!("В настройках осталось {current}. Ввод не применён."),
-            &format!("The setting remains {current}. Your edit has not been applied."))
+        s.t(i18n("rune.controls.dialogue-draft", "В настройках осталось {current}. Ввод не применён.").arg("current",current.to_string()))
     };
     control.child(sk::hint(hint))
 }
@@ -86,15 +84,15 @@ pub fn game(s:&State,v:&AppSettings)->El{
                     Some(s.t(strings::settings_desktop_watch_hint())), v.game_link.desktop_watch_allowed, true,
                     StandardSurface::GameMod, ControlEdit::DesktopWatchAllowed { observed: v.game_link.desktop_watch_allowed }))
         ))
-        .child(section(s,"game-dialogues",local(s,"Диалоги","Dialogues"),local(s,"Автоматические разговоры персонажей и продолжения.","Automatic character dialogue and continuations."),'\u{f086}',false,col().gap(8.0)
-            .child(control_toggle(s,"dialogue-automatic",local(s,"Автодиалоги между персонажами","Automatic dialogues between characters"),Some(local(s,"Разрешать Unity планировать следующие ходы после ответа Миты.","Allow Unity to schedule follow-up turns after a Mita reply.")),v.dialogue.automatic,true,StandardSurface::Dialogue,ControlEdit::AutomaticDialogue{observed:v.dialogue.automatic}))
-            .child(dialogue_limit(s, v, Number::DialogueRounds, "Минимум кругов разговора", "Minimum conversation rounds"))
-            .child(dialogue_limit(s, v, Number::DialogueChainTurns, "Предельное число ходов в цепочке", "Maximum turns in chain"))
-            .child(note(s, "Круг задаёт по одному ходу каждой активной Мите. Прямые обращения между Митами могут добавить ходы. Общий предел включает первый ответ и завершает цепочку даже посреди круга. При 1 следующего автоматического хода нет.",
-                "Each round aims for one turn per active Mita. Direct addresses can add turns. The chain limit includes the first reply and can end a round early. At 1, no automatic turn follows."))
-            .child(dialogue_limit(s, v, Number::DialogueContinuations, "Продолжения одной Миты подряд", "Consecutive continuations by one Mita"))
-            .child(note(s, "В Sandbox продолжения одной реплики считаются отдельно от ходов. 0 отключает продолжения, но другие Миты по-прежнему могут ответить. Выключение автодиалогов не запрещает продолжения.",
-                "In Sandbox, continuations of a reply are counted separately from turns. At 0, other Mitas can still reply. Disabling automatic dialogue does not disable continuations."))))
+        .child(section(s,"game-dialogues",s.t(i18n("rune.controls.dialogues", "Диалоги")),s.t(i18n("rune.controls.dialogues-help", "Автоматические разговоры персонажей и продолжения.")),'\u{f086}',false,col().gap(8.0)
+            .child(control_toggle(s, "game-master", s.t(i18n("rune.controls.game-master", "Режиссёр диалога")), Some(s.t(i18n("rune.controls.game-master-help", "После нескольких ответов Мит игра запрашивает у модели подсказку для персонажей."))), v.dialogue.game_master_enabled, true, StandardSurface::Dialogue, ControlEdit::GameMaster { observed: v.dialogue.game_master_enabled }))
+            .child(dialogue_limit(s, v, Number::GameMasterRepeat, s.t(i18n("rune.controls.game-master-repeat", "Ответов Мит между запросами"))))
+            .child(control_toggle(s,"dialogue-automatic",s.t(i18n("rune.controls.dialogue-auto", "Автодиалоги между персонажами")),Some(s.t(i18n("rune.controls.dialogue-auto-help", "Разрешать Unity планировать следующие ходы после ответа Миты."))),v.dialogue.automatic,true,StandardSurface::Dialogue,ControlEdit::AutomaticDialogue{observed:v.dialogue.automatic}))
+            .child(dialogue_limit(s, v, Number::DialogueRounds, s.t(i18n("rune.controls.dialogue-rounds", "Минимум кругов разговора"))))
+            .child(dialogue_limit(s, v, Number::DialogueChainTurns, s.t(i18n("rune.controls.dialogue-chainturns", "Предельное число ходов в цепочке"))))
+            .child(sk::hint(s.t(i18n("rune.controls.rounds-help", "Круг задаёт по одному ходу каждой активной Мите. Прямые обращения между Митами могут добавить ходы. Общий предел включает первый ответ и завершает цепочку даже посреди круга. При 1 следующего автоматического хода нет."))))
+            .child(dialogue_limit(s, v, Number::DialogueContinuations, s.t(i18n("rune.controls.dialogue-continuations", "Продолжения одной Миты подряд"))))
+            .child(sk::hint(s.t(i18n("rune.controls.continue-help", "В Sandbox продолжения одной реплики считаются отдельно от ходов. 0 отключает продолжения, но другие Миты по-прежнему могут ответить. Выключение автодиалогов не запрещает продолжения."))))))
         .child(section(s,"game-minigames",local(s,"Игры","Games"),local(s,"Включение и выбор доступных мини-игр с Митой.","Enable and choose available minigames with Mita."),'\u{f11b}',true,games))
         .child(section(s,"game-beat",local(s,"Бит-синхронизация","Beat synchronization"),local(s,"Синхронизация покачивания головы Миты с битами музыки.","Synchronize Mita's head movement with music beats."),'\u{f001}',false,beats::view(s,&v.beats)))
 }
@@ -123,21 +121,19 @@ fn skills(s: &State, tools: &neuromita::generation::ToolSettings) -> El {
     let stamp = s.standard_stamp(StandardSurface::Skills);
     let mode = tools.skill_loading_mode;
     let options = [
-        (SkillLoadingMode::OnDemand, "models-skills-on-demand", "По запросу", "On demand"),
-        (SkillLoadingMode::Eager, "models-skills-eager", "Всегда в промпте", "Always in prompt"),
+        (SkillLoadingMode::OnDemand, "models-skills-on-demand", s.t(i18n("rune.controls.skillloadingmode-models-skills-on-demand", "По запросу"))),
+        (SkillLoadingMode::Eager, "models-skills-eager", s.t(i18n("rune.controls.skillloadingmode-models-skills-eager", "Всегда в промпте"))),
     ];
     col().gap(8.0)
-        .child(row().w_full().gap(6.0).children(options.into_iter().map(|(next, key, ru, en)| {
-            sk::button_enabled(key, local(s, ru, en), None, mode == next,
+        .child(row().w_full().gap(6.0).children(options.into_iter().map(|(next, key, title)| {
+            sk::button_enabled(key, title, None, mode == next,
                 s.standard_editable() && mode != next, std::convert::identity)
                 .on_press(move |s: &mut State| s.models_edit_at(stamp, ModelsEdit::SkillMode { observed: mode, next }))
                 .build()
         })))
-        .child(models_toggle(s, "models-skills-load", local(s, "Разрешить load_skill", "Enable load_skill"),
+        .child(models_toggle(s, "models-skills-load", s.t(i18n("rune.controls.load-skill", "Разрешить load_skill")),
             observed, field.available(tools), ModelsEdit::Tools { field, observed }))
-        .child(note(s,
-            "Unity передаёт навыки текущей сцены. Загрузка по запросу требует включённых инструментов.",
-            "Unity supplies skills for the active scene. On-demand loading requires tool calls."))
+        .child(sk::hint(s.t(i18n("rune.controls.skill-help", "Unity передаёт навыки текущей сцены. Загрузка по запросу требует включённых инструментов."))))
 }
 
 fn knowledge_model(
@@ -196,25 +192,25 @@ fn knowledge_policy(s: &State, selection: &neuromita::settings::NativeKnowledgeS
     let stamp = s.standard_stamp(StandardSurface::Rag);
     let enabled = s.standard_editable() && !s.hub.busy();
     let modes = [
-        (FusionMode::VectorOnly, "vector", "Векторный", "Vector"),
-        (FusionMode::Union, "union", "Объединение", "Union"),
-        (FusionMode::Intersect { min_methods: 2, require_vector: true }, "intersect", "Пересечение", "Intersection"),
-        (FusionMode::TwoStage, "two-stage", "Два этапа", "Two-stage"),
-        (FusionMode::Rrf { k: 60 }, "rrf", "RRF", "RRF"),
+        (FusionMode::VectorOnly, "vector", s.t(i18n("rune.controls.fusionmode-vector", "Векторный"))),
+        (FusionMode::Union, "union", s.t(i18n("rune.controls.fusionmode-union", "Объединение"))),
+        (FusionMode::Intersect { min_methods: 2, require_vector: true }, "intersect", s.t(i18n("rune.controls.fusionmode-intersect", "Пересечение"))),
+        (FusionMode::TwoStage, "two-stage", s.t(i18n("rune.controls.fusionmode-two-stage", "Два этапа"))),
+        (FusionMode::Rrf { k: 60 }, "rrf", s.t(i18n("rune.controls.fusionmode-rrf", "RRF"))),
     ];
     let mut body = col().w_full().gap(8.0)
-        .child(sk::ink(local(s, "Стратегия объединения результатов", "Result fusion strategy")))
-        .child(row().w_full().gap(6.0).children(modes.into_iter().map(|(fusion, key, ru, en)| {
+        .child(sk::ink(s.t(i18n("rune.controls.fusion", "Стратегия объединения результатов"))))
+        .child(row().w_full().gap(6.0).children(modes.into_iter().map(|(fusion, key, title)| {
             let selected = std::mem::discriminant(&selection.fusion) == std::mem::discriminant(&fusion);
             let expected = selection.clone();
             let next = neuromita::settings::NativeKnowledgeSelection { fusion, ..selection.clone() };
-            sk::button_enabled(&format!("rag-fusion-{key}"), local(s, ru, en), None, selected, enabled && !selected, std::convert::identity)
+            sk::button_enabled(&format!("rag-fusion-{key}"), title, None, selected, enabled && !selected, std::convert::identity)
                 .on_press(move |s: &mut State| s.configure_knowledge_at(stamp, &expected, next.clone())).build()
         })))
-        .child(number(s, Number::RagCache, local(s, "Размер кеша эмбеддингов", "Embedding cache entries")));
+        .child(number(s, Number::RagCache, s.t(i18n("rune.controls.cache-size", "Размер кеша эмбеддингов"))));
     match selection.fusion {
         FusionMode::Rrf { .. } => {
-            body = body.child(number(s, Number::RagRrfK, local(s, "Константа ранжирования RRF", "RRF rank constant")));
+            body = body.child(number(s, Number::RagRrfK, s.t(i18n("rune.controls.rrf-k", "Константа ранжирования RRF"))));
         }
         FusionMode::Intersect { min_methods, require_vector } => {
             let expected = selection.clone();
@@ -222,9 +218,9 @@ fn knowledge_policy(s: &State, selection: &neuromita::settings::NativeKnowledgeS
                 fusion: FusionMode::Intersect { min_methods, require_vector: !require_vector },
                 ..selection.clone()
             };
-            let title = local(s, "Требовать совпадение в векторном поиске", "Require a vector match");
+            let title = s.t(i18n("rune.controls.vector-required", "Требовать совпадение в векторном поиске"));
             body = body
-                .child(number(s, Number::RagMinMethods, local(s, "Минимум совпавших методов", "Minimum matching methods")))
+                .child(number(s, Number::RagMinMethods, s.t(i18n("rune.controls.min-methods", "Минимум совпавших методов"))))
                 .child(row().w_full().items_center().gap(10.0)
                     .child(sk::ink(title.clone()).grow(1.0).wrap())
                     .child(sk::switch_control("rag-require-vector", title, require_vector, enabled,
@@ -236,9 +232,9 @@ fn knowledge_policy(s: &State, selection: &neuromita::settings::NativeKnowledgeS
         let expected = selection.clone();
         let next = neuromita::settings::NativeKnowledgeSelection { reranker: None, ..selection.clone() };
         body = body
-            .child(number(s, Number::RagRerankWeight, local(s, "Вес reranker (0–1)", "Reranker weight (0–1)")))
-            .child(number(s, Number::RagRerankLimit, local(s, "Кандидатов для reranker", "Reranker candidates")))
-            .child(button(s, "rag-disable-reranker", local(s, "Отключить reranker", "Disable reranker"), enabled,
+            .child(number(s, Number::RagRerankWeight, s.t(i18n("rune.controls.rerank-weight", "Вес reranker (0–1)"))))
+            .child(number(s, Number::RagRerankLimit, s.t(i18n("rune.controls.rerank-count", "Кандидатов для reranker"))))
+            .child(button(s, "rag-disable-reranker", s.t(i18n("rune.controls.rerank-off", "Отключить reranker")), enabled,
                 move |s| s.configure_knowledge_at(stamp, &expected, next.clone())));
     }
     body
@@ -251,27 +247,27 @@ fn history_query_tail(s: &State, v: &AppSettings) -> El {
     let mut body = col().w_full().gap(8.0).child(models_toggle(
         s,
         "rag-tail-enabled",
-        local(s, "Настраивать хвост запроса RAG", "Customize the RAG query tail"),
+        s.t(i18n("rune.controls.rag-tail", "Настраивать хвост запроса RAG")),
         configured,
         enabled,
         ModelsEdit::QueryTailEnabled { observed: configured },
     ));
     if let Some(tail) = history.query_tail {
         let options = [
-            (HistoryQueryRole::Player, "player", "Игрок", "Player"),
-            (HistoryQueryRole::Conversation, "conversation", "Игрок и Мита", "Player and Mita"),
-            (HistoryQueryRole::Assistant, "assistant", "Мита", "Mita"),
+            (HistoryQueryRole::Player, "player", s.t(i18n("rune.controls.historyqueryrole-player", "Игрок"))),
+            (HistoryQueryRole::Conversation, "conversation", s.t(i18n("rune.controls.historyqueryrole-conversation", "Игрок и Мита"))),
+            (HistoryQueryRole::Assistant, "assistant", s.t(i18n("rune.controls.historyqueryrole-assistant", "Мита"))),
         ];
         body = body
-            .child(number(s, Number::RagTailMessages, local(s, "Недавние реплики в запросе", "Recent messages in query")))
-            .child(number(s, Number::RagTailChars, local(s, "Символов на реплику", "Characters per message")))
-            .child(sk::ink(local(s, "Чьи реплики добавлять", "Which messages to include")))
-            .child(row().w_full().gap(6.0).children(options.into_iter().map(|(role, key, ru, en)| {
+            .child(number(s, Number::RagTailMessages, s.t(i18n("rune.controls.recent-messages", "Недавние реплики в запросе"))))
+            .child(number(s, Number::RagTailChars, s.t(i18n("rune.controls.message-chars", "Символов на реплику"))))
+            .child(sk::ink(s.t(i18n("rune.controls.message-filter", "Чьи реплики добавлять"))))
+            .child(row().w_full().gap(6.0).children(options.into_iter().map(|(role, key, title)| {
                 let stamp = s.standard_stamp(StandardSurface::Rag);
                 let selected = role == tail.role;
                 let edit = ModelsEdit::QueryTailRole { observed: tail.role, next: role };
                 sk::button_enabled(
-                    &format!("rag-tail-{key}"), local(s, ru, en), None, selected,
+                    &format!("rag-tail-{key}"), title, None, selected,
                     enabled && s.standard_editable() && tail.messages > 0 && !selected,
                     std::convert::identity,
                 )
@@ -292,13 +288,13 @@ pub fn models(s:&State,v:&AppSettings,layer:&mut Vec<El>)->El{
         .child(knowledge_model(s, v, neuromita::ai_runtime::AiService::Embedding, layer))
         .child(knowledge_model(s, v, neuromita::ai_runtime::AiService::Reranker, layer))
         .child(v.native_knowledge.0.as_ref().map(|selection| knowledge_policy(s, selection)).unwrap_or_else(rune::el))
-        .child(if s.hub.busy() { note(s, "Применение модели или параметров…", "Applying model or settings…") }
+        .child(if s.hub.busy() { sk::hint(s.t(i18n("rune.controls.model-applying", "Применение модели или параметров…"))) }
             else if let Some(error) = &s.hub.error { sk::hint(error.clone()) } else { rune::el() })
         .child(button(s,"models-open-hub","AI Hub".into(),true,|s|s.navigate(Page::AiHub)));
     col().w_full().gap(12.0)
         .child(section(s,"models-request",local(s,"Поведение запросов","Request behavior"),local(s,"Поведение запросов и работа инструментов. Параметры генерации — в API-пресете.","Request behavior and tools. Generation parameters belong to API presets."),'\u{f085}',true,tools(s,v)))
-        .child(section(s, "models-skills", local(s, "Навыки (Skills)", "Skills"),
-            local(s, "Инструкции для игровых механик текущей сцены.", "Instructions for active scene mechanics."),
+        .child(section(s, "models-skills", s.t(i18n("rune.controls.skills", "Навыки (Skills)")),
+            s.t(i18n("rune.controls.skills-help", "Инструкции для игровых механик текущей сцены.")),
             '\u{f12e}', true, skills(s, &v.tools)))
         .child(section(s,"models-reactions",local(s,"Настройки реакций","Reaction settings"),local(s,"Провайдеры Reply, React и Initiate назначаются персонажу.","Reply, React and Initiate providers are assigned per character."),'\u{f0e7}',false,button(s,"models-open-characters",local(s,"Настроить персонажей","Configure characters"),true,|s|s.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Characters)))))
         .child(section(s,"models-memory",local(s,"Память","Memory"),local(s,"Управление тем, что персонаж запоминает.","Manage what the character remembers."),'\u{f004}',true,col().gap(8.0).child(models_toggle(s,"models-dedup",local(s,"Дедуп при добавлении","Deduplicate on add"),v.memory.model_add_dedup_enabled,true,ModelsEdit::MemoryDedup{observed:v.memory.model_add_dedup_enabled})).child(note(s,"Только воспоминания, предложенные моделью; ручной редактор не затрагивается.","Only model-proposed memories are affected; manual edits are unchanged.")).child(number(s,Number::Dedup,local(s,"Порог дедупа (0.5–1.0)","Dedup threshold (0.5–1.0)")))))
@@ -346,34 +342,39 @@ pub fn images(s:&State,v:&AppSettings,layer:&mut Vec<El>)->El{
     let camera_policy=v.capture.game_camera;
     let camera_enabled = v.capture.effective_game_camera().enabled;
     let screen = col().gap(8.0)
-        .child(control_toggle(s,"images-screen-allowed",local(s,"Разрешить снимки экрана","Allow screenshots"),None,v.capture.screen_allowed,true,StandardSurface::Screen,ControlEdit::Screen{observed:v.capture.screen_allowed}))
-        .child(control_toggle(s, "images-screen-on-send", local(s, "Прикладывать снимок экрана к сообщению", "Attach a screenshot when sending"),
-            Some(local(s, "При отправке текста из песочницы свежий снимок передаётся выбранной модели.", "When you send text from Sandbox, a fresh screenshot is sent to the selected model.")),
-            v.capture.screen_on_send, v.capture.screen_allowed, StandardSurface::Screen, ControlEdit::ScreenOnSend { observed: v.capture.screen_on_send }))
-        .child(number(s,Number::ScreenQuality,local(s,"Качество JPEG (%)","JPEG quality (%)")))
-        .child(number(s,Number::ScreenWidth,local(s,"Макс. ширина кадра","Maximum frame width")))
-        .child(number(s,Number::ScreenHeight,local(s,"Макс. высота кадра","Maximum frame height")));
+        .child(control_toggle(s,"images-screen-allowed",s.t(i18n("rune.controls.screenshots", "Разрешить снимки экрана")),None,v.capture.screen_allowed,true,StandardSurface::Screen,ControlEdit::Screen{observed:v.capture.screen_allowed}));
     let camera=col().gap(8.0)
-        .child(control_toggle(s,"images-webcam-allowed",local(s,"Разрешить снимки камеры","Allow webcam snapshots"),None,v.capture.webcam_allowed,true,StandardSurface::Webcam,ControlEdit::Webcam{observed:v.capture.webcam_allowed}))
+        .child(control_toggle(s,"images-webcam-allowed",s.t(i18n("rune.controls.webcam", "Разрешить снимки камеры")),None,v.capture.webcam_allowed,true,StandardSurface::Webcam,ControlEdit::Webcam{observed:v.capture.webcam_allowed}))
         .child(sk::field_row(local(s,"Камера","Camera"),camera_selector(s,v,ready,layer)))
-        .child(number(s,Number::WebcamQuality,local(s,"Качество JPEG (%)","JPEG quality (%)")))
-        .child(number(s,Number::WebcamWidth,local(s,"Макс. ширина кадра","Maximum frame width")))
-        .child(number(s,Number::WebcamHeight,local(s,"Макс. высота кадра","Maximum frame height")))
         .child(button(s,"images-refresh-cameras",local(s,"Обновить список","Refresh list"),ready,move|s|s.refresh_cameras_at(epoch,mount)))
         .children(cap.filter(|v|!v.status.is_empty()).map(|v|sk::hint(&v.status)));
     let game_camera=col().gap(8.0)
-        .child(control_toggle(s,"game-images-enable",local(s,"Разрешить игровые изображения","Allow game images"),None,v.capture.game_images_allowed,true,StandardSurface::GameCamera,ControlEdit::GameImages{observed:v.capture.game_images_allowed}))
-        .child(control_toggle(s,"game-camera-enable",local(s,"Камера Миты","Mita camera"),None,camera_policy.enabled,v.capture.game_images_allowed,StandardSurface::GameCamera,ControlEdit::GameCamera{field:GameCameraField::Enabled,observed:camera_policy.enabled}))
-        .child(control_toggle(s,"game-camera-continuous",local(s,"Непрерывный захват","Continuous capture"),None,camera_policy.continuous,camera_enabled,StandardSurface::GameCamera,ControlEdit::GameCamera{field:GameCameraField::Continuous,observed:camera_policy.continuous}))
-        .child(control_toggle(s,"game-camera-on-demand",local(s,"Снимки по запросу","On-demand snapshots"),None,camera_policy.on_demand,camera_enabled,StandardSurface::GameCamera,ControlEdit::GameCamera{field:GameCameraField::OnDemand,observed:camera_policy.on_demand}))
-        .child(number(s, Number::GameCameraInterval, local(s, "Интервал захвата (мс)", "Capture interval (ms)")))
-        .child(number(s, Number::GameCameraBuffer, local(s, "Макс. кадров в буфере", "Maximum buffered frames")))
-        .child(number(s, Number::GameCameraFrames, local(s, "Макс. кадров на запрос", "Maximum frames per request")))
-        .child(number(s, Number::GameCameraQuality, local(s, "Качество JPEG (%)", "JPEG quality (%)")));
+        .child(control_toggle(s,"game-images-enable",s.t(i18n("rune.controls.game-images", "Разрешить игровые изображения")),None,v.capture.game_images_allowed,true,StandardSurface::GameCamera,ControlEdit::GameImages{observed:v.capture.game_images_allowed}))
+        .child(control_toggle(s,"game-camera-enable",s.t(i18n("rune.controls.camera", "Камера Миты")),None,camera_policy.enabled,v.capture.game_images_allowed,StandardSurface::GameCamera,ControlEdit::GameCamera{field:GameCameraField::Enabled,observed:camera_policy.enabled}))
+        .child(control_toggle(s,"game-camera-continuous",s.t(i18n("rune.controls.continuous", "Непрерывный захват")),None,camera_policy.continuous,camera_enabled,StandardSurface::GameCamera,ControlEdit::GameCamera{field:GameCameraField::Continuous,observed:camera_policy.continuous}))
+        .child(control_toggle(s,"game-camera-on-demand",s.t(i18n("rune.controls.on-demand", "Снимки по запросу")),None,camera_policy.on_demand,camera_enabled,StandardSurface::GameCamera,ControlEdit::GameCamera{field:GameCameraField::OnDemand,observed:camera_policy.on_demand}));
+    let options = col().gap(8.0)
+        .child(sk::hint(s.t(i18n("rune.controls.screen", "Экран"))))
+        .child(control_toggle(s, "images-screen-on-send", s.t(i18n("rune.controls.attach-screen", "Прикладывать снимок экрана к сообщению")),
+            Some(s.t(i18n("rune.controls.attach-screen-help", "При отправке текста из песочницы свежий снимок передаётся выбранной модели."))),
+            v.capture.screen_on_send, v.capture.screen_allowed, StandardSurface::ImageOptions, ControlEdit::ScreenOnSend { observed: v.capture.screen_on_send }))
+        .child(number(s,Number::ScreenQuality,s.t(i18n("rune.controls.jpeg", "Качество JPEG (%)"))))
+        .child(number(s,Number::ScreenWidth,s.t(i18n("rune.controls.frame-width", "Макс. ширина кадра"))))
+        .child(number(s,Number::ScreenHeight,s.t(i18n("rune.controls.frame-height", "Макс. высота кадра"))))
+        .child(sk::hint(s.t(i18n("rune.controls.webcam-title", "Веб-камера"))))
+        .child(number(s,Number::WebcamQuality,s.t(i18n("rune.controls.jpeg", "Качество JPEG (%)"))))
+        .child(number(s,Number::WebcamWidth,s.t(i18n("rune.controls.frame-width", "Макс. ширина кадра"))))
+        .child(number(s,Number::WebcamHeight,s.t(i18n("rune.controls.frame-height", "Макс. высота кадра"))))
+        .child(sk::hint(s.t(i18n("rune.controls.camera", "Камера Миты"))))
+        .child(number(s, Number::GameCameraInterval, s.t(i18n("rune.controls.interval", "Интервал захвата (мс)"))))
+        .child(number(s, Number::GameCameraBuffer, s.t(i18n("rune.controls.buffer", "Макс. кадров в буфере"))))
+        .child(number(s, Number::GameCameraFrames, s.t(i18n("rune.controls.frames", "Макс. кадров на запрос"))))
+        .child(number(s, Number::GameCameraQuality, s.t(i18n("rune.controls.jpeg", "Качество JPEG (%)"))));
     col().w_full().gap(12.0)
-        .child(section(s,"images-screen",local(s,"Экран","Screen"),local(s,"Параметры снимков экрана в Песочнице.","Screenshot options in Sandbox."),'\u{f108}',true,screen))
+        .child(section(s,"images-screen",s.t(i18n("rune.controls.screen", "Экран")),s.t(i18n("rune.controls.screen-help", "Параметры снимков экрана в Песочнице.")),'\u{f108}',true,screen))
         .child(section(s,"images-camera",local(s,"Веб-камера","Webcam"),local(s,"Устройство для ручного кадра в Песочнице.","Device for manual snapshots in Sandbox."),'\u{f030}',true,camera))
-        .child(section(s,"images-mita",local(s,"Игровые изображения","Game images"),local(s,"Кадры телевизора и камера Миты.","TV frames and Mita camera."),'\u{f03d}',false,game_camera))
+        .child(section(s,"images-mita",s.t(i18n("rune.controls.images", "Игровые изображения")),s.t(i18n("rune.controls.images-help", "Кадры телевизора и камера Миты.")),'\u{f03d}',false,game_camera))
+        .child(section(s,"images-options",s.t(i18n("rune.controls.image-options", "Расширенные настройки")),s.t(i18n("rune.controls.image-options-help", "Снимок при отправке текста, размеры, качество и буфер кадров.")),'\u{f1de}',false,options))
 }
 fn update_status(s:&State,r:&Result<U,String>)->String{match r{Ok(U::NotPublished)=>local(s,"Обновление пока не опубликовано.","No update has been published."),Ok(U::UnsupportedPlatform)=>local(s,"Платформа не поддерживается.","Unsupported platform."),Ok(U::NoCompatibleArtifact{tag})=>format!("{tag}: {}",local(s,"нет проверяемого пакета для этой платформы","no verifiable package for this platform")),Ok(U::UncomparableVersion{tag})=>format!("{tag}: {}",local(s,"версия несопоставима","version cannot be compared")),Ok(U::Current{tag})=>format!("{tag}: {}",local(s,"версия актуальна","up to date")),Ok(U::OlderPublished{tag})=>format!("{tag}: {}",local(s,"релиз старее установленного","published release is older")),Ok(U::Available{tag,asset_name})=>format!("{tag} · {asset_name}"),Err(e)=>e.clone()}}
 pub fn updates(s:&State)->El{

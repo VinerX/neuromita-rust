@@ -1,3 +1,4 @@
+use neuromita::localization::i18n;
 use super::{settings_kit as sk, state::{State, ChatSurfaceStamp}, theme::*};
 use neuromita::{character::{CharacterId, character_definition}, request::{BoundedText, DiagnosticView}};
 use rune::{El, ScrollSpec, TextEdit, TextStyle, col, el, row, text_input};
@@ -107,10 +108,10 @@ impl Group {
     const ALL: [Self; 4] = [Self::Prompt, Self::History, Self::Context, Self::Input];
     fn title(self, s: &State) -> String {
         match self {
-            Self::Prompt => local(s,"Промпт","Prompt"),
-            Self::History => local(s,"История","History"),
-            Self::Context => local(s,"Активный контекст","Active context"),
-            Self::Input => local(s,"Ввод игрока","Player input"),
+            Self::Prompt => s.t(i18n("rune.diagnostics.prompt", "Промпт")),
+            Self::History => s.t(i18n("rune.diagnostics.history", "История")),
+            Self::Context => s.t(i18n("rune.diagnostics.context", "Активный контекст")),
+            Self::Input => s.t(i18n("rune.diagnostics.input", "Ввод игрока")),
         }
     }
     fn color(self) -> &'static str {
@@ -150,12 +151,11 @@ struct RequestTree {
 fn json(value: &impl serde::Serialize) -> String {
     serde_json::to_string_pretty(value).unwrap_or_else(|e|e.to_string())
 }
-fn local(s:&State, ru:&str, en:&str)->String { if s.locale.as_str()=="ru" {ru.into()} else {en.into()} }
 fn bounded(s:&State, value:&BoundedText, format:bool)->String {
     let mut text=if format && !value.truncated {
         serde_json::from_str::<serde_json::Value>(&value.text).ok().map(|v|json(&v)).unwrap_or_else(||value.text.clone())
     } else {value.text.clone()};
-    if value.truncated { text.push_str(&format!("\n\n[{}: {} bytes]",local(s,"Сохранён неполный фрагмент","Retained partial prefix"),value.bytes)); }
+    if value.truncated { text.push_str(&format!("\n\n[{}: {} bytes]",s.t(i18n("rune.diagnostics.partial", "Сохранён неполный фрагмент")),value.bytes)); }
     text
 }
 fn number(count: u64) -> String {
@@ -231,7 +231,7 @@ fn classify(role: &str, text: &str, current_input: bool) -> (Group, Option<Strin
 
 fn instruction_title(s:&State,text:&str)->String {
     let Some(line)=text.lines().map(str::trim).find(|line|!line.is_empty()) else {
-        return local(s,"Инструкция","Instruction");
+        return s.t(i18n("rune.diagnostics.instruction", "Инструкция"));
     };
     let heading=line.trim_start_matches('#').trim();
     let shortened=heading.split_once(':').filter(|(name,_)|name.chars().count()<=48)
@@ -246,7 +246,7 @@ fn speaker(s:&State,text:&str,owner:CharacterId)->Option<(String,&'static str,ch
     let identity=head.strip_prefix("Собеседник: ").or_else(||head.strip_prefix("Interlocutor: "))?;
     let name=identity.split(" -> ").next()?.split(';').next()?.trim();
     if name.eq_ignore_ascii_case("player") {
-        return Some((local(s,"Игрок","Player"),YELLOW,'\u{f007}'));
+        return Some((s.t(i18n("rune.diagnostics.player", "Игрок")),YELLOW,'\u{f007}'));
     }
     if name.eq_ignore_ascii_case("world") {
         return Some(("World".into(),GREEN,'\u{f0e7}'));
@@ -267,7 +267,7 @@ fn messages(s:&State, view:&DiagnosticView)->Vec<MessageBlock> {
     ordered.into_iter().map(|(index,role,value)| {
         let (group, name, mut color, mut icon, section)=classify(role,&value.text,input_index==Some(index));
         let title=name.unwrap_or_else(|| match role {
-            _ if value.text.starts_with("Unity action execution receipt") => local(s,"Квитанция Unity","Unity action receipt"),
+            _ if value.text.starts_with("Unity action execution receipt") => s.t(i18n("rune.diagnostics.receipt", "Квитанция Unity")),
             "system" => instruction_title(s,&value.text),
             "assistant" => s.t(character_definition(view.request.character).name),
             _ => {
@@ -275,7 +275,7 @@ fn messages(s:&State, view:&DiagnosticView)->Vec<MessageBlock> {
                     color=actor_color;
                     icon=actor_icon;
                     name
-                } else {local(s,"Игрок","Player")}
+                } else {s.t(i18n("rune.diagnostics.player", "Игрок"))}
             }
         });
         let estimate=view.usage.estimated.per_message.iter().find(|p|p.index==index && p.role==role);
@@ -294,7 +294,7 @@ fn tree(s:&State, view:&DiagnosticView, format:bool)->RequestTree {
     let messages=messages(s,view);
     let estimated=&view.usage.estimated;
     let mut blocks=vec![Block {
-        title:format!("{} ({}) · ~{} · {} {}",local(s,"Сообщения","Messages"),messages.len(),number(estimated.input_tokens),number(estimated.input_chars as u64),local(s,"симв.","chars")),
+        title:format!("{} ({}) · ~{} · {} {}",s.t(i18n("rune.diagnostics.messages", "Сообщения")),messages.len(),number(estimated.input_tokens),number(estimated.input_chars as u64),s.t(i18n("rune.diagnostics.chars", "симв."))),
         text:messages.iter().map(|m|format!("{}. {} [{}]\n{}",m.index+1,m.title,m.role,m.text)).collect::<Vec<_>>().join("\n\n"),
         kind:BlockKind::Overview,
     }];
@@ -303,9 +303,9 @@ fn tree(s:&State, view:&DiagnosticView, format:bool)->RequestTree {
         "model":request.model.text,"endpoint":request.endpoint.text,
         "temperature":request.temperature,"max_output_tokens":request.max_output_tokens,
     }));
-    blocks.push(Block{title:local(s,"Параметры","Parameters"),text:json(&parameters),kind:BlockKind::Detail});
+    blocks.push(Block{title:s.t(i18n("rune.diagnostics.parameters", "Параметры")),text:json(&parameters),kind:BlockKind::Detail});
     if let Some(request)=&view.provider_request {
-        blocks.push(Block{title:local(s,"Тело запроса провайдеру","Provider request body"),text:bounded(s,&request.body,format),kind:BlockKind::Detail});
+        blocks.push(Block{title:s.t(i18n("rune.diagnostics.request-body", "Тело запроса провайдеру")),text:bounded(s,&request.body,format),kind:BlockKind::Detail});
     }
     for group in Group::ALL {
         let members=messages.iter().enumerate().filter(|(_,m)|m.group==group).collect::<Vec<_>>();
@@ -321,13 +321,13 @@ fn tree(s:&State, view:&DiagnosticView, format:bool)->RequestTree {
         }
     }
     blocks.extend([
-        Block{title:local(s,"Снимок контекста","Context snapshot"),text:json(&view.context),kind:BlockKind::Detail},
-        Block{title:local(s,"Исходный ввод","Original input"),text:bounded(s,&view.input,false),kind:BlockKind::Detail},
-        Block{title:local(s,"Расход токенов (JSON)","Token usage (JSON)"),text:json(&view.usage),kind:BlockKind::Detail},
-        Block{title:local(s,"События и время","Lifecycle and timing"),text:json(&serde_json::json!({"request":view.request,"transitions":view.transitions,"timing":view.timing,"missing":view.missing,"redaction":view.redaction})),kind:BlockKind::Detail},
+        Block{title:s.t(i18n("rune.diagnostics.context-snapshot", "Снимок контекста")),text:json(&view.context),kind:BlockKind::Detail},
+        Block{title:s.t(i18n("rune.diagnostics.original-input", "Исходный ввод")),text:bounded(s,&view.input,false),kind:BlockKind::Detail},
+        Block{title:s.t(i18n("rune.diagnostics.token-json", "Расход токенов (JSON)")),text:json(&view.usage),kind:BlockKind::Detail},
+        Block{title:s.t(i18n("rune.diagnostics.lifecycle", "События и время")),text:json(&serde_json::json!({"request":view.request,"transitions":view.transitions,"timing":view.timing,"missing":view.missing,"redaction":view.redaction})),kind:BlockKind::Detail},
     ]);
     if view.prompt.as_ref().is_some_and(|p|p.messages_truncated) {
-        blocks.push(Block{title:local(s,"Ограничение","Retention limit"),text:local(s,"Часть сообщений не сохранена.","Some messages were not retained."),kind:BlockKind::Detail});
+        blocks.push(Block{title:s.t(i18n("rune.diagnostics.limit", "Ограничение")),text:s.t(i18n("rune.diagnostics.incomplete", "Часть сообщений не сохранена.")),kind:BlockKind::Detail});
     }
     RequestTree{blocks,messages}
 }
@@ -378,8 +378,8 @@ fn code(value:&str,query:&str,highlight:bool)->El {
     }
     rune::rich(value,spans).font(TextStyle::new(13.0,400.0).family(Family::SystemMono)).color(c(TEXT)).wrap_anywhere().selectable(true)
 }
-fn tab(s:&State, ui:&DiagnosticsUi, binding:DiagnosticBinding, section:Section, key:&str, ru:&str, en:&str)->El {
-    sk::button(&format!("diagnostic-tab-{key}"),local(s,ru,en),None,ui.section==section, |visual| visual.h(33.0).radius(5.0).min_w(105.0))
+fn tab(ui:&DiagnosticsUi, binding:DiagnosticBinding, section:Section, key:&str, title:String)->El {
+    sk::button(&format!("diagnostic-tab-{key}"),title,None,ui.section==section, |visual| visual.h(33.0).radius(5.0).min_w(105.0))
         .on_press(move|s:&mut State|if let Some(ui)=DiagnosticsUi::at(s,binding) { ui.select_section(section); }).build()
 }
 fn usage_value(value:Option<u64>)->String {value.map(number).unwrap_or_else(||"—".into())}
@@ -391,19 +391,19 @@ fn header(s:&State,v:&DiagnosticView)->El {
         .child(label(provider.map(|p|p.model.text.as_str()).unwrap_or("—"),13.0,550.0,TEXT).grow(1.0).truncate())
         .child(label(provider.map(|p|format!("{} / {} / {}",p.provider,p.protocol,p.dialect)).unwrap_or_default(),12.0,400.0,MUTED).truncate())
         .child(label(time,12.0,400.0,MUTED).truncate())
-        .child(label(format!("{} · {} ms",if v.complete{local(s,"Завершён","Complete")}else{local(s,"В процессе","In progress")},v.timing.elapsed_ms),12.0,500.0,MUTED))
+        .child(label(format!("{} · {} ms",if v.complete{s.t(i18n("rune.diagnostics.complete", "Завершён"))}else{s.t(i18n("rune.diagnostics.in-progress", "В процессе"))},v.timing.elapsed_ms),12.0,500.0,MUTED))
 }
 fn usage_summary(s:&State,v:&DiagnosticView)->El {
     let actual=v.usage.actual.as_ref();
     let estimate=&v.usage.estimated;
     let entry=|name:String,value:String,color:&str|row().gap(12.0).items_center().child(label(name,12.0,500.0,MUTED).grow(1.0)).child(label(value,13.0,600.0,color));
     col().gap(2.0).w_full().max_w(440.0)
-        .child(entry(local(s,"Факт. input (провайдер)","Actual input (provider)"),usage_value(actual.and_then(|u|u.input_tokens)),TEXT))
-        .child(entry(local(s,"Выходные токены (провайдер)","Output tokens (provider)"),usage_value(actual.and_then(|u|u.output_tokens)),TEXT))
-        .child(entry(local(s,"Всего токенов (провайдер)","Total tokens (provider)"),usage_value(actual.and_then(|u|u.total_tokens)),TEXT))
-        .child(entry(local(s,"Из кэша (провайдер)","Cached input (provider)"),actual.and_then(|u|u.cached_input_tokens).map(|count|format!("{} ({})",number(count),fraction(count,actual.and_then(|u|u.input_tokens).unwrap_or_default()))).unwrap_or_else(||"—".into()),BLUE))
-        .child(entry(local(s,"Оценка input (локально)","Estimated input (local)"),if estimate.method.is_empty(){"—".into()}else{format!("~{}",number(estimate.input_tokens))},BLUE))
-        .children(actual.and_then(|u|u.input_tokens).filter(|_|!estimate.method.is_empty()).map(|count|entry(local(s,"Расхождение","Difference"),format!("{:+}",i128::from(count)-i128::from(estimate.input_tokens)),MUTED)))
+        .child(entry(s.t(i18n("rune.diagnostics.actual-input", "Факт. input (провайдер)")),usage_value(actual.and_then(|u|u.input_tokens)),TEXT))
+        .child(entry(s.t(i18n("rune.diagnostics.output", "Выходные токены (провайдер)")),usage_value(actual.and_then(|u|u.output_tokens)),TEXT))
+        .child(entry(s.t(i18n("rune.diagnostics.total", "Всего токенов (провайдер)")),usage_value(actual.and_then(|u|u.total_tokens)),TEXT))
+        .child(entry(s.t(i18n("rune.diagnostics.cached", "Из кэша (провайдер)")),actual.and_then(|u|u.cached_input_tokens).map(|count|format!("{} ({})",number(count),fraction(count,actual.and_then(|u|u.input_tokens).unwrap_or_default()))).unwrap_or_else(||"—".into()),BLUE))
+        .child(entry(s.t(i18n("rune.diagnostics.estimated", "Оценка input (локально)")),if estimate.method.is_empty(){"—".into()}else{format!("~{}",number(estimate.input_tokens))},BLUE))
+        .children(actual.and_then(|u|u.input_tokens).filter(|_|!estimate.method.is_empty()).map(|count|entry(s.t(i18n("rune.diagnostics.delta", "Расхождение")),format!("{:+}",i128::from(count)-i128::from(estimate.input_tokens)),MUTED)))
 }
 fn group_chart(s:&State,v:&DiagnosticView,messages:&[MessageBlock])->El {
     let total=v.usage.estimated.input_tokens;
@@ -416,7 +416,7 @@ fn group_chart(s:&State,v:&DiagnosticView,messages:&[MessageBlock])->El {
     let mut sections=sections.into_iter().collect::<Vec<_>>();
     sections.sort_by_key(|(_, (tokens,_))|std::cmp::Reverse(*tokens));
     col().w_full().max_w(540.0).gap(2.0)
-        .child(label(local(s,"Оценка по разделам (доля контекста)","Estimated by section (context share)"),12.0,500.0,MUTED))
+        .child(label(s.t(i18n("rune.diagnostics.by-section", "Оценка по разделам (доля контекста)")),12.0,500.0,MUTED))
         .children(sections.into_iter().map(|(name,(tokens,color))|{
             let proportion=if total==0{0.0}else{(tokens as f32/total as f32).clamp(0.0,1.0)};
             row().w_full().gap(7.0).items_center()
@@ -430,7 +430,7 @@ fn group_chart(s:&State,v:&DiagnosticView,messages:&[MessageBlock])->El {
 fn overview(s:&State,v:&DiagnosticView,tree:&RequestTree,group:Option<Group>,binding:DiagnosticBinding)->El {
     let members=tree.messages.iter().enumerate().filter(|(_,m)|group.is_none_or(|g|m.group==g));
     col().w_full().gap(5.0)
-        .child(label(format!("{}: {}",local(s,"Всего сообщений","Messages"),tree.messages.iter().filter(|m|group.is_none_or(|g|m.group==g)).count()),13.0,600.0,TEXT))
+        .child(label(format!("{}: {}",s.t(i18n("rune.diagnostics.total-messages", "Всего сообщений")),tree.messages.iter().filter(|m|group.is_none_or(|g|m.group==g)).count()),13.0,600.0,TEXT))
         .children(group.is_none().then(||usage_summary(s,v)))
         .children(group.is_none().then(||group_chart(s,v,&tree.messages)))
         .child(divider())
@@ -465,7 +465,7 @@ fn node(s:&State,ui:&DiagnosticsUi,tree:&RequestTree,index:usize,binding:Diagnos
     if let Some(group)=group {
         let closed=ui.collapsed.contains(&group);
         row().w_full().items_center().child(button).child(rune_kit::headless::Button::new(row().key(format!("diagnostic-group-{group:?}")).w(25.0).h(28.0).center().hover_fill(c(VIEW_SELECTED)).child(label(if closed{"▸"}else{"▾"},13.0,600.0,MUTED)))
-            .label(if closed{local(s,"Раскрыть раздел","Expand group")}else{local(s,"Свернуть раздел","Collapse group")}).expanded(!closed)
+            .label(if closed{s.t(i18n("rune.diagnostics.expand-group", "Раскрыть раздел"))}else{s.t(i18n("rune.diagnostics.collapse-group", "Свернуть раздел"))}).expanded(!closed)
             .on_press(move|s:&mut State|if let Some(ui)=DiagnosticsUi::at(s,binding){if !ui.collapsed.remove(&group){ui.collapsed.insert(group);}ui.changed();}).build())
     } else {button}
 }
@@ -487,7 +487,7 @@ fn navigation(s:&State,ui:&DiagnosticsUi,tree:&RequestTree,binding:DiagnosticBin
             .on_press(move|s:&mut State,tx:&mut rune::Tx|if let Some((index,group))=target{if let Some(ui)=DiagnosticsUi::at(s,binding){ui.select_block(index,group);tx.scroll_into_view(format!("diagnostic-block-{index}"));}}).build()
     };
     row().w_full().items_center().gap(5.0)
-        .child(text_input(&ui.search,TextStyle::new(13.0,400.0)).key("diagnostic-search").label(local(s,"Поиск","Search")).single_line().h(30.0).padding(6.0).grow(1.0).min_w(0.0).radius(4.0).fill(c("#252535")).border(1.0,c(VIEW_BORDER)).color(c(TEXT)).placeholder(local(s,"Поиск… (Ctrl+F)","Search… (Ctrl+F)"),c(MUTED))
+        .child(text_input(&ui.search,TextStyle::new(13.0,400.0)).key("diagnostic-search").label(s.t(i18n("rune.diagnostics.search", "Поиск"))).single_line().h(30.0).padding(6.0).grow(1.0).min_w(0.0).radius(4.0).fill(c("#252535")).border(1.0,c(VIEW_BORDER)).color(c(TEXT)).placeholder(s.t(i18n("rune.diagnostics.search-hint", "Поиск… (Ctrl+F)")),c(MUTED))
              .on_key(move|s:&mut State,event,tx|{
                 if event.key!=rune::Key::Enter{return false;}
                 let target=if event.mods.shift{backward}else{forward};
@@ -497,7 +497,7 @@ fn navigation(s:&State,ui:&DiagnosticsUi,tree:&RequestTree,binding:DiagnosticBin
             .on_edit_opt(rune::edit_access_opt(move|s:&mut State|DiagnosticsUi::at(s,binding).map(|ui|&mut ui.search))).on_input_change(move|s:&mut State,_|if let Some(ui)=DiagnosticsUi::at(s,binding){ui.changed();}))
         .child(label(if ui.search.text.trim().is_empty(){String::new()}else{format!("{}/{}",current.map(|i|i+1).unwrap_or(0),count)},12.0,500.0,MUTED))
         .child(nav("diagnostic-prev","▲",false)).child(nav("diagnostic-next","▼",true))
-        .child(sk::button("diagnostic-highlight",local(s,"Подсветка","Highlight"),None,ui.highlight,|visual|visual.h(30.0).radius(4.0)).on_press(move|s:&mut State|if let Some(ui)=DiagnosticsUi::at(s,binding){ui.highlight=!ui.highlight;ui.changed();}).build())
+        .child(sk::button("diagnostic-highlight",s.t(i18n("rune.diagnostics.highlight", "Подсветка")),None,ui.highlight,|visual|visual.h(30.0).radius(4.0)).on_press(move|s:&mut State|if let Some(ui)=DiagnosticsUi::at(s,binding){ui.highlight=!ui.highlight;ui.changed();}).build())
 }
 fn request_view(s:&State,ui:&DiagnosticsUi,v:&DiagnosticView,binding:DiagnosticBinding)->El {
     let tree=tree(s,v,ui.format);
@@ -514,7 +514,7 @@ fn request_view(s:&State,ui:&DiagnosticsUi,v:&DiagnosticView,binding:DiagnosticB
             let m=&tree.messages[index];
             col().w_full().gap(8.0)
                 .child(label(format!("{} · {}  |  {}",m.index+1,m.title,m.role),16.0,600.0,m.color))
-                .child(label(format!("{} · {} {} · {} {}",m.tokens.map(|t|format!("~{} tok ({})",number(t),fraction(t,v.usage.estimated.input_tokens))).unwrap_or_default(),m.chars,local(s,"симв.","chars"),m.text.lines().count(),local(s,"стр.","lines")),12.0,400.0,MUTED))
+                .child(label(format!("{} · {} {} · {} {}",m.tokens.map(|t|format!("~{} tok ({})",number(t),fraction(t,v.usage.estimated.input_tokens))).unwrap_or_default(),m.chars,s.t(i18n("rune.diagnostics.chars", "симв.")),m.text.lines().count(),s.t(i18n("rune.diagnostics.lines", "стр."))),12.0,400.0,MUTED))
                 .child(code(&m.text,&ui.search.text,ui.highlight))
         }
         BlockKind::Detail=>col().w_full().gap(8.0).child(label(&block.title,15.0,600.0,BLUE)).child(code(&block.text,&ui.search.text,ui.highlight)),
@@ -522,33 +522,33 @@ fn request_view(s:&State,ui:&DiagnosticsUi,v:&DiagnosticView,binding:DiagnosticB
     let copy=block.text.clone();
     let detail=col().w_full().h_full().min_w(0.0).min_h(0.0).gap(5.0)
             .child(navigation(s,ui,&tree,binding))
-            .child(row().w_full().items_center().gap(5.0).child(label(&block.title,12.0,550.0,MUTED).grow(1.0).truncate()).child(sk::button("diagnostic-copy-block",local(s,"Копировать","Copy"),None,false,|visual|visual.h(27.0).radius(4.0)).on_press(move|s:&mut State,tx:&mut rune::Tx|if DiagnosticsUi::at(s,binding).is_some(){tx.copy(copy.clone());}).build()))
+            .child(row().w_full().items_center().gap(5.0).child(label(&block.title,12.0,550.0,MUTED).grow(1.0).truncate()).child(sk::button("diagnostic-copy-block",s.t(i18n("rune.diagnostics.copy", "Копировать")),None,false,|visual|visual.h(27.0).radius(4.0)).on_press(move|s:&mut State,tx:&mut rune::Tx|if DiagnosticsUi::at(s,binding).is_some(){tx.copy(copy.clone());}).build()))
             .child(col().key(format!("diagnostic-text-{current}")).w_full().grow(1.0).min_h(0.0).padding(12.0).radius(5.0).fill(c(VIEW_BG)).border(1.0,c(VIEW_BORDER)).scroll(ScrollSpec::default()).child(body));
     rune_kit::SplitPane::horizontal(ui.split,list,detail)
         .key("diagnostic-split").handle_key("diagnostic-splitter").min_sizes(200.0,360.0)
         .divider_width(3.0).handle_size(6.0).divider_color(c(VIEW_BORDER)).active_color(c(BLUE))
-        .label(local(s,"Изменить ширину панелей","Resize panels")).tab_stop(true)
+        .label(s.t(i18n("rune.diagnostics.resize", "Изменить ширину панелей"))).tab_stop(true)
         .on_change(move|s:&mut State,ratio|if s.chat_surface_current(binding.surface) && s.sandbox_ui.diagnostics.session==Some(binding.session) {
             s.sandbox_ui.diagnostics.split=ratio;
         }).build(&sk::form_kit()).grow(1.0).min_h(0.0)
 }
 fn response_view(s:&State,ui:&DiagnosticsUi,v:&DiagnosticView,binding:DiagnosticBinding)->El {
-    let mut body=col().w_full().gap(12.0).child(label(local(s,"Расход токенов","Usage summary"),15.0,600.0,BLUE)).child(usage_summary(s,v));
+    let mut body=col().w_full().gap(12.0).child(label(s.t(i18n("rune.diagnostics.summary", "Расход токенов")),15.0,600.0,BLUE)).child(usage_summary(s,v));
     if let Some(response)=&v.provider_response {
         let status=response.status.map(|code|code.to_string()).unwrap_or_else(||"—".into());
         body=body.child(divider())
             .child(label(format!("HTTP: {status} · {} ms · {}",response.elapsed_ms,response.finish_reason.as_ref().map(|v|v.text.as_str()).unwrap_or("—")),12.0,500.0,MUTED));
         if let Some(answer)=&response.answer_text {
-            body=body.child(label(local(s,"Ответ модели","Model response"),15.0,650.0,PURPLE))
+            body=body.child(label(s.t(i18n("rune.diagnostics.response", "Ответ модели")),15.0,650.0,PURPLE))
                 .child(code(&bounded(s,answer,ui.format),"",false));
         }
-        body=body.child(label(local(s,"Тело ответа провайдера","Provider response body"),14.0,600.0,BLUE))
+        body=body.child(label(s.t(i18n("rune.diagnostics.response-body", "Тело ответа провайдера")),14.0,600.0,BLUE))
             .child(code(&bounded(s,&response.raw_body,ui.format),"",false));
     }
-    if let Some(error)=&v.provider_error{body=body.child(label(local(s,"Ошибка провайдера","Provider error"),14.0,600.0,DANGER)).child(code(&bounded(s,error,false),"",false));}
-    if let Some(outcome)=&v.outcome{body=body.child(divider()).child(label(local(s,"Результат обработки","Processed outcome"),14.0,600.0,GREEN)).child(code(&json(outcome),"",false));}
+    if let Some(error)=&v.provider_error{body=body.child(label(s.t(i18n("rune.diagnostics.provider-error", "Ошибка провайдера")),14.0,600.0,DANGER)).child(code(&bounded(s,error,false),"",false));}
+    if let Some(outcome)=&v.outcome{body=body.child(divider()).child(label(s.t(i18n("rune.diagnostics.outcome", "Результат обработки")),14.0,600.0,GREEN)).child(code(&json(outcome),"",false));}
     col().w_full().grow(1.0).min_h(0.0).gap(5.0)
-        .child(row().w_full().items_center().child(sk::button("diagnostic-format",local(s,"Форматировать ответ","Format response"),None,ui.format,|visual|visual.h(29.0).radius(4.0)).on_press(move|s:&mut State|if let Some(ui)=DiagnosticsUi::at(s,binding){ui.format=!ui.format;ui.changed();}).build()))
+        .child(row().w_full().items_center().child(sk::button("diagnostic-format",s.t(i18n("rune.diagnostics.format", "Форматировать ответ")),None,ui.format,|visual|visual.h(29.0).radius(4.0)).on_press(move|s:&mut State|if let Some(ui)=DiagnosticsUi::at(s,binding){ui.format=!ui.format;ui.changed();}).build()))
         .child(col().key("diagnostic-response").w_full().grow(1.0).min_h(0.0).padding(13.0).radius(5.0).fill(c(VIEW_BG)).border(1.0,c(VIEW_BORDER)).scroll(ScrollSpec::default()).child(body))
 }
 fn viewer(s:&State,ui:&DiagnosticsUi,v:&DiagnosticView,binding:DiagnosticBinding)->El {
@@ -557,9 +557,9 @@ fn viewer(s:&State,ui:&DiagnosticsUi,v:&DiagnosticView,binding:DiagnosticBinding
             .on_press(move|s:&mut State,tx:&mut rune::Tx|if let Some(view)=DiagnosticsUi::at(s,binding).and_then(|ui|ui.view.as_deref()){tx.copy(contents(view));}).build();
     col().w_full().grow(1.0).min_h(0.0).gap(7.0)
         .child(header(s,v))
-        .child(row().w_full().items_center().gap(5.0).child(tab(s,ui,binding,Section::Prompt,"request","Запрос","Request")).child(tab(s,ui,binding,Section::Response,"response","Ответ","Response"))
-            .child(tab(s,ui,binding,Section::Usage,"usage","Токены","Tokens"))
-            .child(tab(s,ui,binding,Section::Retrieval,"retrieval","RAG и память","RAG and memory")))
+        .child(row().w_full().items_center().gap(5.0).child(tab(ui,binding,Section::Prompt,"request",s.t(i18n("rune.diagnostics.tab-request", "Запрос")))).child(tab(ui,binding,Section::Response,"response",s.t(i18n("rune.diagnostics.tab-response", "Ответ"))))
+            .child(tab(ui,binding,Section::Usage,"usage",s.t(i18n("rune.diagnostics.tab-usage", "Токены"))))
+            .child(tab(ui,binding,Section::Retrieval,"retrieval",s.t(i18n("rune.diagnostics.tab-retrieval", "RAG и память")))))
         .child(match ui.section {
             Section::Prompt => request_view(s,ui,v,binding),
             Section::Response => response_view(s,ui,v,binding),
@@ -571,22 +571,22 @@ fn viewer(s:&State,ui:&DiagnosticsUi,v:&DiagnosticView,binding:DiagnosticBinding
                 .child(code(&json(&v.usage),"",false)),
         })
         .child(row().w_full().items_center().gap(6.0)
-            .child(sk::button("diagnostic-expand",if ui.wide{local(s,"Обычный размер","Restore size")}else{local(s,"Развернуть","Expand")},None,false,|visual|visual.h(33.0).radius(5.0)).on_press(move|s:&mut State|if let Some(ui)=DiagnosticsUi::at(s,binding){ui.wide=!ui.wide;ui.changed();}).build())
+            .child(sk::button("diagnostic-expand",if ui.wide{s.t(i18n("rune.diagnostics.restore-size", "Обычный размер"))}else{s.t(i18n("rune.diagnostics.expand", "Развернуть"))},None,false,|visual|visual.h(33.0).radius(5.0)).on_press(move|s:&mut State|if let Some(ui)=DiagnosticsUi::at(s,binding){ui.wide=!ui.wide;ui.changed();}).build())
             .child(spacer())
-            .child(copy_button("diagnostic-copy-all",local(s,"Копировать JSON","Copy JSON"),json))
-            .child(copy_button("diagnostic-copy-messages",local(s,"Копировать сообщения","Copy messages"),|view|{
+            .child(copy_button("diagnostic-copy-all",s.t(i18n("rune.diagnostics.copy-json", "Копировать JSON")),json))
+            .child(copy_button("diagnostic-copy-messages",s.t(i18n("rune.diagnostics.copy-messages", "Копировать сообщения")),|view|{
                 let values=view.prompt.as_ref().map(|prompt|prompt.system_instruction.iter().map(|text|serde_json::json!({"role":"system","content":text.text}))
                     .chain(prompt.messages.iter().map(|m|serde_json::json!({"role":m.role,"content":m.text.text}))).collect::<Vec<_>>()).unwrap_or_default();
                 json(&values)
             }))
-            .children((v.provider_response.is_some()||v.provider_error.is_some()).then(||copy_button("diagnostic-copy-response",local(s,"Копировать ответ","Copy response"),|view|json(&serde_json::json!({"response":view.provider_response,"usage":view.usage,"outcome":view.outcome,"error":view.provider_error})))))
-            .child(sk::button("diagnostic-close",local(s,"Закрыть","Close"),None,false,|visual|visual.h(33.0).radius(5.0)).on_press(move|s:&mut State|DiagnosticsUi::close(s,binding)).build()))
+            .children((v.provider_response.is_some()||v.provider_error.is_some()).then(||copy_button("diagnostic-copy-response",s.t(i18n("rune.diagnostics.copy-response", "Копировать ответ")),|view|json(&serde_json::json!({"response":view.provider_response,"usage":view.usage,"outcome":view.outcome,"error":view.provider_error})))))
+            .child(sk::button("diagnostic-close",s.t(i18n("rune.diagnostics.close", "Закрыть")),None,false,|visual|visual.h(33.0).radius(5.0)).on_press(move|s:&mut State|DiagnosticsUi::close(s,binding)).build()))
 }
 pub(super) fn overlay(s:&State,layer:&mut Vec<El>) {
     let ui=&s.sandbox_ui.diagnostics;
     let Some(binding)=ui.binding(s) else {return;};
-    let body=if let Some(v)=&ui.view{viewer(s,ui,v,binding)}else{sk::hint(if ui.ready(){local(s,"Сохранённая трасса запроса недоступна.","The saved request trace is unavailable.")}else{local(s,"Чтение диагностики…","Reading diagnostics…")})};
-    Dialog::new("sandbox-diagnostics",local(s,"Просмотр контекста запроса и ответа","Request / response context viewer")).open(true)
+    let body=if let Some(v)=&ui.view{viewer(s,ui,v,binding)}else{sk::hint(if ui.ready(){s.t(i18n("rune.diagnostics.unavailable", "Сохранённая трасса запроса недоступна."))}else{s.t(i18n("rune.diagnostics.reading", "Чтение диагностики…"))})};
+    Dialog::new("sandbox-diagnostics",s.t(i18n("rune.diagnostics.title", "Просмотр контекста запроса и ответа"))).open(true)
         .width(if ui.wide{1600.0}else{1150.0}).height(if ui.wide{1000.0}else{720.0})
         .click_outside(false).body_padded(true)
         .on_key(move|s:&mut State,event,tx|{

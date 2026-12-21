@@ -16,6 +16,7 @@ pub enum GameCameraField { Enabled, Continuous, OnDemand }
 pub enum ControlEdit {
     Minigame { field: MinigameField, observed: bool },
     AutomaticDialogue { observed: bool },
+    GameMaster { observed: bool },
     IgnoreRequests { observed: bool },
     DesktopAllowed { observed: bool },
     DesktopWatchAllowed { observed: bool },
@@ -52,6 +53,12 @@ impl ControlEdit {
                     MinigameField::SeaBattle => next.sea_battle = !observed,
                 }
                 StandardSettingsEdit::Minigames(next)
+            }
+            Self::GameMaster { observed } => {
+                let mut next = current.dialogue;
+                if next.game_master_enabled != observed { return None; }
+                next.game_master_enabled = !observed;
+                StandardSettingsEdit::Dialogue(next)
             }
             Self::AutomaticDialogue { observed } => {
                 let mut next = current.dialogue;
