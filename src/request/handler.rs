@@ -18,6 +18,7 @@ use crate::{
     interaction::TurnIntent,
     knowledge::{
         document_generation::select_for_generation as select_document_generation,
+        continuity::MailboxTopic,
         generation_fusion::{GenerationRetrieval, select_lexical_generation},
         history_generation::render_archived_history_evidence,
         history_retrieval::{
@@ -76,6 +77,7 @@ impl MessageHandler {
         let mut active = std::collections::HashMap::new();
         let mut pending = std::collections::VecDeque::<(RequestId, Arc<RequestRecord>)>::new();
         let limit = queue.max_capacity();
+        let topic = Arc::new(std::sync::Mutex::new(MailboxTopic::default()));
         loop {
             if stop.is_cancelled() {
                 break;
@@ -113,6 +115,7 @@ impl MessageHandler {
                 continue;
             };
             let handler = self.clone();
+            let topic = topic.clone();
             let stopping = stop.clone();
             let span = tracing::info_span!("generation", request_id = %id,
                 character = %record.snapshot().metadata.character_id);
@@ -121,7 +124,7 @@ impl MessageHandler {
                     let _guard = WorkGuard(Arc::clone(&record));
                     tracing::info!("request started");
                     handler
-                        .process(Arc::clone(&record), message, stopping)
+                        .process(Arc::clone(&record), message, topic, stopping)
                         .await;
                     let snapshot = record.snapshot();
                     let outcome = match &snapshot.state {
@@ -166,6 +169,7 @@ impl MessageHandler {
         &self,
         record: Arc<RequestRecord>,
         message: Box<dyn GenerationCommand>,
+        mailbox: Arc<std::sync::Mutex<MailboxTopic>>,
         stop: CancellationToken,
     ) {
         let id = record.snapshot().metadata.id;
@@ -273,6 +277,7 @@ impl MessageHandler {
                 context_epoch_changed(self.context_updates.clone(), acceptance.turn.context_epoch).await;
             }
         };
+        let mut topic = None;
         let generated = tokio::select! {
             biased;
             _ = record.cancellation.cancelled() => GenerationRun::Cancelled,
@@ -316,6 +321,13 @@ impl MessageHandler {
                         && matches!(history_policy.mode, HistoryGenerationMode::Vector | HistoryGenerationMode::Fusion);
                     let joint_lexical = knowledge.is_lexical()
                         && matches!(history_policy.mode, HistoryGenerationMode::Keyword | HistoryGenerationMode::Fts);
+                    if latest && (joint_lexical || joint_semantic)
+                        && let TurnIntent::Reply(target) = context.focus.intent
+                    {
+                        topic = Some(mailbox.lock().expect("topic mailbox").prepare(
+                            context.turn, history_policy, &context.view, target,
+                        ));
+                    }
                     let mut selected = if joint_lexical || joint_semantic {
                         None
                     } else {
@@ -350,6 +362,7 @@ impl MessageHandler {
                             selected = knowledge.select_joint_semantic_generation(
                                 retrieval,
                                 history_policy.mode == HistoryGenerationMode::Fusion,
+                                topic.as_mut(),
                                 context.turn,
                             ).await.map_err(|error| GenerationError::Response(
                                 format!("combined semantic generation evidence rejected: {error}")
@@ -395,6 +408,7 @@ impl MessageHandler {
                                     retrieval,
                                     &history_result,
                                     method,
+                                    topic.as_mut(),
                                 ).map_err(|error| GenerationError::Response(format!(
                                     "combined generation evidence rejected: {error}"
                                 )))?;
@@ -651,6 +665,9 @@ impl MessageHandler {
         {
             Ok(response) => {
                 let event_id = response.event_id;
+                if exact.is_none() {
+                    mailbox.lock().expect("topic mailbox").accept(event_id, topic);
+                }
                 self.finish_dataset_outcome(
                     &record,
                     &capture,

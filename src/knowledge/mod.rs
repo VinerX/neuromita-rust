@@ -2,6 +2,7 @@
 //! The embedding port is an abstraction; provider implementations live outside this module.
 
 pub mod actions;
+pub(crate) mod continuity;
 pub mod document_generation;
 pub mod document_index;
 pub mod embedding;
@@ -243,6 +244,7 @@ impl KnowledgeRetrieval {
         &self,
         retrieval: generation_fusion::GenerationRetrieval<'_>,
         history_fusion: bool,
+        topic: Option<&mut continuity::Topic>,
         turn: crate::timeline::selection::TimelineTurn,
     ) -> Result<Option<String>, generation_fusion::GenerationFusionError> {
         let KnowledgeMode::Semantic { retriever, fusion } = &self.mode else {
@@ -253,6 +255,7 @@ impl KnowledgeRetrieval {
             *fusion,
             retrieval,
             history_fusion,
+            topic,
             turn,
         )
         .await

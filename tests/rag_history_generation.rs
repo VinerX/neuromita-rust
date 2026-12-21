@@ -2621,3 +2621,122 @@ async fn failed_joint_reranker_never_publishes_partial_sources_and_retry_reuses_
     assert!(calls.try_recv().is_err());
     app.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn only_accepted_scoped_history_survives_short_followups_and_expires() {
+    let _lock = ONE_APP.lock().await;
+    let (tx, mut calls) = mpsc::unbounded_channel();
+    let app = ApplicationLifecycle::start(config(tx)).await.unwrap();
+    let character = CharacterId::Crazy;
+    let settings = SettingsApi::snapshot::<HistoryGenerationSettings>().unwrap();
+    SettingsApi::replace(settings.revision, HistoryGenerationSettings {
+        mode: HistoryGenerationMode::Keyword,
+        active_messages: 1,
+        query_tail: Some(HistoryQueryTail { messages: 0, ..Default::default() }),
+        ..settings.value
+    }).unwrap();
+    ChatApi::publish_message(character, UserInput::new("Aquamarine private location".into()).unwrap()).unwrap();
+    for (actor, text, expected) in [
+        (character, "Aquamarine", true),
+        (CharacterId::Kind, "А потом?", false),
+        (character, "А потом?", true),
+        (character, "Tell me more!", true),
+        (character, "а дальше?", true),
+        (character, "Продолжай", false),
+        (character, "Aquamarine", true),
+        (character, "А потом про кухню?", false),
+        (character, "Go on", false),
+    ] {
+        let cue = ChatApi::publish_message(actor, UserInput::new(text.into()).unwrap()).unwrap();
+        let request = ChatApi::reply(ReplyRequest::new(actor, cue, RequestSource::Presenter)).unwrap();
+        let call = next_call(&mut calls).await;
+        let evidence = call.input.prepared_knowledge.as_deref().unwrap_or("");
+        assert_eq!(evidence.contains("private location"), expected, "{actor:?} {text}: {evidence}");
+        call.reply.send("OK".into()).unwrap();
+        let finished = timeout(Duration::from_secs(5), request.wait()).await.unwrap().unwrap();
+        assert!(matches!(finished.state, RequestState::Finished(RequestOutcome::Success(_))));
+    }
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn followup_resolves_live_memory_and_drops_deleted_source() {
+    use neuromita::{
+        api::CharacterApi,
+        memory::{MemoryCommand, MemoryId, MemoryPriority, MemoryRecord},
+    };
+    let _lock = ONE_APP.lock().await;
+    let (tx, mut calls) = mpsc::unbounded_channel();
+    let app = ApplicationLifecycle::start(config(tx)).await.unwrap();
+    let character = CharacterId::Crazy;
+    let owner = CharacterApi::get(character).unwrap();
+    let id = MemoryId::new();
+    let settings = SettingsApi::snapshot::<HistoryGenerationSettings>().unwrap();
+    SettingsApi::replace(settings.revision, HistoryGenerationSettings {
+        mode: HistoryGenerationMode::Fts,
+        active_messages: 8,
+        query_tail: Some(HistoryQueryTail { messages: 0, ..Default::default() }),
+        ..settings.value
+    }).unwrap();
+    for (command, text, original, updated) in [
+        (MemoryCommand::ImportRecord { record: MemoryRecord::fact(
+            id, MemoryPriority::Critical, "Orchid original account",
+        ) }, "Orchid", true, false),
+        (MemoryCommand::Update { id, priority: None, content: "Updated account".into() },
+            "Почему она так сделала?", false, true),
+        (MemoryCommand::SoftDelete { id }, "What happened next?", false, false),
+    ] {
+        owner.edit_memories(owner.memories().await.unwrap(), vec![command]).await.unwrap();
+        let cue = ChatApi::publish_message(character, UserInput::new(text.into()).unwrap()).unwrap();
+        let request = ChatApi::reply(ReplyRequest::new(character, cue, RequestSource::Presenter)).unwrap();
+        let call = next_call(&mut calls).await;
+        let evidence = call.input.prepared_knowledge.as_deref().unwrap_or("");
+        assert_eq!(evidence.contains("original account"), original, "{text}: {evidence}");
+        assert_eq!(evidence.contains("Updated account"), updated, "{text}: {evidence}");
+        call.reply.send("OK".into()).unwrap();
+        let finished = timeout(Duration::from_secs(5), request.wait()).await.unwrap().unwrap();
+        assert!(matches!(finished.state, RequestState::Finished(RequestOutcome::Success(_))));
+    }
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn topic_is_invalidated_by_reselection_and_reset_drops_late_provider() {
+    let _lock = ONE_APP.lock().await;
+    let (tx, mut calls) = mpsc::unbounded_channel();
+    let app = ApplicationLifecycle::start(config(tx)).await.unwrap();
+    let character = CharacterId::Crazy;
+    let settings = SettingsApi::snapshot::<HistoryGenerationSettings>().unwrap();
+    SettingsApi::replace(settings.revision, HistoryGenerationSettings {
+        mode: HistoryGenerationMode::Keyword,
+        active_messages: 1,
+        query_tail: Some(HistoryQueryTail { messages: 0, ..Default::default() }),
+        ..settings.value
+    }).unwrap();
+    ChatApi::publish_message(character, UserInput::new("Quartz hidden location".into()).unwrap()).unwrap();
+    for (index, (text, expected)) in [
+        ("Quartz", true), ("А потом?", false), ("Quartz", true),
+        ("А потом?", true), ("Tell me more", false),
+    ].into_iter().enumerate() {
+        if index == 1 {
+            let selection = app.timeline_selection();
+            app.select_timeline_branch(selection.branch_id, selection).unwrap();
+        }
+        let cue = ChatApi::publish_message(character, UserInput::new(text.into()).unwrap()).unwrap();
+        let request = ChatApi::reply(ReplyRequest::new(character, cue, RequestSource::Presenter)).unwrap();
+        let call = next_call(&mut calls).await;
+        let evidence = call.input.prepared_knowledge.as_deref().unwrap_or("");
+        assert_eq!(evidence.contains("hidden location"), expected, "turn {index}: {evidence}");
+        if index == 3 {
+            app.reset_character_context(app.timeline_selection(), character, neuromita::timeline::EventId::new()).unwrap();
+            let finished = timeout(Duration::from_secs(5), request.wait()).await.unwrap().unwrap();
+            assert!(matches!(finished.state, RequestState::Cancelled));
+            assert!(call.reply.send("stale".into()).is_err());
+        } else {
+            call.reply.send("OK".into()).unwrap();
+            let finished = timeout(Duration::from_secs(5), request.wait()).await.unwrap().unwrap();
+            assert!(matches!(finished.state, RequestState::Finished(RequestOutcome::Success(_))));
+        }
+    }
+    app.shutdown().await.unwrap();
+}

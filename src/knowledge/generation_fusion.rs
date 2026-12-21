@@ -48,7 +48,7 @@ pub enum GenerationFusionError {
     Fts(#[from] ScopedFtsError),
 }
 
-fn active_retrieval_facts(memories: &[MemoryRecord]) -> impl Iterator<Item = &MemoryRecord> {
+pub(super) fn active_retrieval_facts(memories: &[MemoryRecord]) -> impl Iterator<Item = &MemoryRecord> {
     memories.iter().filter(|record| {
         record.state == MemoryState::Active
             && matches!(record.kind, MemoryKind::Fact | MemoryKind::RagOnly)
@@ -96,6 +96,7 @@ pub(crate) fn select_lexical_generation(
     retrieval: GenerationRetrieval<'_>,
     history: &HistorySearchResult,
     history_method: RetrievalMethod,
+    topic: Option<&mut super::continuity::Topic>,
 ) -> Result<Option<String>, GenerationFusionError> {
     let GenerationRetrieval {
         character,
@@ -204,7 +205,7 @@ pub(crate) fn select_lexical_generation(
         },
     )?;
 
-    render_generation_selection(retrieval, combined, None)
+    render_generation_selection(retrieval, combined, topic, None)
 }
 
 /// Single semantic admission: one embedding query, one cross-source RRF, and one
@@ -215,6 +216,7 @@ pub(crate) async fn select_semantic_generation(
     memory_mode: FusionMode,
     retrieval: GenerationRetrieval<'_>,
     history_fusion: bool,
+    topic: Option<&mut super::continuity::Topic>,
     turn: crate::timeline::selection::TimelineTurn,
 ) -> Result<Option<String>, GenerationFusionError> {
     let GenerationRetrieval {
@@ -363,12 +365,13 @@ pub(crate) async fn select_semantic_generation(
         .rerank_fused(query, &mut combined, Some(turn))
         .await?;
     combined.truncate(config.limit);
-    render_generation_selection(retrieval, combined, Some((space, cost)))
+    render_generation_selection(retrieval, combined, topic, Some((space, cost)))
 }
 
 fn render_generation_selection(
     retrieval: GenerationRetrieval<'_>,
-    selected: Vec<FusedHit>,
+    mut selected: Vec<FusedHit>,
+    topic: Option<&mut super::continuity::Topic>,
     semantic: Option<(EmbeddingSpace, RetrievalCost)>,
 ) -> Result<Option<String>, GenerationFusionError> {
     let GenerationRetrieval {
@@ -386,6 +389,9 @@ fn render_generation_selection(
     }
     if selected.len() > config.limit || config.limit > 8 || config.max_content_chars > 1200 {
         return Err(GenerationFusionError::InvalidEvidence);
+    }
+    if let Some(topic) = topic {
+        topic.supplement(retrieval, &mut selected)?;
     }
     let mut chosen_memory = Vec::new();
     let mut chosen_history = Vec::new();
