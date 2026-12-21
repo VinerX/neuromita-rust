@@ -310,6 +310,14 @@ impl PostDslProgram {
         })
     }
 
+    pub(crate) fn filter_spoken_actions(&self, text: &mut String) {
+        if self.roleplay_enabled == Some(false)
+            && let Some(spoken) = crate::settings::RoleplayMode::without_actions(text)
+        {
+            *text = spoken;
+        }
+    }
+
     pub(crate) fn with_roleplay(mut self, enabled: bool) -> Self {
         self.roleplay_enabled = Some(enabled);
         self
@@ -380,11 +388,7 @@ impl PostDslProgram {
         let mut logs = Vec::new();
         let mut remaining_matches = 10_000;
         for segment in &mut segments {
-            if self.roleplay_enabled == Some(false)
-                && let Some(spoken) = crate::settings::RoleplayMode::without_actions(&segment.text)
-            {
-                segment.text = spoken;
-            }
+            self.filter_spoken_actions(&mut segment.text);
             let mut locals = BTreeMap::new();
             let mut declared = BTreeSet::new();
             for rule in &self.rules {

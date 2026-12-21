@@ -343,6 +343,9 @@ impl ResponseGenerator {
             tool_settings: tools.clone(),
             assets: request.assets,
         };
+        let buffer_openers = GameExecutor::for_context(&input.context) == GameExecutor::Unity
+            && input.response_mode() == ResponseMode::Speech;
+        let mut openers = Vec::new();
         let mut depth = 0;
         let mut empty_spoken_repair_attempted = false;
         let structured = loop {
@@ -421,6 +424,15 @@ impl ResponseGenerator {
             } else {
                 output.full_text().to_string()
             };
+            if buffer_openers && !spoken.trim().is_empty() {
+                let mut text = spoken.clone();
+                if let Some(program) = &post_dsl {
+                    program.filter_spoken_actions(&mut text);
+                }
+                if !text.trim().is_empty() {
+                    openers.push(crate::turn::ResponseSegment::spoken(text));
+                }
+            }
             observer.tool_started(&tool_call.name, &tool_call.args, &spoken);
             let result = tokio::time::timeout_at(
                 deadline,
@@ -471,7 +483,7 @@ impl ResponseGenerator {
             depth += 1;
             tokio::task::yield_now().await;
         };
-        let (structured, post_variables) = match post_dsl {
+        let (mut structured, post_variables) = match post_dsl {
             Some(program) => {
                 let mut structured = structured;
                 let output = match program.apply(std::mem::take(&mut structured.segments), structured.custom_fields.take(), &context_variables) {
@@ -490,6 +502,11 @@ impl ResponseGenerator {
             }
             None => (structured, Default::default()),
         };
+        // Unity v3 consumes one terminal frame. An opener cannot replace a missing
+        // final answer or run final segment actions through the post-DSL twice.
+        if !openers.is_empty() && !structured.full_text().trim().is_empty() {
+            structured.segments.splice(..0, openers);
+        }
         let mut variables = prompt_variables;
         variables.extend(post_variables);
         let executor = GameExecutor::for_context(&input.context);

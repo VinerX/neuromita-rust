@@ -86,7 +86,10 @@ fn preset() -> GenerationPreset {
 }
 
 fn config(sender: mpsc::UnboundedSender<LlmCall>) -> ApplicationConfig {
-    let provider: Arc<dyn GenerationProvider> = Arc::new(ControlledProvider(sender));
+    config_with_provider(Arc::new(ControlledProvider(sender)))
+}
+
+fn config_with_provider(provider: Arc<dyn GenerationProvider>) -> ApplicationConfig {
     ApplicationConfig::minimal(
         preset(),
         ResponseGenerator::new([provider]).unwrap(),
@@ -1142,5 +1145,58 @@ async fn unity_novel_negotiates_protocol_and_preserves_visual_dialogue() {
     let view = app.character(CharacterId::TwoD).unwrap().get_context(app.at()).await.unwrap();
     assert_eq!(view.view.messages().len(),46);
     assert_eq!(app.character(CharacterId::Kind).unwrap().get_context(app.at()).await.unwrap().view.messages().len(),0);
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_unity_gets_tool_openers_once_in_terminal_dialogue() {
+    use neuromita::generation::{StructuredResponse, ToolCall, ToolSettings};
+    use neuromita::settings::SettingsApi;
+    use tokio::{io::{AsyncWriteExt, BufReader}, net::TcpStream};
+    struct Calculator;
+    impl GenerationProvider for Calculator {
+        fn kind(&self) -> ProviderKind { ProviderKind::Gemini }
+        fn generate(&self, input: neuromita::generation::GenerationInput, _: ProviderTemplate) -> ProviderFuture<'_> {
+            Box::pin(async move {
+                if input.tool_history.is_empty() {
+                    let mut response = StructuredResponse::spoken("Сейчас проверю.");
+                    response.tool_call = Some(ToolCall {
+                        name: "calculator".into(),
+                        args: json!({"expression":"2+3"}).as_object().unwrap().clone(),
+                        native_origin: None,
+                    });
+                    return Ok(response);
+                }
+                assert!(input.tool_history.last().unwrap().text.contains('5'));
+                Ok(StructuredResponse::spoken("Пять."))
+            })
+        }
+    }
+    let _lock = TEST_LOCK.lock().await;
+    let mut config = config_with_provider(Arc::new(Calculator));
+    config.game_link = Some(neuromita::game_link::GameLinkConfig::new("127.0.0.1:0".parse().unwrap()));
+    let app = ApplicationLifecycle::start(config).await.unwrap();
+    SettingsApi::edit::<ToolSettings>(|tools| {
+        tools.enabled = true;
+        tools.calculator = true;
+    }).unwrap();
+    let (read, mut write) = TcpStream::connect(app.game_link().unwrap().address()).await.unwrap().into_split();
+    let mut reader = BufReader::new(read);
+    write.write_all(b"{\"action\":\"hello\",\"client_role\":\"game\"}\n").await.unwrap();
+    receive_unity(&mut reader, "hello_ack", false).await;
+    let task = json!({
+        "action":"create_task","req_id":Uuid::new_v4(),"type":"answer","character":"Kind","sender":"Player",
+        "participants":["Kind"],"data":{"message":"Сколько два плюс три?"},"context":{}
+    });
+    write.write_all(format!("{task}\n").as_bytes()).await.unwrap();
+    let frame = receive_unity(&mut reader, "task_update", true).await;
+    assert_eq!(frame["status"], "SUCCESS", "{frame}");
+    let result = &frame["body"]["result"];
+    assert_eq!(result["response"], "Сейчас проверю. Пять.");
+    assert_eq!(result["segments"].as_array().unwrap().len(), 2);
+    assert_eq!(result["segments"][0], json!({"text":"Сейчас проверю."}));
+    assert_eq!(result["segments"][1]["text"], "Пять.");
+    let view = app.character(CharacterId::Kind).unwrap().get_context(app.at()).await.unwrap();
+    assert_eq!(view.view.messages().len(), 2);
     app.shutdown().await.unwrap();
 }
