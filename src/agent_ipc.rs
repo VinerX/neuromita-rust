@@ -610,7 +610,7 @@ pub async fn run(args: impl IntoIterator<Item = String>) -> Result<(), AgentErro
         "inspect" => {
             if !(1..=2).contains(&opts.positional.len()) {
                 return Err(AgentError::Usage(
-                    "inspect <capabilities|lifecycle|timeline|character|requests|request> [character|uuid]"
+                    "inspect <capabilities|features|lifecycle|timeline|character|requests|request|presets|onboarding> [character|uuid]"
                         .into(),
                 ));
             }

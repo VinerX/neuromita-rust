@@ -13,11 +13,14 @@
 
 ## Commands
 
+`inspect features` reads configured GameLink, MCP, speech, capture and retrieval flags. It omits credentials, addresses, device names, model paths and conversation data. A configured service may still be offline.
+
 Use the actual LocalControl port from Launcher/Core configuration; the example uses `127.0.0.1:8765` as a placeholder, not a claimed default runtime port.
 
 ```bash
 neuromita-agent --addr 127.0.0.1:8765 inspect capabilities
 neuromita-agent --addr 127.0.0.1:8765 inspect lifecycle
+neuromita-agent --addr 127.0.0.1:8765 inspect features
 neuromita-agent --addr 127.0.0.1:8765 inspect timeline --expect '{"snapshot":{"selection_matches_head":true}}'
 neuromita-agent --addr 127.0.0.1:8765 inspect character Crazy
 neuromita-agent --addr 127.0.0.1:8765 inspect requests

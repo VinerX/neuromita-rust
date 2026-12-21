@@ -2873,6 +2873,7 @@ async fn debug_inspection_is_canonical_read_only_and_correlated() {
     let mut client = fixture.connect().await;
     for (scope, key) in [
         ("capabilities", "protocol"),
+        ("features", "settings_revision"),
         ("lifecycle", "core_phase"),
         ("timeline", "branch_id"),
         ("character", "available"),
@@ -2886,6 +2887,18 @@ async fn debug_inspection_is_canonical_read_only_and_correlated() {
         assert_eq!(response["scope"], scope);
         assert_eq!(response["evidence_level"], "core_ipc_only");
         assert!(!response["snapshot"][key].is_null(), "{response}");
+        if scope == "features" {
+            let flags = &response["snapshot"];
+            assert!(flags["mcp"]["enabled"].is_boolean());
+            assert!(flags["voice"]["in_game"].is_boolean());
+            assert!(flags["voice"]["tts"].is_boolean());
+            assert!(flags["history"]["mode"].is_string());
+            assert!(flags["mcp"].get("endpoint").is_none());
+            assert!(flags["voice"].get("device_id").is_none());
+            for section in ["mcp", "game_link", "voice", "capture"] {
+                assert!(flags[section].as_object().unwrap().values().all(Value::is_boolean));
+            }
+        }
     }
     let mut cmd = command("debug_inspect");
     cmd["scope"] = json!("character");

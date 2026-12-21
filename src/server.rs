@@ -324,6 +324,7 @@ commands! {
 #[serde(rename_all = "snake_case")]
 enum DebugScope {
     Capabilities,
+    Features,
     Lifecycle,
     Timeline,
     Character,
@@ -794,7 +795,7 @@ async fn client(
                     let snapshot = match scope {
                         DebugScope::Capabilities => Ok(json!({
                             "protocol": "local_control_jsonl_v1",
-                            "capabilities": ["lifecycle", "timeline", "character", "requests", "presets", "onboarding"],
+                            "capabilities": ["lifecycle", "timeline", "character", "requests", "presets", "onboarding", "features"],
                             "presenter_surfaces": ["chat", "ai_runtime", "connections", "speech", "releases", "audio_input", "voice", "guide", "presets"],
                             "presenter_action": true,
                             "presenter_conversation": true,
@@ -873,6 +874,27 @@ async fn client(
                                 },
                             }
                         }
+                        DebugScope::Features => api.settings.snapshot_all()
+                            .map(|snapshot| {
+                                let v = &snapshot.values;
+                                let native = v.native_knowledge.0.as_ref();
+                                json!({
+                                    "settings_revision": snapshot.revision,
+                                    "persisted_revision": snapshot.persisted_revision,
+                                    "game_link": {"enabled": v.game_link.enabled, "ignore_requests": v.game_link.ignore_requests,
+                                        "desktop_allowed": v.game_link.desktop_allowed, "desktop_watch_allowed": v.game_link.desktop_watch_allowed},
+                                    "mcp": {"enabled": v.mcp.enabled, "allow_write": v.mcp.allow_write, "allow_content": v.mcp.allow_content},
+                                    "voice": {"in_game": v.voice.in_game, "in_launcher": v.voice.in_launcher,
+                                        "tts": v.speech.tts.enabled, "asr": v.speech.asr.enabled},
+                                    "capture": {"screen_allowed": v.capture.screen_allowed, "webcam_allowed": v.capture.webcam_allowed,
+                                        "game_images_allowed": v.capture.game_images_allowed, "screen_on_send": v.capture.screen_on_send},
+                                    "history": {"mode": v.history_generation.mode, "active_messages": v.history_generation.active_messages,
+                                        "max_results": v.history_generation.max_results, "native_configured": native.is_some(),
+                                        "fusion": native.map(|n| n.fusion),
+                                        "reranker_configured": native.is_some_and(|n| n.reranker.is_some()),
+                                        "memory_dedup": v.memory.model_add_dedup_enabled},
+                                })
+                            }).map_err(|_| "settings unavailable"),
                         DebugScope::Onboarding => api.settings.snapshot_all()
                             .map(|snapshot| json!({
                                 "settings_revision":snapshot.revision,
