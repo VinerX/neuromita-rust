@@ -20,6 +20,7 @@ pub struct PythonFolderReview {
     selected: Vec<bool>,
     skipped: Vec<String>,
     changed: Vec<bool>,
+    chat_voice: bool,
 }
 
 pub struct PythonUndo {
@@ -160,8 +161,11 @@ impl PythonFolderReview {
         }
         // Only values validated as portable scalar preferences may be displayed.
         // Never echo arbitrary source fields, credential values or file contents.
-        let raw: serde_json::Value =
+        let mut raw: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|_| invalid("Invalid Python settings"))?;
+        if raw.get("VOICEOVER_LOCAL_CHAT").is_some() {
+            raw["VOICEOVER_LOCAL_CHAT"] = next.voice.in_launcher.into();
+        }
         let details = imported
             .iter()
             .map(|key| {
@@ -201,6 +205,7 @@ impl PythonFolderReview {
                 source,
                 fingerprint: sha256_hex(&bytes),
                 revision: current.revision,
+                chat_voice: next.voice.in_launcher,
                 selected: changed.clone(),
                 imported,
                 details,
@@ -222,8 +227,12 @@ impl PythonFolderReview {
         if sha256_hex(&bytes) != self.fingerprint {
             return Err(invalid("Python settings changed. Review again."));
         }
-        let raw: serde_json::Value =
+        // The reviewed chat value already accounts for the Python master switch.
+        let mut raw: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|_| invalid("Invalid Python settings"))?;
+        if raw.get("VOICEOVER_LOCAL_CHAT").is_some() {
+            raw["VOICEOVER_LOCAL_CHAT"] = self.chat_voice.into();
+        }
         let fields = self
             .imported
             .iter()
@@ -293,6 +302,9 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join("settings.json");
         let bytes = br#"{"CHAT_FONT_SIZE":33,"TG_MIN_REQUEST_INTERVAL":"5","SILERO_TIME":"15",
+           "USE_VOICEOVER":false,"VOICEOVER_LOCAL_CHAT":true,
+           "RAG_MAX_RESULTS":"7","RAG_CLIP_MAX_CHARS":750,
+           "RAG_QUERY_TAIL_MESSAGES":"3","RAG_QUERY_TAIL_ROLE_FILTER":"assistant_only",
            "ASR_INPUT_MODE":"ptt","RAG_CONTINUITY_MAX_RECORDS":12,"RAG_CONTINUITY_DECAY":"0.81",
            "RAG_CONTINUITY_TURNS":9,"TG_AUTOCONNECT":true,"EULA_ACCEPTED":true,
            "NM_TELEGRAM_API_HASH":"private-example","MIC_ACTIVE":true}"#;
@@ -320,7 +332,8 @@ mod tests {
                 .iter()
                 .any(|k| k == "RAG_CONTINUITY_MAX_RECORDS")
         );
-        assert_eq!(review.imported().len(), 6);
+        assert_eq!(review.imported().len(), 12);
+        assert!(review.details().contains(&"VOICEOVER_LOCAL_CHAT = false".to_owned()));
         assert!(review.details().contains(&"CHAT_FONT_SIZE = 33".to_owned()));
         assert!(!review.details().join(" ").contains("private-example"));
         let stale_target = PythonFolderReview::inspect(root.clone(), &initial).unwrap();
@@ -331,6 +344,12 @@ mod tests {
             .position(|key| key == "ASR_INPUT_MODE")
             .unwrap();
         review.select(index, false);
+        for key in ["USE_VOICEOVER", "RAG_QUERY_TAIL_ROLE_FILTER"] {
+            let i = review.imported().iter().position(|k| k == key).unwrap();
+            review.select(i, false);
+        }
+        let chat = review.imported().iter().position(|k| k == "VOICEOVER_LOCAL_CHAT").unwrap();
+        review.select(chat, true);
         assert!(!review.selected(index));
         let undo = owner.apply_python_folder(review).await.unwrap();
         let mut expected = initial.values.clone();
@@ -338,6 +357,13 @@ mod tests {
         expected.speech.tts.telegram_interval_seconds = 5;
         expected.speech.tts.telegram_wait_seconds = 15;
 
+        expected.history_generation.max_results = 7;
+        expected.history_generation.max_content_chars = 750;
+        expected.history_generation.query_tail = Some(crate::settings::HistoryQueryTail {
+            messages: 3,
+            role: crate::settings::HistoryQueryRole::Conversation,
+            ..Default::default()
+        });
         expected.history_generation.continuity.decay_percent = 81;
         expected.history_generation.continuity.turns = 9;
         assert_eq!(repo.load().unwrap().settings, expected);

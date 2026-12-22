@@ -905,7 +905,7 @@ fn rune_python_folder_previews_visible_fields_and_dispatches_only_selection() {
     let folder = root.join("Settings");
     std::fs::create_dir_all(&folder).unwrap();
     let file = folder.join("settings.json");
-    std::fs::write(&file, br#"{"CHAT_FONT_SIZE":33,"SILERO_TIME":"27","API_KEY":"secret-marker"}"#).unwrap();
+    std::fs::write(&file, br#"{"CHAT_FONT_SIZE":33,"SILERO_TIME":"27","API_KEY":"secret-marker","RAG_MAX_RESULTS":10,"VOICEOVER_LOCAL_CHAT":true,"USE_VOICEOVER":false,"RAG_FAKE_PRIVATE_MARKER":true}"#).unwrap();
     rt.resolve_file_dialog(Some(root.clone())).unwrap();
     settle(&mut rt);
     let Command::Profile(ticket, ProfileAction::PythonFolder(path)) = rx.try_recv().unwrap()
@@ -916,6 +916,9 @@ fn rune_python_folder_previews_visible_fields_and_dispatches_only_selection() {
     settle(&mut rt);
     assert!(contains(&rt, "CHAT_FONT_SIZE = 33"));
     assert!(contains(&rt, "SILERO_TIME = 27"));
+    assert!(contains(&rt, "VOICEOVER_LOCAL_CHAT = false"));
+    assert!(contains(&rt, "RAG_MAX_RESULTS"));
+    assert!(!contains(&rt, "RAG_FAKE_PRIVATE_MARKER"));
     assert!(!contains(&rt, "secret-marker"));
     assert!(rt.accessibility_action("python-field-0", Action::Click, None));
     settle(&mut rt);

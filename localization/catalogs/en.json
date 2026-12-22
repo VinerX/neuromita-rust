@@ -3180,6 +3180,18 @@
     "source": "Выбрать папку Python",
     "translation": "Choose Python folder"
   },
+  "rune.python.review.voice": {
+    "source": "USE_VOICEOVER управляет голосом в игре. Для чата показано итоговое значение с учётом общего выключателя Python. Для воспроизведения отдельно включите и настройте синтез речи в Rust.",
+    "translation": "USE_VOICEOVER controls in-game speech. Chat shows the effective value after the Python master switch. Playback also requires speech synthesis to be enabled and configured in Rust."
+  },
+  "rune.python.review.rag": {
+    "source": "RAG сохраняет текущий режим поиска Rust. Допустимо 1–8 результатов, 64–1200 символов на результат и 0–3 предыдущие реплики для поиска.",
+    "translation": "RAG keeps the current Rust search mode. Supported limits are 1–8 results, 64–1200 characters per result and 0–3 previous messages for the search query."
+  },
+  "rune.python.review.unsupported": {
+    "source": "Оставлены без изменений",
+    "translation": "Kept unchanged"
+  },
   "rune.python.scope": {
     "source": "Выберите папку приложения или Settings. Переносятся совместимые настройки из settings.json. Пресеты, ключи, сеансы Telegram, устройства и история остаются без изменений.",
     "translation": "Choose the application folder or Settings. Only compatible settings.json preferences are imported. Presets, keys, Telegram sessions, devices and history stay unchanged."

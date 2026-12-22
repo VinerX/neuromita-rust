@@ -39,6 +39,59 @@ fn baseline() -> StoredSettings {
 }
 
 #[test]
+fn python_search_limits_and_voice_switches_preserve_provider_and_retrieval_mode() {
+    use neuromita::settings::{HistoryGenerationMode, HistoryQueryRole, HistoryQueryTail};
+    let mut current = baseline();
+    current.settings.history_generation.mode = HistoryGenerationMode::Fusion;
+    current.settings.voice.in_launcher = true;
+    for (role, expected) in [
+        ("user_only", HistoryQueryRole::Player),
+        ("assistant_only", HistoryQueryRole::Assistant),
+        ("user_and_assistant", HistoryQueryRole::Conversation),
+    ] {
+        for master in [true, false] {
+            for chat in [true, false] {
+                let bytes = source(json!({
+                    "RAG_MAX_RESULTS": "8", "RAG_CLIP_MAX_CHARS": 64,
+                    "RAG_QUERY_TAIL_MESSAGES": "0", "RAG_QUERY_TAIL_MAX_CHARS": 350,
+                    "RAG_QUERY_TAIL_ROLE_FILTER": role, "RAG_ENABLED": false,
+                    "RAG_QUERY_EMBED_MODE": "weighted",
+                    "USE_VOICEOVER": master, "VOICEOVER_LOCAL_CHAT": chat,
+                    "VOICEOVER_METHOD": "TG"
+                }));
+                let preview = PythonSettingsMigration.preview(&bytes, &current).unwrap();
+                assert_eq!(preview.skipped_keys.len(), 3);
+                let mut desired = current.settings.clone();
+                desired.voice.in_game = master;
+                desired.voice.in_launcher = master && chat;
+                desired.history_generation.max_results = 8;
+                desired.history_generation.max_content_chars = 64;
+                desired.history_generation.query_tail = Some(HistoryQueryTail {
+                    messages: 0, role: expected, max_chars_per_message: 350,
+                });
+                assert_eq!(preview.transfer.stored().settings, desired);
+            }
+        }
+    }
+    let concat = source(json!({
+        "RAG_QUERY_EMBED_MODE": "concat", "RAG_QUERY_TAIL_MESSAGES": 3,
+        "RAG_QUERY_TAIL_ROLE_FILTER": "assistant_only", "RAG_QUERY_TAIL_MAX_CHARS": 18
+    }));
+    let preview = PythonSettingsMigration.preview(&concat, &current).unwrap();
+    assert_eq!(preview.imported_keys, ["RAG_QUERY_TAIL_MESSAGES"]);
+    assert_eq!(preview.transfer.stored().settings.history_generation.query_tail,
+        Some(HistoryQueryTail { messages: 3, ..Default::default() }));
+    let bytes = source(json!({
+        "RAG_MAX_RESULTS": 10, "RAG_CLIP_MAX_CHARS": 65536,
+        "RAG_QUERY_TAIL_MESSAGES": 256, "RAG_QUERY_TAIL_MAX_CHARS": 0,
+        "RAG_QUERY_TAIL_ROLE_FILTER": "unsupported", "CHAT_FONT_SIZE": 33
+    }));
+    let preview = PythonSettingsMigration.preview(&bytes, &current).unwrap();
+    assert_eq!(preview.skipped_keys.len(), 5);
+    assert_eq!(preview.transfer.stored().settings.history_generation, current.settings.history_generation);
+}
+
+#[test]
 fn python_speech_and_continuity_preserve_local_bindings_and_flag_lossy_values() {
     let current = baseline();
     for (mode, expected) in [("radio", "radio"), ("ptt", "push_to_talk"), ("vad", "continuous")] {

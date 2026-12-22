@@ -281,6 +281,22 @@ pub(in crate::desktop) fn panel(s: &State) -> El {
             let (revision, label, changed) = match result {
                 ProfileResult::PythonReview(review) => {
                     body = body.child(sk::hint(format!("{} · {}", s.t(i18n("rune.python.included", "Совместимые параметры")), review.imported().len())));
+                    let keys = || review.imported().iter().chain(review.skipped());
+                    if keys().any(|k| k == "USE_VOICEOVER" || k == "VOICEOVER_LOCAL_CHAT") {
+                        body = body.child(sk::hint(s.t(i18n("rune.python.review.voice", "USE_VOICEOVER управляет голосом в игре. Для чата показано итоговое значение с учётом общего выключателя Python. Для воспроизведения отдельно включите и настройте синтез речи в Rust."))));
+                    }
+                    if keys().any(|k| k.starts_with("RAG_")) {
+                        body = body.child(sk::hint(s.t(i18n("rune.python.review.rag", "RAG сохраняет текущий режим поиска Rust. Допустимо 1–8 результатов, 64–1200 символов на результат и 0–3 предыдущие реплики для поиска."))));
+                    }
+                    let unchanged = review.skipped().iter().map(String::as_str).filter(|k| matches!(*k,
+                        "RAG_MAX_RESULTS" | "RAG_CLIP_MAX_CHARS" | "RAG_QUERY_TAIL_MESSAGES" |
+                        "RAG_QUERY_TAIL_ROLE_FILTER" | "RAG_QUERY_TAIL_MAX_CHARS" | "RAG_QUERY_EMBED_MODE" |
+                        "RAG_ENABLED" | "RAG_SEARCH_HISTORY" | "RAG_SEARCH_MEMORY" | "RAG_SEARCH_GRAPH" |
+                        "RAG_VECTOR_SEARCH_ENABLED" | "VOICEOVER_METHOD" | "LOCAL_VOICE_LOAD_LAST"
+                    )).collect::<Vec<_>>();
+                    if !unchanged.is_empty() {
+                        body = body.child(sk::hint(format!("{} · {}", s.t(i18n("rune.python.review.unsupported", "Оставлены без изменений")), unchanged.join(", "))));
+                    }
                     for (index, detail) in review.details().iter().enumerate() {
                         let on = review.selected(index);
                         body = body.child(sk::labeled_checkbox_for(&format!("python-field-{index}"),

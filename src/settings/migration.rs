@@ -173,8 +173,13 @@ impl PythonSettingsMigration {
                 "MIC_MUTE_WHILE_SPEAKING" => {
                     proposed.settings.speech.asr.pause_while_speaking = python_bool(key, value)?;
                 }
+                "USE_VOICEOVER" => {
+                    proposed.settings.voice.in_game = python_bool(key, value)?;
+                }
                 "VOICEOVER_LOCAL_CHAT" => {
-                    proposed.settings.voice.in_launcher = python_bool(key, value)?;
+                    proposed.settings.voice.in_launcher = python_bool(key, value)?
+                        && object.get("USE_VOICEOVER").map(|v| python_bool("USE_VOICEOVER", v))
+                            .transpose()?.unwrap_or(true);
                 }
                 "SILERO_TIME" | "TG_MIN_REQUEST_INTERVAL" => {
                     let seconds = python_u64(value, key, "expected whole seconds");
@@ -188,6 +193,16 @@ impl PythonSettingsMigration {
                         tts.telegram_wait_seconds = seconds as u16;
                     } else {
                         tts.telegram_interval_seconds = seconds as u16;
+                    }
+                }
+                "RAG_MAX_RESULTS" | "RAG_CLIP_MAX_CHARS" | "RAG_QUERY_TAIL_MESSAGES"
+                | "RAG_QUERY_TAIL_MAX_CHARS" | "RAG_QUERY_TAIL_ROLE_FILTER" => {
+                    let inactive = matches!(key.as_str(), "RAG_QUERY_TAIL_ROLE_FILTER" | "RAG_QUERY_TAIL_MAX_CHARS")
+                        && object.get("RAG_QUERY_EMBED_MODE").is_some_and(|mode|
+                            !mode.as_str().is_some_and(|s| s.trim().eq_ignore_ascii_case("weighted")));
+                    if inactive || !apply_python_retrieval(&mut proposed.settings.history_generation, key, value) {
+                        skipped_keys.push(key.clone());
+                        continue;
                     }
                 }
                 "RAG_CONTINUITY_ENABLED" => {
@@ -391,6 +406,51 @@ fn python_u64(
             text.parse().ok()
         })
         .ok_or_else(|| invalid_python(key, message))
+}
+
+fn apply_python_retrieval(
+    settings: &mut super::HistoryGenerationSettings,
+    key: &str,
+    value: &serde_json::Value,
+) -> bool {
+    use super::{HistoryGenerationSettings as History, HistoryQueryRole, HistoryQueryTail};
+    let count = || python_u64(value, key, "expected whole count").ok();
+    let mut tail = settings.query_tail.unwrap_or_default();
+    match key {
+        "RAG_MAX_RESULTS" => {
+            let Some(n) = count().and_then(|n| u8::try_from(n).ok())
+                .filter(|n| History::RESULT_RANGE.contains(n)) else { return false };
+            settings.max_results = n;
+            return true;
+        }
+        "RAG_CLIP_MAX_CHARS" => {
+            let Some(n) = count().and_then(|n| u16::try_from(n).ok())
+                .filter(|n| History::CONTENT_RANGE.contains(n)) else { return false };
+            settings.max_content_chars = n;
+            return true;
+        }
+        "RAG_QUERY_TAIL_MESSAGES" => {
+            let Some(n) = count().filter(|n| *n <= u64::from(HistoryQueryTail::MAX_MESSAGES))
+                else { return false };
+            tail.messages = n as u8;
+        }
+        "RAG_QUERY_TAIL_MAX_CHARS" => {
+            let Some(n) = count().filter(|n| (1..=u64::from(HistoryQueryTail::MAX_CHARS_PER_MESSAGE)).contains(n))
+                else { return false };
+            tail.max_chars_per_message = n as u16;
+        }
+        "RAG_QUERY_TAIL_ROLE_FILTER" => {
+            tail.role = match value.as_str().unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+                "user_only" => HistoryQueryRole::Player,
+                "assistant_only" => HistoryQueryRole::Assistant,
+                "user_and_assistant" => HistoryQueryRole::Conversation,
+                _ => return false,
+            };
+        }
+        _ => return false,
+    }
+    settings.query_tail = Some(tail);
+    true
 }
 
 fn python_bool(key: &str, value: &serde_json::Value) -> Result<bool, SettingsTransferError> {

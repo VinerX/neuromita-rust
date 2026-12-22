@@ -442,9 +442,12 @@ impl Default for HistoryGenerationSettings {
 }
 
 impl HistoryGenerationSettings {
+    pub const RESULT_RANGE: std::ops::RangeInclusive<u8> = 1..=8;
+    pub const CONTENT_RANGE: std::ops::RangeInclusive<u16> = 64..=1200;
+
     pub fn validate(self) -> Result<(), SettingsError> {
-        if !(1..=8).contains(&self.max_results)
-            || !(64..=1200).contains(&self.max_content_chars)
+        if !Self::RESULT_RANGE.contains(&self.max_results)
+            || !Self::CONTENT_RANGE.contains(&self.max_content_chars)
             || !(1..=64).contains(&self.active_messages)
         {
             return Err(SettingsError::Validation(
