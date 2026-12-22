@@ -1275,6 +1275,60 @@ enum OpenerVoice { Off, FailSecond, StallSecond, Silero, ImportedSilero, Unity }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[cfg(feature = "sqlite-system")]
+#[ignore = "pair with RustSileroRetriedPlayerTurn in isolated Unity Play Mode"]
+async fn unity_silero_retry_play_mode() {
+    let _lock = TEST_LOCK.lock().await;
+    let root = std::path::PathBuf::from(std::env::var_os("NEUROMITA_TEST_SILERO_ROOT").unwrap());
+    assert!(root.join("AIData/WorkerPackages/silero-tts/package.json").is_file());
+    let (sent, mut calls) = mpsc::unbounded_channel();
+    let mut cfg = config(sent).with_ai_hub_install_root(root.clone());
+    cfg.timeline = TimelineConfig::Persistent {
+        database: root.join(format!("unity-retry-{}.sqlite3", Uuid::new_v4())),
+    };
+    cfg.game_link = Some(neuromita::game_link::GameLinkConfig::new("127.0.0.1:0".parse().unwrap()));
+    let app = ApplicationLifecycle::start(cfg).await.unwrap();
+    neuromita::settings::SettingsApi::edit::<neuromita::settings::VoiceSettings>(|s| {
+        s.in_game = true;
+        s.in_launcher = false;
+    }).unwrap();
+    prepare_silero(&app).await;
+    let link = app.game_link().unwrap();
+    let mut retry = link.observe_unity_retry();
+    eprintln!("UNITY_SILERO_RETRY_PORT={}", link.address().port());
+    drop(timeout(Duration::from_secs(180), calls.recv()).await.unwrap().unwrap());
+    let (session, failed) = timeout(Duration::from_secs(15), async {
+        loop {
+            tokio::select! {
+                change = retry.changed() => {
+                    change.unwrap();
+                    if let Some(binding) = *retry.borrow_and_update() { break binding; }
+                }
+                call = calls.recv() => drop(call.unwrap()),
+            }
+        }
+    }).await.unwrap();
+    let attempt = link.retry_unity_reply(session, failed).unwrap();
+    assert_ne!(attempt, failed);
+    assert!(link.retry_unity_reply(session, failed).is_err());
+    let call = timeout(Duration::from_secs(10), calls.recv()).await.unwrap().unwrap();
+    let mut answer = neuromita::generation::StructuredResponse::spoken("Сейчас проверю.");
+    let mut last = neuromita::turn::ResponseSegment::spoken("Пять.");
+    last.hint = Some("Проверь результат".into());
+    answer.segments.push(last);
+    call.reply.structured(answer);
+    let mut connections = link.observe_connections();
+    timeout(Duration::from_secs(35), async {
+        while link.connected_sessions() != 0 { connections.changed().await.unwrap(); }
+    }).await.unwrap();
+    let context = app.character(CharacterId::Kind).unwrap().get_context(app.at()).await.unwrap();
+    assert_eq!(context.view.messages().len(), 2);
+    assert!(calls.try_recv().is_err());
+    assert!(retry.borrow().is_none());
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg(feature = "sqlite-system")]
 #[ignore = "pair with Unity Play Mode on an isolated local Silero installation"]
 async fn unity_silero_play_mode() {
     check_tool_openers(false, OpenerVoice::Unity).await;

@@ -43,8 +43,11 @@ impl Database {
                     -> neuromita::voice::VoiceFuture<'_>
                 {
                     Box::pin(async move {
-                        assert_eq!(options.character, Some(super::CharacterId::Crazy));
-                        assert_eq!(&*text, "synthetic response");
+                        match options.character {
+                            Some(super::CharacterId::Crazy) => assert_eq!(&*text, "synthetic response"),
+                            Some(super::CharacterId::Kind) => assert_eq!(&*text, "No thanks"),
+                            other => panic!("unexpected voice owner {other:?}"),
+                        }
                         let samples = vec![12i16; 320];
                         let bytes = neuromita::audio::segment::SpeechSegment { samples }.as_wav().unwrap();
                         Ok(neuromita::voice::AudioArtifact {
@@ -200,7 +203,12 @@ async fn failed_sandbox_turn(game: &mut Game) -> (Value, Uuid, Uuid) {
         "character":"Kind","sender":"Player","participants":["Kind"],
         "data":{"message":"Do you hear me?"},"context":{}
     });
-    let (uid, call) = game.begin(&request).await;
+    let (session, failed_id) = fail_generation(game, &request).await;
+    (request, session, failed_id)
+}
+
+async fn fail_generation(game: &mut Game, request: &Value) -> (Uuid, Uuid) {
+    let (uid, call) = game.begin(request).await;
     drop(call);
     let failed = loop {
         tokio::select! {
@@ -211,7 +219,60 @@ async fn failed_sandbox_turn(game: &mut Game) -> (Value, Uuid, Uuid) {
     assert_eq!(failed["status"], "FAILED_ON_GENERATION", "{failed}");
     let failed_id = Uuid::parse_str(uid.as_str().unwrap()).unwrap();
     let session = Uuid::parse_str(failed["body"]["data"]["client_id"].as_str().unwrap()).unwrap();
-    (request, session, failed_id)
+    (session, failed_id)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sandbox_retry_voice_and_gift_receipt_follow_the_attempt_after_reconnect() {
+    let _lock = TEST_LOCK.lock().await;
+    let db = Database::new();
+    let mut game = db.start_with_catalog(true).await;
+    neuromita::settings::SettingsApi::edit::<neuromita::settings::VoiceSettings>(|s| {
+        s.in_game = true;
+        s.in_launcher = false;
+    }).unwrap();
+    let token = uid();
+    let request = json!({
+        "action":"create_task","req_id":uid(),"type":"answer",
+        "character":"Kind","sender":"Player","participants":["Kind"],
+        "data":{"message":"Would you like this?", "player_gift_offer_id":token},"context":{}
+    });
+    let (session, failed) = fail_generation(&mut game, &request).await;
+    let attempt = game.app.game_link().unwrap().retry_unity_reply(session, failed).unwrap();
+    let pending = receive_unity(&mut game.read, "task_update", false).await;
+    assert_eq!(pending["uid"], json!(attempt));
+    let call = tokio::time::timeout(std::time::Duration::from_secs(10), game.calls.recv()).await.unwrap().unwrap();
+    let mut decision = neuromita::generation::StructuredResponse::spoken("No thanks");
+    decision.segments[0].intents.push(serde_json::from_value(json!({
+        "type":"inventory.respond_to_mita_offer","payload":{"offer_id":token,"accept":false}
+    })).unwrap());
+    call.reply.structured(decision);
+    let reply = receive_unity(&mut game.read, "task_update", true).await;
+    assert_eq!(reply["status"], "SUCCESS", "{reply}");
+    let result = &reply["body"]["result"];
+    assert_eq!(result["segments"][0]["intents"][0]["payload"]["offer_id"], token);
+    let audio = result["voiceover_path"].as_str().unwrap();
+    assert!(std::fs::read(audio).unwrap().starts_with(b"RIFF"));
+    let ack = |turn| json!({"action":"action_receipt","character":"Kind",
+        "data":{"turn_uid":turn,"receipts":[{"segment":0,"index":0,"field":"intents","seq":1,"status":"applied"}]}});
+    game.send(ack(failed)).await;
+    let denied = receive_unity(&mut game.read, "error", false).await;
+    assert!(denied.to_string().contains("action_receipt_rejected"));
+    game.send(ack(attempt)).await;
+    assert_eq!(receive_unity(&mut game.read, "action_receipt_ack", false).await["stored"], 1);
+    let mut game = game.redial().await;
+    game.send(request.clone()).await;
+    let replay = receive_unity(&mut game.read, "task_update", true).await;
+    assert_eq!(replay["uid"], json!(attempt));
+    assert_eq!(replay["body"]["result"], *result);
+    game.send(ack(attempt)).await;
+    assert_eq!(receive_unity(&mut game.read, "action_receipt_ack", false).await["stored"], 0);
+    std::fs::remove_file(audio).unwrap();
+    game.send(request).await;
+    let no_audio = receive_unity(&mut game.read, "task_update", true).await;
+    assert!(no_audio["body"]["result"].get("voiceover_path").is_none());
+    assert_eq!(no_audio["body"]["result"]["response"], "No thanks");
+    game.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
