@@ -223,6 +223,68 @@ async fn fail_generation(game: &mut Game, request: &Value) -> (Uuid, Uuid) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sandbox_retry_recovers_undelivered_gift_after_server_restart() {
+    let _lock = TEST_LOCK.lock().await;
+    let db = Database::new();
+    let mut game = db.start_with_catalog(true).await;
+    let (request, failed, attempt, call) = retry_gift(&mut game).await;
+    let token = &request["data"]["player_gift_offer_id"];
+    let game = game.redial().await;
+    decline_gift(call, token);
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let committed: bool = db.sql().query_row(
+                "SELECT EXISTS(SELECT 1 FROM timeline_unity_player_tasks WHERE terminal_json != '')",
+                [], |row| row.get(0),
+            ).unwrap();
+            if committed { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }).await.expect("retry never reached the durable journal");
+    game.stop().await;
+
+    let mut game = db.start_with_catalog(true).await;
+    let mut different = request.clone();
+    different["data"]["player_gift_offer_id"] = json!(uid());
+    game.send(different).await;
+    let rejected = receive_unity(&mut game.read, "task_update", false).await;
+    assert_eq!(rejected["status"], "ABORTED", "{rejected}");
+    assert_ne!(rejected["uid"], json!(attempt));
+    assert!(rejected["body"]["result"].get("segments").is_none());
+    game.send(request.clone()).await;
+    let reply = receive_unity(&mut game.read, "task_update", false).await;
+    assert_eq!(reply["status"], "SUCCESS", "{reply}");
+    assert_ne!(reply["uid"], json!(failed));
+    assert_eq!(reply["uid"], json!(attempt));
+    assert_eq!(reply["body"]["data"]["req_id"], request["req_id"]);
+    assert_eq!(&reply["body"]["result"]["segments"][0]["intents"][0]["payload"]["offer_id"], token);
+    game.stop().await;
+}
+
+async fn retry_gift(game: &mut Game) -> (Value, Uuid, Uuid, LlmCall) {
+    let token = uid();
+    let request = json!({
+        "action":"create_task","req_id":uid(),"type":"answer",
+        "character":"Kind","sender":"Player","participants":["Kind"],
+        "data":{"message":"Would you like this?", "player_gift_offer_id":token},"context":{}
+    });
+    let (session, failed) = fail_generation(game, &request).await;
+    let attempt = game.app.game_link().unwrap().retry_unity_reply(session, failed).unwrap();
+    let pending = receive_unity(&mut game.read, "task_update", false).await;
+    assert_eq!(pending["uid"], json!(attempt));
+    let call = tokio::time::timeout(std::time::Duration::from_secs(10), game.calls.recv()).await.unwrap().unwrap();
+    (request, failed, attempt, call)
+}
+
+fn decline_gift(call: LlmCall, token: &Value) {
+    let mut decision = neuromita::generation::StructuredResponse::spoken("No thanks");
+    decision.segments[0].intents.push(serde_json::from_value(json!({
+        "type":"inventory.respond_to_mita_offer","payload":{"offer_id":token,"accept":false}
+    })).unwrap());
+    call.reply.structured(decision);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sandbox_retry_voice_and_gift_receipt_follow_the_attempt_after_reconnect() {
     let _lock = TEST_LOCK.lock().await;
     let db = Database::new();
@@ -231,22 +293,9 @@ async fn sandbox_retry_voice_and_gift_receipt_follow_the_attempt_after_reconnect
         s.in_game = true;
         s.in_launcher = false;
     }).unwrap();
-    let token = uid();
-    let request = json!({
-        "action":"create_task","req_id":uid(),"type":"answer",
-        "character":"Kind","sender":"Player","participants":["Kind"],
-        "data":{"message":"Would you like this?", "player_gift_offer_id":token},"context":{}
-    });
-    let (session, failed) = fail_generation(&mut game, &request).await;
-    let attempt = game.app.game_link().unwrap().retry_unity_reply(session, failed).unwrap();
-    let pending = receive_unity(&mut game.read, "task_update", false).await;
-    assert_eq!(pending["uid"], json!(attempt));
-    let call = tokio::time::timeout(std::time::Duration::from_secs(10), game.calls.recv()).await.unwrap().unwrap();
-    let mut decision = neuromita::generation::StructuredResponse::spoken("No thanks");
-    decision.segments[0].intents.push(serde_json::from_value(json!({
-        "type":"inventory.respond_to_mita_offer","payload":{"offer_id":token,"accept":false}
-    })).unwrap());
-    call.reply.structured(decision);
+    let (request, failed, attempt, call) = retry_gift(&mut game).await;
+    let token = request["data"]["player_gift_offer_id"].clone();
+    decline_gift(call, &token);
     let reply = receive_unity(&mut game.read, "task_update", true).await;
     assert_eq!(reply["status"], "SUCCESS", "{reply}");
     let result = &reply["body"]["result"];
