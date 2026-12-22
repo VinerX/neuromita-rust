@@ -1292,10 +1292,62 @@ async fn unity_silero_retry_play_mode() {
         s.in_launcher = false;
     }).unwrap();
     prepare_silero(&app).await;
+    paired_player_retry(app, &mut calls, "UNITY_SILERO_RETRY_PORT", |_| {
+        let mut answer = neuromita::generation::StructuredResponse::spoken("Сейчас проверю.");
+        let mut last = neuromita::turn::ResponseSegment::spoken("Пять.");
+        last.hint = Some("Проверь результат".into());
+        answer.segments.push(last);
+        answer
+    }).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg(feature = "sqlite-system")]
+#[ignore = "pair with RustRetriedGift in isolated Unity Play Mode"]
+async fn unity_gift_retry_play_mode() {
+    let _lock = TEST_LOCK.lock().await;
+    let (sent, mut calls) = mpsc::unbounded_channel();
+    let mut cfg = config(sent);
+    let root = hardcore::Database::new();
+    cfg.timeline = TimelineConfig::Persistent { database: root.path() };
+    cfg.game_link = Some(neuromita::game_link::GameLinkConfig::new("127.0.0.1:0".parse().unwrap()));
+    let app = ApplicationLifecycle::start(cfg).await.unwrap();
+    let attempt = paired_player_retry(app, &mut calls, "UNITY_GIFT_RETRY_PORT", |token| {
+        let mut answer = neuromita::generation::StructuredResponse::spoken("Спасибо!");
+        answer.segments[0].intents.push(serde_json::from_value(json!({
+            "type":"inventory.respond_to_mita_offer",
+            "payload":{"offer_id":token.expect("Unity gift token"),"accept":true}
+        })).unwrap());
+        answer
+    }).await;
+    let database = rusqlite::Connection::open(root.path()).unwrap();
+    let receipts: Vec<String> = database.prepare(
+        "SELECT json_extract(fact_json, '$.draft.payload.unity_action_receipt')
+         FROM timeline_events WHERE json_type(fact_json, '$.draft.payload.unity_action_receipt') IS NOT NULL",
+    ).unwrap().query_map([], |row| row.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+    assert_eq!(receipts.len(), 1, "{receipts:?}");
+    let receipt: serde_json::Value = serde_json::from_str(&receipts[0]).unwrap();
+    assert_eq!(receipt["turn_uid"], json!(attempt));
+    assert_eq!(receipt["field"], "intents");
+    assert_eq!(receipt["status"], "applied");
+}
+
+#[cfg(feature = "sqlite-system")]
+async fn paired_player_retry(
+    app: ApplicationLifecycle,
+    calls: &mut mpsc::UnboundedReceiver<LlmCall>,
+    port_label: &str,
+    respond: impl FnOnce(Option<&str>) -> neuromita::generation::StructuredResponse,
+) -> Uuid {
+    fn offer(call: &LlmCall) -> Option<&str> {
+        call.context.runtime_context.as_ref()?.world.get("player_gift_offer_id")?.as_str()
+    }
     let link = app.game_link().unwrap();
     let mut retry = link.observe_unity_retry();
-    eprintln!("UNITY_SILERO_RETRY_PORT={}", link.address().port());
-    drop(timeout(Duration::from_secs(180), calls.recv()).await.unwrap().unwrap());
+    eprintln!("{port_label}={}", link.address().port());
+    let first = timeout(Duration::from_secs(180), calls.recv()).await.unwrap().unwrap();
+    let token = offer(&first).map(str::to_owned);
+    drop(first);
     let (session, failed) = timeout(Duration::from_secs(15), async {
         loop {
             tokio::select! {
@@ -1311,20 +1363,22 @@ async fn unity_silero_retry_play_mode() {
     assert_ne!(attempt, failed);
     assert!(link.retry_unity_reply(session, failed).is_err());
     let call = timeout(Duration::from_secs(10), calls.recv()).await.unwrap().unwrap();
-    let mut answer = neuromita::generation::StructuredResponse::spoken("Сейчас проверю.");
-    let mut last = neuromita::turn::ResponseSegment::spoken("Пять.");
-    last.hint = Some("Проверь результат".into());
-    answer.segments.push(last);
-    call.reply.structured(answer);
+    assert_eq!(offer(&call), token.as_deref());
+    call.reply.structured(respond(token.as_deref()));
     let mut connections = link.observe_connections();
     timeout(Duration::from_secs(35), async {
         while link.connected_sessions() != 0 { connections.changed().await.unwrap(); }
     }).await.unwrap();
     let context = app.character(CharacterId::Kind).unwrap().get_context(app.at()).await.unwrap();
-    assert_eq!(context.view.messages().len(), 2);
+    let messages = context.view.messages();
+    let expected_receipts = usize::from(token.is_some());
+    assert_eq!(messages.len(), 2 + expected_receipts);
+    assert_eq!(messages.iter().filter(|m| m.kind == EventKind::PlayerMessage).count(), 1);
+    assert_eq!(messages.iter().filter(|m| m.kind == EventKind::CharacterObservation).count(), expected_receipts);
     assert!(calls.try_recv().is_err());
     assert!(retry.borrow().is_none());
     app.shutdown().await.unwrap();
+    attempt
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -16,15 +16,15 @@ use uuid::Uuid;
 mod instances;
 pub(super) use instances::death_while_pending;
 
-struct Database(PathBuf);
+pub(super) struct Database(PathBuf);
 
 impl Database {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let root = std::env::temp_dir().join(format!("nm-hardcore-{}", Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
         Self(root)
     }
-    fn path(&self) -> PathBuf {
+    pub(super) fn path(&self) -> PathBuf {
         self.0.join("timeline.sqlite")
     }
     fn sql(&self) -> rusqlite::Connection {
