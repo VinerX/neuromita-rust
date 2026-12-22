@@ -559,6 +559,10 @@ pub struct ContextSummary {
     pub history_events: usize,
     pub memories: usize,
     pub memory_islands: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_selection: Option<crate::knowledge::history_selection::HistorySelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<crate::timeline::domain::ActorKey>,
     pub accepted_replies: u64,
 }
 
@@ -769,6 +773,8 @@ impl RequestTrace {
             history_events: context.view.context_entry_count(),
             memories: context.memories.len(),
             memory_islands: context.memory_islands.len(),
+            history_selection: None,
+            owner: Some(context.actor_key()),
             accepted_replies: context.state.accepted_replies,
         });
         let current = context.current_input.as_ref();

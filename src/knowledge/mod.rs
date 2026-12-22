@@ -8,6 +8,7 @@ pub mod document_index;
 pub mod embedding;
 pub mod forgotten_recall;
 pub(crate) mod generation_fusion;
+pub mod history_selection;
 pub mod graph;
 pub mod graph_retrieval;
 pub mod history_generation;

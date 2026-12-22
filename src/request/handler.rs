@@ -333,12 +333,24 @@ impl MessageHandler {
                             messages: 0, ..Default::default()
                         });
                         let query = LlmConversation::history_query(&context, &window, focus, tail, None);
-                        let selected = select_private_generation(&self.knowledge, &context, &window, &query, history_policy)
-                            .await.map_err(|_| GenerationError::Response("private history retrieval failed".into()))?;
+                        use crate::knowledge::history_selection::{HistorySelection, Selection};
+                        let mut trace = HistorySelection::new(history_policy, window.archived_count());
+                        let result = select_private_generation(&mut trace, &self.knowledge, &context, &window, &query, history_policy).await;
                         validate().await?;
-                        (selected.is_some().then_some(window), selected)
+                        if result.is_err() {
+                            trace.outcome = Selection::Failed;
+                            trace.candidates.clear();
+                        }
+                        record.history_selection(trace);
+                        let selected = result.map_err(|_| GenerationError::Response("private history retrieval failed".into()))?;
+                        (selected.uses_archive.then_some(window), selected.text)
                     } else {
-                        (None, None)
+                        let query = LlmConversation::memory_query(&context);
+                        let facts = crate::knowledge::KnowledgeRetrieval::lexical()
+                            .select_with_relations_at(context.character_id, &context.memories,
+                                &context.memory_islands, &context.memory_relations, &query, context.turn)
+                            .await.map_err(|_| GenerationError::Response("private memory retrieval failed".into()))?;
+                        (None, facts)
                     }
                 } else {
                     let knowledge = self.knowledge.read().await.map_err(|error| GenerationError::Response(format!("knowledge runtime unavailable: {error}")))?;

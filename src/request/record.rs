@@ -642,6 +642,15 @@ impl RequestRecord {
             trace.prepared(&context);
         }
     }
+    pub(crate) fn history_selection(&self, selection: crate::knowledge::history_selection::HistorySelection) {
+        if let Some(trace) = &mut self.inner.lock().expect("request mutex poisoned").trace {
+            if let Some(context) = &mut trace.context_summary {
+                context.history_selection = Some(selection);
+                trace.context = Some(context.clone());
+            }
+        }
+    }
+
     pub(crate) fn dataset_capture(
         &self,
         sample_id: Option<crate::finetune::SampleId>,

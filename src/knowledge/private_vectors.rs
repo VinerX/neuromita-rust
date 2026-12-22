@@ -10,6 +10,7 @@ use crate::knowledge::{
 };
 
 pub(super) async fn select(
+    trace: &mut super::HistorySelection,
     runtime: &KnowledgeRuntime,
     retrieval: GenerationRetrieval<'_>,
     fusion: bool,
@@ -29,7 +30,9 @@ pub(super) async fn select(
     let admitted = active_retrieval_facts(memories)
         .cloned()
         .collect::<Vec<_>>();
-    if messages.is_empty() || admitted.len() + messages.len() > super::MAX_JOINT_SOURCES {
+    if messages.is_empty() && admitted.is_empty() { return Ok(Vec::new()); }
+    if admitted.len() + messages.len() > super::MAX_JOINT_SOURCES {
+        trace.outcome = super::Selection::Capacity;
         return Ok(Vec::new());
     }
     let documents = admitted
@@ -37,6 +40,7 @@ pub(super) async fn select(
         .map(|record| record.content.as_str())
         .chain(messages.iter().map(|message| message.content.as_str()));
     let native = runtime.private_models().await?;
+    trace.native_vectors = native.is_some();
     let mut scores = if let Some(models) = &native {
         let encoder = models.encoder();
         let space = encoder.space().clone();
@@ -90,9 +94,12 @@ pub(super) async fn select(
             limit: bounds.limit.max(reranker.map_or(0, |(_, policy)| policy.limit)),
         },
     )?;
+    trace.capture(&combined);
     if let Some((model, policy)) = reranker.filter(|_| !combined.is_empty()) {
         let count = policy.limit.min(combined.len());
         crate::knowledge::reranking::rerank_prefix(model, query, &mut combined, policy).await?;
+        trace.reranked = count;
+        trace.reordered(&combined);
         tracing::info!(
             target: "neuromita::diagnostics::retrieval",
             candidates = count, limit = bounds.limit, "private history reranked"

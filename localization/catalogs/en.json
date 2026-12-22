@@ -3380,6 +3380,98 @@
     "source": "Телевизор",
     "translation": "TV"
   },
+  "rune.retrieval.window": {
+    "source": "Окно диалога",
+    "translation": "Dialogue window"
+  },
+  "rune.retrieval.archive": {
+    "source": "В архиве",
+    "translation": "Archived"
+  },
+  "rune.retrieval.top": {
+    "source": "Лимит",
+    "translation": "Limit"
+  },
+  "rune.retrieval.rescore": {
+    "source": "Повторно оценено",
+    "translation": "Reranked"
+  },
+  "rune.retrieval.empty-archive": {
+    "source": "Нет сообщений вне активного окна.",
+    "translation": "No messages outside the active window."
+  },
+  "rune.retrieval.empty-query": {
+    "source": "Нет слов для поиска.",
+    "translation": "No searchable terms."
+  },
+  "rune.retrieval.capacity": {
+    "source": "Превышен лимит источников.",
+    "translation": "Source limit exceeded."
+  },
+  "rune.retrieval.no-match": {
+    "source": "Подходящих сообщений нет.",
+    "translation": "No matching messages."
+  },
+  "rune.retrieval.no-history": {
+    "source": "Архив не попал в отбор. Сохранён полный диалог.",
+    "translation": "No archived message selected. Full dialogue retained."
+  },
+  "rune.retrieval.selected": {
+    "source": "Архивные сообщения отобраны для запроса.",
+    "translation": "Archived messages selected for the request."
+  },
+  "rune.retrieval.failed": {
+    "source": "Ошибка поиска.",
+    "translation": "Search failed."
+  },
+  "rune.retrieval.history": {
+    "source": "История",
+    "translation": "History"
+  },
+  "rune.retrieval.memory": {
+    "source": "Память",
+    "translation": "Memory"
+  },
+  "rune.retrieval.included": {
+    "source": "В контексте",
+    "translation": "In context"
+  },
+  "rune.retrieval.limit": {
+    "source": "За пределами лимита",
+    "translation": "Outside result limit"
+  },
+  "rune.retrieval.budget": {
+    "source": "Не поместилось в блок памяти",
+    "translation": "Outside memory budget"
+  },
+  "rune.retrieval.lexical": {
+    "source": "Ключевые слова",
+    "translation": "Keywords"
+  },
+  "rune.retrieval.vector": {
+    "source": "Векторы",
+    "translation": "Vectors"
+  },
+  "rune.retrieval.trigrams": {
+    "source": "Символьные триграммы",
+    "translation": "Character trigrams"
+  },
+  "rune.retrieval.rank": {
+    "source": "Позиция и оценка до и после повторного ранжирования. Ниже — фрагменты сохранённого запроса.",
+    "translation": "Rank and score before and after reranking. Retained prompt excerpts follow."
+  },
+  "rune.retrieval.session": {
+    "source": "Сессия",
+    "translation": "Session"
+  },
+  "rune.retrieval.branch": {
+    "source": "Ветка",
+    "translation": "Branch"
+  },
+  "rune.retrieval.actor": {
+    "source": "Экземпляр персонажа",
+    "translation": "Character instance"
+  },
   "rune.retrieval.empty": {
     "source": "В сохранённой части запроса метки RAG и памяти не найдены.",
     "translation": "No RAG or memory markers in the retained prompt."

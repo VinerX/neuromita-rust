@@ -1,0 +1,189 @@
+//! Content-free evidence captured from one scoped retrieval. Never re-query a live branch.
+use super::retrieval_fusion::{FusedHit, RetrievalMethod, RetrievalSource};
+use crate::settings::{HistoryGenerationMode, HistoryGenerationSettings};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Selection {
+    EmptyArchive,
+    EmptyQuery,
+    Capacity,
+    NoMatch,
+    NoHistory,
+    Selected,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Decision {
+    Included,
+    Limit,
+    TextBudget,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Candidate {
+    pub id: Uuid,
+    pub history: bool,
+    pub vector: Option<usize>,
+    pub keyword: Option<usize>,
+    pub fts: Option<usize>,
+    pub initial_rank: usize,
+    pub initial_score: f64,
+    pub final_score: f64,
+    pub decision: Decision,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HistorySelection {
+    pub mode: HistoryGenerationMode,
+    pub active_limit: u8,
+    pub archived: usize,
+    pub limit: usize,
+    pub native_vectors: bool,
+    pub reranked: usize,
+    pub outcome: Selection,
+    pub candidates: Vec<Candidate>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::knowledge::retrieval_fusion::{RetrievalEvidence, RetrievalKey};
+
+    #[test]
+    fn reorder_tracks_source_and_id_then_accounts_for_render_limits() {
+        let id = Uuid::new_v4();
+        let hit = |source, id: Uuid| FusedHit {
+            key: RetrievalKey {
+                character: crate::identity::CharacterId::Kind,
+                source,
+                id: id.to_string(),
+            },
+            content: "private content".into(),
+            score: 0.125,
+            evidence: vec![RetrievalEvidence {
+                method: RetrievalMethod::Vector,
+                rank: 2,
+                raw_score: None,
+            }],
+            metadata: Default::default(),
+        };
+        let mut hits = [
+            hit(RetrievalSource::Memory, id),
+            hit(RetrievalSource::History, id),
+            hit(RetrievalSource::History, Uuid::new_v4()),
+        ];
+        let mut trace = HistorySelection::new(
+            HistoryGenerationSettings {
+                max_results: 2,
+                ..Default::default()
+            },
+            12,
+        );
+        trace.capture(&hits);
+        hits.swap(0, 1);
+        hits[0].score = 0.9;
+        trace.reordered(&hits);
+        trace.finish(&[]);
+        let [first, second, third] = trace.candidates.as_slice() else {
+            panic!()
+        };
+        assert_eq!(
+            (first.history, first.initial_rank, first.vector),
+            (true, 2, Some(3))
+        );
+        assert_eq!((first.initial_score, first.final_score), (0.125, 0.9));
+        assert_eq!(first.decision, Decision::Included);
+        assert_eq!(second.decision, Decision::TextBudget);
+        assert_eq!(third.decision, Decision::Limit);
+        let wire = serde_json::to_string(&trace).unwrap();
+        assert!(!wire.contains("private content"));
+        let mut restored: HistorySelection = serde_json::from_str(&wire).unwrap();
+        restored.candidates.retain(|row| !row.history);
+        restored.finish(&[crate::memory::MemoryId(id)]);
+        assert_eq!(restored.outcome, Selection::NoHistory);
+        assert_eq!(restored.candidates[0].decision, Decision::Included);
+    }
+}
+
+impl HistorySelection {
+    pub(crate) fn new(policy: HistoryGenerationSettings, archived: usize) -> Self {
+        Self {
+            mode: policy.mode,
+            active_limit: policy.active_messages,
+            archived,
+            limit: policy.max_results.into(),
+            native_vectors: false,
+            reranked: 0,
+            outcome: Selection::NoMatch,
+            candidates: Vec::new(),
+        }
+    }
+
+    pub(super) fn capture(&mut self, hits: &[FusedHit]) {
+        self.candidates = hits
+            .iter()
+            .enumerate()
+            .filter_map(|(pos, hit)| {
+                let rank = |method| {
+                    hit.evidence
+                        .iter()
+                        .find(|e| e.method == method)
+                        .map(|e| e.rank + 1)
+                };
+                Some(Candidate {
+                    id: hit.key.id.parse().ok()?,
+                    history: hit.key.source == RetrievalSource::History,
+                    vector: rank(RetrievalMethod::Vector),
+                    keyword: rank(RetrievalMethod::Keyword),
+                    fts: rank(RetrievalMethod::Fts),
+                    initial_rank: pos + 1,
+                    initial_score: hit.score,
+                    final_score: hit.score,
+                    decision: Decision::Limit,
+                })
+            })
+            .collect();
+    }
+
+    pub(super) fn reordered(&mut self, hits: &[FusedHit]) {
+        let mut original = std::mem::take(&mut self.candidates)
+            .into_iter()
+            .map(|row| ((row.history, row.id), row))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        self.candidates = hits
+            .iter()
+            .filter_map(|hit| {
+                let history = hit.key.source == RetrievalSource::History;
+                let mut row = original.remove(&(history, hit.key.id.parse().ok()?))?;
+                row.final_score = hit.score;
+                Some(row)
+            })
+            .collect();
+    }
+
+    pub(super) fn finish(&mut self, memory_ids: &[crate::memory::MemoryId]) {
+        if self.candidates.is_empty() {
+            return;
+        }
+        self.outcome = if self
+            .candidates
+            .iter()
+            .take(self.limit)
+            .any(|row| row.history)
+        {
+            Selection::Selected
+        } else {
+            Selection::NoHistory
+        };
+        for row in self.candidates.iter_mut().take(self.limit) {
+            row.decision = if row.history || memory_ids.iter().any(|id| id.0 == row.id) {
+                Decision::Included
+            } else {
+                Decision::TextBudget
+            };
+        }
+    }
+}

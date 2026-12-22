@@ -65,6 +65,22 @@ async fn archived_evidence_stays_with_each_kind_owner() {
             assert!(window.is_active(messages.last().unwrap().event_id));
             assert!(evidence.contains(&format!("event={} ", past.event_id.0)));
             knowledge(&call, &[own], &[foreign]);
+            let summary = game.app.presenter().chat.latest_diagnostic_view(input.character_id)
+                .unwrap().context.unwrap();
+            assert_eq!(summary.branch_id, input.view.branch.0);
+            assert_eq!(summary.owner, Some(input.actor_key()));
+            let trace = summary.history_selection.unwrap();
+            use neuromita::knowledge::history_selection::{Decision, Selection};
+            assert_eq!(trace.mode, mode);
+            assert_eq!(trace.outcome, Selection::Selected);
+            assert_eq!(trace.archived, window.archived_count());
+            assert!(trace.candidates.iter().any(|row| row.history && row.id == past.event_id.0
+                && row.decision == Decision::Included));
+            for row in trace.candidates.iter().filter(|row| row.history) {
+                assert!(messages.iter().any(|m| m.event_id.0 == row.id && window.is_archived(m.event_id)));
+                assert_eq!(row.decision == Decision::Included, evidence.contains(&format!("event={} ", row.id)));
+            }
+            assert!(!serde_json::to_string(&trace).unwrap().contains(own));
             game.finish_turn(&request, &task, call, "confirmed").await;
         }
     }
@@ -82,6 +98,54 @@ async fn archived_evidence_stays_with_each_kind_owner() {
     assert!(call.context.history_window.is_none());
     assert!(call.context.prepared_knowledge.is_none());
     game.finish_turn(&request, &task, call, "confirmed").await;
+    game.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_fact_is_available_without_an_archive_hit_and_never_crosses_owners() {
+    let _lock = TEST_LOCK.lock().await;
+    let db = Database::new();
+    let mut game = db.start().await;
+    let (a, b) = game.pair().await;
+    let request = player(&a, 0, "remember this");
+    let (task, call) = game.begin(&request).await;
+    let mut response = neuromita::generation::StructuredResponse::spoken("confirmed");
+    response.memory_add = Some(vec!["normal|quartz PrivateAmber".into()]);
+    call.reply.structured(response);
+    let reply = receive_unity(&mut game.read, "task_update", true).await;
+    assert_eq!(reply["uid"], task);
+    assert_eq!(reply["status"], "SUCCESS", "{reply}");
+    assert_eq!(game.poll_exact(&task, "SUCCESS").await, reply["body"]);
+
+    for mode in [
+        HistoryGenerationMode::Keyword, HistoryGenerationMode::Fts,
+        HistoryGenerationMode::Vector, HistoryGenerationMode::Fusion, HistoryGenerationMode::Off,
+    ] {
+        let previous = SettingsApi::snapshot::<HistoryGenerationSettings>().unwrap();
+        SettingsApi::replace(previous.revision, HistoryGenerationSettings {
+            mode, active_messages: if mode == HistoryGenerationMode::Keyword { 1 } else { 64 },
+            ..previous.value
+        }).unwrap();
+        for (actor, owns) in [(&b, false), (&a, true)] {
+            let request = player(actor, 0, if mode == HistoryGenerationMode::Off { "quartz again" } else { "quartz" });
+            let (task, call) = game.begin(&request).await;
+            let input = &call.context;
+            assert_eq!(input.memories.iter().any(|m| m.content.contains("PrivateAmber")), owns);
+            assert!(input.history_window.is_none());
+            assert_eq!(input.prepared_knowledge.as_deref().unwrap_or_default().contains("PrivateAmber"), owns, "{mode:?}");
+            if owns && mode != HistoryGenerationMode::Off {
+                use neuromita::knowledge::history_selection::{Decision, Selection};
+                let summary = game.app.presenter().chat.latest_diagnostic_view(input.character_id)
+                    .unwrap().context.unwrap();
+                let trace = summary.history_selection.unwrap();
+                assert_eq!(trace.outcome, Selection::NoHistory);
+                let fact = input.memories.iter().find(|m| m.content.contains("PrivateAmber")).unwrap();
+                assert!(trace.candidates.iter().any(|row| !row.history && row.id == fact.id.0
+                    && row.decision == Decision::Included));
+            }
+            game.finish_turn(&request, &task, call, "confirmed").await;
+        }
+    }
     game.stop().await;
 }
 
@@ -113,6 +177,16 @@ async fn no_private_history_hit_keeps_the_complete_dialogue() {
         assert!(call.context.history_window.is_none(), "{mode:?}");
         assert!(call.context.prepared_knowledge.is_none(), "{mode:?}");
         knowledge(&call, &["KeepPrivateHistory"], &[]);
+        let summary = game.app.presenter().chat.latest_diagnostic_view(call.context.character_id)
+            .unwrap().context.unwrap();
+        if mode == HistoryGenerationMode::Off {
+            assert!(summary.history_selection.is_none());
+        } else {
+            let trace = summary.history_selection.unwrap();
+            assert_eq!(trace.mode, mode);
+            assert!(trace.candidates.is_empty());
+            assert_eq!(trace.outcome, neuromita::knowledge::history_selection::Selection::NoMatch);
+        }
         game.finish_turn(&request, &task, call, "confirmed").await;
     }
     game.stop().await;

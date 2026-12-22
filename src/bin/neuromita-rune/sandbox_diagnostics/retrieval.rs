@@ -1,4 +1,4 @@
-//! Inspect retained prompt text only. Marker matches carry no authority.
+//! Selection comes from the scoped request trace. Prompt markers carry no authority.
 use neuromita::localization::i18n;
 use super::*;
 
@@ -54,10 +54,72 @@ fn fragments<'a>(role: &str, text: &'a str) -> Vec<Fragment<'a>> {
     result
 }
 
+fn selection_text(s: &State, trace: &neuromita::knowledge::history_selection::HistorySelection) -> (String, Vec<(String, String)>) {
+    use neuromita::knowledge::history_selection::{Decision, Selection};
+    use neuromita::settings::HistoryGenerationMode;
+    use std::fmt::Write;
+
+    let status = match trace.outcome {
+        Selection::EmptyArchive => s.t(i18n("rune.retrieval.empty-archive", "Нет сообщений вне активного окна.")),
+        Selection::EmptyQuery => s.t(i18n("rune.retrieval.empty-query", "Нет слов для поиска.")),
+        Selection::Capacity => s.t(i18n("rune.retrieval.capacity", "Превышен лимит источников.")),
+        Selection::NoMatch => s.t(i18n("rune.retrieval.no-match", "Подходящих сообщений нет.")),
+        Selection::NoHistory => s.t(i18n("rune.retrieval.no-history", "Архив не попал в отбор. Сохранён полный диалог.")),
+        Selection::Selected => s.t(i18n("rune.retrieval.selected", "Архивные сообщения отобраны для запроса.")),
+        Selection::Failed => s.t(i18n("rune.retrieval.failed", "Ошибка поиска.")),
+    };
+    let mut text = format!("{:?}  ·  {} {}  ·  {} {}  ·  {} {}  ·  {} {}\n{}",
+        trace.mode, s.t(i18n("rune.retrieval.window", "Окно диалога")), trace.active_limit,
+        s.t(i18n("rune.retrieval.archive", "В архиве")), trace.archived, s.t(i18n("rune.retrieval.top", "Лимит")), trace.limit,
+        s.t(i18n("rune.retrieval.rescore", "Повторно оценено")), trace.reranked, status);
+    if matches!(trace.mode, HistoryGenerationMode::Vector | HistoryGenerationMode::Fusion)
+        && trace.candidates.iter().any(|row| row.vector.is_some()) {
+        let method = if trace.native_vectors { s.t(i18n("rune.retrieval.vector", "Векторы")) } else { s.t(i18n("rune.retrieval.trigrams", "Символьные триграммы")) };
+        let _ = write!(text, "  ·  {method}");
+    }
+    let mut rows = Vec::new();
+    for (index, row) in trace.candidates.iter().enumerate() {
+        let source = if row.history { s.t(i18n("rune.retrieval.history", "История")) } else { s.t(i18n("rune.retrieval.memory", "Память")) };
+        let decision = match row.decision {
+            Decision::Included => s.t(i18n("rune.retrieval.included", "В контексте")),
+            Decision::Limit => s.t(i18n("rune.retrieval.limit", "За пределами лимита")),
+            Decision::TextBudget => s.t(i18n("rune.retrieval.budget", "Не поместилось в блок памяти")),
+        };
+        let title = format!("{source}  ·  {decision}   ·   {}", row.id);
+        let mut text = format!("#{} ({:.5}) → #{} ({:.5})",
+            row.initial_rank, row.initial_score, index + 1, row.final_score);
+        if let Some(rank) = row.vector { let _ = write!(text, "  ·  {} #{rank}", s.t(i18n("rune.retrieval.vector", "Векторы"))); }
+        if let Some(rank) = row.keyword { let _ = write!(text, "  ·  {} #{rank}", s.t(i18n("rune.retrieval.lexical", "Ключевые слова"))); }
+        if let Some(rank) = row.fts { let _ = write!(text, "  ·  FTS #{rank}"); }
+        rows.push((title, text));
+    }
+    (text, rows)
+}
+
 pub(super) fn view(s: &State, v: &DiagnosticView, binding: DiagnosticBinding) -> El {
     let mut body=col().key("diagnostic-retrieval").w_full().grow(1.0).min_h(0.0).padding(12.0).gap(10.0)
-        .scroll(ScrollSpec::default())
-        .child(sk::hint(s.t(i18n("rune.retrieval.markers", "Разделы по меткам в сохранённом запросе. Оценки поиска и порядок до повторного ранжирования в трассе отсутствуют."))).wrap());
+        .scroll(ScrollSpec::default());
+    if let Some(selection) = v.context.as_ref().and_then(|ctx| ctx.history_selection.as_ref()) {
+        if let Some(ctx) = &v.context && let Some(owner) = ctx.owner {
+            body = body.child(sk::hint(format!("{}  {}\n{}  {}\n{}  {}",
+                s.t(i18n("rune.retrieval.session", "Сессия")), owner.session.0,
+                s.t(i18n("rune.retrieval.branch", "Ветка")), ctx.branch_id,
+                s.t(i18n("rune.retrieval.actor", "Экземпляр персонажа")), owner.actor.0)).wrap());
+        }
+        let (summary, rows) = selection_text(s, selection);
+        body = body.child(label(summary, 13.0, 600.0, PURPLE).wrap());
+        for ((title, ranks), candidate) in rows.into_iter().zip(&selection.candidates) {
+            let included = candidate.decision == neuromita::knowledge::history_selection::Decision::Included;
+            body = body.child(col().w_full().gap(4.0).padding(9.0).radius(5.0).fill(c("#232333"))
+                .child(label(title, 12.0, 600.0, if included { GREEN } else { YELLOW }).wrap())
+                .child(label(ranks, 12.0, 400.0, BLUE).wrap()));
+        }
+        if !selection.candidates.is_empty() {
+            body = body.child(sk::hint(s.t(i18n("rune.retrieval.rank", "Позиция и оценка до и после повторного ранжирования. Ниже — фрагменты сохранённого запроса."))).wrap());
+        }
+    } else {
+        body = body.child(sk::hint(s.t(i18n("rune.retrieval.markers", "Разделы по меткам в сохранённом запросе. Оценки поиска и порядок до повторного ранжирования в трассе отсутствуют."))).wrap());
+    }
     let Some(prompt) = &v.prompt else {
         return body.child(sk::hint(s.t(i18n("rune.retrieval.missing", "Запрос не сохранён."))));
     };
@@ -133,6 +195,27 @@ pub(super) fn view(s: &State, v: &DiagnosticView, binding: DiagnosticBinding) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn private_selection_shows_both_ranks_and_the_actual_source() {
+        use neuromita::knowledge::history_selection::*;
+        let id = uuid::Uuid::new_v4();
+        let trace = HistorySelection {
+            mode: neuromita::settings::HistoryGenerationMode::Fusion,
+            active_limit: 10, archived: 17, limit: 1, reranked: 2, native_vectors: true,
+            outcome: Selection::Selected,
+            candidates: vec![Candidate {
+                id, history: true, vector: Some(4), keyword: None, fts: Some(2),
+                initial_rank: 2, initial_score: 0.125, final_score: 0.7,
+                decision: Decision::Included,
+            }],
+        };
+        let (_, rows) = selection_text(&State::fixture(), &trace);
+        let (title, text) = &rows[0];
+        assert!(title.contains(&id.to_string()));
+        assert!(text.contains("#2 (0.12500) → #1 (0.70000)"));
+        assert!(text.contains("FTS #2") && text.contains("#4"));
+    }
+
     #[test]
     fn mixed_sections_preserve_order_source_and_incomplete_tail() {
         let first = "[LONG-TERM MEMORY]\r\nПример\r\n[/LONG-TERM MEMORY]\r\n";

@@ -2875,7 +2875,22 @@ mod api_acceptance {
         let view:neuromita::request::DiagnosticView=serde_json::from_value(serde_json::json!({
             "schema_version":1,
             "request":{"id":uuid::Uuid::new_v4(),"character":neuromita::character::CharacterId::Kind,"source":"Presenter","intent":"Initiate"},
-            "input":bounded(&prompt.last().unwrap().1),"preset_description":"","context":null,
+            "input":bounded(&prompt.last().unwrap().1),"preset_description":"",
+            "context":{
+                "branch_id":uuid::Uuid::new_v4(),"through":21,"history_events":17,
+                "memories":1,"memory_islands":0,"accepted_replies":7,
+                "owner":{"session":uuid::Uuid::new_v4(),"actor":uuid::Uuid::new_v4()},
+                "history_selection":{
+                    "mode":"fusion","active_limit":5,"archived":12,"limit":1,
+                    "native_vectors":true,"reranked":2,"outcome":"Selected",
+                    "candidates":[
+                        {"id":uuid::Uuid::new_v4(),"history":true,"vector":2,"keyword":1,"fts":null,
+                         "initial_rank":2,"initial_score":0.031,"final_score":0.78,"decision":"Included"},
+                        {"id":uuid::Uuid::new_v4(),"history":false,"vector":1,"keyword":null,"fts":null,
+                         "initial_rank":1,"initial_score":0.032,"final_score":0.26,"decision":"Limit"}
+                    ]
+                }
+            },
             "prompt":{"system_instruction":bounded(&prompt[0].1),"messages":messages,"messages_truncated":false},
             "provider_request":{"provider":"gemini","protocol":"gemini","dialect":"native","model":bounded("gemini-3.1-flash-lite"),"endpoint":bounded("https://example.invalid"),"temperature":0.8,"max_output_tokens":2048,"body":bounded("{\"contents\":[]}")},
             "provider_response":{"status":200,"raw_body":bounded(response),"answer_text":bounded(response),"complete":true,"finish_reason":bounded("STOP"),"elapsed_ms":9154},
@@ -2917,6 +2932,9 @@ mod api_acceptance {
         tap(&mut rt,"diagnostic-tab-request");
         tap(&mut rt,"diagnostic-expand");
         screenshots.capture(&mut rt,"diagnostic-fixture-expanded");
+        tap(&mut rt,"diagnostic-tab-retrieval");
+        assert!(rt.find("diagnostic-retrieval").is_some());
+        screenshots.capture(&mut rt,"diagnostic-fixture-retrieval");
         tap(&mut rt,"diagnostic-close");
         assert!(!rt.state.sandbox_ui.diagnostics.open);
     }
