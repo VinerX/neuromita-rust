@@ -269,7 +269,7 @@ impl State {
             | Update::NativeUpdatePrepared(..) | Update::MicrophoneTestStatus(_) | Update::Snapshot(..)
             | Update::SpeechPartial(_) | Update::SpeechDraft(_) => true,
             // Lifecycle, selection, locale, onboarding transitions and shared errors intentionally retain global scope.
-            Update::GameGeneration(_) | Update::Connecting | Update::Connected(_) | Update::Stopped | Update::Error(_)
+            Update::UnityRetry(_) | Update::UnityRetryRejected(_) | Update::GameGeneration(_) | Update::Connecting | Update::Connected(_) | Update::Stopped | Update::Error(_)
             | Update::InterfaceLanguage(_) | Update::ReleaseError(_) | Update::InterfaceLanguageError(_) | Update::AdminError(_)
             | Update::ChatError(..)
             | Update::GuidePersisted { request_id: _, change: super::GuideChange::Complete | super::GuideChange::MarkIncomplete | super::GuideChange::Language(_) }

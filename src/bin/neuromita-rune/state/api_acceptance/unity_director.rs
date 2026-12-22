@@ -10,58 +10,7 @@ use std::io::{BufRead, BufReader};
 #[ignore = "requires an isolated Unity Play Mode client"]
 fn rune_unity_director_loopback() {
     let _exclusive = crate::CORE_TEST_MUTEX.blocking_lock();
-    let profile =
-        Profile(std::env::temp_dir().join(format!("rune-director-{}", uuid::Uuid::new_v4())));
-    std::fs::create_dir(&profile.0).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let address = listener.local_addr().unwrap().to_string();
-    let (mut rt, rx) = open_with_capture(&profile, None);
-    wait_for(&mut rt, &rx, |s| {
-        s.selection.is_some() && s.chat.conversation().snapshot().is_some()
-    });
-    tap(&mut rt, "api-add");
-    wait_for(&mut rt, &rx, |s| {
-        s.api_ui.selected.is_some() && !s.api_ui.busy()
-    });
-    let preset = rt.state.api_ui.selected.unwrap();
-    rt.update_if(|s, _| {
-        s.api_ui.choose_template("ollama");
-        s.api_ui.field_mut(Field::Endpoint).replace_text(&address);
-        s.api_ui
-            .field_mut(Field::Model)
-            .replace_text("director-fixture");
-        s.api_ui.model_changed();
-        s.api_ui.field_mut(Field::Retries).replace_text("0");
-        s.api_ui.draft.stream = false;
-        s.api_save();
-        true
-    });
-    wait_for(&mut rt, &rx, |s| !s.api_ui.busy());
-    assert!(
-        rt.state
-            .api_ui
-            .record()
-            .is_some_and(|r| r.configured && !r.stream)
-    );
-    rt.update_if(|s, _| {
-        s.dispatch(Command::ActivePreset(preset));
-        s.dispatch(Command::AssignAllPresets(
-            neuromita::character::CharacterId::GameMaster,
-            PresetSelection::Specific(preset),
-        ));
-        s.dispatch(Command::VoiceInLauncher(false));
-        true
-    });
-    wait_for(&mut rt, &rx, |s| {
-        s.chat
-            .conversation()
-            .snapshot()
-            .is_some_and(|v| v.model.as_ref().is_ok_and(|m| m == "director-fixture"))
-            && s.settings
-                .as_ref()
-                .is_some_and(|v| !v.values.voice.in_launcher)
-    });
+    let (_profile, listener, mut rt, rx) = start_loopback(neuromita::character::CharacterId::GameMaster);
     rt.update_if(|s, _| {
         s.select_settings_tab(Tab::Section(SettingsArea::Games));
         true
@@ -111,28 +60,7 @@ fn rune_unity_director_loopback() {
         };
         calls += 1;
         assert_eq!(calls, 1, "reconnect caused another provider request");
-        socket.set_nonblocking(false).unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        let mut reader = BufReader::new(&mut socket);
-        let mut len = 0;
-        loop {
-            let mut line = String::new();
-            assert!(reader.read_line(&mut line).unwrap() > 0);
-            if line == "\r\n" {
-                break;
-            }
-            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                len = value.trim().parse::<usize>().unwrap();
-            }
-        }
-        assert!((1..=4_194_304).contains(&len));
-        let mut body = vec![0; len];
-        reader.read_exact(&mut body).unwrap();
-        let request: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(request["model"], "director-fixture");
-        let prompt = request["messages"].to_string();
+        let prompt = read_model_request(&mut socket);
         assert!(prompt.contains("DirectorVisibleMarker"));
         assert!(!prompt.contains("DirectorPrivateMarker"));
         let answer = json!({"segments":[{"text":"private","intents":[
@@ -146,4 +74,146 @@ fn rune_unity_director_loopback() {
         deadline = Instant::now() + Duration::from_secs(15);
     }
     assert_eq!(calls, 1);
+}
+
+fn start_loopback(character: neuromita::character::CharacterId)
+    -> (Profile, TcpListener, Runtime<State>, mpsc::Receiver<Update>)
+{
+    let profile =
+        Profile(std::env::temp_dir().join(format!("rune-director-{}", uuid::Uuid::new_v4())));
+    std::fs::create_dir(&profile.0).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let (mut rt, rx) = open_with_capture(&profile, None);
+    wait_for(&mut rt, &rx, |s| {
+        s.selection.is_some() && s.chat.conversation().snapshot().is_some()
+    });
+    tap(&mut rt, "api-add");
+    wait_for(&mut rt, &rx, |s| {
+        s.api_ui.selected.is_some() && !s.api_ui.busy()
+    });
+    let preset = rt.state.api_ui.selected.unwrap();
+    rt.update_if(|s, _| {
+        s.api_ui.choose_template("ollama");
+        s.api_ui.field_mut(Field::Endpoint).replace_text(&address);
+        s.api_ui
+            .field_mut(Field::Model)
+            .replace_text("director-fixture");
+        s.api_ui.model_changed();
+        s.api_ui.field_mut(Field::Retries).replace_text("0");
+        s.api_ui.draft.stream = false;
+        s.api_save();
+        true
+    });
+    wait_for(&mut rt, &rx, |s| !s.api_ui.busy());
+    assert!(
+        rt.state
+            .api_ui
+            .record()
+            .is_some_and(|r| r.configured && !r.stream)
+    );
+    rt.update_if(|s, _| {
+        s.dispatch(Command::ActivePreset(preset));
+        s.dispatch(Command::AssignAllPresets(
+            character,
+            PresetSelection::Specific(preset),
+        ));
+        s.dispatch(Command::VoiceInLauncher(false));
+        true
+    });
+    wait_for(&mut rt, &rx, |s| {
+        s.chat
+            .conversation()
+            .snapshot()
+            .is_some_and(|v| v.model.as_ref().is_ok_and(|m| m == "director-fixture"))
+            && s.settings
+                .as_ref()
+                .is_some_and(|v| !v.values.voice.in_launcher)
+    });
+    (profile, listener, rt, rx)
+}
+
+fn read_model_request(mut socket: &mut std::net::TcpStream) -> String {
+    socket.set_nonblocking(false).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut reader = BufReader::new(&mut socket);
+    let mut len = 0;
+    loop {
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        if line == "\r\n" {
+            break;
+        }
+        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            len = value.trim().parse::<usize>().unwrap();
+        }
+    }
+    assert!((1..=4_194_304).contains(&len));
+    let mut body = vec![0; len];
+    reader.read_exact(&mut body).unwrap();
+    let request: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(request["model"], "director-fixture");
+    let prompt = request["messages"].to_string();
+    prompt
+}
+
+#[test]
+#[ignore = "requires Unity SandboxRetryRuneLoopback in isolated Play Mode"]
+fn rune_unity_retry_loopback() {
+    let _exclusive = crate::CORE_TEST_MUTEX.blocking_lock();
+    let (_profile, listener, mut rt, rx) = start_loopback(neuromita::character::CharacterId::Kind);
+    rt.update_if(|s, _| { s.navigate(Page::Sandbox); true });
+    eprintln!("Retry fixture ready");
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let mut calls = 0;
+    let mut clicked = false;
+    while Instant::now() < deadline {
+        while let Ok(update) = rx.try_recv() {
+            if update.rune_route().is_some() {
+                rt.update_if(|s, tx| s.apply_rendered(update, tx));
+            }
+        }
+        if calls > 0 && calls < 2 && rt.state.games_ui.link_sessions == Some(0) {
+            panic!("Unity disconnected before retry, clicked={clicked}, error={:?}", rt.state.error);
+        }
+        if calls == 1 && !clicked && rt.state.generation_error.is_some() && rt.state.unity_retry.is_some() {
+            rt.frame(0.016);
+            rt.settle_all();
+            rt.frame(0.016);
+            assert!(rt.find("game-generation-retry").is_some());
+            Screenshots::new().capture(&mut rt, "unity-retry");
+            tap(&mut rt, "game-generation-retry");
+            assert!(rt.state.unity_retry.is_none(), "retry was not dispatched");
+            clicked = true;
+        }
+        if calls == 2 && rt.state.generation_error.is_none() && rt.state.games_ui.link_sessions == Some(0) {
+            assert!(rt.state.unity_retry.is_none());
+            return;
+        }
+        let mut socket = match listener.accept() {
+            Ok((socket, _)) => socket,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            Err(e) => panic!("model listener: {e}"),
+        };
+        let prompt = read_model_request(&mut socket);
+        assert!(prompt.contains("SandboxRetryMarker"));
+        calls += 1;
+        if calls == 1 {
+            write!(socket, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").unwrap();
+        } else {
+            assert!(clicked);
+            assert_eq!(calls, 2);
+            let answer = json!({"segments":[{"text":"SandboxRetryDelivered"}]});
+            let data = json!({"choices":[{"index":0,"message":{"role":"assistant","content":answer.to_string()},"finish_reason":"stop"}]}).to_string();
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", data.len(), data).unwrap();
+        }
+        socket.flush().unwrap();
+    }
+    panic!("Unity retry timeout, calls={calls} clicked={clicked}");
 }

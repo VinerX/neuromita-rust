@@ -44,6 +44,7 @@ impl Cursor {
                 RequestOutcome::InternalError(_) => continue,
             };
             publish(Update::GameGeneration(GameGeneration {
+                character: row.metadata.character_id,
                 session,
                 request,
                 issue,
@@ -159,6 +160,7 @@ mod tests {
         assert_eq!(
             events.into_inner(),
             [GameGeneration {
+                character: model.requests[2].metadata.character_id,
                 session,
                 request: model.requests[2].metadata.id,
                 issue: Some(GenerationIssue::Http(503))

@@ -383,7 +383,9 @@ fn recovered_reply(
     // dialogue is recoverable; commands of uncertain execution are never replayed.
     let segments = fact.draft.payload.get("content").ok_or("accepted reply has no content")?;
     let text = crate::timeline::conversation::spoken_text(segments).ok_or("accepted reply has invalid content")?;
-    let mut frame = route.frame(id.0, 1, "SUCCESS", json!({
+    let uid = fact.draft.payload["request_id"].as_str()
+        .and_then(|value| Uuid::parse_str(value).ok()).unwrap_or(id.0);
+    let mut frame = route.frame(uid, 1, "SUCCESS", json!({
         "response_protocol_version": crate::generation::RESPONSE_PROTOCOL_VERSION,
         "response": text, "segments": segments, "message_id": unity_id(fact.draft.id.0),
     }), None);
@@ -898,6 +900,7 @@ impl Task {
     fn submit(
         &self, api: &GameLinkServices, session: Uuid, scope: Option<HardcoreTurnScope>,
         durable: Option<(RequestId, bool)>,
+        route: &mut TaskRoute,
     ) -> Result<RequestHandle, String> {
         if self.kind == "answer" && self.context.contains_key("runtime_events")
             && !crate::game_context::unity_prompt::visible_to(&self.data, self.character)
@@ -952,6 +955,9 @@ impl Task {
                 let reply = ReplyRequest::new(self.character, message.id, source)
                     .with_audience(audience)
                     .with_game_context(context);
+                if durable.is_some() && !drawing {
+                    route.retry = Some((session, reply.clone()));
+                }
                 match durable {
                     Some((id, exists)) => api.chat.unity_player_reply(reply, (!exists).then_some((message, fence)), id),
                     None => api.chat.reply_with_input(reply, message, fence),
@@ -1046,6 +1052,7 @@ impl Task {
 
 #[derive(Clone)]
 pub(super) struct TaskRoute {
+    retry: Option<(Uuid, ReplyRequest)>,
     data: Value,
     kind: &'static str,
 }
@@ -1053,6 +1060,7 @@ pub(super) struct TaskRoute {
 impl TaskRoute {
     pub(super) fn new(req_id: impl serde::Serialize, character: &str, event: &str) -> Self {
         Self {
+            retry: None,
             data: json!({"req_id": req_id, "character": character, "event_type": event}),
             kind: match event {
                 "react" => "react",

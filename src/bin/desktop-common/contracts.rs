@@ -34,6 +34,7 @@ pub enum GenerationIssue {
 #[cfg(feature = "rune-ui")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GameGeneration {
+    pub character: CharacterId,
     pub session: Uuid,
     pub request: RequestId,
     pub issue: Option<GenerationIssue>,
@@ -236,6 +237,8 @@ pub enum Command {
     SettingsEdit(uuid::Uuid, SettingsMutation),
     BeatCache(uuid::Uuid, bool),
     CancelBeatIndex(uuid::Uuid),
+    #[cfg(feature = "rune-ui")]
+    RetryUnityReply(GameGeneration),
     CheckNativeUpdate(uuid::Uuid),
     DownloadNativeUpdate(uuid::Uuid),
     #[cfg(feature = "rune-ui")]
@@ -671,6 +674,10 @@ pub enum Update {
     GameLinkSessions(Option<usize>),
     #[cfg(feature = "rune-ui")]
     GameGeneration(GameGeneration),
+    #[cfg(feature = "rune-ui")]
+    UnityRetry(Option<(Uuid, Uuid)>),
+    #[cfg(feature = "rune-ui")]
+    UnityRetryRejected(GameGeneration),
     Administration(Box<AdministrationSnapshot>),
     CharacterDebug {
         character: CharacterId,

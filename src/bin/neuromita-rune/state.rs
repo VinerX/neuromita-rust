@@ -151,6 +151,7 @@ pub struct State {
     chat: super::features::chat::ChatFeature,
     pub(super) sandbox_ui: super::sandbox_state::SandboxUi,
     pub generation_error: Option<crate::desktop_common::contracts::GameGeneration>,
+    pub unity_retry: Option<(uuid::Uuid, uuid::Uuid)>,
     pub notice: Option<LocalizedText>,
     pub error: Option<String>,
     pub onboarding: StartupState,
@@ -258,6 +259,7 @@ impl State {
             chat: Default::default(),
             sandbox_ui: Default::default(),
             generation_error: None,
+            unity_retry: None,
             notice: None,
             error: None,
             onboarding,
@@ -695,6 +697,14 @@ impl State {
                 self.rebind_connection();
                 self.connection = Connection::Connected(addr);
                 self.refresh_personal();
+            }
+            Update::UnityRetry(next) => {
+                if self.unity_retry == next { return false; }
+                self.unity_retry = next;
+            }
+            Update::UnityRetryRejected(event) => {
+                if self.generation_error != Some(event) { return false; }
+                self.error = Some(self.t(strings::unity_retry_unavailable()));
             }
             Update::GameGeneration(event) => {
                 if event.issue.is_none() && self.generation_error.is_none_or(|old| old.session != event.session) {

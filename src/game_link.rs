@@ -95,6 +95,17 @@ impl GameLinkHandle {
         self.sessions.0.lock().expect("game sessions poisoned").values().filter(|session| session.connection.is_some()).count()
     }
 
+    /// Local session and attempt eligible for a manual retry, if any.
+    pub fn observe_unity_retry(&self) -> watch::Receiver<Option<(Uuid, Uuid)>> {
+        self.sessions.2.observe_retry()
+    }
+
+    /// Retry a failed Sandbox turn from the local UI. Requires the application's Tokio runtime.
+    pub fn retry_unity_reply(&self, session: Uuid, failed: Uuid) -> Result<Uuid, String> {
+        if self.lifetime.is_cancelled() { return Err("GameLink stopped".into()); }
+        self.sessions.2.retry_reply(session, failed)
+    }
+
     pub fn beat_cache_view(&self) -> Result<BeatCacheView, String> {
         if self.lifetime.is_cancelled() { return Err("GameLink stopped".into()); }
         self.beats.as_ref().ok_or("Beat Sync is not configured")?.view().map_err(|e| e.to_string())

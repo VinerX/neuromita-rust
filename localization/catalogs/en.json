@@ -2405,6 +2405,8 @@
   "rune.api.context-length": {"source": "Контекст", "translation": "Context"},
   "rune.api.model-use": {"source": "Выбрать", "translation": "Use selected"},
   "rune.api.models-copy": {"source": "Копировать видимое", "translation": "Copy visible"},
+  "rune.game.retry": {"source": "Повторить ответ", "translation": "Retry response"},
+  "rune.game.retry-unavailable": {"source": "Не удалось повторить ответ. Проверьте подключение игры и текущий диалог.", "translation": "Could not retry the response. Check the game connection and current conversation."},
   "rune.api.close": {"source": "Закрыть", "translation": "Close"},
   "rune.api.models-loaded": {"source": "Загруженные модели", "translation": "Loaded models"},
   "rune.api.pipeline-steps": {"source": "Шаги выполняются сверху вниз перед отправкой сообщений.", "translation": "Steps run from top to bottom before messages are sent."},

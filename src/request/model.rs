@@ -55,7 +55,7 @@ pub struct TimelineFence {
     pub selection: TimelineSelection,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ReplyRequest {
     character_id: CharacterId,
     message: EventId,

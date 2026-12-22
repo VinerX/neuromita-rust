@@ -46,6 +46,10 @@ CREATE TABLE IF NOT EXISTS timeline_unity_player_tasks(
     fingerprint TEXT NOT NULL,
     terminal_json TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS timeline_unity_retry_attempts(
+    request_id TEXT PRIMARY KEY REFERENCES timeline_unity_player_tasks(request_id) ON DELETE CASCADE,
+    attempt_id TEXT NOT NULL UNIQUE
+);
 CREATE TABLE IF NOT EXISTS timeline_unity_hardcore_runs(
     session_id TEXT PRIMARY KEY,
     branch_id TEXT NOT NULL UNIQUE REFERENCES timeline_branches(branch_id),
@@ -596,12 +600,60 @@ impl SqliteTimelineRepository {
         }
     }
 
+    pub(in crate::timeline) fn only_actor_memory_since(
+        &self, branch: BranchId, character: CharacterId, after: u64,
+    ) -> Result<bool, TimelineError> {
+        self.read_snapshot(|connection| {
+            let other = connection.query(
+                "SELECT 1 FROM timeline_events WHERE branch_id=? AND sequence>CAST(? AS INTEGER)
+                 AND (json_extract(fact_json,'$.draft.kind') IS NOT 'CharacterMemoryChanged'
+                      OR json_extract(fact_json,'$.draft.actor') IS NOT ?
+                      OR COALESCE(json_extract(fact_json,'$.draft.payload.change.operation'),'')
+                         NOT IN ('upsert','upsert_relation'))
+                 LIMIT 1", &[&branch.0.to_string(), &after.to_string(), &character.to_string()],
+            )?;
+            Ok(other.is_empty())
+        })
+    }
+
+    pub(in crate::timeline) fn begin_unity_retry(
+        &self, request: Uuid, previous: Uuid, attempt: Uuid,
+    ) -> Result<(), TimelineError> {
+        let connection = self.connection()?;
+        connection.exec("BEGIN IMMEDIATE")?;
+        let result = (|| {
+            guard_sandbox_write(&connection)?;
+            let id = request.to_string();
+            let rows = connection.query(
+                "SELECT terminal_json FROM timeline_unity_player_tasks WHERE request_id=? AND branch_id=?",
+                &[&id, &current_selection(&connection)?.branch_id.0.to_string()],
+            )?;
+            let [row] = rows.as_slice() else { return Err(TimelineError::Conflict) };
+            if row[0].is_empty() { return Err(TimelineError::Conflict); }
+            let frame: Value = decode(&row[0])?;
+            if frame["status"] != "FAILED_ON_GENERATION" || frame["uid"] != json!(previous) {
+                return Err(TimelineError::Conflict);
+            }
+            connection.write(
+                "INSERT INTO timeline_unity_retry_attempts(request_id,attempt_id) VALUES(?,?)
+                 ON CONFLICT(request_id) DO UPDATE SET attempt_id=excluded.attempt_id",
+                &[&id, &attempt.to_string()],
+            )?;
+            connection.write("UPDATE timeline_unity_player_tasks SET terminal_json='' WHERE request_id=?", &[&id])
+        })();
+        match result {
+            Ok(()) => connection.exec("COMMIT"),
+            Err(error) => { connection.exec("ROLLBACK")?; Err(error) }
+        }
+    }
+
     pub(in crate::timeline) fn pending_unity_player_replies(&self) -> Result<Vec<(Uuid, CharacterId, super::TimelineFact)>, TimelineError> {
         self.read_snapshot(|connection| {
             let rows = connection.query(
                 "SELECT t.request_id,t.character_id,e.fact_json FROM timeline_unity_player_tasks t
+                 LEFT JOIN timeline_unity_retry_attempts a ON a.request_id=t.request_id
                  JOIN timeline_events e ON e.branch_id=t.branch_id
-                    AND json_extract(e.fact_json,'$.draft.payload.request_id')=t.request_id
+                    AND json_extract(e.fact_json,'$.draft.payload.request_id') IN (t.request_id,a.attempt_id)
                     AND json_extract(e.fact_json,'$.draft.kind')='CharacterMessage'
                     AND json_extract(e.fact_json,'$.draft.actor')=t.character_id
                  WHERE t.terminal_json=''", &[],

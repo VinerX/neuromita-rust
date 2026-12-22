@@ -544,6 +544,15 @@ async fn observe(
                     if let Some(update) = beat_jobs.start(ticket, index, app.game_link().cloned()) { publish(update); }
                 },
                 Some(Command::CancelBeatIndex(ticket)) => beat_jobs.cancel(ticket),
+                #[cfg(feature = "rune-ui")]
+                Some(Command::RetryUnityReply(event)) => {
+                    let result = app.game_link().ok_or_else(|| "GameLink stopped".to_owned())
+                        .and_then(|link| link.retry_unity_reply(event.session, event.request.0));
+                    if let Err(error) = result {
+                        tracing::warn!(%error, "Unity retry rejected");
+                        publish(Update::UnityRetryRejected(event));
+                    }
+                },
                 Some(Command::Dataset(ticket, action, query)) => {
                     if let Some(update) = dataset_jobs.query(ticket, app.dataset_administration(), action, query) { publish(update); }
                 },

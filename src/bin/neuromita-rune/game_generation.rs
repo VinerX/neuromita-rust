@@ -1,8 +1,8 @@
 use super::{components, state::State, strings, theme::*};
-use crate::desktop_common::contracts::GenerationIssue;
+use crate::desktop_common::contracts::{Command, GenerationIssue};
 use rune::{El, row};
 
-fn message(issue: GenerationIssue, russian: bool) -> String {
+fn message(character: String, issue: GenerationIssue, russian: bool) -> String {
     use GenerationIssue::*;
     let (ru, en) = match issue {
         Http(401 | 403) => (
@@ -35,15 +35,17 @@ fn message(issue: GenerationIssue, russian: bool) -> String {
         _ => String::new(),
     };
     if russian {
-        format!("Игра — не удалось создать ответ{code}. {ru}")
+        format!("{character} — не удалось создать ответ{code}. {ru}")
     } else {
-        format!("Game — response generation failed{code}. {en}")
+        format!("{character} — response generation failed{code}. {en}")
     }
 }
 
 pub(super) fn status(s: &State) -> Option<El> {
     let event = s.generation_error?;
-    let text = message(event.issue?, s.locale.as_str() == "ru");
+    let character = s.t(neuromita::character::character_definition(event.character).name);
+    let text = message(character, event.issue?, s.locale.as_str() == "ru");
+    let binding = Some((event.session, event.request.0));
     Some(
         row()
             .key("game-generation-status")
@@ -53,6 +55,17 @@ pub(super) fn status(s: &State) -> Option<El> {
             .padding(10.0)
             .fill(c(CONTROL))
             .child(label(text, 14.0, 600.0, DANGER).min_w(0.0).grow(1.0).wrap())
+            .children((s.engine_live() && s.unity_retry == binding).then(|| {
+                components::button("game-generation-retry", s.t(strings::unity_retry()), std::convert::identity)
+                    .on_press(move |s: &mut State| {
+                        if s.engine_live() && s.generation_error == Some(event) && s.unity_retry == binding
+                            && s.dispatch(Command::RetryUnityReply(event))
+                        {
+                            s.unity_retry = None;
+                        }
+                    })
+                    .build()
+            }))
             .child(
                 components::button(
                     "game-generation-dismiss",

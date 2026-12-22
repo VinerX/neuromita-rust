@@ -26,6 +26,8 @@ pub(super) struct GameTasks<'a> {
     #[cfg(feature = "rune-ui")]
     link_updates: Option<tokio::sync::watch::Receiver<()>>,
     #[cfg(feature = "rune-ui")]
+    retry_updates: Option<tokio::sync::watch::Receiver<Option<(uuid::Uuid, uuid::Uuid)>>>,
+    #[cfg(feature = "rune-ui")]
     sessions: Option<usize>,
 }
 #[cfg(feature = "rune-ui")]
@@ -61,6 +63,8 @@ impl<'a> GameTasks<'a> {
             #[cfg(feature = "rune-ui")]
             watches: [None, None],
             #[cfg(feature = "rune-ui")]
+            retry_updates: link.as_ref().map(GameLinkHandle::observe_unity_retry),
+            #[cfg(feature = "rune-ui")]
             link,
             #[cfg(feature = "rune-ui")]
             link_updates,
@@ -73,6 +77,9 @@ impl<'a> GameTasks<'a> {
         {
             self.sessions = self.link.as_ref().map(GameLinkHandle::connected_sessions);
             publish(Update::GameLinkSessions(self.sessions));
+            if let Some(retries) = &mut self.retry_updates {
+                publish(Update::UnityRetry(*retries.borrow_and_update()));
+            }
         }
         #[cfg(not(feature = "rune-ui"))]
         let _ = publish;
@@ -165,8 +172,11 @@ impl<'a> GameTasks<'a> {
         &mut self,
     ) -> Result<(), tokio::sync::watch::error::RecvError> {
         #[cfg(feature = "rune-ui")]
-        if let Some(updates) = self.link_updates.as_mut() {
-            return updates.changed().await;
+        if let (Some(updates), Some(retries)) = (&mut self.link_updates, &mut self.retry_updates) {
+            return tokio::select! {
+                result = updates.changed() => result,
+                result = retries.changed() => result,
+            };
         }
         std::future::pending().await
     }
@@ -178,6 +188,9 @@ impl<'a> GameTasks<'a> {
         changed.map_err(|_| "GameLink observation closed")?;
         #[cfg(feature = "rune-ui")]
         {
+            if let Some(retries) = &mut self.retry_updates {
+                publish(Update::UnityRetry(*retries.borrow_and_update()));
+            }
             let sessions = self.link.as_ref().map(GameLinkHandle::connected_sessions);
             if sessions != self.sessions {
                 self.sessions = sessions;

@@ -194,6 +194,106 @@ fn binding(op: &Value, actor: &str) -> Value {
         "actor_id":actor,"template_id":"Kind"})
 }
 
+async fn failed_sandbox_turn(game: &mut Game) -> (Value, Uuid, Uuid) {
+    let request = json!({
+        "action":"create_task","req_id":"player:retry","type":"answer",
+        "character":"Kind","sender":"Player","participants":["Kind"],
+        "data":{"message":"Do you hear me?"},"context":{}
+    });
+    let (uid, call) = game.begin(&request).await;
+    drop(call);
+    let failed = loop {
+        tokio::select! {
+            frame = receive_unity(&mut game.read, "task_update", true) => break frame,
+            call = game.calls.recv() => drop(call.unwrap()),
+        }
+    };
+    assert_eq!(failed["status"], "FAILED_ON_GENERATION", "{failed}");
+    let failed_id = Uuid::parse_str(uid.as_str().unwrap()).unwrap();
+    let session = Uuid::parse_str(failed["body"]["data"]["client_id"].as_str().unwrap()).unwrap();
+    (request, session, failed_id)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sandbox_retry_rejects_reconnect_and_switch_to_hardcore() {
+    let _lock = TEST_LOCK.lock().await;
+    for reconnect in [true, false] {
+        let db = Database::new();
+        let mut game = db.start().await;
+        let (_, session, failed_id) = failed_sandbox_turn(&mut game).await;
+        let link = game.app.game_link().unwrap().clone();
+        if reconnect {
+            game = game.redial().await;
+        } else {
+            game.ironman().await;
+        }
+        assert_eq!(*link.observe_unity_retry().borrow(), None);
+        assert!(link.retry_unity_reply(session, failed_id).is_err());
+        game.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sandbox_explicit_retry_is_single_use_and_recovers_accepted_attempt() {
+    let _lock = TEST_LOCK.lock().await;
+    let db = Database::new();
+    let mut game = db.start_with_catalog(true).await;
+    let (request, session, failed_id) = failed_sandbox_turn(&mut game).await;
+    let memory_count = || db.sql().query_row(
+        "SELECT count(*) FROM timeline_events WHERE json_extract(fact_json,'$.draft.kind')='CharacterMemoryChanged'",
+        [], |row| row.get::<_, i64>(0),
+    ).unwrap();
+    let initialized = memory_count();
+    assert!(initialized > 0, "exercise bundled first-contact initialization");
+    let link = game.app.game_link().unwrap().clone();
+    let availability = link.observe_unity_retry();
+    assert_eq!(*availability.borrow(), Some((session, failed_id)));
+    assert!(link.retry_unity_reply(Uuid::new_v4(), failed_id).is_err());
+    let attempt = link.retry_unity_reply(session, failed_id).unwrap();
+    assert_ne!(attempt, failed_id);
+    assert_eq!(*availability.borrow(), None);
+    assert!(link.retry_unity_reply(session, failed_id).is_err());
+    assert!(link.retry_unity_reply(session, attempt).is_err());
+    let pending = receive_unity(&mut game.read, "task_update", false).await;
+    assert_eq!(pending["uid"], json!(attempt));
+    assert_eq!(pending["body"]["data"]["unity_retry_message_id"], "in:player:retry");
+    let retry = tokio::time::timeout(std::time::Duration::from_secs(10), game.calls.recv()).await.unwrap().unwrap();
+    retry.reply.send("Yes, I hear you.".into()).unwrap();
+    let success = receive_unity(&mut game.read, "task_update", true).await;
+    assert_eq!(success["status"], "SUCCESS", "{success}");
+    assert_eq!(success["uid"], json!(attempt));
+    assert_eq!(memory_count(), initialized, "retry duplicated initial memories");
+    assert_eq!(success["body"]["data"]["req_id"], request["req_id"]);
+    assert!(link.retry_unity_reply(session, attempt).is_err());
+    game.send(request.clone()).await;
+    let repeated = receive_unity(&mut game.read, "task_update", true).await;
+    assert_eq!(repeated["uid"], success["uid"]);
+    game.stop().await;
+    assert!(link.retry_unity_reply(session, failed_id).is_err());
+    for kind in ["PlayerMessage", "CharacterMessage"] {
+        let count: i64 = db.sql().query_row(
+            "SELECT count(*) FROM timeline_events WHERE json_extract(fact_json,'$.draft.kind')=?",
+            [kind], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(count, 1, "{kind}");
+    }
+    let mut game = db.start().await;
+    game.send(request.clone()).await;
+    let persisted = receive_unity(&mut game.read, "task_update", true).await;
+    assert_eq!(persisted["uid"], success["uid"]);
+    assert_eq!(persisted["status"], "SUCCESS");
+    game.stop().await;
+
+    assert_eq!(db.sql().execute("UPDATE timeline_unity_player_tasks SET terminal_json=''", []).unwrap(), 1);
+    let mut game = db.start().await;
+    game.send(request).await;
+    let recovered = receive_unity(&mut game.read, "task_update", true).await;
+    assert_eq!(recovered["status"], "SUCCESS", "{recovered}");
+    assert_eq!(recovered["uid"], success["uid"]);
+    assert_eq!(recovered["body"]["result"]["segments"], success["body"]["result"]["segments"]);
+    game.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sandbox_recovery_preserves_wire_identity_without_generating_twice() {
     let _lock = TEST_LOCK.lock().await;
@@ -627,6 +727,7 @@ async fn two_invalid_gift_decisions_fail_without_a_third_call_or_accepted_reply(
     assert_eq!(reply["uid"], id);
     assert_eq!(reply["status"], "FAILED_ON_GENERATION", "{reply}");
     assert_eq!(reply["body"]["result"], json!({"hardcore_provider_failure":true}));
+    assert_eq!(*game.app.game_link().unwrap().observe_unity_retry().borrow(), None);
     game.stop().await;
 }
 

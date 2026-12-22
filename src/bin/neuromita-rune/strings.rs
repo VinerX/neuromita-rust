@@ -2183,6 +2183,13 @@ pub fn api_models_copy() -> LocalizedText {
     i18n("rune.api.models-copy", "Копировать видимое")
 }
 
+pub fn unity_retry() -> LocalizedText {
+    i18n("rune.game.retry", "Повторить ответ")
+}
+pub fn unity_retry_unavailable() -> LocalizedText {
+    i18n("rune.game.retry-unavailable", "Не удалось повторить ответ. Проверьте подключение игры и текущий диалог.")
+}
+
 pub fn api_close() -> LocalizedText {
     i18n("rune.api.close", "Закрыть")
 }

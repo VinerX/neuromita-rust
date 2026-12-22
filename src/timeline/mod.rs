@@ -364,6 +364,43 @@ impl SessionTimeline {
         Ok(None)
     }
 
+    /// First contact can populate the actor's memories between input admission
+    /// and provider failure. No later dialogue or world event may be skipped.
+    pub(crate) fn unity_retry_anchor(
+        &self, character: CharacterId, request: crate::identity::RequestId,
+    ) -> Result<ContextAnchor, domain::TimelineError> {
+        let at = self.anchor();
+        let domain::RequestEvidence::PlayerInput(fact) = self.request_evidence_at(character, request, at)?
+            else { return Err(domain::TimelineError::Conflict) };
+        if fact.draft.id.0 != request.0 { return Err(domain::TimelineError::Conflict); }
+        if fact.sequence == at.through { return Ok(at); }
+        #[cfg(feature = "sqlite-system")]
+        if let Some(repository) = &self.selection_repository {
+            return if repository.only_actor_memory_since(self.branch, character, fact.sequence)? {
+                Ok(at)
+            } else { Err(domain::TimelineError::Conflict) };
+        }
+        let actor = character.to_string();
+        if self.store.world(self.branch)?.iter().filter(|row| row.sequence > fact.sequence).all(|row| {
+            row.draft.kind == domain::EventKind::CharacterMemoryChanged
+                && row.draft.actor.as_deref() == Some(actor.as_str())
+                && matches!(row.draft.payload.get("change").and_then(|change| change["operation"].as_str()),
+                    Some("upsert" | "upsert_relation"))
+        }) { Ok(at) } else { Err(domain::TimelineError::Conflict) }
+    }
+
+    pub(crate) fn begin_unity_retry(
+        &self, request: uuid::Uuid, previous: uuid::Uuid, attempt: uuid::Uuid,
+    ) -> Result<(), domain::TimelineError> {
+        self.assert_sandbox_write()?;
+        #[cfg(feature = "sqlite-system")]
+        if let Some(repository) = &self.selection_repository {
+            return repository.begin_unity_retry(request, previous, attempt);
+        }
+        let _ = (request, previous, attempt);
+        Ok(())
+    }
+
     pub(crate) fn pending_unity_player_replies(&self) -> Result<Vec<(uuid::Uuid, CharacterId, domain::TimelineFact)>, domain::TimelineError> {
         #[cfg(feature = "sqlite-system")]
         if let Some(repository) = &self.selection_repository {

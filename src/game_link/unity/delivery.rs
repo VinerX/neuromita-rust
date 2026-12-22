@@ -13,7 +13,11 @@ use std::{
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, watch};
 use tokio_util::sync::CancellationToken;
 
+#[path = "retry.rs"]
+mod retry;
+
 struct Peer {
+    api: std::sync::Weak<GameLinkServices>,
     session: Uuid,
     connection: Uuid,
     output: mpsc::Sender<Value>,
@@ -142,6 +146,8 @@ impl Entry {
 
 #[derive(Default)]
 struct State {
+    // Only the current failed attempt owns the captured game context.
+    retry: Option<(crate::timeline::ContextAnchor, TaskRoute)>,
     games: Vec<Peer>,
     cartridges: cartridge_link::Cartridges,
     requests: HashMap<Uuid, Entry>,
@@ -184,6 +190,7 @@ impl State {
 
 #[derive(Default)]
 pub(in crate::game_link) struct Hub {
+    retry_available: watch::Sender<Option<(Uuid, Uuid)>>,
     state: Mutex<State>,
     observation: Arc<AsyncMutex<()>>,
     shutdown: CancellationToken,
@@ -199,13 +206,14 @@ impl Hub {
         lease: &ConnectionLease,
         session: Uuid,
         output: &mpsc::Sender<Value>,
-        api: &GameLinkServices,
+        api: &Arc<GameLinkServices>,
     ) {
         let mut state = self.state();
         if let Some(peer) = state.games.last_mut() {
             peer.deactivate();
         }
         let mut peer = Peer {
+            api: Arc::downgrade(api),
             session,
             connection: lease.connection,
             output: output.clone(),
@@ -215,6 +223,7 @@ impl Hub {
         };
         peer.activate();
         state.games.push(peer);
+        self.clear_retry(&mut state);
     }
 
     pub(in crate::game_link) fn disconnect(&self, connection: Uuid) {
@@ -222,6 +231,9 @@ impl Hub {
         let Some(index) = state.games.iter().position(|p| p.connection == connection) else {
             return;
         };
+        if index + 1 == state.games.len() {
+            self.clear_retry(&mut state);
+        }
         state.games.remove(index).deactivate();
         if index == state.games.len()
             && let Some(previous) = state.games.last_mut()
@@ -232,13 +244,16 @@ impl Hub {
 
     pub(in crate::game_link) fn disconnect_all(&self) {
         let mut state = self.state();
+        self.clear_retry(&mut state);
         for mut peer in state.games.drain(..) {
             peer.deactivate();
         }
     }
 
     pub(in crate::game_link) fn revoke_tasks(&self) {
-        for entry in self.state().requests.values_mut() {
+        let mut state = self.state();
+        self.clear_retry(&mut state);
+        for entry in state.requests.values_mut() {
             entry.revoked = true;
         }
     }
@@ -265,11 +280,18 @@ impl Hub {
         connection: Uuid,
         apply: impl FnOnce() -> Result<Value, TimelineError>,
     ) -> Result<Value, TimelineError> {
-        let state = self.state();
-        state.owner(connection).ok_or(TimelineError::Invalid(
+        let mut state = self.state();
+        let peer = state.owner(connection).ok_or(TimelineError::Invalid(
             "Only the current game input owner can modify Unity sessions",
         ))?;
-        apply()
+        let result = apply()?;
+        let retry = *self.retry_available.borrow();
+        if let Some((_, uid)) = retry
+            && peer.api.upgrade().is_none_or(|api| state.lookup(connection, uid, &api).is_none())
+        {
+            self.clear_retry(&mut state);
+        }
+        Ok(result)
     }
 
     pub(super) fn receipt(
@@ -373,7 +395,14 @@ impl Hub {
         let uid = match &job {
             Job::Request(handle) => handle.id().0,
             Job::Observe(..) | Job::Cartridge(_) => Uuid::new_v4(),
-            Job::Recovered(_) => id,
+            Job::Recovered(frame) => {
+                let restored = frame["uid"].as_str().and_then(|s| Uuid::parse_str(s).ok())
+                    .ok_or("Invalid stored Unity task identity")?;
+                if state.uids.contains_key(&restored) || state.requests.contains_key(&restored) {
+                    return Err("Stored Unity task UID is already in use".into());
+                }
+                restored
+            },
         };
         let (latest, completed) = match &job {
             Job::Recovered(frame) => {
@@ -400,6 +429,9 @@ impl Hub {
             revoked: false,
         };
         let frame = entry.frame(session);
+        if durable {
+            self.clear_retry(&mut state);
+        }
         state.uids.insert(uid, id);
         state.requests.insert(id, entry);
         if let Some(peer) = state.owner(lease.connection) {
@@ -456,9 +488,10 @@ impl Hub {
                     session,
                     scope,
                     Some((RequestId(id), input_exists)),
+                    route,
                 )?),
             },
-            _ => Job::Request(task.submit(api, session, scope, None)?),
+            _ => Job::Request(task.submit(api, session, scope, None, route)?),
         };
         if let Some(stats) = stats {
             route.data["character_stats"] = stats;
@@ -529,6 +562,7 @@ impl Hub {
         durable: bool,
         connection: Uuid,
     ) {
+        let mut generation_failed = false;
         let outcome = tokio::select! {
             biased;
             _ = self.shutdown.cancelled() => return,
@@ -548,6 +582,8 @@ impl Hub {
                                 self.send_opener(&api, connection, &handle, opener).await;
                             }
                             if snapshot.is_resolved() {
+                                generation_failed = matches!(snapshot.state,
+                                    RequestState::Finished(RequestOutcome::TextGenerationFailed(_)));
                                 break route.update(&snapshot);
                             }
                         }
@@ -589,16 +625,26 @@ impl Hub {
         if durable && let Err(error) = finish_player_task(&api.timeline, RequestId(id), &frame) {
             tracing::warn!(%id, %error, "Unity delivery receipt could not be persisted");
         }
+        let retry = if generation_failed && !entry.revoked
+            && route.retry.as_ref().is_some_and(|(owner, _)| *owner == entry.recipient)
+            && let Authority::Actor(access) = &entry.access
+            && let Ok(timeline) = api.timeline.lock()
+            && let Ok(at) = timeline.unity_retry_anchor(access.turn.character, RequestId(id))
+        {
+            Some((at, route))
+        } else {
+            None
+        };
         entry.completed = Some(Instant::now());
         entry.latest = frame;
         let session = entry.recipient;
         let frame = entry.frame(session);
-        if let Some(peer) = state
-            .games
-            .last()
-            .filter(|peer| peer.session == session && !peer.stop.is_cancelled())
-        {
-            peer.send(frame);
+        if state.games.last().is_some_and(|peer| peer.session == session && !peer.stop.is_cancelled()) {
+            if retry.is_some() {
+                state.retry = retry;
+                self.retry_available.send_replace(Some((session, uid)));
+            }
+            state.games.last().expect("locked game owner").send(frame);
         }
     }
 

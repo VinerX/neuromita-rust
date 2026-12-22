@@ -1,0 +1,76 @@
+//! An explicit Rune retry is a new generation for the original player event.
+//! A repeated create_task packet remains a read of the latest receipt.
+use super::*;
+
+impl Hub {
+    pub(super) fn clear_retry(&self, state: &mut State) {
+        if state.retry.take().is_some() {
+            self.retry_available.send_replace(None);
+        }
+    }
+
+    pub(in crate::game_link) fn observe_retry(&self) -> watch::Receiver<Option<(Uuid, Uuid)>> {
+        self.retry_available.subscribe()
+    }
+
+    pub(in crate::game_link) fn retry_reply(
+        self: &Arc<Self>, session: Uuid, failed: Uuid,
+    ) -> Result<Uuid, String> {
+        let runtime = tokio::runtime::Handle::try_current().map_err(|e| e.to_string())?;
+        let mut state = self.state();
+        if *self.retry_available.borrow() != Some((session, failed)) {
+            return Err("Unity retry is no longer available".into());
+        }
+        let peer = state.games.last().filter(|p| p.session == session && !p.stop.is_cancelled())
+            .ok_or("Unity session is no longer active")?;
+        let connection = peer.connection;
+        let api = peer.api.upgrade().ok_or("GameLink stopped")?;
+        let id = *state.uids.get(&failed).ok_or("Unknown Unity attempt")?;
+        let entry = state.lookup(connection, failed, &api).ok_or("Unity turn expired")?;
+        let (failed_at, route) = state.retry.as_ref().ok_or("No failed generation for this turn")?;
+        let (owner, reply) = route.retry.as_ref().ok_or("No original reply context")?;
+        let Authority::Actor(access) = &entry.access else { return Err("Not an actor turn".into()) };
+        if *owner != session || access.exact.is_some() || entry.uid != failed
+            || entry.latest["status"] != "FAILED_ON_GENERATION"
+        {
+            return Err("This Unity turn cannot be retried".into());
+        }
+
+        // Serialize the durable claim and the UID swap with delivery and duplicate packets.
+        let attempt = Uuid::new_v4();
+        let fence = {
+            let timeline = api.timeline.lock().map_err(|_| "timeline poisoned")?;
+            timeline.assert_turn(access.turn).map_err(|e| e.to_string())?;
+            let at = timeline.anchor();
+            if at != *failed_at {
+                return Err("The conversation has advanced".into());
+            }
+            timeline.begin_unity_retry(id, failed, attempt).map_err(|e| e.to_string())?;
+            TimelineFence { at, selection: access.turn.selection }
+        };
+        // The fence guards admission. This is a live turn and must still run prompt initialization.
+        let request = reply.clone().with_admission_fence(fence);
+        let handle = match api.chat.unity_player_reply(request, None, RequestId(attempt)) {
+            Ok(handle) => handle,
+            Err(error) => {
+                finish_player_task(&api.timeline, RequestId(id), &entry.latest).map_err(|e| e.to_string())?;
+                return Err(error.to_string());
+            }
+        };
+        let route = route.clone();
+        let pending = route.frame(attempt, 0, "PENDING", json!({}), None);
+        let entry = state.requests.get_mut(&id).expect("locked Unity entry");
+        entry.uid = attempt;
+        entry.completed = None;
+        entry.latest = pending;
+        let frame = entry.frame(session);
+        self.clear_retry(&mut state);
+        state.uids.remove(&failed);
+        state.uids.insert(attempt, id);
+        if let Some(peer) = state.owner(connection) {
+            peer.send(frame);
+        }
+        runtime.spawn(self.clone().follow(api, Job::Request(handle), route, id, attempt, true, connection));
+        Ok(attempt)
+    }
+}
