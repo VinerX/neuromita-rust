@@ -83,6 +83,9 @@ fn game_generation_lower_status_localizes_dismisses_and_recovers_by_session() {
     });
     settle(&mut rt);
     assert!(contains(&rt, "Retry later"));
+    let (status, _) = rt.presented("game-generation-status").unwrap();
+    let (input, _) = rt.presented("chat-input").unwrap();
+    assert!(status[1] + status[3] <= input[1], "{status:?} {input:?}");
     let recovered = GameGeneration { request: RequestId(Uuid::new_v4()), issue: None, ..failure };
     publish(&mut rt, Update::GameGeneration(GameGeneration { session: Uuid::new_v4(), ..recovered }));
     assert_eq!(rt.state.generation_error, Some(failure));

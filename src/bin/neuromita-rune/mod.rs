@@ -78,6 +78,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
 }
 
 fn shell(s: &State, page: El) -> El {
+    shell_with_footer(s, page, game_generation::status(s))
+}
+
+fn shell_with_footer(s: &State, page: El, footer: Option<El>) -> El {
     row()
         .key("app-shell")
         .w_full()
@@ -94,7 +98,7 @@ fn shell(s: &State, page: El) -> El {
                 .dissolve()
                 .child(navigation_content(format!("active-page-{}", s.page.key()), page)
                     .grow(1.0).fill(c(BACKGROUND)))
-                .children(game_generation::status(s)),
+                .children(footer),
         )
 }
 

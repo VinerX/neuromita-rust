@@ -220,6 +220,7 @@ pub fn view(s: &State) -> El {
         .children(confirmation(s))
         .child(sk::operation_feedback("sandbox-operation-feedback", s.group_action_error().or_else(|| error_message(s)).map(|error| (error.to_owned(), DANGER))))
         .children(s.game_history_read_only().then(|| label(s.t(i18n("rune.conversation.game-readonly", "Игровая история доступна только для чтения. Режим задаёт Unity. Выбор персонажа меняет только просмотр.")), 12.0, 500.0, MUTED).wrap()))
+        .children(super::super::game_generation::status(s))
         .children((!s.all_mitas_history() && !s.game_history_read_only()).then(|| composer(s)))
         .children(centered.then(||el().key("sandbox-empty-bottom-space").grow(1.0).min_h(0.0)));
     attachments(s,&mut layer);
@@ -235,7 +236,7 @@ pub fn view(s: &State) -> El {
         })
         .child(header)
         .child(chat);
-    rune_kit::root(super::super::shell(s,page),layer)
+    rune_kit::root(super::super::shell_with_footer(s,page,None),layer)
 }
 
 fn empty_conversation(s: &State, centered: bool) -> El {
