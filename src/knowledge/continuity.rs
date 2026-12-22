@@ -11,11 +11,16 @@ use crate::{
 };
 
 #[derive(Clone)]
+enum Target {
+    Record(RetrievalKey, Vec<RetrievalEvidence>),
+    Relation(crate::memory::MemoryRelation),
+}
+
+#[derive(Clone)]
 struct Reference {
-    key: RetrievalKey,
+    target: Target,
     score: f64,
     age: u8,
-    evidence: Vec<RetrievalEvidence>,
 }
 
 #[derive(Clone)]
@@ -115,26 +120,32 @@ impl Topic {
         self.question.filter(|(_, age)| *age > 0).map(|(id, _)| id)
     }
 
-    pub fn supplement(
+    pub(super) fn supplement<'a>(
         &mut self,
-        retrieval: GenerationRetrieval<'_>,
+        retrieval: GenerationRetrieval<'a>,
         hits: &mut Vec<FusedHit>,
+        links: &mut super::memory_context::RelationSelection<'a>,
     ) -> Result<(), GenerationFusionError> {
         let policy = self.policy.continuity;
         let capacity = usize::from(policy.max_records);
         let decay = f64::from(policy.decay_percent) / 100.0;
         let previous = std::mem::take(&mut self.refs);
-        self.refs = hits
-            .iter()
-            .take(capacity)
-            .map(|h| Reference {
-                key: h.key.clone(),
-                score: h.score,
-                evidence: h.evidence.clone(),
-                age: 0,
-            })
-            .collect();
-        if previous.is_empty() || hits.len() >= retrieval.bounds.limit {
+        // Interleave ranks: lexical graph overlap and fused scores are not comparable.
+        for rank in 0..capacity {
+            if let Some(hit) = hits.get(rank) {
+                self.refs.push(Reference {
+                    target: Target::Record(hit.key.clone(), hit.evidence.clone()),
+                    score: hit.score,
+                    age: 0,
+                });
+            }
+            if self.refs.len() >= capacity { break; }
+            if let Some(&link) = links.entries().get(rank) {
+                self.refs.push(Reference { target: Target::Relation(link.clone()), score: 1.0, age: 0 });
+            }
+            if self.refs.len() >= capacity { break; }
+        }
+        if previous.is_empty() || self.refs.len() >= capacity {
             return Ok(());
         }
         let mut candidates = None;
@@ -144,16 +155,29 @@ impl Topic {
             let quota = (capacity as f64 * decay.powi(i32::from(old.age))).ceil() as usize;
             if old.age >= policy.turns
                 || retained >= quota
-                || hits.len() >= retrieval.bounds.limit
+                || hits.len() + links.entries().len() >= retrieval.bounds.limit
                 || self.refs.len() >= capacity
-                || hits.iter().any(|h| h.key == old.key)
             {
                 continue;
             }
-            let (content, metadata) = match old.key.source {
+            let (key, evidence) = match &old.target {
+                Target::Relation(prior) => {
+                    // Resolve the complete triple again against this turn's character projection.
+                    if let Some(current) = retrieval.relations.iter().find(|r| *r == prior)
+                        && links.include(current)
+                    {
+                        self.refs.push(old);
+                        retained += 1;
+                    }
+                    continue;
+                }
+                Target::Record(key, evidence) => (key, evidence),
+            };
+            if hits.iter().any(|h| h.key == *key) { continue; }
+            let (content, metadata) = match key.source {
                 RetrievalSource::Memory => {
                     let Some(record) = active_retrieval_facts(retrieval.memories)
-                        .find(|m| m.id.0.to_string() == old.key.id)
+                        .find(|m| m.id.0.to_string() == key.id)
                     else {
                         continue;
                     };
@@ -170,7 +194,7 @@ impl Topic {
                     let Some(message) = candidates
                         .iter()
                         .flatten()
-                        .find(|m| m.event_id.0.to_string() == old.key.id)
+                        .find(|m| m.event_id.0.to_string() == key.id)
                     else {
                         continue;
                     };
@@ -186,16 +210,15 @@ impl Topic {
             };
             old.score *= decay;
             hits.push(FusedHit {
-                key: old.key.clone(),
+                key: key.clone(),
                 content,
                 metadata,
                 score: old.score,
-                evidence: old.evidence.clone(),
+                evidence: evidence.clone(),
             });
             self.refs.push(old);
             retained += 1;
         }
-        self.refs.sort_by(|a, b| b.score.total_cmp(&a.score));
         Ok(())
     }
 }

@@ -2849,6 +2849,122 @@ async fn followup_uses_original_question_for_new_facts_within_the_authorized_tai
 }
 
 #[tokio::test]
+async fn graph_followups_share_the_record_budget_and_stop_on_reselection() {
+    use neuromita::{
+        api::CharacterApi,
+        knowledge::{retrieval_fusion::FusionMode, semantic_memory::SemanticMemoryRetriever},
+        memory::{MemoryCommand, MemoryPriority, MemoryRelation},
+    };
+    let _lock = ONE_APP.lock().await;
+    for mode in [HistoryGenerationMode::Fts, HistoryGenerationMode::Fusion] {
+        let (tx, mut calls) = mpsc::unbounded_channel();
+        let mut application = config(tx);
+        if mode == HistoryGenerationMode::Fusion {
+            application.knowledge = KnowledgeRetrieval::semantic_fusion(
+                Arc::new(SemanticMemoryRetriever::new(Arc::new(JointEmbedding::new()), 32).unwrap()),
+                FusionMode::Union,
+            ).unwrap();
+        }
+        let app = ApplicationLifecycle::start(application).await.unwrap();
+        let actor = CharacterId::Kind;
+        let owner = CharacterApi::get(actor).unwrap();
+        let mut commands = vec![MemoryCommand::Add {
+            priority: MemoryPriority::High, content: "Zircon mineral specimen".into(),
+        }];
+        for object in ["Amber", "Beryl", "Coral"] {
+            commands.push(MemoryCommand::LinkEntities(MemoryRelation {
+                subject: "Zircon".into(), predicate: "near".into(), object: object.into(),
+            }));
+        }
+        owner.edit_memories(owner.memories().await.unwrap(), commands).await.unwrap();
+        SettingsApi::edit::<HistoryGenerationSettings>(|s| {
+            s.mode = mode;
+            s.active_messages = 32;
+            s.query_tail = Some(HistoryQueryTail { messages: 0, ..Default::default() });
+            s.continuity.max_records = 2;
+            s.continuity.decay_percent = 90;
+        }).unwrap();
+        for (index, (text, links)) in [
+            ("Zircon", 3), ("А потом?", 1), ("Zircon", 3), ("Tell me more", 0),
+            ("Zircon", 3), ("Go on", 0),
+        ].into_iter().enumerate() {
+            if index == 3 {
+                let selection = app.timeline_selection();
+                app.select_timeline_branch(selection.branch_id, selection).unwrap();
+            }
+            if index == 5 {
+                SettingsApi::edit::<HistoryGenerationSettings>(|s| s.continuity.enabled = false).unwrap();
+            }
+            let cue = ChatApi::publish_message(actor, UserInput::new(text.into()).unwrap()).unwrap();
+            let request = ChatApi::reply(ReplyRequest::new(actor, cue, RequestSource::Presenter)).unwrap();
+            let call = next_call(&mut calls).await;
+            let evidence = call.input.prepared_knowledge.as_deref().unwrap_or("");
+            assert_eq!(evidence.matches("Zircon -> near ->").count(), links, "{mode:?} {index}: {evidence}");
+            if index == 1 {
+                assert_eq!(evidence.matches("mineral specimen").count(), 1, "{mode:?}: {evidence}");
+            }
+            call.reply.send("OK".into()).unwrap();
+            let done = timeout(Duration::from_secs(5), request.wait()).await.unwrap().unwrap();
+            assert!(matches!(done.state, RequestState::Finished(RequestOutcome::Success(_))));
+        }
+        app.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn graph_followups_decay_expire_and_recheck_the_current_projection() {
+    use neuromita::{
+        api::CharacterApi,
+        memory::{MemoryCommand, MemoryPriority, MemoryRelation},
+    };
+    let _lock = ONE_APP.lock().await;
+    let (tx, mut calls) = mpsc::unbounded_channel();
+    let app = ApplicationLifecycle::start(config(tx)).await.unwrap();
+    let actor = CharacterId::Kind;
+    let owner = CharacterApi::get(actor).unwrap();
+    let added = owner.edit_memories(owner.memories().await.unwrap(), vec![MemoryCommand::Add {
+        priority: MemoryPriority::Normal, content: "Geological notes".into(),
+    }]).await.unwrap();
+    let source = added.snapshot.records()[0].id;
+    let revision = added.snapshot.source_revision(source).unwrap();
+    let edges = |n: usize| (0..n).map(|i| MemoryRelation {
+        subject: "Zircon".into(), predicate: "near".into(), object: format!("Location{i}"),
+    }).collect();
+    owner.edit_memories(added.snapshot, vec![MemoryCommand::ReplaceExtractedRelations {
+        source, expected_revision: revision, relations: edges(4),
+    }]).await.unwrap();
+    SettingsApi::edit::<HistoryGenerationSettings>(|s| {
+        s.mode = HistoryGenerationMode::Keyword;
+        s.active_messages = 32;
+        s.query_tail = Some(HistoryQueryTail { messages: 0, ..Default::default() });
+        s.continuity.max_records = 3;
+        s.continuity.decay_percent = 50;
+        s.continuity.turns = 3;
+    }).unwrap();
+    for (i, (speaker, text, count)) in [
+        (actor, "Zircon", 4), (actor, "А потом?", 2), (actor, "Дальше?", 1),
+        (actor, "Go on", 0), (actor, "Zircon", 4), (CharacterId::Crazy, "А потом?", 0),
+        (actor, "Tell me more", 2), (actor, "Other subject", 0), (actor, "Go on", 0),
+        (actor, "Zircon", 4), (actor, "Tell me more", 0),
+    ].into_iter().enumerate() {
+        if i == 10 {
+            owner.edit_memories(owner.memories().await.unwrap(), vec![MemoryCommand::ReplaceExtractedRelations {
+                source, expected_revision: revision, relations: Vec::new(),
+            }]).await.unwrap();
+        }
+        let cue = ChatApi::publish_message(speaker, UserInput::new(text.into()).unwrap()).unwrap();
+        let request = ChatApi::reply(ReplyRequest::new(speaker, cue, RequestSource::Presenter)).unwrap();
+        let call = next_call(&mut calls).await;
+        let evidence = call.input.prepared_knowledge.as_deref().unwrap_or("");
+        assert_eq!(evidence.matches("Zircon -> near -> Location").count(), count, "step {i}: {evidence}");
+        call.reply.send("OK".into()).unwrap();
+        let done = timeout(Duration::from_secs(5), request.wait()).await.unwrap().unwrap();
+        assert!(matches!(done.state, RequestState::Finished(RequestOutcome::Success(_))));
+    }
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn bilingual_names_reach_memory_entities_and_relations_without_exposing_other_actors() {
     use neuromita::{
         api::CharacterApi,

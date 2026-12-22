@@ -20,7 +20,7 @@ use super::{
     history_window::HistoryWindow,
     memory_context::{
         priority_rank, render_memory_islands, render_ranked_memory_context_scoped,
-        render_relation_context, tokens,
+        RelationSelection, tokens,
     },
     retrieval_fusion::{
         FusedHit, FusionConfig, FusionError, FusionMode, RetrievalBucket, RetrievalHit,
@@ -536,8 +536,9 @@ fn render_generation_selection(
     if selected.len() > config.limit || config.limit > 8 || config.max_content_chars > 1200 {
         return Err(GenerationFusionError::InvalidEvidence);
     }
+    let mut links = RelationSelection::new(relations, query);
     if let Some(topic) = topic {
-        topic.supplement(retrieval, &mut selected)?;
+        topic.supplement(retrieval, &mut selected, &mut links)?;
     }
     let mut chosen_memory = Vec::new();
     let mut chosen_history = Vec::new();
@@ -590,7 +591,7 @@ fn render_generation_selection(
     let sections = [
         render_memory_islands(islands),
         memory_text,
-        render_relation_context(relations, query),
+        links.render(),
         history_text,
     ]
     .into_iter()

@@ -58,6 +58,70 @@ async fn start_native(db: &Database) -> Game {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires isolated E5 and Qwen3 packages in NEUROMITA_TEST_SEMANTIC_ROOT"]
+async fn native_sandbox_graph_requires_live_topic_across_reselection_and_restart() {
+    use neuromita::{
+        api::CharacterApi,
+        character::CharacterId,
+        memory::{MemoryCommand, MemoryPriority, MemoryRelation},
+        settings::HistoryQueryTail,
+    };
+    let _lock = TEST_LOCK.lock().await;
+    let db = Database::new();
+    for pass in 0..2 {
+        let mut game = start_native(&db).await;
+        let actor = CharacterId::Kind;
+        if pass == 0 {
+            let owner = CharacterApi::get(actor).unwrap();
+            owner.edit_memories(owner.memories().await.unwrap(), vec![
+                MemoryCommand::Add {
+                    priority: MemoryPriority::High,
+                    content: "Синий камень спрятан в шкатулке".into(),
+                },
+                MemoryCommand::LinkEntities(MemoryRelation {
+                    subject: "Сапфир".into(), predicate: "лежит".into(), object: "Ларец".into(),
+                }),
+            ]).await.unwrap();
+        }
+        SettingsApi::edit::<HistoryGenerationSettings>(|s| {
+            s.mode = HistoryGenerationMode::Fusion;
+            s.active_messages = 32;
+            s.query_tail = Some(HistoryQueryTail { messages: 0, ..Default::default() });
+        }).unwrap();
+        for (index, (text, expected)) in [
+            ("А потом?", false), ("Где сапфир?", true), ("Расскажи подробнее", true),
+            ("Дальше?", false), ("Напомни, где сапфир?", true),
+        ].into_iter().enumerate() {
+            if index == 3 {
+                let current = game.app.timeline_selection();
+                game.app.select_timeline_branch(current.branch_id, current).unwrap();
+            }
+            let start = Instant::now();
+            game.send(json!({
+                "action":"create_task","req_id":Uuid::new_v4(),"type":"answer",
+                "character":"Kind","sender":"Player","participants":["Kind"],
+                "data":{"message":text},"context":{}
+            })).await;
+            let pending = receive_unity(&mut game.read, "task_update", false).await;
+            assert_eq!(pending["status"], "PENDING", "{pending}");
+            let call = tokio::time::timeout(Duration::from_secs(120), game.calls.recv()).await.unwrap().unwrap();
+            let knowledge = call.context.prepared_knowledge.as_deref().unwrap_or("");
+            let count = knowledge.matches("Сапфир -> лежит -> Ларец").count();
+            eprintln!("native graph pass={pass} turn={index} links={count} elapsed_ms={}", start.elapsed().as_millis());
+            assert_eq!(count, usize::from(expected), "{pass} {index}: {knowledge}");
+            if index == 1 {
+                assert!(knowledge.contains("Синий камень"), "{knowledge}");
+            }
+            call.reply.send("Хорошо.".into()).unwrap();
+            let done = receive_unity(&mut game.read, "task_update", true).await;
+            assert_eq!(done["uid"], pending["uid"]);
+            assert_eq!(done["status"], "SUCCESS");
+        }
+        game.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires isolated E5 and Qwen3 packages in NEUROMITA_TEST_SEMANTIC_ROOT"]
 async fn native_private_rerank_matches_each_actor_prompt() {
     let _lock = TEST_LOCK.lock().await;
     let db = Database::new();
