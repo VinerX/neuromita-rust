@@ -409,6 +409,16 @@ impl SessionTimeline {
         Ok(Vec::new())
     }
 
+    pub(crate) fn interrupted_unity_retries(
+        &self,
+    ) -> Result<Vec<(uuid::Uuid, CharacterId, uuid::Uuid)>, domain::TimelineError> {
+        #[cfg(feature = "sqlite-system")]
+        if let Some(repository) = &self.selection_repository {
+            return repository.interrupted_unity_retries();
+        }
+        Ok(Vec::new())
+    }
+
     pub(crate) fn finish_unity_player_task(
         &self, request: crate::identity::RequestId, terminal: &serde_json::Value,
     ) -> Result<(), domain::TimelineError> {

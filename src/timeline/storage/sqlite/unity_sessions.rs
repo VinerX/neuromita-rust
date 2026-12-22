@@ -666,6 +666,24 @@ impl SqliteTimelineRepository {
         })
     }
 
+    pub(in crate::timeline) fn interrupted_unity_retries(
+        &self,
+    ) -> Result<Vec<(Uuid, CharacterId, Uuid)>, TimelineError> {
+        self.read_snapshot(|connection| {
+            let rows = connection.query(
+                "SELECT t.request_id,t.character_id,a.attempt_id
+                 FROM timeline_unity_retry_attempts a
+                 JOIN timeline_unity_player_tasks t ON t.request_id=a.request_id
+                 WHERE t.terminal_json=''", &[],
+            )?;
+            rows.into_iter().map(|row| Ok((
+                super::parse_uuid(&row[0])?,
+                CharacterId::parse(&row[1]).ok_or_else(|| invalid("invalid stored Unity recipient"))?,
+                super::parse_uuid(&row[2])?,
+            ))).collect()
+        })
+    }
+
     pub(in crate::timeline) fn finish_unity_player_task(
         &self, request: Uuid, terminal: &Value,
     ) -> Result<(), TimelineError> {

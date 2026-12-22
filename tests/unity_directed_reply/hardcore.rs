@@ -447,6 +447,40 @@ async fn sandbox_retry_rejects_reconnect_and_switch_to_hardcore() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sandbox_interrupted_retry_cannot_restart_generation_on_duplicate_delivery() {
+    let _lock = TEST_LOCK.lock().await;
+    let db = Database::new();
+    let mut game = db.start_with_catalog(true).await;
+    let (request, session, failed) = failed_sandbox_turn(&mut game).await;
+    let attempt = game.app.game_link().unwrap().retry_unity_reply(session, failed).unwrap();
+    let pending = receive_unity(&mut game.read, "task_update", false).await;
+    assert_eq!(pending["uid"], json!(attempt));
+    drop(tokio::time::timeout(std::time::Duration::from_secs(10), game.calls.recv()).await.unwrap().unwrap());
+    let error = receive_unity(&mut game.read, "task_update", true).await;
+    assert_eq!(error["status"], "FAILED_ON_GENERATION");
+    game.stop().await;
+
+    // Interrupted between the durable claim and the final receipt, with no accepted reply.
+    assert_eq!(db.sql().execute(
+        "UPDATE timeline_unity_player_tasks SET terminal_json='' WHERE request_id IN
+         (SELECT request_id FROM timeline_unity_retry_attempts WHERE attempt_id=?)",
+        [attempt.to_string()],
+    ).unwrap(), 1);
+    for _ in 0..2 {
+        let mut game = db.start_with_catalog(true).await;
+        game.send(request.clone()).await;
+        let receipt = receive_unity(&mut game.read, "task_update", false).await;
+        assert_eq!(receipt["status"], "CANCELLED", "{receipt}");
+        assert_eq!(receipt["uid"], json!(attempt));
+        assert_eq!(receipt["body"]["data"]["req_id"], request["req_id"]);
+        assert!(receipt["body"]["result"].get("segments").is_none());
+        assert!(game.calls.try_recv().is_err());
+        assert!(game.app.game_link().unwrap().observe_unity_retry().borrow().is_none());
+        game.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sandbox_explicit_retry_is_single_use_and_recovers_accepted_attempt() {
     let _lock = TEST_LOCK.lock().await;
     let db = Database::new();

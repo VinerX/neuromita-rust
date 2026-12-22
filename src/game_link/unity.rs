@@ -423,6 +423,13 @@ pub(crate) fn recover_committed_deliveries(timeline: &crate::timeline::SessionTi
         let frame = recovered_reply(stats, &route, RequestId(request), &fact).map_err(TimelineError::Storage)?;
         timeline.finish_unity_player_task(RequestId(request), &frame)?;
     }
+    // Only after committed replies have receipts can a remaining claim be
+    // classified as interrupted. A transport duplicate must never spend it again.
+    for (request, character, attempt) in timeline.interrupted_unity_retries()? {
+        let route = TaskRoute::new(&unity_id(request), character.as_str(), "answer");
+        let frame = route.frame(attempt, 1, "CANCELLED", json!({}), Some("Unity retry interrupted by restart"));
+        timeline.finish_unity_player_task(RequestId(request), &frame)?;
+    }
     Ok(())
 }
 
