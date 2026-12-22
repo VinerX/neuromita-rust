@@ -19,6 +19,44 @@ impl Failure {
 }
 
 impl Hub {
+    // Only the terminal holding this insertion may explicitly restart its latest failed turn.
+    pub(in crate::game_link::unity) fn retry_cartridge(
+        self: &Arc<Self>, connection: Uuid, api: &Arc<GameLinkServices>,
+        request: &str, failed: Uuid, insertion: &str,
+    ) -> Result<(), String> {
+        let mut state = self.state();
+        let id = request_identity(request);
+        let entry = state.lookup(connection, failed, api).ok_or("Cartridge task expired")?;
+        let Authority::Cartridge(scope) = &entry.access else { return Err("Not a cartridge".into()) };
+        let scope = *scope;
+        let session = entry.recipient;
+        let (_, turn) = state.cartridge_attempt.as_ref().filter(|(key, turn)| {
+            *key == id && turn.request == request && turn.player_insertion() == Some(insertion)
+        }).ok_or("Cartridge insertion changed")?;
+        if entry.uid != failed || state.uids.get(&failed) != Some(&id)
+            || entry.latest["status"] != "FAILED_ON_GENERATION"
+        {
+            return Err("Cartridge attempt unavailable".into());
+        }
+        let mut route = TaskRoute::new(&entry.latest["body"]["data"]["req_id"], &turn.character, &turn.event);
+        route.data["unity_retry_message_id"] = entry.latest["body"]["data"]["unity_retry_message_id"].clone();
+        let turn = turn.clone();
+        let State { requests, cartridges, .. } = &mut *state;
+        let entry = requests.get_mut(&id).expect("locked cartridge task");
+        let (_, generation) = cartridges.prepare(api, turn, &mut entry.receipt, Some(scope))?;
+        let attempt = Uuid::new_v4();
+        entry.uid = attempt;
+        entry.completed = None;
+        entry.latest = route.frame(attempt, 0, "PENDING", json!({}), None);
+        let frame = entry.frame(session);
+        state.uids.remove(&failed);
+        state.uids.insert(attempt, id);
+        state.owner(connection).expect("locked cartridge owner").send(frame);
+        tokio::spawn(self.clone().follow(api.clone(), Job::Cartridge(Box::new(generation)),
+            route, id, attempt, false, connection));
+        Ok(())
+    }
+
     // A reconnect may re-enable a manual retry, never create a new turn or replay an action.
     pub(in crate::game_link::unity) fn resume_retry(
         &self, connection: Uuid, api: &GameLinkServices, config: &GameLinkConfig, proof: RetryConfirmation,

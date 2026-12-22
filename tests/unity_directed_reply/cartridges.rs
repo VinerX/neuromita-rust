@@ -156,6 +156,70 @@ async fn dynamic_turn_handoff_uses_one_uid_and_never_acts_as_a_mita() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg(feature = "sqlite-system")]
+#[ignore = "Pair with CartridgeRetryPlayModeTests.Terminal"]
+async fn cartridge_terminal_play_mode() {
+    let _lock = TEST_LOCK.lock().await;
+    let root = crate::hardcore::Database::new();
+    let (app, game, mut calls) = setup_database(Some(&root.path())).await;
+    drop(game);
+    wait_for_disconnect(&app, 0).await;
+    eprintln!("UNITY_CARTRIDGE_PORT={}", app.game_link().unwrap().address().port());
+    let first = timeout(Duration::from_secs(180), calls.recv()).await.unwrap().unwrap();
+    let original = prompt_text(&first.0);
+    assert_eq!(original.matches("terminal-retry-probe").count(), 1);
+    drop(first);
+    let VirtualCall(messages, reply) = timeout(Duration::from_secs(35), calls.recv()).await.unwrap().unwrap();
+    assert_eq!(prompt_text(&messages), original);
+    reply.send(StructuredResponse::spoken("terminal-retry-result")).unwrap();
+    wait_for_disconnect(&app, 0).await;
+    assert!(calls.try_recv().is_err());
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_retry_requires_current_failed_attempt_and_commits_once() {
+    let _lock = TEST_LOCK.lock().await;
+    let (app, mut game, mut calls) = setup().await;
+    let request = card("probe", "active", "unique-terminal-input");
+    game.submit(&request, "PENDING").await;
+    drop(next_virtual(&mut calls).await);
+    let failed = game.status("FAILED_ON_GENERATION").await;
+    assert_eq!(failed["body"]["data"]["cartridge_retry_available"], true);
+    let retry = json!({"action":"retry_cartridge","req_id":request["req_id"],
+        "insertion":"active","failed":failed["uid"]});
+    for field in ["req_id", "insertion", "failed"] {
+        let mut stale = retry.clone();
+        stale[field] = json!(Uuid::new_v4());
+        assert_eq!(game.exchange(&stale).await["type"], "cartridge_retry_rejected");
+    }
+    assert!(calls.try_recv().is_err());
+    let pending = game.exchange(&retry).await;
+    assert_eq!(pending["status"], "PENDING", "{pending}");
+    assert_ne!(pending["uid"], failed["uid"]);
+    assert_eq!(pending["body"]["data"]["unity_retry_message_id"],
+        failed["body"]["data"]["unity_retry_message_id"]);
+    assert_eq!(game.exchange(&retry).await["type"], "cartridge_retry_rejected");
+    let VirtualCall(messages, reply) = next_virtual(&mut calls).await;
+    assert_eq!(prompt_text(&messages).matches("unique-terminal-input").count(), 1);
+    reply.send(StructuredResponse::spoken("unique-terminal-reply")).unwrap();
+    let done = game.status("SUCCESS").await;
+    assert_eq!(done["uid"], pending["uid"]);
+    assert_eq!(game.submit(&request, "SUCCESS").await["uid"], done["uid"]);
+    assert_eq!(game.exchange(&retry).await["type"], "cartridge_retry_rejected");
+    game.submit(&card("probe", "active", "next"), "PENDING").await;
+    let VirtualCall(messages, reply) = next_virtual(&mut calls).await;
+    let text = prompt_text(&messages);
+    assert_eq!(text.matches("unique-terminal-input").count(), 1);
+    assert_eq!(text.matches("unique-terminal-reply").count(), 1);
+    drop(reply);
+    game.status("FAILED_ON_GENERATION").await;
+    assert!(calls.try_recv().is_err());
+    drop(game);
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_cartridge_replay_is_bound_to_the_insertion_and_does_not_retry_an_actor() {
     let _lock = TEST_LOCK.lock().await;
     let (app, mut first, mut calls) = setup().await;
@@ -179,12 +243,25 @@ async fn failed_cartridge_replay_is_bound_to_the_insertion_and_does_not_retry_an
 
     let next = card("probe", "second-insertion", "second-input");
     second.submit(&next, "PENDING").await;
+    let stale = json!({"action":"retry_cartridge","req_id":request["req_id"],
+        "insertion":"first-insertion","failed":failed["uid"]});
+    assert_eq!(second.exchange(&stale).await["type"], "cartridge_retry_rejected");
     let VirtualCall(messages, reply) = next_virtual(&mut calls).await;
     let text = prompt_text(&messages);
     assert!(text.contains("second-input") && !text.contains("unaccepted-input"));
     second.submit(&request, "ABORTED").await;
     reply.send(StructuredResponse::spoken("new insertion")).unwrap();
     second.status("SUCCESS").await;
+    let mut npc = card("probe", "second-insertion", "NPC turn");
+    npc["sender"] = json!("Kind");
+    let pending = second.submit(&npc, "PENDING").await;
+    assert!(pending["body"]["data"]["unity_retry_message_id"].is_null());
+    drop(next_virtual(&mut calls).await);
+    let npc_failed = second.status("FAILED_ON_GENERATION").await;
+    assert!(npc_failed["body"]["data"]["cartridge_retry_available"].is_null());
+    let retry = json!({"action":"retry_cartridge","req_id":npc["req_id"],
+        "insertion":"second-insertion","failed":npc_failed["uid"]});
+    assert_eq!(second.exchange(&retry).await["type"], "cartridge_retry_rejected");
     assert!(calls.try_recv().is_err());
     drop(second);
     app.shutdown().await.unwrap();

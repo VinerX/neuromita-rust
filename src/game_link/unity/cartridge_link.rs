@@ -79,8 +79,12 @@ impl Cartridges {
         api: &GameLinkServices,
         turn: runtime::Turn,
         receipt: &mut runtime::Receipt,
+        expected: Option<Scope>,
     ) -> Result<(Scope, Generation), String> {
         let scope = Scope::capture(api)?;
+        if expected.is_some_and(|original| original != scope) {
+            return Err("Cartridge scope changed".into());
+        }
         let core = crate::runtime::current().map_err(|_| "Core unavailable")?;
         if !Arc::ptr_eq(&core.chat, &api.chat) || !Arc::ptr_eq(&core.timeline, &api.timeline) {
             return Err("Cartridge Core changed".into());

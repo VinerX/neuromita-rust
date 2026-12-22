@@ -80,6 +80,7 @@ impl Receipt {
     }
 }
 
+#[derive(Clone)]
 pub struct Turn {
     pub character: String,
     pub request: String,
@@ -124,6 +125,10 @@ fn prefix(text: &str, limit: usize) -> String {
 
 impl Turn {
     /// Called after checking the socket role and before Command::deserialize.
+    pub(super) fn player_insertion(&self) -> Option<&str> {
+        (self.event == "answer" && self.sender.eq_ignore_ascii_case("Player")).then_some(&self.token)
+    }
+
     pub fn decode(wire: &Value) -> Result<Option<Self>, String> {
         let name = wire["character"].as_str().unwrap_or_default();
         if wire["action"] != "create_task" || !CartridgeSession::recognizes(name) {

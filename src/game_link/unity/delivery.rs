@@ -151,6 +151,7 @@ struct State {
     retry: Option<retry::Failure>,
     games: Vec<Peer>,
     cartridges: cartridge_link::Cartridges,
+    cartridge_attempt: Option<(Uuid, cartridge_runtime::Turn)>,
     requests: HashMap<Uuid, Entry>,
     uids: HashMap<Uuid, Uuid>,
 }
@@ -380,13 +381,15 @@ impl Hub {
         // on a Hardcore frame would cause Unity to reject the whole turn.
         let retry_key = match &task {
             Submission::Actor(t) if t.kind == "answer" && t.is_player_reply() => route.data["req_id"].as_str(),
-            Submission::Cartridge(t) if t.event == "answer" => Some(t.request.as_str()),
+            Submission::Cartridge(t) if t.player_insertion().is_some() => Some(t.request.as_str()),
             _ => None,
         }.map(|id| format!("in:{}", id.trim()));
         let (access, job, durable) = match task {
             Submission::Actor(task) => self.prepare_actor(api, session, task, &wire, route)?,
             Submission::Cartridge(turn) => {
-                let (scope, generation) = state.cartridges.prepare(api, turn, &mut receipt)?;
+                let retained = turn.player_insertion().map(|_| turn.clone());
+                let (scope, generation) = state.cartridges.prepare(api, turn, &mut receipt, None)?;
+                state.cartridge_attempt = retained.map(|turn| (id, turn));
                 (
                     Authority::Cartridge(scope),
                     Job::Cartridge(Box::new(generation)),
@@ -611,7 +614,7 @@ impl Hub {
         let Some(entry) = state.requests.get_mut(&id) else {
             return;
         };
-        let frame = if entry.available(&api) {
+        let mut frame = if entry.available(&api) {
             outcome.publish(&api, &entry.access, &route, uid)
         } else {
             entry.revoked = true;
@@ -630,6 +633,14 @@ impl Hub {
         if durable && let Err(error) = finish_player_task(&api.timeline, RequestId(id), &frame) {
             tracing::warn!(%id, %error, "Unity delivery receipt could not be persisted");
         }
+        if state.cartridge_attempt.as_ref().is_some_and(|(key, _)| *key == id) {
+            if frame["status"] == "FAILED_ON_GENERATION" {
+                frame["body"]["data"]["cartridge_retry_available"] = json!(true);
+            } else {
+                state.cartridge_attempt = None;
+            }
+        }
+        let entry = state.requests.get_mut(&id).expect("locked Unity entry");
         let retry = if generation_failed && !entry.revoked
             && route.retry.is_some()
             && let Authority::Actor(access) = &entry.access

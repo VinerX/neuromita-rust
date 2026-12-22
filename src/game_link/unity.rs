@@ -52,6 +52,7 @@ enum Command {
         client_role: String,
         sandbox_retry: Option<RetryConfirmation>,
     },
+    RetryCartridge { req_id: String, failed: Uuid, insertion: String },
     GetSettings {},
     GetTaskStatus { task_uid: Uuid },
     GetMusicBeats(super::unity_music::Request),
@@ -232,6 +233,13 @@ impl Connection {
                     return send(tx, error(None, "ownership_denied", "game input owner required")).await;
                 }
                 super::unity_music::handle(request, beats, lease, tx).await
+            }
+            Command::RetryCartridge { req_id, failed, insertion } => {
+                match hub.retry_cartridge(lease.connection, api, &req_id, failed, &insertion) {
+                    Ok(()) => Ok(()),
+                    Err(reason) => send(tx, json!({"type":"cartridge_retry_rejected",
+                        "req_id":req_id,"failed":failed,"reason":reason})).await,
+                }
             }
             Command::GetSettings {} => {
                 let snapshot = api.settings.snapshot_all().map_err(io::Error::other)?;
