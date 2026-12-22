@@ -335,7 +335,12 @@ impl MessageHandler {
                         let query = LlmConversation::history_query(&context, &window, focus, tail, None);
                         use crate::knowledge::history_selection::{HistorySelection, Selection};
                         let mut trace = HistorySelection::new(history_policy, window.archived_count());
-                        let result = select_private_generation(&mut trace, &self.knowledge, &context, &window, &query, history_policy).await;
+                        let mut total_us = None;
+                        let result = crate::knowledge::history_selection::timed(&mut total_us,
+                            select_private_generation(&mut trace, |stage| record.retrieval_stage(Some(stage)),
+                                &self.knowledge, &context, &window, &query, history_policy)).await;
+                        trace.timing.total_us = total_us;
+                        record.retrieval_stage(None);
                         validate().await?;
                         if result.is_err() {
                             trace.outcome = Selection::Failed;

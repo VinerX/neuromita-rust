@@ -129,6 +129,11 @@ async fn native_private_rerank_matches_each_actor_prompt() {
         let trace = summary.history_selection.unwrap();
         assert_eq!(trace.outcome, Selection::Selected);
         assert!(trace.native_vectors);
+        let t = &trace.timing;
+        let stages = t.model_wait_us.unwrap_or_default() + t.query_us.unwrap()
+            + t.documents_us.unwrap() + t.rerank_us.unwrap();
+        assert!(stages <= t.total_us.unwrap());
+        eprintln!("native timing {t:?}");
         assert_eq!(trace.limit, 2);
         assert_eq!(trace.reranked, 3);
         assert_eq!(trace.candidates.len(), 3);

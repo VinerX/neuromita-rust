@@ -345,6 +345,7 @@ pub struct RequestSnapshot {
     pub streamed_text: Option<Arc<str>>,
     /// Request-local UI presentation. Not a committed Timeline event or accepted effect.
     pub tool_activity: Option<ToolActivity>,
+    pub retrieval_stage: Option<crate::knowledge::history_selection::RetrievalStage>,
     pub revision: u64,
     pub state: RequestState,
     pub dataset: DatasetCapture,

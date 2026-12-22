@@ -125,8 +125,14 @@ impl KnowledgeRuntime {
 
     /// Only a live native selection owns an indexed local worker. An injected
     /// provider (including a remote adapter) never qualifies by model name.
-    pub(super) async fn private_models(&self) -> Result<Option<PrivateModels<'_>>, EmbeddingError> {
-        let state = self.state.read().await;
+    pub(super) async fn private_models(&self, waiting: impl FnOnce()) -> Result<Option<PrivateModels<'_>>, EmbeddingError> {
+        let state = match self.state.try_read() {
+            Ok(state) => state,
+            Err(_) => {
+                waiting();
+                self.state.read().await
+            }
+        };
         if state.selection.is_none() {
             return Ok(None);
         }
@@ -226,8 +232,11 @@ mod tests {
         let readers = runtime.clone();
         let read = tokio::spawn(async move { readers.read().await.is_err() });
         let private = runtime.clone();
-        let private_read = tokio::spawn(async move { private.private_models().await.is_err() });
-        tokio::task::yield_now().await;
+        let (waiting, started) = tokio::sync::oneshot::channel();
+        let private_read = tokio::spawn(async move {
+            private.private_models(|| waiting.send(()).unwrap()).await.is_err()
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), started).await.unwrap().unwrap();
         assert!(!read.is_finished() && !private_read.is_finished());
         release.send(()).unwrap();
         worker.await.unwrap();
@@ -235,6 +244,12 @@ mod tests {
         let (failed, reason) = runtime.native_failure().unwrap();
         assert_eq!(failed, selected);
         assert!(reason.contains("cold failure"));
+    }
+
+    #[tokio::test]
+    async fn private_models_skip_wait_notification_when_ready() {
+        let runtime = KnowledgeRuntime::for_test(Arc::new(KnowledgeRetrieval::lexical()));
+        assert!(runtime.private_models(|| panic!("no model load")).await.unwrap().is_none());
     }
 
     #[tokio::test]

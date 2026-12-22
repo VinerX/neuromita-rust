@@ -4,6 +4,30 @@ use crate::settings::{HistoryGenerationMode, HistoryGenerationSettings};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetrievalStage {
+    WaitingForModels,
+    EmbeddingQuery,
+    EmbeddingDocuments,
+    Reranking,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RetrievalTiming {
+    pub total_us: Option<u64>,
+    pub model_wait_us: Option<u64>,
+    pub query_us: Option<u64>,
+    pub documents_us: Option<u64>,
+    pub rerank_us: Option<u64>,
+}
+
+pub(crate) async fn timed<T>(slot: &mut Option<u64>, work: impl Future<Output = T>) -> T {
+    let start = std::time::Instant::now();
+    let result = work.await;
+    *slot = Some(start.elapsed().as_micros().try_into().unwrap_or(u64::MAX));
+    result
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Selection {
     EmptyArchive,
@@ -45,6 +69,8 @@ pub struct HistorySelection {
     pub reranked: usize,
     pub outcome: Selection,
     pub candidates: Vec<Candidate>,
+    #[serde(default)]
+    pub timing: RetrievalTiming,
 }
 
 #[cfg(test)]
@@ -119,6 +145,7 @@ impl HistorySelection {
             reranked: 0,
             outcome: Selection::NoMatch,
             candidates: Vec::new(),
+            timing: RetrievalTiming::default(),
         }
     }
 

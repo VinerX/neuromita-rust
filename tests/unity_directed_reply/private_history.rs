@@ -77,6 +77,10 @@ async fn archived_evidence_stays_with_each_kind_owner() {
             assert_eq!(trace.mode, mode);
             assert_eq!(trace.outcome, Selection::Selected);
             assert_eq!(trace.archived, window.archived_count());
+            assert!(trace.timing.total_us.is_some());
+            assert!(trace.timing.model_wait_us.is_none());
+            assert!(trace.timing.query_us.is_none() && trace.timing.documents_us.is_none());
+            assert!(trace.timing.rerank_us.is_none());
             assert!(trace.candidates.iter().any(|row| row.history && row.id == past.event_id.0
                 && row.decision == Decision::Included));
             for row in trace.candidates.iter().filter(|row| row.history) {

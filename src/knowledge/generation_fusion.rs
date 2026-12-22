@@ -115,6 +115,7 @@ pub(crate) struct PrivateSelection {
 
 pub(crate) async fn select_private_generation(
     trace: &mut HistorySelection,
+    progress: impl Fn(super::history_selection::RetrievalStage),
     runtime: &super::runtime::KnowledgeRuntime,
     context: &crate::character::CharacterContext,
     window: &HistoryWindow,
@@ -150,7 +151,7 @@ pub(crate) async fn select_private_generation(
     };
     let combined = match policy.mode {
         HistoryGenerationMode::Vector | HistoryGenerationMode::Fusion => {
-            private_vectors::select(trace, runtime, retrieval, policy.mode == HistoryGenerationMode::Fusion).await?
+            private_vectors::select(trace, progress, runtime, retrieval, policy.mode == HistoryGenerationMode::Fusion).await?
         }
         HistoryGenerationMode::Keyword | HistoryGenerationMode::Fts => {
             let hits = private_lexical(trace, retrieval, policy.mode)?;

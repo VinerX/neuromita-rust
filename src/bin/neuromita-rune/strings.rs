@@ -34,6 +34,15 @@ pub fn chat_cancel() -> LocalizedText {
 pub fn chat_empty() -> LocalizedText {
     i18n("rune.chat.empty", "История пока пуста.")
 }
+pub fn retrieval_progress(stage: neuromita::knowledge::history_selection::RetrievalStage) -> LocalizedText {
+    use neuromita::knowledge::history_selection::RetrievalStage;
+    match stage {
+        RetrievalStage::WaitingForModels => i18n("rune.retrieval.time-waiting", "Ожидает модели памяти…"),
+        RetrievalStage::EmbeddingQuery => i18n("rune.retrieval.time-query", "Анализирует запрос…"),
+        RetrievalStage::EmbeddingDocuments => i18n("rune.retrieval.time-documents", "Ищет воспоминания…"),
+        RetrievalStage::Reranking => i18n("rune.retrieval.time-reranking", "Оценивает воспоминания…"),
+    }
+}
 pub fn chat_generating() -> LocalizedText {
     i18n("rune.chat.generating", "Генерация ответа…")
 }

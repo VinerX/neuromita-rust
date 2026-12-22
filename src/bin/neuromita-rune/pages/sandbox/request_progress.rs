@@ -6,6 +6,7 @@ use rune::{El, LoopSpec, Transition, col, el, row};
 
 fn phase_text(s: &State, phase: RequestPhase) -> String {
     match phase {
+        RequestPhase::Retrieving(stage) => s.t(strings::retrieval_progress(stage)),
         RequestPhase::Waiting => local(s,"Ожидает…","Waiting…"),
         RequestPhase::Thinking => local(s,"Думает…","Thinking…"),
         RequestPhase::Typing => local(s,"Печатает…","Typing…"),
@@ -33,7 +34,7 @@ pub(super) fn game_status(s: &State) -> Option<El> {
     let name = s.t(character_definition(request.character).name);
     Some(row().key("game-request-progress").w_full().items_center().gap(8.0)
         .child(label(name,12.0,700.0,"#FF8FC8").truncate())
-        .child(label(phase_text(s, request.phase),12.0,550.0,MUTED))
+        .child(label(phase_text(s, request.phase),12.0,550.0,MUTED).key("game-request-phase"))
         .child(dots()))
 }
 

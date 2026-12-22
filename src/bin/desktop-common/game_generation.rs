@@ -121,6 +121,7 @@ mod tests {
                     streamed_json: None,
                     streamed_text: None,
                     tool_activity: None,
+                    retrieval_stage: None,
                     dataset: Default::default(),
                     cancel_reason: None,
                     durable_resolution: None,

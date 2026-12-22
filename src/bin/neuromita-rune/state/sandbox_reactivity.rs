@@ -12,7 +12,7 @@ use rune::{Env, Runtime};
 fn request(id: u128, character: CharacterId, intent: TurnIntent, state: RequestState) -> RequestView {
     let metadata = RequestMetadata { id: RequestId(uuid::Uuid::from_u128(id)), character_id: character, source: RequestSource::Presenter, intent };
     RequestView { metadata: metadata.clone(), observation_error: None, snapshot: Arc::new(RequestSnapshot {
-        metadata, streamed_json: None, streamed_text: None, tool_activity: None, revision: 1,
+        metadata, streamed_json: None, streamed_text: None, tool_activity: None, retrieval_stage: None, revision: 1,
         state, dataset: DatasetCapture::default(), cancel_reason: None, durable_resolution: None,
     }) }
 }
@@ -475,6 +475,27 @@ fn stream_runtime(viewport: (f32,f32), scale: f32, count: usize) -> (Runtime<Sta
     rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(origin, snapshot(1, count as u64, vec![current.clone()], history)), tx));
     rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
     (rt, origin, current)
+}
+
+#[test]
+fn game_request_progress_tracks_retrieval_until_model_generation() {
+    use neuromita::knowledge::history_selection::RetrievalStage::*;
+    let (mut rt, origin, mut current) = stream_runtime((1120.0, 680.0), 1.0, 1);
+    current.metadata.source = RequestSource::Game(uuid::Uuid::new_v4());
+    let mut labels = std::collections::BTreeSet::new();
+    for (index, stage) in [Some(WaitingForModels), Some(EmbeddingQuery), Some(EmbeddingDocuments), Some(Reranking), None].into_iter().enumerate() {
+        let r = Arc::make_mut(&mut current.snapshot);
+        r.metadata = current.metadata.clone();
+        r.revision = 2 + index as u64;
+        r.retrieval_stage = stage;
+        let mut next = request_tick(rt.state.chat.conversation().snapshot().unwrap(), r.revision, vec![current.clone()]);
+        next.read_only = true;
+        next.hardcore = true;
+        rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(origin, next), tx));
+        frame(&mut rt);
+        let label = text(&rt, "game-request-phase").expect("visible progress");
+        assert!(!label.is_empty() && labels.insert(label), "{stage:?}");
+    }
 }
 
 #[test]

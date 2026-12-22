@@ -6,6 +6,7 @@ use std::sync::Arc;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::desktop) enum RequestPhase {
     Waiting, Thinking, Typing, TextReady, Voice, Accepting,
+    Retrieving(neuromita::knowledge::history_selection::RetrievalStage),
     VoiceFailed, TextFailed, InternalError, Stopped,
 }
 
@@ -109,7 +110,7 @@ impl RequestVisual {
             RequestState::Pending => (RequestPhase::Waiting, None),
             RequestState::Processing(stage) => (match stage {
                 ProcessingStage::GeneratingText if partial.is_some() => RequestPhase::Typing,
-                ProcessingStage::GeneratingText => RequestPhase::Thinking,
+                ProcessingStage::GeneratingText => r.retrieval_stage.map(RequestPhase::Retrieving).unwrap_or(RequestPhase::Thinking),
                 ProcessingStage::TextReady { .. } => RequestPhase::TextReady,
                 ProcessingStage::GeneratingVoice { .. } => RequestPhase::Voice,
                 ProcessingStage::Accepting { .. } => RequestPhase::Accepting,

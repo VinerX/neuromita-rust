@@ -153,6 +153,7 @@ impl RequestRecord {
             streamed_json: None,
             streamed_text: None,
             tool_activity: None,
+            retrieval_stage: None,
             dataset: DatasetCapture::default(),
             cancel_reason: None,
             durable_resolution: None,
@@ -216,6 +217,7 @@ impl RequestRecord {
             streamed_json: None,
             streamed_text: None,
             tool_activity: None,
+            retrieval_stage: None,
             dataset: inner.dataset.clone(),
             cancel_reason: inner.cancel_reason,
             durable_resolution: inner.snapshot.durable_resolution,
@@ -443,6 +445,7 @@ impl RequestRecord {
             streamed_json: None,
             streamed_text: None,
             tool_activity: None,
+            retrieval_stage: None,
             cancel_reason: inner.cancel_reason,
             dataset: inner.dataset.clone(),
             durable_resolution: Some(DurableRequestResolution::AcceptedElsewhere(event)),
@@ -642,6 +645,20 @@ impl RequestRecord {
             trace.prepared(&context);
         }
     }
+    pub(crate) fn retrieval_stage(&self, stage: Option<crate::knowledge::history_selection::RetrievalStage>) {
+        let mut inner = self.inner.lock().expect("request mutex poisoned");
+        if self.cancellation.is_cancelled() || inner.snapshot.retrieval_stage == stage
+            || !matches!(inner.snapshot.state, RequestState::Processing(ProcessingStage::GeneratingText))
+        {
+            return;
+        }
+        let mut snapshot = (*inner.snapshot).clone();
+        snapshot.revision += 1;
+        snapshot.retrieval_stage = stage;
+        inner.snapshot = Arc::new(snapshot);
+        self.updates.send_replace(Arc::clone(&inner.snapshot));
+    }
+
     pub(crate) fn history_selection(&self, selection: crate::knowledge::history_selection::HistorySelection) {
         if let Some(trace) = &mut self.inner.lock().expect("request mutex poisoned").trace {
             if let Some(context) = &mut trace.context_summary {
@@ -666,6 +683,7 @@ impl RequestRecord {
             streamed_json: inner.snapshot.streamed_json.clone(),
             streamed_text: inner.snapshot.streamed_text.clone(),
             tool_activity: inner.snapshot.tool_activity.clone(),
+            retrieval_stage: inner.snapshot.retrieval_stage,
             cancel_reason: inner.cancel_reason,
             dataset: inner.dataset.clone(),
             durable_resolution: inner.snapshot.durable_resolution,
@@ -1067,6 +1085,31 @@ mod tests {
         assert!(trace.transitions.iter().any(|transition| {
             transition.phase == EffectPhase::Accepting && transition.revision == snapshot.revision
         }));
+    }
+
+    #[test]
+    fn retrieval_progress_cannot_survive_cancellation_or_reactivate_a_request() {
+        use crate::knowledge::history_selection::RetrievalStage;
+        let registry = RequestRegistry::new(4);
+        let handle = registry.register(Box::new(request()), RequestId::new(),
+            TimelineAdmission { selection: selection(), context_epoch: 0 });
+        let record = Arc::clone(&handle.record);
+        let waiting = Some(RetrievalStage::WaitingForModels);
+        record.retrieval_stage(waiting);
+        assert!(handle.snapshot().retrieval_stage.is_none());
+        assert!(record.try_start().is_some());
+        record.retrieval_stage(waiting);
+        assert_eq!(handle.snapshot().retrieval_stage, waiting);
+        let revision = handle.snapshot().revision;
+        record.retrieval_stage(waiting);
+        assert_eq!(handle.snapshot().revision, revision);
+        record.retrieval_stage(None);
+        assert!(handle.snapshot().retrieval_stage.is_none());
+        record.retrieval_stage(Some(RetrievalStage::Reranking));
+        assert_eq!(handle.cancel(), CancelResult::Requested);
+        record.finish_cancelled();
+        record.retrieval_stage(waiting);
+        assert!(handle.snapshot().retrieval_stage.is_none());
     }
 
     #[test]

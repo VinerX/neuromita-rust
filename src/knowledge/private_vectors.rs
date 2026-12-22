@@ -6,11 +6,13 @@ use super::{
 };
 use crate::knowledge::{
     embedding::{EmbeddingError, EmbeddingPurpose},
+    history_selection::{RetrievalStage, timed},
     runtime::KnowledgeRuntime,
 };
 
 pub(super) async fn select(
     trace: &mut super::HistorySelection,
+    progress: impl Fn(RetrievalStage),
     runtime: &KnowledgeRuntime,
     retrieval: GenerationRetrieval<'_>,
     fusion: bool,
@@ -39,18 +41,24 @@ pub(super) async fn select(
         .iter()
         .map(|record| record.content.as_str())
         .chain(messages.iter().map(|message| message.content.as_str()));
-    let native = runtime.private_models().await?;
+    let mut waiting = None;
+    let native = runtime.private_models(|| {
+        waiting = Some(std::time::Instant::now());
+        progress(RetrievalStage::WaitingForModels);
+    }).await;
+    trace.timing.model_wait_us = waiting.map(|start| start.elapsed().as_micros().try_into().unwrap_or(u64::MAX));
+    let native = native?;
     trace.native_vectors = native.is_some();
     let mut scores = if let Some(models) = &native {
         let encoder = models.encoder();
         let space = encoder.space().clone();
-        let vector = encoder
-            .embed(EmbeddingPurpose::Query, query.to_owned())
-            .await?;
+        progress(RetrievalStage::EmbeddingQuery);
+        let vector = timed(&mut trace.timing.query_us,
+            encoder.embed(EmbeddingPurpose::Query, query.to_owned())).await?;
         vector.ensure_space(&space)?;
-        let vectors = encoder
-            .embed_documents(documents.map(str::to_owned).collect())
-            .await?;
+        progress(RetrievalStage::EmbeddingDocuments);
+        let vectors = timed(&mut trace.timing.documents_us,
+            encoder.embed_documents(documents.map(str::to_owned).collect())).await?;
         if vectors.len() != admitted.len() + messages.len() || encoder.space() != &space {
             return Err(GenerationFusionError::InvalidEvidence);
         }
@@ -97,7 +105,9 @@ pub(super) async fn select(
     trace.capture(&combined);
     if let Some((model, policy)) = reranker.filter(|_| !combined.is_empty()) {
         let count = policy.limit.min(combined.len());
-        crate::knowledge::reranking::rerank_prefix(model, query, &mut combined, policy).await?;
+        progress(RetrievalStage::Reranking);
+        timed(&mut trace.timing.rerank_us,
+            crate::knowledge::reranking::rerank_prefix(model, query, &mut combined, policy)).await?;
         trace.reranked = count;
         trace.reordered(&combined);
         tracing::info!(

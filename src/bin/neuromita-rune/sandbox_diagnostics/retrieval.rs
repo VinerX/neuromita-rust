@@ -77,6 +77,23 @@ fn selection_text(s: &State, trace: &neuromita::knowledge::history_selection::Hi
         let method = if trace.native_vectors { s.t(i18n("rune.retrieval.vector", "Векторы")) } else { s.t(i18n("rune.retrieval.trigrams", "Символьные триграммы")) };
         let _ = write!(text, "  ·  {method}");
     }
+    let t = &trace.timing;
+    let unit = s.t(neuromita::localization::i18n("rune.retrieval.time-unit", "мс"));
+    let stages = [
+        (s.t(neuromita::localization::i18n("rune.retrieval.time-total", "Поиск всего")), t.total_us),
+        (s.t(neuromita::localization::i18n("rune.retrieval.time-ready", "Ожидание моделей")), t.model_wait_us),
+        (s.t(neuromita::localization::i18n("rune.retrieval.time-encoding", "Эмбеддинг запроса")), t.query_us),
+        (s.t(neuromita::localization::i18n("rune.retrieval.time-batch", "Эмбеддинги записей")), t.documents_us),
+        (s.t(neuromita::localization::i18n("rune.retrieval.time-rerank", "Повторное ранжирование")), t.rerank_us),
+    ];
+    let mut first = true;
+    for (name, value) in stages {
+        if let Some(us) = value {
+            let separator = if first { "\n" } else { "  ·  " };
+            let _ = write!(text, "{separator}{name} {:.2} {unit}", us as f64 / 1000.0);
+            first = false;
+        }
+    }
     let mut rows = Vec::new();
     for (index, row) in trace.candidates.iter().enumerate() {
         let source = if row.history { s.t(i18n("rune.retrieval.history", "История")) } else { s.t(i18n("rune.retrieval.memory", "Память")) };
@@ -203,13 +220,19 @@ mod tests {
             mode: neuromita::settings::HistoryGenerationMode::Fusion,
             active_limit: 10, archived: 17, limit: 1, reranked: 2, native_vectors: true,
             outcome: Selection::Selected,
+            timing: RetrievalTiming { total_us: Some(12340), rerank_us: Some(1020), ..Default::default() },
             candidates: vec![Candidate {
                 id, history: true, vector: Some(4), keyword: None, fts: Some(2),
                 initial_rank: 2, initial_score: 0.125, final_score: 0.7,
                 decision: Decision::Included,
             }],
         };
-        let (_, rows) = selection_text(&State::fixture(), &trace);
+        let (summary, rows) = selection_text(&State::fixture(), &trace);
+        assert!(summary.contains("12.34") && summary.contains("1.02"));
+        let mut old = serde_json::to_value(&trace).unwrap();
+        old.as_object_mut().unwrap().remove("timing");
+        let old: HistorySelection = serde_json::from_value(old).unwrap();
+        assert!(old.timing.total_us.is_none());
         let (title, text) = &rows[0];
         assert!(title.contains(&id.to_string()));
         assert!(text.contains("#2 (0.12500) → #1 (0.70000)"));

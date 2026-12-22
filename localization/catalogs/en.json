@@ -3460,6 +3460,46 @@
     "source": "Позиция и оценка до и после повторного ранжирования. Ниже — фрагменты сохранённого запроса.",
     "translation": "Rank and score before and after reranking. Retained prompt excerpts follow."
   },
+  "rune.retrieval.time-waiting": {
+    "source": "Ожидает модели памяти…",
+    "translation": "Waiting for memory models…"
+  },
+  "rune.retrieval.time-query": {
+    "source": "Анализирует запрос…",
+    "translation": "Encoding query…"
+  },
+  "rune.retrieval.time-documents": {
+    "source": "Ищет воспоминания…",
+    "translation": "Searching memories…"
+  },
+  "rune.retrieval.time-reranking": {
+    "source": "Оценивает воспоминания…",
+    "translation": "Reranking memories…"
+  },
+  "rune.retrieval.time-total": {
+    "source": "Поиск всего",
+    "translation": "Total retrieval"
+  },
+  "rune.retrieval.time-ready": {
+    "source": "Ожидание моделей",
+    "translation": "Model wait"
+  },
+  "rune.retrieval.time-encoding": {
+    "source": "Эмбеддинг запроса",
+    "translation": "Query embedding"
+  },
+  "rune.retrieval.time-batch": {
+    "source": "Эмбеддинги записей",
+    "translation": "Document embeddings"
+  },
+  "rune.retrieval.time-rerank": {
+    "source": "Повторное ранжирование",
+    "translation": "Reranking"
+  },
+  "rune.retrieval.time-unit": {
+    "source": "мс",
+    "translation": "ms"
+  },
   "rune.retrieval.session": {
     "source": "Сессия",
     "translation": "Session"

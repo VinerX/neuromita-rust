@@ -2883,6 +2883,7 @@ mod api_acceptance {
                 "history_selection":{
                     "mode":"fusion","active_limit":5,"archived":12,"limit":1,
                     "native_vectors":true,"reranked":2,"outcome":"Selected",
+                    "timing":{"total_us":2501310,"model_wait_us":1995000,"query_us":50200,"documents_us":201000,"rerank_us":250000},
                     "candidates":[
                         {"id":uuid::Uuid::new_v4(),"history":true,"vector":2,"keyword":1,"fts":null,
                          "initial_rank":2,"initial_score":0.031,"final_score":0.78,"decision":"Included"},
