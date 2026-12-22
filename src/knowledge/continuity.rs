@@ -32,11 +32,16 @@ pub(crate) struct Topic {
 }
 
 #[derive(Default)]
-pub(crate) struct MailboxTopic(Option<(EventId, Topic)>);
+pub(crate) struct MailboxTopic(std::collections::BTreeMap<crate::timeline::domain::ActorKey, (EventId, Topic)>);
 
 impl MailboxTopic {
-    pub fn accept(&mut self, response: EventId, topic: Option<Topic>) {
-        self.0 = topic.map(|topic| (response, topic));
+    pub fn accept(&mut self, turn: TimelineTurn, response: EventId, topic: Option<Topic>) {
+        self.0.retain(|_, (_, prior)| prior.turn.selection == turn.selection);
+        if let Some(topic) = topic {
+            self.0.insert(turn.owner, (response, topic));
+        } else {
+            self.0.remove(&turn.owner);
+        }
     }
 
     pub fn prepare(
@@ -65,7 +70,7 @@ impl MailboxTopic {
             next.question = Some((target, 0));
             return next;
         }
-        let Some((accepted, prior)) = &self.0 else {
+        let Some((accepted, prior)) = self.0.get(&turn.owner) else {
             return next;
         };
         if prior.policy != policy

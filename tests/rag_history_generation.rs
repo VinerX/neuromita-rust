@@ -2848,6 +2848,70 @@ async fn followup_uses_original_question_for_new_facts_within_the_authorized_tai
     app.shutdown().await.unwrap();
 }
 
+#[cfg(feature = "sqlite-system")]
+#[tokio::test]
+async fn graph_topic_does_not_resume_after_roundtrip_to_a_checkpoint_fork() {
+    use neuromita::{
+        api::CharacterApi,
+        memory::{MemoryCommand, MemoryRelation},
+        timeline::{
+            TimelineConfig,
+            domain::{BranchId, EventDraft, EventKind, SessionId, TimelineRepository},
+            storage::SqliteTimelineRepository,
+        },
+    };
+    let _lock = ONE_APP.lock().await;
+    let database = std::env::temp_dir().join(format!("graph-fork-{}.db", uuid::Uuid::new_v4()));
+    let (session, root, child) = (SessionId::new(), BranchId::new(), BranchId::new());
+    {
+        let mut repo = SqliteTimelineRepository::open(&database).unwrap();
+        repo.create_session(session, root).unwrap();
+        let mut checkpoint = EventDraft::new(EventKind::Checkpoint);
+        checkpoint.payload.insert("snapshot".into(), serde_json::json!({"state": "before"}));
+        let id = checkpoint.id;
+        repo.append(root, 0, "checkpoint", serde_json::json!({}), vec![checkpoint]).unwrap();
+        repo.fork(root, id, child).unwrap();
+    }
+    let (tx, mut calls) = mpsc::unbounded_channel();
+    let mut application = config(tx);
+    application.timeline = TimelineConfig::Sqlite { database: database.clone(), session, root };
+    let app = ApplicationLifecycle::start(application).await.unwrap();
+    let actor = CharacterId::Kind;
+    let owner = CharacterApi::get(actor).unwrap();
+    owner.edit_memories(owner.memories().await.unwrap(), vec![
+        MemoryCommand::LinkEntities(MemoryRelation {
+            subject: "Zircon".into(), predicate: "near".into(), object: "Amber".into(),
+        }),
+    ]).await.unwrap();
+    SettingsApi::edit::<HistoryGenerationSettings>(|s| {
+        s.mode = HistoryGenerationMode::Keyword;
+        s.active_messages = 32;
+        s.query_tail = Some(HistoryQueryTail { messages: 0, ..Default::default() });
+    }).unwrap();
+    for (index, (text, expected)) in [
+        ("Zircon", true), ("Go on", true), ("Tell me more", false), ("Zircon", true),
+    ].into_iter().enumerate() {
+        if index == 2 {
+            let other = app.select_timeline_branch(child, app.timeline_selection()).unwrap();
+            assert_eq!(other.branch_id, child);
+            app.select_timeline_branch(root, other).unwrap();
+        }
+        let cue = ChatApi::publish_message(actor, UserInput::new(text.into()).unwrap()).unwrap();
+        let request = ChatApi::reply(ReplyRequest::new(actor, cue, RequestSource::Presenter)).unwrap();
+        let call = next_call(&mut calls).await;
+        let evidence = call.input.prepared_knowledge.as_deref().unwrap_or_default();
+        assert_eq!(evidence.contains("Zircon -> near -> Amber"), expected, "{index}: {evidence}");
+        call.reply.send("OK".into()).unwrap();
+        let done = timeout(Duration::from_secs(5), request.wait()).await.unwrap().unwrap();
+        assert!(matches!(done.state, RequestState::Finished(RequestOutcome::Success(_))));
+    }
+    drop(owner);
+    app.shutdown().await.unwrap();
+    for suffix in ["", "-shm", "-wal"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", database.display()));
+    }
+}
+
 #[tokio::test]
 async fn graph_followups_share_the_record_budget_and_stop_on_reselection() {
     use neuromita::{

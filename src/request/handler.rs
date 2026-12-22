@@ -237,6 +237,7 @@ impl MessageHandler {
             character: Some(record.snapshot().metadata.character_id),
             volume: voice_settings.volume,
         });
+        let turn = context.turn;
         let acceptance = AcceptanceContext {
             anchor: context.anchor,
             intent: context.focus.intent,
@@ -329,16 +330,24 @@ impl MessageHandler {
                         };
                         validate().await?;
                         let window = HistoryWindow::capture(&context.view, focus, usize::from(history_policy.active_messages));
+                        if history_policy.continuity.enabled
+                            && let TurnIntent::Reply(target) = context.focus.intent
+                        {
+                            topic = Some(mailbox.lock().expect("topic mailbox").prepare(
+                                context.turn, history_policy, &context.view, target,
+                            ));
+                        }
+                        let question = topic.as_ref().and_then(|topic| topic.previous_question());
                         let tail = history_policy.query_tail.unwrap_or(crate::settings::HistoryQueryTail {
                             messages: 0, ..Default::default()
                         });
-                        let query = LlmConversation::history_query(&context, &window, focus, tail, None);
+                        let query = LlmConversation::history_query(&context, &window, focus, tail, question);
                         use crate::knowledge::history_selection::{HistorySelection, Selection};
                         let mut trace = HistorySelection::new(history_policy, window.archived_count());
                         let mut total_us = None;
                         let result = crate::knowledge::history_selection::timed(&mut total_us,
                             select_private_generation(&mut trace, |stage| record.retrieval_stage(Some(stage)),
-                                &self.knowledge, &context, &window, &query, history_policy)).await;
+                                &self.knowledge, &context, &window, &query, history_policy, topic.as_mut())).await;
                         trace.timing.total_us = total_us;
                         record.retrieval_stage(None);
                         validate().await?;
@@ -727,9 +736,7 @@ impl MessageHandler {
         {
             Ok(response) => {
                 let event_id = response.event_id;
-                if exact.is_none() {
-                    mailbox.lock().expect("topic mailbox").accept(event_id, topic);
-                }
+                mailbox.lock().expect("topic mailbox").accept(turn, event_id, topic);
                 self.finish_dataset_outcome(
                     &record,
                     &capture,

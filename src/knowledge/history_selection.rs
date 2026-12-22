@@ -175,6 +175,20 @@ impl HistorySelection {
             .collect();
     }
 
+    pub(super) fn append_retained(&mut self, hits: &[FusedHit]) {
+        if hits.is_empty() { return; }
+        let mut fresh = std::mem::take(&mut self.candidates);
+        self.capture(hits);
+        for row in &mut self.candidates {
+            row.initial_rank += fresh.len();
+            row.vector = None;
+            row.keyword = None;
+            row.fts = None;
+        }
+        fresh.append(&mut self.candidates);
+        self.candidates = fresh;
+    }
+
     pub(super) fn reordered(&mut self, hits: &[FusedHit]) {
         let mut original = std::mem::take(&mut self.candidates)
             .into_iter()

@@ -18,6 +18,56 @@ fn policy(mode: HistoryGenerationMode) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn followups_retain_only_the_addressed_kind_owners_archive() {
+    use neuromita::knowledge::history_selection::Decision;
+    let _lock = TEST_LOCK.lock().await;
+    let db = Database::new();
+    let mut game = db.start().await;
+    let (a, b) = game.pair().await;
+    let actors = [(&a, "AlphaPrivate", "BetaPrivate"), (&b, "BetaPrivate", "AlphaPrivate")];
+    let previous = SettingsApi::snapshot::<HistoryGenerationSettings>().unwrap();
+    let mut settings = previous.value;
+    settings.active_messages = 1;
+    settings.mode = HistoryGenerationMode::Keyword;
+    settings.continuity.enabled = true;
+    settings.query_tail = Some(neuromita::settings::HistoryQueryTail { messages: 0, ..Default::default() });
+    SettingsApi::replace(previous.revision, settings).unwrap();
+    for (question, expected) in [
+        ("start", false), ("quartz", true), ("А дальше?", true),
+        ("unrelated", false), ("А дальше?", false),
+    ] {
+        for (actor, own, foreign) in actors {
+            let request = player(actor, 0, question);
+            let (task, call) = game.begin(&request).await;
+            let input = &call.context;
+            let evidence = input.prepared_knowledge.as_deref().unwrap_or_default();
+            assert!(!evidence.contains(foreign));
+            assert_eq!(evidence.contains(own), expected, "{question}: {evidence}");
+            let summary = game.app.presenter().chat.latest_diagnostic_view(input.character_id)
+                .unwrap().context.unwrap();
+            assert_eq!(summary.owner, Some(input.actor_key()));
+            let trace = summary.history_selection.unwrap();
+            for row in trace.candidates.iter().filter(|row| row.history) {
+                assert_eq!(row.decision == Decision::Included,
+                    evidence.contains(&format!("event={} ", row.id)));
+            }
+            if question != "start" {
+                let past = input.view.messages().into_iter().find(|m| m.content.contains(own)).unwrap();
+                assert_eq!(trace.candidates.iter().any(|row|
+                    row.history && row.id == past.event_id.0 && row.decision == Decision::Included),
+                    expected);
+                if expected {
+                    assert!(input.history_window.as_ref().unwrap().is_archived(past.event_id));
+                }
+            }
+            let answer = if question == "start" { format!("quartz {own}") } else { "OK".into() };
+            game.finish_turn(&request, &task, call, &answer).await;
+        }
+    }
+    game.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn archived_evidence_stays_with_each_kind_owner() {
     let _lock = TEST_LOCK.lock().await;
     let db = Database::new();
