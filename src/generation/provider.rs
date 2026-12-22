@@ -54,6 +54,7 @@ pub struct GenerationRequest {
     pub history_window: Option<HistoryWindow>,
     pub tools: ToolSettings,
     pub image_descriptions: bool,
+    pub timing: crate::settings::DialogueTiming,
     pub history_image_keep_recent: u8,
     pub model_memory_policy: ModelMemoryAddPolicy,
     pub assets: Option<Arc<crate::timeline::storage::assets::TimelineAssetStore>>,
@@ -76,6 +77,7 @@ impl GenerationRequest {
             tools: ToolSettings::default(),
             assets: None,
             image_descriptions: false,
+            timing: Default::default(),
             history_image_keep_recent: crate::generation_contract::DEFAULT_RECENT_IMAGES,
             model_memory_policy: ModelMemoryAddPolicy::Ordinary,
         }
@@ -84,6 +86,11 @@ impl GenerationRequest {
     /// Capture the model-write policy with this request, never from mutable global state.
     pub fn with_model_memory_policy(mut self, policy: ModelMemoryAddPolicy) -> Self {
         self.model_memory_policy = policy;
+        self
+    }
+
+    pub fn with_timing(mut self, timing: crate::settings::DialogueTiming) -> Self {
+        self.timing = timing;
         self
     }
 
@@ -139,6 +146,7 @@ pub struct GenerationInput {
     pub prepared_knowledge: Option<String>,
     pub history_window: Option<HistoryWindow>,
     pub tool_history: Vec<PromptMessage>,
+    pub(crate) timing: crate::settings::DialogueTiming,
     pub(crate) history_image_keep_recent: u8,
     pub(crate) vision_text: Option<HashMap<crate::identity::EventId, String>>,
     pub(crate) image_target: Option<crate::timeline::domain::ImageDescriptionTarget>,
@@ -345,6 +353,7 @@ impl ResponseGenerator {
             turn_time: super::turn_context::local_now(),
             image_target: image_target.filter(|_| vision_text.is_none()),
             vision_text,
+            timing: request.timing,
             history_image_keep_recent: request.history_image_keep_recent,
             context: request.context,
             prompt: request.prompt,

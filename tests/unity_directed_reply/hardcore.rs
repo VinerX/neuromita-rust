@@ -495,6 +495,38 @@ impl Game {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exact_actor_aftermath_reaches_gemini_without_borrowing_sibling_effects() {
+    let _lock = TEST_LOCK.lock().await;
+    let db = Database::new();
+    let mut game = db.start().await;
+    let run = game.ironman().await;
+    let actor = binding(&run, "kind-1");
+    game.ok("hardcore_actor_bind", actor.clone()).await;
+    let mut frame = turn(&actor, 0);
+    let parts = ["Комната 🏠", "", "[Recent Effect Aftermath]OwnMarker[/Recent Effect Aftermath]",
+        "[Recent Cognitive Effect Changes]EndedMarker[/Recent Cognitive Effect Changes]",
+        "rules", "catalog", "capabilities", "intents", "observation"];
+    let sizes = parts.map(str::len);
+    frame["context"]["exact_gameplay_context"] = json!(parts.concat());
+    frame["context"]["exact_section_bytes_v2"] = json!(sizes);
+    frame["context"]["exact_section_bytes_v1"] = json!([sizes[0],sizes[1]+sizes[2],sizes[3],sizes[4],sizes[5],sizes[6],sizes[7],sizes[8]]);
+    frame["context"]["cognitive_effect_aftermath"] = json!([{"prompt_text":"SiblingMarker"}]);
+    let (id, call) = game.begin(&frame).await;
+    let payload = super::local_gemini_payload(call.context).await;
+    let system = payload["systemInstruction"].to_string();
+    assert_eq!(system.matches("OwnMarker").count(), 1);
+    assert_eq!(system.matches("[Recent Effect Aftermath]").count(), 1);
+    assert!(!payload.to_string().contains("SiblingMarker"));
+    assert!(payload["contents"].to_string().contains("EndedMarker"));
+    assert!(!payload["contents"].to_string().contains("OwnMarker"));
+    call.reply.send(std::sync::Arc::from("synthetic response")).unwrap();
+    let reply = receive_unity(&mut game.read, "task_update", true).await;
+    assert_eq!(reply["uid"], id);
+    assert_eq!(reply["status"], "SUCCESS");
+    game.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn player_gift_retries_only_the_decision_and_keeps_the_next_turn_independent() {
     let _lock = TEST_LOCK.lock().await;
     let db = Database::new();

@@ -1729,6 +1729,7 @@ async fn model_memory_settings_capture_policy_through_live_generation() {
     assert!(schemas[0]["properties"]["memory_add"].is_object());
     let system = incoming.body["systemInstruction"]["parts"].to_string();
     assert_eq!(system.matches("[First Encounter]").count(), 1);
+    assert!(!system.contains("Time since last message:"));
     assert_eq!(system.matches("[Current State]").count(), 1);
     assert!(system.contains("Responding character: Crazy"));
     assert!(system.contains("Latest speaker: Player"));
@@ -1757,6 +1758,8 @@ async fn model_memory_settings_capture_policy_through_live_generation() {
     let pending_provider_call = server.next().await;
     let system = pending_provider_call.body["systemInstruction"]["parts"].to_string();
     assert!(!system.contains("[First Encounter]"));
+    assert_eq!(system.matches("Time since last message:").count(), 1);
+    assert!(!system.contains("Return behavior:"));
     assert_eq!(system.matches("[Current Dialogue Turn]").count(), 1);
     assert_eq!(system.matches("[Current State]").count(), 1);
     SettingsApi::edit::<MemorySettings>(|value| value.model_add_dedup_enabled = false).unwrap();

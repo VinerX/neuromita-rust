@@ -507,6 +507,7 @@ impl MessageHandler {
                     tools.max_depth = 0;
                 }
                 let request = GenerationRequest::new(context, preset, selected)
+                    .with_timing(settings.values.dialogue.timing)
                     .with_image_history(
                         exact.is_none() && settings.values.dialogue.image_inline_description,
                         settings.values.dialogue.history_image_keep_recent,

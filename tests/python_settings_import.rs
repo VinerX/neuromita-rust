@@ -39,6 +39,21 @@ fn baseline() -> StoredSettings {
 }
 
 #[test]
+fn python_dialogue_timing_preserves_independent_switches_and_threshold() {
+    let current = baseline();
+    let bytes = source(json!({
+        "CURRENT_STATE_GAP_ENABLED": false, "HISTORY_TIME_GAP_MARKERS": "no",
+        "HISTORY_TIME_GAP_MIN_MINUTES": "120"
+    }));
+    let preview = PythonSettingsMigration.preview(&bytes, &current).unwrap();
+    let mut desired = current.settings.clone();
+    desired.dialogue.timing = neuromita::settings::DialogueTiming {
+        current_gap: false, history_markers: false, minimum_minutes: 120
+    };
+    assert_eq!(preview.transfer.stored().settings, desired);
+}
+
+#[test]
 fn python_search_limits_and_voice_switches_preserve_provider_and_retrieval_mode() {
     use neuromita::settings::{HistoryGenerationMode, HistoryQueryRole, HistoryQueryTail};
     let mut current = baseline();

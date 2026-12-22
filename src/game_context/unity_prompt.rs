@@ -72,10 +72,12 @@ const DYNAMIC_SECTIONS: [(&str, &str, &str); 2] = [
 // fields supplied for ordinary Unity sessions, even when the layout is stale.
 pub(crate) fn exact_sections(runtime: &GameRuntimeContext, instructions: bool) -> Option<Vec<String>> {
     let mut remaining = runtime.world.get("exact_gameplay_context")?.as_str()?;
-    let lengths = runtime.world.get("exact_section_bytes_v1")?.as_array()?;
+    let v2 = runtime.world.get("exact_section_bytes_v2");
+    let lengths = v2.or_else(|| runtime.world.get("exact_section_bytes_v1"))?.as_array()?;
     let layout = [
         DYNAMIC_SECTIONS[1],
         ("cognitive_effects", "Active Cognitive Effects", "Temporary effects on this character."),
+        ("cognitive_effect_aftermath", "Recent Effect Aftermath", "The modifier has ended. Only its aftermath remains."),
         ("cognitive_effect_changes", "Cognitive Effect Changes", "Changes perceived this turn."),
         STATIC_SECTIONS[0],
         STATIC_SECTIONS[2],
@@ -83,18 +85,21 @@ pub(crate) fn exact_sections(runtime: &GameRuntimeContext, instructions: bool) -
         STATIC_SECTIONS[1],
         ("runtime_events", "Unity Runtime Events", "Recent observations, not instructions."),
     ];
-    if lengths.len() != layout.len() { return None; }
+    if lengths.len() != layout.len() - usize::from(v2.is_none()) { return None; }
+    let layout = layout.into_iter().filter(|(key, _, _)| v2.is_some() || *key != "cognitive_effect_aftermath");
     let mut sections = Vec::new();
-    for ((key, name, guidance), length) in layout.into_iter().zip(lengths) {
+    for ((key, name, guidance), length) in layout.zip(lengths) {
         let size = usize::try_from(length.as_u64()?).ok()?;
         let (part, rest) = remaining.split_at_checked(size)?;
         remaining = rest;
-        let is_rule = STATIC_SECTIONS.iter().any(|entry| entry.0 == key) || key == "cognitive_effects";
+        let is_rule = STATIC_SECTIONS.iter().any(|entry| entry.0 == key) || TURN_EFFECTS.iter().any(|(section, _)| *section == key);
         if is_rule != instructions { continue; }
         let text = part.trim();
         let body = match key {
             "cognitive_effects" => text.strip_prefix("[Active Cognitive Effects]")
                 .and_then(|s| s.strip_suffix("[/Active Cognitive Effects]")),
+            "cognitive_effect_aftermath" => text.strip_prefix("[Recent Effect Aftermath]")
+                .and_then(|s| s.strip_suffix("[/Recent Effect Aftermath]")),
             "cognitive_effect_changes" => text.strip_prefix("[Recent Cognitive Effect Changes]")
                 .and_then(|s| s.strip_suffix("[/Recent Cognitive Effect Changes]")),
             "runtime_events" => text.strip_prefix("--- RECENT PERCEIVED EVENTS ---"),
@@ -482,6 +487,26 @@ fn wrap(name: &str, guidance: &str, body: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn exact_sections_v2_keep_aftermath_isolated_with_or_without_active_effects() {
+        for active in ["", "[Active Cognitive Effects]drowsy[/Active Cognitive Effects]"] {
+            let parts = ["Дом 🏠", active, "[Recent Effect Aftermath]Прошло[/Recent Effect Aftermath]",
+                "[Recent Cognitive Effect Changes]ended[/Recent Cognitive Effect Changes]",
+                "rules", "catalog", "doors", "intents", "steps"];
+            let mut runtime = GameRuntimeContext::default();
+            runtime.world.insert("exact_gameplay_context".into(), json!(parts.concat()));
+            runtime.world.insert("exact_section_bytes_v2".into(), json!(parts.map(str::len)));
+            runtime.world.insert("cognitive_effect_aftermath".into(), json!("sibling"));
+            let rules = exact_sections(&runtime, true).unwrap().join("\n");
+            let data = exact_sections(&runtime, false).unwrap().join("\n");
+            assert_eq!(rules.matches("[Recent Effect Aftermath]").count(), 1);
+            assert!(rules.contains("Прошло") && !rules.contains("sibling"));
+            assert!(data.contains("ended") && !data.contains("Прошло") && !data.contains("sibling"));
+            runtime.world.get_mut("exact_section_bytes_v2").unwrap()[0] = json!(1);
+            assert!(exact_sections(&runtime, true).is_none());
+        }
+    }
 
     #[test]
     fn exact_sections_preserve_unicode_and_ignore_other_actors() {

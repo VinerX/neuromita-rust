@@ -4498,6 +4498,12 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         assert!(rt.state.standard_number_enabled(Number::DialogueContinuations));
         assert!(!rt.state.standard_number_enabled(Number::GameMasterRepeat));
         assert!(!rt.state.settings.as_ref().unwrap().values.dialogue.image_inline_description);
+        click(&mut rt, "current-gap");
+        wait_for(&mut rt, &rx, |s| s.standard_editable() && !s.settings.as_ref().unwrap().values.dialogue.timing.current_gap);
+        click(&mut rt, "history-gap-minutes-up");
+        wait_for(&mut rt, &rx, |s| s.standard_editable() && s.settings.as_ref().unwrap().values.dialogue.timing.minimum_minutes == 61);
+        click(&mut rt, "history-gaps");
+        wait_for(&mut rt, &rx, |s| s.standard_editable() && !s.settings.as_ref().unwrap().values.dialogue.timing.history_markers);
         click(&mut rt, "image-description");
         wait_for(&mut rt, &rx, |s| s.standard_editable() && s.settings.as_ref().is_some_and(|v|
             v.values.dialogue.image_inline_description && v.persisted_revision == Some(v.revision)));
@@ -4509,7 +4515,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         click(&mut rt, "game-master-repeat-up");
         wait_for(&mut rt, &rx, |s| s.standard_editable() && s.settings.as_ref().unwrap().values.dialogue.game_master_repeat == 3);
         click(&mut rt, "dialogue-continuations-down");
-        let expected = DialogueSettings { history_image_keep_recent: 0, image_inline_description: true, roleplay_mode: RoleplayMode::Full, game_master_enabled: true, game_master_repeat: 3, automatic: false, minimum_rounds: 2, maximum_chain_turns: 25, maximum_continuations: 2 };
+        let expected = DialogueSettings { timing: neuromita::settings::DialogueTiming { current_gap: false, history_markers: false, minimum_minutes: 61 }, history_image_keep_recent: 0, image_inline_description: true, roleplay_mode: RoleplayMode::Full, game_master_enabled: true, game_master_repeat: 3, automatic: false, minimum_rounds: 2, maximum_chain_turns: 25, maximum_continuations: 2 };
         wait_for(&mut rt, &rx, |s| s.standard_editable() && s.settings.as_ref().is_some_and(|v| v.values.dialogue == expected && v.persisted_revision == Some(v.revision)));
         screenshots.capture_at(&mut rt, "dialogue-settings", Some("dialogue-automatic"));
         drop(rt); drop(rx);

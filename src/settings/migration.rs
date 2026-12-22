@@ -205,6 +205,20 @@ impl PythonSettingsMigration {
                         continue;
                     }
                 }
+                "CURRENT_STATE_GAP_ENABLED" => {
+                    proposed.settings.dialogue.timing.current_gap = python_bool(key, value)?;
+                }
+                "HISTORY_TIME_GAP_MARKERS" => {
+                    proposed.settings.dialogue.timing.history_markers = python_bool(key, value)?;
+                }
+                "HISTORY_TIME_GAP_MIN_MINUTES" => {
+                    let Some(minutes) = python_u64(value, key, "expected whole minutes").ok()
+                        .and_then(|n| u32::try_from(n).ok()) else {
+                        skipped_keys.push(key.clone());
+                        continue;
+                    };
+                    proposed.settings.dialogue.timing.minimum_minutes = minutes;
+                }
                 "RAG_CONTINUITY_ENABLED" => {
                     proposed.settings.history_generation.continuity.enabled = python_bool(key, value)?;
                 }

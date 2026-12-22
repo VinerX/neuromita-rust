@@ -37,7 +37,7 @@ pub(super) fn number(s:&State,f:Number,title:String)->El{
 }
 fn dialogue_limit(s: &State, values: &AppSettings, field: Number, title: String) -> El {
     let (min, max, _) = field.bounds();
-    let title = format!("{title} ({min}–{max})");
+    let title = if max == u32::MAX { title } else { format!("{title} ({min}–{max})") };
     let control = col().w_full().child(number(s, field, title));
     let Some(read) = s.number_read(field) else { return control; };
     if !s.standard_editable() || !field.has_dialogue_draft(&read.editor.text, values) {
@@ -92,6 +92,13 @@ pub fn game(s:&State,v:&AppSettings)->El{
         ))
         .child(section(s,"game-dialogues",s.t(i18n("rune.controls.dialogues", "Диалоги")),s.t(i18n("rune.controls.dialogues-help", "Автоматические разговоры персонажей и продолжения.")),'\u{f086}',false,col().gap(8.0)
             .child(roleplay(s, v.dialogue.roleplay_mode))
+            .child(control_toggle(s, "current-gap", s.t(i18n("rune.controls.current-gap", "Время с прошлого сообщения")), Some(s.t(i18n("rune.controls.current-gap-help", "Мита узнает длительность паузы. После получаса она может отреагировать на возвращение игрока."))),
+                v.dialogue.timing.current_gap, true, StandardSurface::Dialogue,
+                ControlEdit::CurrentGap { observed: v.dialogue.timing.current_gap }))
+            .child(control_toggle(s, "history-gaps", s.t(i18n("rune.controls.history-gaps", "Паузы в истории")), Some(s.t(i18n("rune.controls.history-gaps-help", "Перед сообщениями игрока и событиями отмечаются паузы от часа. Ноль отключает отметки."))),
+                v.dialogue.timing.history_markers, true, StandardSurface::Dialogue,
+                ControlEdit::HistoryGaps { observed: v.dialogue.timing.history_markers }))
+            .child(dialogue_limit(s, v, Number::HistoryGapMinutes, s.t(i18n("rune.controls.history-gap-minutes", "Минимальная пауза в минутах"))))
             .child(control_toggle(s, "image-description", s.t(i18n("rune.controls.image-description", "Описания кадров в истории")),
                 Some(s.t(i18n("rune.controls.image-description-help", "Просить модель описать одиночный кадр. Мита сохранит описание для будущих разговоров. Оригинал останется в истории."))),
                 v.dialogue.image_inline_description, true, StandardSurface::Dialogue,

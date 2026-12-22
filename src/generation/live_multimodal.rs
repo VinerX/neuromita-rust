@@ -498,6 +498,7 @@ mod tests {
         let (messages, _) =
             super::super::conversation::project_history(view, view.observer(), None);
         LlmConversation {
+            last_message_ms: None,
             source_observer: view.observer(),
             target: messages.last().and_then(|message| message.source),
             current_observation: None,

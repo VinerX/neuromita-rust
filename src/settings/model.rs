@@ -607,7 +607,27 @@ impl Default for GameLinkSettings {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+pub struct DialogueTiming {
+    pub current_gap: bool,
+    pub history_markers: bool,
+    pub minimum_minutes: u32,
+}
+
+impl Default for DialogueTiming {
+    fn default() -> Self {
+        Self { current_gap: true, history_markers: true, minimum_minutes: 60 }
+    }
+}
+
+impl DialogueTiming {
+    fn is_default(&self) -> bool { *self == Self::default() }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct DialogueSettings {
+    #[serde(skip_serializing_if = "DialogueTiming::is_default")]
+    pub timing: DialogueTiming,
     pub image_inline_description: bool,
     pub history_image_keep_recent: u8,
     pub roleplay_mode: super::RoleplayMode,
@@ -622,6 +642,7 @@ pub struct DialogueSettings {
 impl Default for DialogueSettings {
     fn default() -> Self {
         Self {
+            timing: DialogueTiming::default(),
             image_inline_description: false,
             history_image_keep_recent: crate::generation_contract::DEFAULT_RECENT_IMAGES,
             roleplay_mode: super::RoleplayMode::Off,

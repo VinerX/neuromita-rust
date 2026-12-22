@@ -629,6 +629,46 @@ async fn local_gemini_payload(input: neuromita::generation::GenerationInput) -> 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dialogue_timing_reaches_the_provider_only_from_the_visible_branch() {
+    use neuromita::settings::{DialogueSettings, SettingsApi};
+    let _lock = TEST_LOCK.lock().await;
+    for enabled in [true, false] {
+        let (sent, mut calls) = mpsc::unbounded_channel();
+        let app = ApplicationLifecycle::start(config(sent)).await.unwrap();
+        SettingsApi::edit::<DialogueSettings>(|s| {
+            s.timing.current_gap = enabled;
+            s.timing.history_markers = enabled;
+        }).unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        for (text, hours, listener) in [
+            ("Earlier", 11u64, CharacterId::Kind),
+            ("I am going to sleep", 7, CharacterId::Kind),
+            ("PrivateMarker", 1, CharacterId::Crazy),
+        ] {
+            let mut item = ConversationMessage::new(text, ConversationSpeaker::Player, json!(text), [listener]);
+            item.occurred_at_unix_ms = now - hours * 3_600_000;
+            app.publish_conversation_message(app.timeline_selection(), item).unwrap();
+        }
+        let target = ChatApi::publish_message(CharacterId::Kind, UserInput::new("Back".into()).unwrap()).unwrap();
+        let handle = ChatApi::reply(ReplyRequest::new(CharacterId::Kind, target, RequestSource::Presenter)).unwrap();
+        let call = timeout(Duration::from_secs(5), calls.recv()).await.unwrap().unwrap();
+        let payload = local_gemini_payload(call.context).await;
+        let system = payload["systemInstruction"].to_string();
+        let body = payload["contents"].to_string();
+        assert!(!payload.to_string().contains("PrivateMarker"));
+        assert_eq!(system.contains("Time since last message: 7 hours"), enabled, "{system}");
+        assert_eq!(system.contains("Return behavior: this was a long absence"), enabled);
+        assert_eq!(body.matches("[Gap: 4 hours]").count(), usize::from(enabled));
+        assert!(!body.contains("[Gap: 7 hours]"));
+        assert!(!body.contains("Return behavior:"));
+        call.reply.send(Arc::from("Welcome back")).unwrap();
+        let finished = timeout(Duration::from_secs(5), handle.wait()).await.unwrap().unwrap();
+        assert!(matches!(finished.state, RequestState::Finished(RequestOutcome::Success(_))));
+        app.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unity_turn_context_is_private_and_expires_at_the_provider_boundary() {
     use tokio::{
         io::{AsyncWriteExt, BufReader},
@@ -692,6 +732,8 @@ async fn unity_turn_context_is_private_and_expires_at_the_provider_boundary() {
         let body = payload["contents"].to_string();
         let wire = payload.to_string();
         assert!(!wire.contains("SECRET"));
+        assert_eq!(system.matches("Time since last message:").count(), usize::from(turn > 0));
+        assert!(!system.contains("Return behavior:"));
         for marker in ["RulesMarker", "EffectMarker", "AfterMarker", "LoreMarker"] {
             assert_eq!(
                 system.matches(marker).count(),

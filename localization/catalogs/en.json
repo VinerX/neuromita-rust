@@ -3424,6 +3424,26 @@
     "source": "Мита может описывать жесты между звёздочками. Они видны в тексте и не озвучиваются.",
     "translation": "Mita can describe gestures between asterisks. They appear in the text and are omitted from speech."
   },
+  "rune.controls.current-gap": {
+    "source": "Время с прошлого сообщения",
+    "translation": "Time since the previous message"
+  },
+  "rune.controls.current-gap-help": {
+    "source": "Мита узнает длительность паузы. После получаса она может отреагировать на возвращение игрока.",
+    "translation": "Mita sees how long the pause lasted. After half an hour she may react to the player’s return."
+  },
+  "rune.controls.history-gaps": {
+    "source": "Паузы в истории",
+    "translation": "Pauses in history"
+  },
+  "rune.controls.history-gaps-help": {
+    "source": "Перед сообщениями игрока и событиями отмечаются паузы от часа. Ноль отключает отметки.",
+    "translation": "Mark pauses of at least one hour before player messages and events. Set zero to disable markers."
+  },
+  "rune.controls.history-gap-minutes": {
+    "source": "Минимальная пауза в минутах",
+    "translation": "Minimum pause in minutes"
+  },
   "rune.controls.image-description": {
     "source": "Описания кадров в истории",
     "translation": "Image descriptions in history"

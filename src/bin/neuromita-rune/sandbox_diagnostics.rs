@@ -184,7 +184,10 @@ fn section_style(name: &str, role: &str) -> Option<(Group, &'static str, char, &
         "Scene State" | "Character World Context" | "NeuroMita World State" | "MiSide World State" => (Group::Context, "world state", '\u{f015}', "#4ADE80"),
         "GROUP CONVERSATION" | "Multi-Character Environment" => (Group::Context, "participants", '\u{f500}', "#FBBF24"),
         "Character Environment" => (Group::Context, "runtime environment", '\u{f06c}', "#2DD4BF"),
-        "WORKING STATE" | "Current State" => (Group::Context, "working state", '\u{f017}', "#22D3EE"),
+        "Current State" if role == "system" => (Group::Context, "current time", '\u{f017}', "#22D3EE"),
+        "Current Dialogue Turn" if role == "system" => (Group::Context, "dialogue turn", '\u{f500}', "#FBBF24"),
+        "First Encounter" if role == "system" => (Group::Context, "first encounter", '\u{f007}', "#FBBF24"),
+        "WORKING STATE" => (Group::Context, "working state", '\u{f017}', "#22D3EE"),
         "Behavior State" => (Group::Context, "behavior state", '\u{f080}', "#F472B6"),
         "System State" => (Group::Context, "system state", '\u{f1e6}', "#38BDF8"),
         "Active Cognitive Effects" | "Recent Effect Aftermath" | "Cognitive Effect Changes" => (Group::Context, "cognitive effects", '\u{f06e}', "#F472B6"),
@@ -219,7 +222,7 @@ fn classify(role: &str, text: &str, current_input: bool) -> (Group, Option<Strin
     if text.starts_with("Unity action execution receipt") {
         return (Group::Context,None,BLUE,'\u{f46c}',"Unity runtime");
     }
-    if text.starts_with("Известное событие мира/игры") {
+    if history_body(text).starts_with("Известное событие мира/игры") {
         return (Group::History,Some("World".into()),GREEN,'\u{f0e7}',"history");
     }
     if role=="assistant" {
@@ -241,8 +244,18 @@ fn instruction_title(s:&State,text:&str)->String {
     preview
 }
 
+fn history_body(text: &str) -> &str {
+    let Some((duration, body)) = text.strip_prefix("[Gap: ").and_then(|v| v.split_once("] ")) else {
+        return text;
+    };
+    match duration.split_once(' ') {
+        Some((count, "hour" | "hours" | "day" | "days")) if count.parse::<u64>().is_ok() => body,
+        _ => text,
+    }
+}
+
 fn speaker(s:&State,text:&str,owner:CharacterId)->Option<(String,&'static str,char)> {
-    let head=marker(text)?;
+    let head=marker(history_body(text))?;
     let identity=head.strip_prefix("Собеседник: ").or_else(||head.strip_prefix("Interlocutor: "))?;
     let name=identity.split(" -> ").next()?.split(';').next()?.trim();
     if name.eq_ignore_ascii_case("player") {
@@ -630,10 +643,16 @@ mod tests {
         assert_eq!(classify("user","[LIVE GAME SNAPSHOT]\nWorld",false).0,Group::Context);
         assert_eq!(classify("assistant","[LONG-TERM MEMORY]\nFacts",false).0,Group::Context);
         assert_eq!(classify("system","[Behavior State]\nRested",false).0,Group::Context);
+        for header in ["[Current State]", "[Current Dialogue Turn]", "[First Encounter]", "[Recent Effect Aftermath]"] {
+            assert_eq!(classify("system", header, false).0, Group::Context);
+        }
         let state=State::fixture();
         assert_eq!(instruction_title(&state,"# Time awareness\nBody"),"Time awareness");
         assert_eq!(speaker(&state,"[Собеседник: Kind -> player] Привет",CharacterId::Kind).unwrap().0,state.t(character_definition(CharacterId::Kind).name));
         assert_eq!(classify("user","[Event] Door",false).0,Group::History);
+        assert_eq!(classify("user","[Gap: 2 hours] Известное событие мира/игры",false).1.as_deref(),Some("World"));
+        assert_eq!(speaker(&state,"[Gap: 1 day] [Interlocutor: World] Door",CharacterId::Kind).unwrap().0,"World");
+        assert_eq!(history_body("[Gap: unknown] Hello"),"[Gap: unknown] Hello");
         assert_eq!(classify("user","Unity action execution receipt: {}",false).0,Group::Context);
         assert_eq!(classify("user","hello",true).0,Group::Input);
         assert_eq!(classify("user","hello",false).0,Group::History);

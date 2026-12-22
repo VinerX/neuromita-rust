@@ -30,6 +30,7 @@ pub(crate) struct LlmMessage {
 }
 
 pub(crate) struct LlmConversation {
+    pub last_message_ms: Option<u64>,
     pub source_observer: CharacterId,
     pub source_anchor: ContextAnchor,
     pub target: Option<EventId>,
@@ -151,6 +152,15 @@ pub(crate) fn project_history_window(
     window: Option<&HistoryWindow>,
     current_observation: Option<EventId>,
 ) -> (Vec<LlmMessage>, bool) {
+    let policy = crate::settings::DialogueTiming { current_gap: false, history_markers: false, ..Default::default() };
+    timed_history(view, listener, target, window, current_observation, policy, &mut Default::default())
+}
+
+fn timed_history(
+    view: &MitaView, listener: CharacterId, target: Option<(EventId, TurnIntent)>,
+    window: Option<&HistoryWindow>, current_observation: Option<EventId>,
+    timing: crate::settings::DialogueTiming, clock: &mut super::turn_context::HistoryClock,
+) -> (Vec<LlmMessage>, bool) {
     let context_entries = view.context_entries();
     let target_id = target.map(|(id, _)| id);
     let feedback = collect_action_feedback(&context_entries);
@@ -251,6 +261,14 @@ pub(crate) fn project_history_window(
         };
         if text.trim().is_empty() && !has_media {
             continue;
+        }
+        if Some(id) != current_observation {
+            let (at, marker) = match entry {
+                ContextEntry::Message(m) => (m.occurred_at_unix_ms,
+                    m.kind == crate::timeline::domain::EventKind::PlayerMessage),
+                ContextEntry::World(e) => (e.occurred_at_unix_ms, true),
+            };
+            clock.observe(timing, at, Some(id) == target_id, marker, &mut text);
         }
         if Some(id) == target_id {
             target_present = true;
@@ -479,22 +497,26 @@ impl LlmConversation {
         context: &CharacterContext,
         prepared_knowledge: &Option<String>,
     ) -> Self {
-        Self::from_context_with_window(context, prepared_knowledge, None)
+        Self::from_context_with_window(context, prepared_knowledge, None, Default::default())
     }
 
     pub(crate) fn from_context_with_window(
         context: &CharacterContext,
         prepared_knowledge: &Option<String>,
         window: Option<&HistoryWindow>,
+        timing: crate::settings::DialogueTiming,
     ) -> Self {
         let focus = match context.focus.intent {
             TurnIntent::Reply(id) | TurnIntent::React(id) => Some((id, context.focus.intent)),
             TurnIntent::Initiate => None,
         };
         let current_observation = context.runtime_context.as_ref().and_then(|runtime| runtime.current_observation);
-        let (mut messages, target_present) =
-            project_history_window(&context.view, context.character_id, focus, window, current_observation);
         let profile = context.character_id.runtime_profile();
+        let mut clock = super::turn_context::HistoryClock::default();
+        let mut timing = timing;
+        if profile.visual_novel { timing.history_markers = false; }
+        let (mut messages, target_present) = timed_history(
+            &context.view, context.character_id, focus, window, current_observation, timing, &mut clock);
         if profile.knowledge_enabled && !context.working_state.is_empty() {
             let state = &context.working_state;
             let mut handoff = vec![
@@ -626,6 +648,7 @@ impl LlmConversation {
             });
         }
         Self {
+            last_message_ms: clock.last_ms,
             source_observer: context.character_id,
             target: focus.map(|(id, _)| id),
             current_observation,
@@ -679,6 +702,37 @@ mod tests {
         )
         .unwrap();
         id
+    }
+
+    #[test]
+    fn history_clock_uses_visible_messages_without_rewriting_timeline_or_retrieval() {
+        let mut store = TimelineStore::new();
+        let branch = BranchId::new();
+        store.create_session(SessionId::new(), branch).unwrap();
+        let actor = CharacterId::Crazy;
+        let mut add = |name, speaker, listener, hour| {
+            let mut message = ConversationMessage::new(name, speaker, json!(name), [listener]);
+            message.occurred_at_unix_ms = hour * 3_600_000u64;
+            append(&mut store, branch, message)
+        };
+        let player = ConversationSpeaker::Player;
+        add("first", player, actor, 1u64);
+        add("private", player, CharacterId::Kind, 4);
+        add("later", player, actor, 5);
+        add("answer", ConversationSpeaker::Character(actor), actor, 8);
+        let id = add("current", player, actor, 10);
+        let view = TimelineMessageQueries::capture(&store, branch, actor, None).unwrap();
+        let mut clock = super::super::turn_context::HistoryClock::default();
+        let (history, found) = timed_history(&view, actor, Some((id, TurnIntent::Reply(id))),
+            None, None, Default::default(), &mut clock);
+        assert!(found);
+        assert_eq!(clock.last_ms, Some(8 * 3_600_000));
+        assert_eq!(history.len(), 4);
+        assert!(history[1].text.starts_with("[Gap: 4 hours] "));
+        assert!(!history[2].text.contains("[Gap:"));
+        assert!(!history[3].text.contains("[Gap:"));
+        assert!(project_history(&view, actor, None).0.iter().all(|m| !m.text.contains("[Gap:")));
+        assert!(view.messages().iter().all(|m| !m.content.contains("[Gap:")));
     }
 
     #[test]

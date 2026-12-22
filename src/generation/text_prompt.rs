@@ -40,6 +40,7 @@ impl GenerationInput {
             &self.context,
             &self.prepared_knowledge,
             self.history_window.as_ref(),
+            self.timing,
         );
         if let Some(captions) = &self.vision_text {
             for message in &mut conversation.messages {
@@ -69,7 +70,7 @@ impl GenerationInput {
         let system = tools::advertisement(tools)
             .into_iter()
             .chain(conversation.system_segments(&self.context, self.prompt.as_ref()))
-            .chain(super::turn_context::sections(&self.context, self.turn_time))
+            .chain(super::turn_context::sections(&self.context, self.turn_time, conversation.last_message_ms))
             .chain(tools.skill_sections())
             .chain(caption)
             .map(|text| {
