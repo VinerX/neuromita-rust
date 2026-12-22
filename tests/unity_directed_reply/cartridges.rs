@@ -172,6 +172,13 @@ async fn cartridge_terminal_play_mode() {
     let VirtualCall(messages, reply) = timeout(Duration::from_secs(35), calls.recv()).await.unwrap().unwrap();
     assert_eq!(prompt_text(&messages), original);
     reply.send(StructuredResponse::spoken("terminal-retry-result")).unwrap();
+    let stale = timeout(Duration::from_secs(30), calls.recv()).await.unwrap().unwrap();
+    assert!(prompt_text(&stale.0).contains("terminal-before-disconnect"));
+    drop(stale);
+    let VirtualCall(messages, reply) = timeout(Duration::from_secs(45), calls.recv()).await.unwrap().unwrap();
+    let text = prompt_text(&messages);
+    assert!(text.contains("terminal-after-reconnect") && !text.contains("terminal-before-disconnect"));
+    reply.send(StructuredResponse::spoken("terminal-fresh-result")).unwrap();
     wait_for_disconnect(&app, 0).await;
     assert!(calls.try_recv().is_err());
     app.shutdown().await.unwrap();
