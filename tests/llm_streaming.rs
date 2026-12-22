@@ -109,13 +109,25 @@ async fn run_stream(
     cancel: bool,
     stall: bool,
 ) {
+    let failures = if !retry { 0 } else if protocol.is_none() { 2 } else { 1 };
+    run_stream_with_failures(protocol, truncate, failures, cancel, stall).await;
+}
+
+async fn run_stream_with_failures(
+    protocol: Option<OpenAiProtocol>,
+    truncate: bool,
+    failures: usize,
+    cancel: bool,
+    stall: bool,
+) {
+    let exhausted = protocol.is_none() && failures == 3;
     let _guard = APPLICATION.lock().await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/", listener.local_addr().unwrap());
     let selected = protocol;
     let server = tokio::spawn(async move {
-        let failures = if !retry { 0 } else if selected.is_none() { 2 } else { 1 };
-        for i in 0..=failures {
+        let attempts = if exhausted { failures } else { failures + 1 };
+        for i in 0..attempts {
             let (socket, _) = timeout(Duration::from_secs(5), listener.accept())
                 .await
                 .unwrap()
@@ -230,13 +242,15 @@ async fn run_stream(
     })
     .await
     .unwrap();
-    if !truncate || cancel {
+    if exhausted {
+        assert!(!observed_partial && !observed_spoken);
+    } else if !truncate || cancel {
         assert!(
             observed_partial,
             "streaming must produce provisional request updates"
         );
     }
-    if !truncate && !stall {
+    if !truncate && !stall && !exhausted {
         assert!(
             observed_spoken,
             "spoken preview should be visible before acceptance"
@@ -247,10 +261,10 @@ async fn run_stream(
     assert!(request.snapshot().streamed_text.is_none());
     match final_state {
         RequestState::Cancelled if cancel => {}
-        RequestState::Finished(RequestOutcome::Success(response)) if !truncate && !stall => {
+        RequestState::Finished(RequestOutcome::Success(response)) if !truncate && !stall && !exhausted => {
             assert_eq!(&*response.text, "stream response");
         }
-        RequestState::Finished(RequestOutcome::TextGenerationFailed(_)) if truncate || stall => {}
+        RequestState::Finished(RequestOutcome::TextGenerationFailed(_)) if truncate || stall || exhausted => {}
         other => panic!("unexpected stream result: {other:?}"),
     }
     app.shutdown().await.unwrap();
@@ -276,6 +290,11 @@ async fn truncated_stream_rejects_response_without_acceptance() {
 #[tokio::test]
 async fn gemini_recovers_on_third_attempt_after_two_503s() {
     run_stream(None, false, true, false, false).await;
+}
+
+#[tokio::test]
+async fn repeated_503_ends_without_provisional_speech_or_acceptance() {
+    run_stream_with_failures(None, false, 3, false, false).await;
 }
 
 #[tokio::test]

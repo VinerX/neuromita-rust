@@ -544,6 +544,14 @@ impl Task {
             return Ok(Arc::new(context));
         }
         let mut world = Map::new();
+        if self.kind == "answer" && self.is_player_reply()
+            && let Some(id) = self.data.get("player_gift_offer_id")
+        {
+            let token = id.as_str()
+                .filter(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+                .ok_or("invalid player gift token")?;
+            world.insert("player_gift_offer_id".into(), Value::from(token));
+        }
         let scene = if scope.is_some() {
             world.insert(
                 "exact_gameplay_context".into(),

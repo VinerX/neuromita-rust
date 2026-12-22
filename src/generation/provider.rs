@@ -359,6 +359,11 @@ impl ResponseGenerator {
             && input.response_mode() == ResponseMode::Speech;
         let mut openers = Vec::new();
         let mut depth = 0;
+        let gift = input.context.runtime_context.as_deref()
+            .filter(|r| r.executor == GameExecutor::Unity
+                && input.context.character_id != crate::identity::CharacterId::GameMaster)
+            .and_then(|r| r.world.get("player_gift_offer_id")?.as_str()).map(str::to_owned);
+        let mut gift_repair_attempted = false;
         let mut empty_spoken_repair_attempted = false;
         let structured = loop {
             let template = attempts.template().clone();
@@ -394,6 +399,23 @@ impl ResponseGenerator {
             };
             if GameExecutor::for_context(&input.context) == GameExecutor::Novel {
                 break super::novel::sanitize_response(output);
+            }
+            if let Some(id) = &gift
+                && output.tool_call.as_ref().is_none_or(|call| call.name == "reminder")
+                && !has_gift_decision(&output, id)
+            {
+                if gift_repair_attempted {
+                    let error = GenerationError::Response("missing or invalid item offer decision".into());
+                    observer.failed(&error);
+                    return Err(error);
+                }
+                gift_repair_attempted = true;
+                observer.stream_reset();
+                input.tool_history.push(PromptMessage {
+                    role: PromptRole::User,
+                    text: format!("Decide whether to accept or decline the player's current offer. Return the complete reply with exactly one inventory.respond_to_mita_offer in segments[].intents. Its payload must contain offer_id \"{id}\" and boolean accept. Do not claim or remember receipt before game confirmation.").into(),
+                });
+                continue;
             }
             let Some(tool_call) = output.tool_call.clone() else {
                 break output;
@@ -514,6 +536,11 @@ impl ResponseGenerator {
             }
             None => (structured, Default::default()),
         };
+        if gift.as_ref().is_some_and(|id| !has_gift_decision(&structured, id)) {
+            let error = GenerationError::Response("post-DSL removed item offer decision".into());
+            observer.failed(&error);
+            return Err(error);
+        }
         // Unity v3 consumes one terminal frame. An opener cannot replace a missing
         // final answer or run final segment actions through the post-DSL twice.
         if !openers.is_empty() && !structured.full_text().trim().is_empty() {
@@ -563,6 +590,15 @@ impl GenerationObserver for AttemptObserver<'_> {
     fn stream_reset(&mut self) { self.inner.stream_reset(); }
 }
 
+fn has_gift_decision(output: &StructuredResponse, id: &str) -> bool {
+    let mut decisions = output.segments.iter().flat_map(|segment| &segment.intents)
+        .filter(|intent| intent.kind == "inventory.respond_to_mita_offer");
+    decisions.next().is_some_and(|intent| {
+        intent.payload.get("offer_id").and_then(Value::as_str) == Some(id)
+            && intent.payload.get("accept").is_some_and(Value::is_boolean)
+    }) && decisions.next().is_none()
+}
+
 struct NoopObserver;
 
 impl GenerationObserver for NoopObserver {}
@@ -570,6 +606,27 @@ impl GenerationObserver for NoopObserver {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gift_requires_one_explicit_boolean_decision_for_the_current_offer() {
+        let mut reply = StructuredResponse::spoken("Thanks!");
+        reply.segments[0].hint = Some("Gift received".into());
+        assert!(!has_gift_decision(&reply, "current"));
+        for accept in [true, false] {
+            let decision = serde_json::from_value::<crate::generation_contract::SegmentIntent>(
+                serde_json::json!({"type":"inventory.respond_to_mita_offer",
+                    "payload":{"offer_id":"current","accept":accept}})
+            ).unwrap();
+            reply.segments[0].intents = vec![decision.clone()];
+            assert!(has_gift_decision(&reply, "current"));
+            assert!(!has_gift_decision(&reply, "expired"));
+            reply.segments[0].intents.push(decision);
+            assert!(!has_gift_decision(&reply, "current"));
+            reply.segments[0].intents.pop();
+            reply.segments[0].intents[0].payload.insert("accept".into(), Value::from("false"));
+            assert!(!has_gift_decision(&reply, "current"));
+        }
+    }
 
     #[test]
     fn model_cannot_attach_a_description_without_a_host_target() {

@@ -141,6 +141,12 @@ pub(crate) fn response_schema(settings: ToolAvailability<'_>) -> Value {
         for name in ["start_game", "end_game", "target"] {
             properties.insert(name.into(), serde_json::json!({"type":"string"}));
         }
+        properties.get_mut("text").expect("segment text")["description"] = serde_json::json!(
+            "What you say aloud. Answer direct questions naturally. Never use spaces instead of words."
+        );
+        properties.get_mut("hint").expect("segment hint")["description"] = serde_json::json!(
+            "Optional short objective for the player HUD. It is not spoken, does not execute actions and cannot confirm their success."
+        );
         properties.insert("allow_sleep".into(), serde_json::json!({"type":"boolean"}));
         properties.insert("intents".into(), serde_json::json!({
             "type":"array",

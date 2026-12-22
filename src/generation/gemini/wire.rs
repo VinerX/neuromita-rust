@@ -1270,6 +1270,17 @@ mod tests {
         let emotion = reply(json!({"text": "", "emotions": ["happy"]}));
         assert!(decode(&emotion, ResponseMode::ExactGameplay).is_ok());
 
+        for blank in [" ", "\t\n", "\u{00a0}"] {
+            let placeholder = reply(json!({"text":blank,"emotions":["angry"],"hint":"Find notes"}));
+            assert!(matches!(decode(&placeholder, ResponseMode::ExactGameplay), Err(GenerationError::EmptySpoken)));
+        }
+        let hint_only = reply(json!({"text":"","hint":"Find notes"}));
+        assert!(matches!(decode(&hint_only, ResponseMode::ExactGameplay), Err(GenerationError::EmptySpoken)));
+        let spoken = reply(json!({"text":"Look around.","hint":"Find notes"}));
+        let spoken = decode(&spoken, ResponseMode::ExactGameplay).unwrap();
+        assert_eq!(spoken.full_text().as_ref(), "Look around.");
+        assert_eq!(spoken.segments[0].hint.as_deref(), Some("Find notes"));
+
         let no_action = reply(json!({"text": "", "idle_animations": [" "]}));
         assert!(matches!(decode(&no_action, ResponseMode::ExactGameplay), Err(GenerationError::EmptySpoken)));
 

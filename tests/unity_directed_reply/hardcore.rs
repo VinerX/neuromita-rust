@@ -495,6 +495,76 @@ impl Game {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn player_gift_retries_only_the_decision_and_keeps_the_next_turn_independent() {
+    let _lock = TEST_LOCK.lock().await;
+    let db = Database::new();
+    let mut game = db.start().await;
+    let run = game.ironman().await;
+    let actor = binding(&run, "kind-1");
+    game.ok("hardcore_actor_bind", actor.clone()).await;
+    let token = Uuid::new_v4().simple().to_string();
+    let mut frame = turn(&actor, 0);
+    frame["data"]["player_gift_offer_id"] = json!(token);
+    let (id, first) = game.begin(&frame).await;
+    let before = first.context.state.clone();
+    let mut invalid = neuromita::generation::StructuredResponse::spoken("Already mine");
+    invalid.segments[0].hint = Some("Gift received".into());
+    invalid.attitude_change = 9.0;
+    first.reply.structured(invalid);
+    let retry = tokio::time::timeout(std::time::Duration::from_secs(8), game.calls.recv())
+        .await.unwrap().unwrap();
+    assert!(retry.context.tool_history.last().unwrap().text.contains(&token));
+    let mut decision = neuromita::generation::StructuredResponse::spoken("No thanks");
+    decision.segments[0].intents.push(serde_json::from_value(json!({
+        "type":"inventory.respond_to_mita_offer","payload":{"offer_id":token,"accept":false}
+    })).unwrap());
+    retry.reply.structured(decision);
+    let reply = receive_unity(&mut game.read, "task_update", true).await;
+    assert_eq!(reply["uid"], id);
+    assert_eq!(reply["status"], "SUCCESS", "{reply}");
+    let result = reply["body"]["result"].to_string();
+    assert!(result.contains(&token) && result.contains("No thanks"), "{result}");
+    assert!(!result.contains("Already mine") && !result.contains("Gift received"));
+    let (_, next) = game.begin(&turn(&actor, 0)).await;
+    assert_eq!(next.context.state.attitude, before.attitude);
+    assert_eq!(next.context.state.accepted_replies, before.accepted_replies + 1);
+    assert!(!next.context.view.messages().iter().any(|entry| entry.content.contains("Already mine")));
+    assert!(next.context.tool_history.is_empty());
+    next.reply.send("Ordinary answer".into()).unwrap();
+    let normal = receive_unity(&mut game.read, "task_update", true).await;
+    assert_eq!(normal["status"], "SUCCESS", "{normal}");
+    assert!(game.calls.try_recv().is_err());
+    game.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_invalid_gift_decisions_fail_without_a_third_call_or_accepted_reply() {
+    let _lock = TEST_LOCK.lock().await;
+    let db = Database::new();
+    let mut game = db.start().await;
+    let run = game.ironman().await;
+    let actor = binding(&run, "kind-1");
+    game.ok("hardcore_actor_bind", actor.clone()).await;
+    let mut frame = turn(&actor, 0);
+    frame["data"]["player_gift_offer_id"] = json!(Uuid::new_v4().simple().to_string());
+    let (id, first) = game.begin(&frame).await;
+    first.reply.send("Unconfirmed receipt".into()).unwrap();
+    let retry = tokio::time::timeout(std::time::Duration::from_secs(8), game.calls.recv())
+        .await.unwrap().unwrap();
+    let mut stale = neuromita::generation::StructuredResponse::spoken("Wrong offer");
+    stale.segments[0].intents.push(serde_json::from_value(json!({
+        "type":"inventory.respond_to_mita_offer",
+        "payload":{"offer_id":Uuid::new_v4().simple().to_string(),"accept":true}
+    })).unwrap());
+    retry.reply.structured(stale);
+    let reply = receive_unity(&mut game.read, "task_update", true).await;
+    assert_eq!(reply["uid"], id);
+    assert_eq!(reply["status"], "FAILED_ON_GENERATION", "{reply}");
+    assert_eq!(reply["body"]["result"], json!({"hardcore_provider_failure":true}));
+    game.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn death_is_atomic_and_foreign_or_expired_actors_never_reach_generation() {
     let _lock = TEST_LOCK.lock().await;
     let db = Database::new();

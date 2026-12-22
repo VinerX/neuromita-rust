@@ -46,7 +46,24 @@ use tokio::{
 
 struct LlmCall {
     context: neuromita::generation::GenerationInput,
-    reply: oneshot::Sender<Arc<str>>,
+    reply: ControlledReply,
+}
+
+struct ControlledReply(oneshot::Sender<neuromita::generation::StructuredResponse>);
+
+impl ControlledReply {
+    async fn closed(&mut self) {
+        self.0.closed().await;
+    }
+
+    fn structured(self, response: neuromita::generation::StructuredResponse) {
+        self.0.send(response).expect("generation request still pending");
+    }
+
+    fn send(self, text: Arc<str>) -> Result<(), Arc<str>> {
+        self.0.send(neuromita::generation::StructuredResponse::spoken(text.to_string()))
+            .map_err(|_| text)
+    }
 }
 
 struct ControlledProvider(mpsc::UnboundedSender<LlmCall>);
@@ -64,12 +81,11 @@ impl GenerationProvider for ControlledProvider {
         Box::pin(async move {
             let (reply, receive) = oneshot::channel();
             self.0
-                .send(LlmCall { context, reply })
+                .send(LlmCall { context, reply: ControlledReply(reply) })
                 .map_err(|_| GenerationError::Transport("test provider stopped".into()))?;
             receive
                 .await
                 .map_err(|_| GenerationError::Transport("test response dropped".into()))
-                .map(|text| neuromita::generation::StructuredResponse::spoken(text.to_string()))
         })
     }
 }

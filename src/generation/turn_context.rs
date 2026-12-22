@@ -30,6 +30,11 @@ pub(super) fn sections(context: &CharacterContext, now: DateTime<Tz>) -> Vec<Str
         return Vec::new();
     }
     let mut parts = Vec::new();
+    if context.runtime_context.as_ref().is_some_and(|r| r.hardcore_scope.is_some())
+        && context.character_id != CharacterId::GameMaster
+    {
+        parts.push("Normally speak to the player in segments[].text, including when giving a task. Reserve an empty string for a deliberate silent reaction with a visible action or emotion. Keep the HUD objective in hint and word the spoken line naturally. Use intents for decisions, including inventory.respond_to_mita_offer for an active item offer. Wait for the game to confirm any transfer.".to_owned());
+    }
     if context.character_id != CharacterId::GameMaster {
         let target = match context.focus.intent {
             TurnIntent::Reply(id) | TurnIntent::React(id) => context.view.message_by_event(id),

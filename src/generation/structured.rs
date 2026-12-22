@@ -113,7 +113,11 @@ impl StructuredResponse {
 
     pub(crate) fn validate_for(&self, mode: ResponseMode) -> Result<(), GenerationError> {
         let has_spoken_text = !self.full_text().trim().is_empty();
-        let has_gameplay_action = mode == ResponseMode::ExactGameplay && self.segments.iter().any(|segment| {
+        // Exact gameplay permits a deliberate silent action. Whitespace is a malformed
+        // spoken turn and must go through the same bounded repair as missing speech.
+        let has_gameplay_action = mode == ResponseMode::ExactGameplay
+            && self.segments.iter().all(|segment| segment.text.is_empty())
+            && self.segments.iter().any(|segment| {
             segment.intents.iter().any(|intent| intent.kind != "hint.show")
                 || segment.emotions.iter()
                     .chain(&segment.animations)
