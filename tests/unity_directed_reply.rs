@@ -1185,7 +1185,7 @@ async fn stalled_tool_opener_voice_yields_to_final_answer() {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum OpenerVoice { Off, FailSecond, StallSecond, Silero, Unity }
+enum OpenerVoice { Off, FailSecond, StallSecond, Silero, ImportedSilero, Unity }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[cfg(feature = "sqlite-system")]
@@ -1199,6 +1199,36 @@ async fn unity_silero_play_mode() {
 async fn live_silero_tool_openers() {
     check_tool_openers(true, OpenerVoice::Silero).await;
     check_tool_openers(false, OpenerVoice::Silero).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires an isolated local Silero v5_ru installation in NEUROMITA_TEST_SILERO_ROOT"]
+async fn live_python_silero_profile_tool_openers() {
+    check_tool_openers(true, OpenerVoice::ImportedSilero).await;
+}
+
+async fn import_silero_voice(app: &ApplicationLifecycle) -> neuromita::settings::PythonUndo {
+    use neuromita::settings::PythonFolderReview;
+    let settings = &app.presenter().settings;
+    let root = std::env::temp_dir().join(format!("python-live-{}", Uuid::new_v4()));
+    let folder = root.join("Settings");
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("voice_model_settings.json");
+    std::fs::write(&file, br#"{"silero_rvc_onnx":{"silero_rvc_pitch":6}}"#).unwrap();
+    let initial = settings.snapshot().unwrap();
+    let mut review = PythonFolderReview::inspect_voice(root.clone(), &initial).unwrap();
+    let index = review.imported().iter().position(|key| key == "silero_rvc_onnx.v5_ru.Kind").unwrap();
+    review.select(index, true);
+    let undo = settings.apply_python_folder(review).await.unwrap();
+    std::fs::remove_file(file).unwrap();
+    std::fs::remove_dir(folder).unwrap();
+    std::fs::remove_dir(root).unwrap();
+    let current = settings.snapshot().unwrap();
+    let voice = current.values.worker_inference.options("silero-tts", "v5_ru").voice("v5_ru", CharacterId::Kind);
+    assert_eq!((voice.speaker.as_str(), voice.pitch), ("kseniya", 1));
+    assert_eq!(current.values.speech, initial.values.speech);
+    eprintln!("Reviewed Silero profile: Kind v5_ru {} pitch {:+}, RVC unchanged", voice.speaker, voice.pitch);
+    undo
 }
 
 async fn prepare_silero(app: &ApplicationLifecycle) {
@@ -1253,7 +1283,7 @@ async fn check_tool_openers(interim: bool, mode: OpenerVoice) {
         }
     }
     let (tx, mut calls) = mpsc::unbounded_channel();
-    let live = matches!(mode, OpenerVoice::Silero | OpenerVoice::Unity);
+    let live = matches!(mode, OpenerVoice::Silero | OpenerVoice::ImportedSilero | OpenerVoice::Unity);
     let voiced = mode != OpenerVoice::Off;
     let mut artifacts = Vec::new();
     use neuromita::generation::{StructuredResponse, ToolCall, ToolSettings};
@@ -1314,6 +1344,10 @@ async fn check_tool_openers(interim: bool, mode: OpenerVoice) {
         tools.enabled = true;
         tools.calculator = true;
     }).unwrap();
+    let voice_review = if mode == OpenerVoice::ImportedSilero {
+        let before = app.presenter().settings.snapshot().unwrap();
+        Some((before, import_silero_voice(&app).await))
+    } else { None };
     if mode == OpenerVoice::Unity {
         eprintln!("UNITY_SILERO_PORT={}", app.game_link().unwrap().address().port());
         let kind = app.character(CharacterId::Kind).unwrap();
@@ -1428,6 +1462,10 @@ async fn check_tool_openers(interim: bool, mode: OpenerVoice) {
     }
     let view = app.character(CharacterId::Kind).unwrap().get_context(app.at()).await.unwrap();
     assert_eq!(view.view.messages().len(), 2);
+    if let Some((before, undo)) = voice_review {
+        app.presenter().settings.undo_python_folder(undo).await.unwrap();
+        assert_eq!(app.presenter().settings.snapshot().unwrap().values, before.values);
+    }
     app.shutdown().await.unwrap();
     assert!(calls.try_recv().is_err(), "unexpected repeated synthesis");
     if live {

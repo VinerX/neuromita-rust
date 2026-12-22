@@ -11,6 +11,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[path = "python_voice.rs"]
+mod voice;
+
+enum ReviewKind {
+    Preferences { chat_voice: bool },
+    Voice(Vec<voice::VoiceChange>),
+}
+
 pub struct PythonFolderReview {
     source: PathBuf,
     fingerprint: String,
@@ -20,7 +28,7 @@ pub struct PythonFolderReview {
     selected: Vec<bool>,
     skipped: Vec<String>,
     changed: Vec<bool>,
-    chat_voice: bool,
+    kind: ReviewKind,
 }
 
 pub struct PythonUndo {
@@ -39,8 +47,9 @@ fn invalid(message: &str) -> SettingsError {
 }
 
 fn entry(path: &Path, directory: bool) -> Result<(), SettingsError> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|_| invalid("Python Settings/settings.json is missing or inaccessible"))?;
+    let meta = fs::symlink_metadata(path).map_err(|_| {
+        invalid("Python Settings directory or requested file is missing or inaccessible")
+    })?;
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -65,7 +74,10 @@ fn read(root: &Path) -> Result<Vec<u8>, SettingsError> {
 }
 
 pub(crate) fn read_file(root: &Path, name: &'static str) -> Result<Vec<u8>, SettingsError> {
-    if !matches!(name, "settings.json" | "api_presets.json" | "api_templates.json") {
+    if !matches!(
+        name,
+        "settings.json" | "api_presets.json" | "api_templates.json" | "voice_model_settings.json"
+    ) {
         return Err(invalid("Unsupported Python profile file"));
     }
     if !root.is_absolute() {
@@ -115,7 +127,21 @@ impl PythonFolderReview {
     pub fn selected(&self, index: usize) -> bool {
         self.selected.get(index).copied().unwrap_or(false)
     }
+    pub fn is_voice(&self) -> bool {
+        matches!(self.kind, ReviewKind::Voice(_))
+    }
+
     pub fn select(&mut self, index: usize, enabled: bool) {
+        if enabled
+            && let ReviewKind::Voice(edits) = &self.kind
+            && let Some(chosen) = edits.get(index)
+        {
+            for (edit, on) in edits.iter().zip(&mut self.selected) {
+                if chosen.conflicts(edit) {
+                    *on = false;
+                }
+            }
+        }
         if let Some(slot) = self.selected.get_mut(index) {
             *slot = enabled;
         }
@@ -205,7 +231,9 @@ impl PythonFolderReview {
                 source,
                 fingerprint: sha256_hex(&bytes),
                 revision: current.revision,
-                chat_voice: next.voice.in_launcher,
+                kind: ReviewKind::Preferences {
+                    chat_voice: next.voice.in_launcher,
+                },
                 selected: changed.clone(),
                 imported,
                 details,
@@ -223,6 +251,10 @@ impl PythonFolderReview {
                 actual: current.revision,
             });
         }
+        let chat_voice = match &self.kind {
+            ReviewKind::Voice(edits) => return self.apply_voice(edits, current),
+            ReviewKind::Preferences { chat_voice } => *chat_voice,
+        };
         let bytes = read(&self.source)?;
         if sha256_hex(&bytes) != self.fingerprint {
             return Err(invalid("Python settings changed. Review again."));
@@ -231,7 +263,7 @@ impl PythonFolderReview {
         let mut raw: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|_| invalid("Invalid Python settings"))?;
         if raw.get("VOICEOVER_LOCAL_CHAT").is_some() {
-            raw["VOICEOVER_LOCAL_CHAT"] = self.chat_voice.into();
+            raw["VOICEOVER_LOCAL_CHAT"] = chat_voice.into();
         }
         let fields = self
             .imported
@@ -276,6 +308,7 @@ impl SettingsOwner {
 
     pub(crate) async fn undo_python_folder(&self, undo: PythonUndo) -> Result<(), SettingsError> {
         self.change(Some(undo.revision), |settings| {
+            settings.worker_inference = undo.previous.worker_inference.clone();
             super::profile::UserPreferences::read(&undo.previous).apply(settings);
             settings.speech.tts.telegram_wait_seconds =
                 undo.previous.speech.tts.telegram_wait_seconds;
@@ -294,6 +327,132 @@ mod tests {
         SettingsRepository, SettingsSource,
     };
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn python_voice_review_is_selective_exclusive_and_reversible() {
+        let root = std::env::temp_dir().join(format!("голос Python {}", uuid::Uuid::new_v4()));
+        let dir = root.join("Settings");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("voice_model_settings.json");
+        let bytes = br#"{
+            "high":{"seed":"0","nfe_step":24,"private":"secret-marker"},
+            "high+low":{"f5rvc_f5_seed":91,"f5rvc_f5_nfe_step":22},
+            "high_clf5":{"seed":73,"nfe_step":65},
+            "high_clf5+low":{"f5rvc_f5_seed":-1},
+            "medium":{"max_new_tokens":0},
+            "medium+":{"max_new_tokens":512},
+            "medium+low":{"fsprvc_fsp_max_tokens":"900"},
+            "silero_rvc_cuda":{"silero_rvc_pitch":"6.0"},
+            "silero_rvc_onnx":{"silero_rvc_pitch":"8"},
+            "secret-marker":{"seed":6}
+        }"#;
+        fs::write(&file, bytes).unwrap();
+        let mut settings = AppSettings::initial_profile();
+        settings
+            .worker_inference
+            .edit(
+                "f5-tts",
+                "f5_tts_ru",
+                crate::settings::WorkerInferenceEdit::Parameter(
+                    crate::settings::InferenceParameter::Seed,
+                    131,
+                ),
+            )
+            .unwrap();
+        let repo = Arc::new(MemorySettingsRepository::new());
+        let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
+            source: SettingsSource::initial(settings),
+            repository: repo.clone(),
+        })
+        .await
+        .unwrap();
+        let owner = lifecycle.owner();
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(lifecycle.run(stop.clone()));
+        let initial = owner.snapshot_all().unwrap();
+        let review = || PythonFolderReview::inspect_voice(dir.clone(), &initial).unwrap();
+        let mut stale = review();
+        assert!(stale.is_voice());
+        assert_eq!(stale.imported().len(), 40);
+        assert_eq!(stale.skipped().len(), 4);
+        assert!(!stale.changed());
+        assert!(!stale.details().join("").contains("secret-marker"));
+        assert!(!stale.skipped().join("").contains("secret-marker"));
+        assert!(stale.details().iter().any(|d| d.contains("131 → 42")));
+        assert!(owner.apply_python_folder(review()).await.is_err());
+        stale.select(0, true);
+        fs::write(&file, br#"{"high":{"seed":1,"seed":2}}"#).unwrap();
+        assert!(PythonFolderReview::inspect_voice(root.clone(), &initial).is_err());
+        assert!(owner.apply_python_folder(stale).await.is_err());
+        fs::write(&file, bytes).unwrap();
+        let mut draft = review();
+        let keys = draft.imported().to_vec();
+        let index = |name: &str| keys.iter().position(|k| k == name).unwrap();
+        for key in [
+            "high+low.f5rvc_f5_seed",
+            "high+low.f5rvc_f5_nfe_step",
+            "high.seed",
+            "high.nfe_step",
+            "high_clf5.seed",
+            "medium+.max_new_tokens",
+            "medium+low.fsprvc_fsp_max_tokens",
+            "silero_rvc_cuda.v5_ru.Cappie",
+            "silero_rvc_onnx.v5_ru.Crazy",
+            "silero_rvc_onnx.v5_ru.Kind",
+            "silero_rvc_cuda.v3_en.Creepy",
+        ] {
+            draft.select(index(key), true);
+        }
+        assert!(!draft.selected(index("silero_rvc_cuda.v5_ru.Cappie")));
+        assert!(!draft.selected(index("medium+.max_new_tokens")));
+        assert!(!draft.selected(index("high+low.f5rvc_f5_seed")));
+        assert!(!draft.selected(index("high+low.f5rvc_f5_nfe_step")));
+        let undo = owner.apply_python_folder(draft).await.unwrap();
+        use crate::settings::{InferenceParameter::*, WorkerInferenceEdit::Parameter};
+        let mut expected = initial.values.clone();
+        for (package, model, key, value) in [
+            ("f5-tts", "f5_tts_ru", Seed, 42),
+            ("f5-tts", "f5_tts_ru", Steps, 24),
+            ("f5-tts", "f5_tts_cross_lingual", Seed, 73),
+            ("fish-speech-1.5", "fish_speech_1_5", TokenLimit, 900),
+        ] {
+            expected
+                .worker_inference
+                .edit(package, model, Parameter(key, value))
+                .unwrap();
+        }
+        use crate::{identity::CharacterId, settings::SileroVoice};
+        for (model, character, speaker, pitch) in [
+            ("v5_ru", CharacterId::Crazy, "kseniya", 4),
+            ("v5_ru", CharacterId::Kind, "kseniya", 3),
+            ("v3_en", CharacterId::Creepy, "en_33", 6),
+        ] {
+            expected
+                .worker_inference
+                .edit(
+                    "silero-tts",
+                    model,
+                    crate::settings::WorkerInferenceEdit::SileroVoice(
+                        character,
+                        SileroVoice {
+                            speaker: speaker.to_owned(),
+                            pitch,
+                        },
+                    ),
+                )
+                .unwrap();
+        }
+        assert_eq!(repo.load().unwrap().settings, expected);
+        assert!(owner.apply_python_folder(review()).await.is_err());
+        owner.undo_python_folder(undo).await.unwrap();
+        assert_eq!(repo.load().unwrap().settings, initial.values);
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+        stop.cancel();
+        task.await.unwrap().unwrap();
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(dir).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
 
     #[tokio::test]
     async fn review_python_folder_apply_undo_and_reject_stale_source() {
@@ -333,7 +492,11 @@ mod tests {
                 .any(|k| k == "RAG_CONTINUITY_MAX_RECORDS")
         );
         assert_eq!(review.imported().len(), 12);
-        assert!(review.details().contains(&"VOICEOVER_LOCAL_CHAT = false".to_owned()));
+        assert!(
+            review
+                .details()
+                .contains(&"VOICEOVER_LOCAL_CHAT = false".to_owned())
+        );
         assert!(review.details().contains(&"CHAT_FONT_SIZE = 33".to_owned()));
         assert!(!review.details().join(" ").contains("private-example"));
         let stale_target = PythonFolderReview::inspect(root.clone(), &initial).unwrap();
@@ -348,7 +511,11 @@ mod tests {
             let i = review.imported().iter().position(|k| k == key).unwrap();
             review.select(i, false);
         }
-        let chat = review.imported().iter().position(|k| k == "VOICEOVER_LOCAL_CHAT").unwrap();
+        let chat = review
+            .imported()
+            .iter()
+            .position(|k| k == "VOICEOVER_LOCAL_CHAT")
+            .unwrap();
         review.select(chat, true);
         assert!(!review.selected(index));
         let undo = owner.apply_python_folder(review).await.unwrap();

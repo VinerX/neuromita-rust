@@ -129,9 +129,10 @@ pub(in crate::desktop) fn panel(s: &State) -> El {
     }
     let title = s.t(i18n("rune.python.folder", "Выбрать папку Python"));
     body = body.child(sk::hint(s.t(i18n("rune.python.scope", "Выберите папку приложения или Settings. Переносятся совместимые настройки из settings.json. Пресеты, ключи, сеансы Telegram, устройства и история остаются без изменений."))));
-    for (key, title, catalog) in [
-        ("profile-python", title, false),
-        ("profile-python-presets", s.t(i18n("rune.python.presets.folder", "Проверить API-пресеты Python")), true),
+    for (key, title, action) in [
+        ("profile-python", title, ProfileAction::PythonFolder as fn(std::path::PathBuf) -> ProfileAction),
+        ("profile-python-voice", s.t(i18n("rune.python.voice.folder", "Проверить параметры синтеза Python")), ProfileAction::PythonVoiceFolder),
+        ("profile-python-presets", s.t(i18n("rune.python.presets.folder", "Проверить API-пресеты Python")), ProfileAction::CatalogFolder),
     ] {
         body = body.child(sk::button_enabled(key, title.clone(), None, false, enabled, |v| v.h(38.0))
             .on_press(move |s: &mut State, tx: &mut rune::Tx| {
@@ -143,9 +144,7 @@ pub(in crate::desktop) fn panel(s: &State) -> El {
                         if s.profile_ui.ticket != Some(ticket) { return; }
                         if !current(s, epoch) { s.profile_ui.ticket = None; return; }
                         match result {
-                            Ok(Some(path)) => send(s, ticket, if catalog {
-                                ProfileAction::CatalogFolder(path)
-                            } else { ProfileAction::PythonFolder(path) }),
+                            Ok(Some(path)) => send(s, ticket, action(path)),
                             Ok(None) => s.profile_ui.ticket = None,
                             Err(error) => { s.profile_ui.finish(ticket, Err(error.to_string())); }
                         }
@@ -281,6 +280,9 @@ pub(in crate::desktop) fn panel(s: &State) -> El {
             let (revision, label, changed) = match result {
                 ProfileResult::PythonReview(review) => {
                     body = body.child(sk::hint(format!("{} · {}", s.t(i18n("rune.python.included", "Совместимые параметры")), review.imported().len())));
+                    if review.is_voice() {
+                        body = body.child(sk::hint(s.t(i18n("rune.python.voice.note", "Отметьте параметры F5, Fish Speech или дикторов Silero по языку и персонажу. Справа указаны текущее и новое значения. Для каждой модели выбирается один вариант Python. Синтез и RVC не включаются автоматически."))));
+                    }
                     let keys = || review.imported().iter().chain(review.skipped());
                     if keys().any(|k| k == "USE_VOICEOVER" || k == "VOICEOVER_LOCAL_CHAT") {
                         body = body.child(sk::hint(s.t(i18n("rune.python.review.voice", "USE_VOICEOVER управляет голосом в игре. Для чата показано итоговое значение с учётом общего выключателя Python. Для воспроизведения отдельно включите и настройте синтез речи в Rust."))));
@@ -309,7 +311,9 @@ pub(in crate::desktop) fn panel(s: &State) -> El {
                             }));
                     }
                     body = body.child(sk::hint(format!("{} · {}", s.t(i18n("rune.python.skipped", "Пропущено параметров")), review.skipped().len())));
-                    if !review.changed() { body = body.child(sk::hint(s.t(i18n("rune.python.same", "Нет выбранных изменений.")))); }
+                    if review.is_voice() && review.imported().is_empty() {
+                        body = body.child(sk::hint(s.t(i18n("rune.python.voice.empty", "Совместимых параметров синтеза не найдено."))));
+                    } else if !review.changed() { body = body.child(sk::hint(s.t(i18n("rune.python.same", "Нет выбранных изменений.")))); }
                     (review.revision(), s.t(i18n("rune.python.apply", "Применить выбранный профиль")), review.changed())
                 }
                 ProfileResult::PythonApplied(undo) => {

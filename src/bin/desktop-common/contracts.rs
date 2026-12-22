@@ -169,6 +169,7 @@ pub enum ProfileAction {
     CatalogApply(Box<neuromita::generation::PythonCatalogReview>),
     CatalogUndo(Box<neuromita::generation::PythonCatalogUndo>),
     PythonFolder(std::path::PathBuf),
+    PythonVoiceFolder(std::path::PathBuf),
     PythonApply(Box<neuromita::settings::PythonFolderReview>),
     PythonUndo(Box<neuromita::settings::PythonUndo>),
     Export(std::path::PathBuf, bool),

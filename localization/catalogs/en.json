@@ -3192,6 +3192,18 @@
     "source": "Оставлены без изменений",
     "translation": "Kept unchanged"
   },
+  "rune.python.voice.folder": {
+    "source": "Проверить параметры синтеза Python",
+    "translation": "Review Python speech synthesis settings"
+  },
+  "rune.python.voice.note": {
+    "source": "Отметьте параметры F5, Fish Speech или дикторов Silero по языку и персонажу. Справа указаны текущее и новое значения. Для каждой модели выбирается один вариант Python. Синтез и RVC не включаются автоматически.",
+    "translation": "Select F5 or Fish Speech parameters or Silero speakers by language and character. Current and new values appear on the right. Choose one Python variant per model. Synthesis and RVC are not enabled automatically."
+  },
+  "rune.python.voice.empty": {
+    "source": "Совместимых параметров синтеза не найдено.",
+    "translation": "No compatible speech synthesis settings found."
+  },
   "rune.python.scope": {
     "source": "Выберите папку приложения или Settings. Переносятся совместимые настройки из settings.json. Пресеты, ключи, сеансы Telegram, устройства и история остаются без изменений.",
     "translation": "Choose the application folder or Settings. Only compatible settings.json preferences are imported. Presets, keys, Telegram sessions, devices and history stay unchanged."

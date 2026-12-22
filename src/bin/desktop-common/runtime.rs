@@ -915,6 +915,13 @@ async fn profile_action(
                 .await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
             Ok(ProfileResult::CatalogReverted)
         }
+        ProfileAction::PythonVoiceFolder(path) => {
+            let current = settings.snapshot().map_err(|e| e.to_string())?;
+            let review = tokio::task::spawn_blocking(move ||
+                neuromita::settings::PythonFolderReview::inspect_voice(path, &current)
+            ).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+            Ok(ProfileResult::PythonReview(Box::new(review)))
+        }
         ProfileAction::PythonFolder(path) => {
             let current = settings.snapshot().map_err(|e| e.to_string())?;
             let review = tokio::task::spawn_blocking(move ||

@@ -888,6 +888,47 @@ fn rune_python_presets_folder_only_requests_a_preview_and_rejects_stale_navigati
 }
 
 #[test]
+fn rune_python_voice_review_waits_for_selection_and_dispatches_only_selected_fields() {
+    use crate::desktop_common::contracts::{ProfileAction, ProfileResult};
+    use neuromita::settings::PythonFolderReview;
+    use rune::rune_a11y::Action;
+    let (mut state, mut rx) = State::fixture_with_command_channel();
+    state.connection = Connection::Connected("fixture".into());
+    let mut rt = runtime(state);
+    tab(&mut rt, Tab::General);
+    rt.update(|s, _| s.set_settings_section_open("profile-transfer", true));
+    settle(&mut rt);
+    assert!(rt.accessibility_action("profile-python-voice", Action::Click, None));
+    settle(&mut rt);
+    let root = std::env::temp_dir().join(format!("rune-voice-{}", uuid::Uuid::new_v4()));
+    let folder = root.join("Settings");
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("voice_model_settings.json");
+    std::fs::write(&file, br#"{"high":{"seed":91,"nfe_step":"21","secret":"private-marker"}}"#).unwrap();
+    rt.resolve_file_dialog(Some(root.clone())).unwrap();
+    settle(&mut rt);
+    let Command::Profile(ticket, ProfileAction::PythonVoiceFolder(path)) = rx.try_recv().unwrap()
+        else { panic!("expected preview request") };
+    let review = PythonFolderReview::inspect_voice(path, rt.state.settings.as_deref().unwrap()).unwrap();
+    assert!(!review.changed());
+    publish(&mut rt, Update::Profile(ticket, Ok(ProfileResult::PythonReview(Box::new(review)))));
+    settle(&mut rt);
+    assert!(contains(&rt, "high.nfe_step = 21"));
+    assert!(!contains(&rt, "private-marker"));
+    assert!(rx.try_recv().is_err());
+    assert!(rt.accessibility_action("python-field-0", Action::Click, None));
+    settle(&mut rt);
+    assert!(rt.accessibility_action("profile-python-confirm", Action::Click, None));
+    settle(&mut rt);
+    let Command::Profile(_, ProfileAction::PythonApply(review)) = rx.try_recv().unwrap()
+        else { panic!("expected reviewed voice settings") };
+    assert!(review.is_voice() && review.selected(0) && !review.selected(1));
+    std::fs::remove_file(file).unwrap();
+    std::fs::remove_dir(folder).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[test]
 fn rune_python_folder_previews_visible_fields_and_dispatches_only_selection() {
     use crate::desktop_common::contracts::{ProfileAction, ProfileResult};
     use neuromita::settings::PythonFolderReview;
