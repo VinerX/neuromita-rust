@@ -87,6 +87,102 @@ fn completed() -> Value {
     ]}}]})
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unity_scene_skills_are_loaded_only_for_the_current_turn() {
+    let _guard = SERIAL.lock().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let template = GeminiTemplate::new(
+        &format!("http://{}/", listener.local_addr().unwrap()), "mock", "test-key",
+        GenerationSettings::new(0.2, 256, Duration::from_secs(8)).unwrap(),
+    ).unwrap().with_options(GeminiRequestOptions {
+        stream: false, max_retries: 0, ..GeminiRequestOptions::default()
+    }).unwrap();
+    let provider: Arc<dyn GenerationProvider> = Arc::new(GeminiProvider::new().unwrap());
+    let mut config = ApplicationConfig::minimal(
+        GenerationPreset::new(ProviderTemplate::Gemini(template)),
+        ResponseGenerator::new([provider]).unwrap(), limits(), "127.0.0.1:0".parse().unwrap(),
+    );
+    config.game_link = Some(neuromita::game_link::GameLinkConfig::new("127.0.0.1:0".parse().unwrap()));
+    let app = ApplicationLifecycle::start(config).await.unwrap();
+    SettingsApi::edit::<ToolSettings>(|tools| {
+        tools.enabled = true;
+        tools.load_skill = true;
+        tools.memory_search = false;
+    }).unwrap();
+    let mut game = BufReader::new(TcpStream::connect(app.game_link().unwrap().address()).await.unwrap());
+    game.get_mut().write_all(b"{\"action\":\"hello\",\"client_role\":\"game\"}\n").await.unwrap();
+
+    async fn receive(game: &mut BufReader<TcpStream>, kind: &str) -> Value {
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let mut line = String::new();
+                assert_ne!(game.read_line(&mut line).await.unwrap(), 0);
+                let frame: Value = serde_json::from_str(&line).unwrap();
+                if frame["type"] == kind { return frame; }
+            }
+        }).await.expect("GameLink response")
+    }
+    assert_eq!(receive(&mut game, "hello_ack").await["owns_player_input"], true);
+    for (room, state, marker) in [
+        ("studio", "available", "studio-only-instructions"),
+        ("bedroom", "available", "bedroom-only-instructions"),
+        ("empty", "unavailable", "blocked-instructions"),
+        ("unsigned", "missing", ""),
+        ("legacy", "legacy", "legacy-only-instructions"),
+        ("gone", "absent", ""),
+    ] {
+        let mut context = json!({"worldMita":room, "skills_scope":room});
+        if state != "absent" {
+            context["skills_catalog"] = json!([{
+                "id":"tv","title":"Television","description":"current television","body":marker
+            }]);
+            if state == "missing" {
+                context["skills_catalog"] = json!([]);
+            }
+            if state != "legacy" {
+                context["prompt_contract_version"] = json!(2);
+                context["scene_mechanics"] = json!([{"mechanic":"tv","skill":"tv","state":state}]);
+            }
+        }
+        let task = json!({
+            "action":"create_task","req_id":uuid::Uuid::new_v4(),"type":"answer",
+            "character":"Kind","sender":"Player","participants":["Kind"],
+            "data":{"message":format!("Check the room {room}")},"context":context
+        });
+        game.get_mut().write_all(format!("{task}\n").as_bytes()).await.unwrap();
+        assert_eq!(receive(&mut game, "task_update").await["status"], "PENDING");
+        let allowed = matches!(state, "available" | "legacy");
+        for followup in [false, true] {
+            let (socket, _) = timeout(Duration::from_secs(10), listener.accept()).await.unwrap().unwrap();
+            let mut client = BufReader::new(socket);
+            let request = read_request(&mut client).await;
+            let body = request.to_string();
+            assert_eq!(request["tools"].to_string().contains("load_skill"), allowed, "{room}");
+            assert_eq!(body.contains("[SKILLS]"), allowed, "{room}");
+            assert_eq!(body.contains("Unity Scene Mechanics"), matches!(state, "available" | "missing"), "{room}");
+            assert_eq!(body.contains("skill tv was not delivered"), state == "missing", "{room}");
+            for instruction in ["studio-only-instructions", "bedroom-only-instructions",
+                                "blocked-instructions", "legacy-only-instructions"] {
+                assert_eq!(body.contains(instruction), followup && marker == instruction,
+                    "{room} followup={followup} instruction={instruction}");
+            }
+            if !allowed || followup {
+                assert_eq!(body.contains("functionResponse"), followup);
+                respond(&mut client, &[completed()], false).await;
+                break;
+            }
+            let mut call = native_call(true);
+            call["candidates"][0]["content"]["parts"][1]["functionCall"] =
+                json!({"name":"load_skill","args":{"id":"tv"},"id":"scene_call"});
+            respond(&mut client, &[call], false).await;
+        }
+        let result = receive(&mut game, "task_update").await;
+        assert_eq!(result["status"], "SUCCESS", "{room} {result}");
+    }
+    drop(game);
+    app.shutdown().await.unwrap();
+}
+
 async fn scenario(streaming: bool, with_id: bool, split_thoughts: bool) {
     let _guard = SERIAL.lock().await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
