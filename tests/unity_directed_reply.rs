@@ -1075,6 +1075,39 @@ async fn unity_continuous_camera_frames_follow_the_recipient_and_turn() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unity_settings_persistence_does_not_repeat_the_same_revision() {
+    use neuromita::settings::{DialogueSettings, SettingsApi};
+    use tokio::{io::{AsyncWriteExt, BufReader}, net::TcpStream};
+
+    let _lock = TEST_LOCK.lock().await;
+    let (sent, _calls) = mpsc::unbounded_channel();
+    let mut config = config(sent);
+    config.game_link = Some(neuromita::game_link::GameLinkConfig::new("127.0.0.1:0".parse().unwrap()));
+    let app = ApplicationLifecycle::start(config).await.unwrap();
+    SettingsApi::flush().await.unwrap();
+    let (read, mut write) = TcpStream::connect(app.game_link().unwrap().address()).await.unwrap().into_split();
+    let mut reader = BufReader::new(read);
+    write.write_all(b"{\"action\":\"hello\",\"client_role\":\"game\"}\n").await.unwrap();
+    receive_unity(&mut reader, "hello_ack", false).await;
+    let initial = receive_unity(&mut reader, "loaded_settings", false).await;
+    SettingsApi::retry_save().unwrap();
+    SettingsApi::flush().await.unwrap();
+    assert!(timeout(Duration::from_millis(250), receive_unity(&mut reader, "loaded_settings", false)).await.is_err(),
+        "persistence-only changes must not replay Unity settings");
+
+    let edited = SettingsApi::edit::<DialogueSettings>(|s| s.game_master_enabled = true).unwrap();
+    let next = receive_unity(&mut reader, "loaded_settings", false).await;
+    assert_ne!(initial["body"]["settings_revision"], next["body"]["settings_revision"]);
+    assert_eq!(next["body"]["settings_revision"], edited.revision);
+    assert_eq!(next["body"]["GM_ON"], true);
+    SettingsApi::flush().await.unwrap();
+    assert!(timeout(Duration::from_millis(250), receive_unity(&mut reader, "loaded_settings", false)).await.is_err());
+    write.write_all(b"{\"action\":\"get_settings\"}\n").await.unwrap();
+    assert_eq!(receive_unity(&mut reader, "loaded_settings", false).await, next);
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unity_dialogue_settings_reach_the_game_and_preserve_direct_replies() {
     use neuromita::settings::{DialogueSettings, SettingsApi};
     use tokio::{io::{AsyncWriteExt, BufReader}, net::TcpStream};

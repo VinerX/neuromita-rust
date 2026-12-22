@@ -906,7 +906,11 @@ impl GameLinkLifecycle {
     ) -> io::Result<()> {
         let mut settings_updates = api.settings.observe().map_err(io::Error::other)?;
         let mut connection_epoch = self.lifetime.child_token();
-        if !settings_updates.borrow().values.game_link.enabled { connection_epoch.cancel(); }
+        let mut settings_revision = {
+            let initial = settings_updates.borrow_and_update();
+            if !initial.values.game_link.enabled { connection_epoch.cancel(); }
+            initial.revision
+        };
         let mut connections = JoinSet::new();
         let permits = Arc::new(Semaphore::new(self.config.max_connections.max(1)));
         let camera_validation = Arc::new(Semaphore::new(2));
@@ -919,6 +923,9 @@ impl GameLinkLifecycle {
                     if changed.is_err() { break; }
                     let settings = settings_updates.borrow_and_update().clone();
                     if settings.closed { break; }
+                    // Persistence notifications share the same watch channel as edits.
+                    if settings.revision == settings_revision { continue; }
+                    settings_revision = settings.revision;
                     if !settings.values.game_link.enabled || settings.values.game_link.ignore_requests {
                         self.sessions.2.revoke_tasks();
                     }
