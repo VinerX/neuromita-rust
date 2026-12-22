@@ -67,6 +67,11 @@ pub struct ReplyRequest {
 }
 
 impl ReplyRequest {
+    pub(crate) fn for_game_retry(mut self, session: uuid::Uuid, fence: TimelineFence) -> Self {
+        self.source = RequestSource::Game(session);
+        self.with_admission_fence(fence)
+    }
+
     pub fn new(character_id: CharacterId, message: EventId, source: RequestSource) -> Self {
         Self {
             character_id,

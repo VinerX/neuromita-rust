@@ -163,6 +163,16 @@ fn read_model_request(mut socket: &mut std::net::TcpStream) -> String {
 #[test]
 #[ignore = "requires Unity SandboxRetryRuneLoopback in isolated Play Mode"]
 fn rune_unity_retry_loopback() {
+    run_retry_loopback(false);
+}
+
+#[test]
+#[ignore = "requires Unity SandboxRetryAfterReconnect in isolated Play Mode"]
+fn rune_unity_reconnect_loopback() {
+    run_retry_loopback(true);
+}
+
+fn run_retry_loopback(reconnect: bool) {
     let _exclusive = crate::CORE_TEST_MUTEX.blocking_lock();
     let (_profile, listener, mut rt, rx) = start_loopback(neuromita::character::CharacterId::Kind);
     rt.update_if(|s, _| { s.navigate(Page::Sandbox); true });
@@ -176,10 +186,12 @@ fn rune_unity_retry_loopback() {
                 rt.update_if(|s, tx| s.apply_rendered(update, tx));
             }
         }
-        if calls > 0 && calls < 2 && rt.state.games_ui.link_sessions == Some(0) {
+        if !reconnect && calls > 0 && calls < 2 && rt.state.games_ui.link_sessions == Some(0) {
             panic!("Unity disconnected before retry, clicked={clicked}, error={:?}", rt.state.error);
         }
-        if calls == 1 && !clicked && rt.state.generation_error.is_some() && rt.state.unity_retry.is_some() {
+        if calls == 1 && !clicked && rt.state.generation_error.is_some()
+            && rt.state.unity_retry.is_some_and(|binding| (binding.origin != binding.recipient) == reconnect)
+        {
             rt.frame(0.016);
             rt.settle_all();
             rt.frame(0.016);

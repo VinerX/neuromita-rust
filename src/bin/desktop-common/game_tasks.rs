@@ -26,7 +26,7 @@ pub(super) struct GameTasks<'a> {
     #[cfg(feature = "rune-ui")]
     link_updates: Option<tokio::sync::watch::Receiver<()>>,
     #[cfg(feature = "rune-ui")]
-    retry_updates: Option<tokio::sync::watch::Receiver<Option<(uuid::Uuid, uuid::Uuid)>>>,
+    retry_updates: Option<tokio::sync::watch::Receiver<Option<neuromita::game_link::UnityRetry>>>,
     #[cfg(feature = "rune-ui")]
     sessions: Option<usize>,
 }

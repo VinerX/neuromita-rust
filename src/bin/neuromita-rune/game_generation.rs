@@ -45,7 +45,7 @@ pub(super) fn status(s: &State) -> Option<El> {
     let event = s.generation_error?;
     let character = s.t(neuromita::character::character_definition(event.character).name);
     let text = message(character, event.issue?, s.locale.as_str() == "ru");
-    let binding = Some((event.session, event.request.0));
+    let binding = s.unity_retry.filter(|b| b.origin == event.session && b.failed == event.request.0);
     Some(
         row()
             .key("game-generation-status")
@@ -55,12 +55,14 @@ pub(super) fn status(s: &State) -> Option<El> {
             .padding(10.0)
             .fill(c(CONTROL))
             .child(label(text, 14.0, 600.0, DANGER).min_w(0.0).grow(1.0).wrap())
-            .children((s.engine_live() && s.unity_retry == binding).then(|| {
+            .children(binding.filter(|_| s.engine_live()).map(|binding| {
+                let retry = crate::desktop_common::contracts::GameGeneration { session: binding.recipient, ..event };
                 components::button("game-generation-retry", s.t(strings::unity_retry()), std::convert::identity)
                     .on_press(move |s: &mut State| {
-                        if s.engine_live() && s.generation_error == Some(event) && s.unity_retry == binding
-                            && s.dispatch(Command::RetryUnityReply(event))
+                        if s.engine_live() && s.generation_error == Some(event) && s.unity_retry == Some(binding)
+                            && s.dispatch(Command::RetryUnityReply(retry))
                         {
+                            s.generation_error = Some(retry);
                             s.unity_retry = None;
                         }
                     })

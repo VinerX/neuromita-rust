@@ -151,7 +151,7 @@ pub struct State {
     chat: super::features::chat::ChatFeature,
     pub(super) sandbox_ui: super::sandbox_state::SandboxUi,
     pub generation_error: Option<crate::desktop_common::contracts::GameGeneration>,
-    pub unity_retry: Option<(uuid::Uuid, uuid::Uuid)>,
+    pub unity_retry: Option<neuromita::game_link::UnityRetry>,
     pub notice: Option<LocalizedText>,
     pub error: Option<String>,
     pub onboarding: StartupState,

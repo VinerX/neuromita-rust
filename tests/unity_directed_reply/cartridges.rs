@@ -156,6 +156,41 @@ async fn dynamic_turn_handoff_uses_one_uid_and_never_acts_as_a_mita() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_cartridge_replay_is_bound_to_the_insertion_and_does_not_retry_an_actor() {
+    let _lock = TEST_LOCK.lock().await;
+    let (app, mut first, mut calls) = setup().await;
+    let link = app.game_link().unwrap();
+    let request = card("probe", "first-insertion", "unaccepted-input");
+    let pending = first.submit(&request, "PENDING").await;
+    let key = format!("in:{}", request["req_id"].as_str().unwrap());
+    assert_eq!(pending["body"]["data"]["unity_retry_message_id"], key);
+    drop(next_virtual(&mut calls).await);
+    let failed = first.status("FAILED_ON_GENERATION").await;
+    assert_eq!(failed["uid"], pending["uid"]);
+    drop(first);
+    wait_for_disconnect(&app, 0).await;
+    let mut second = Socket::connect(&app).await;
+    second.hello().await;
+    let replay = second.submit(&request, "FAILED_ON_GENERATION").await;
+    assert_eq!(replay["uid"], failed["uid"]);
+    assert_eq!(replay["body"]["data"]["unity_retry_message_id"], key);
+    assert!(link.observe_unity_retry().borrow().is_none());
+    assert!(calls.try_recv().is_err());
+
+    let next = card("probe", "second-insertion", "second-input");
+    second.submit(&next, "PENDING").await;
+    let VirtualCall(messages, reply) = next_virtual(&mut calls).await;
+    let text = prompt_text(&messages);
+    assert!(text.contains("second-input") && !text.contains("unaccepted-input"));
+    second.submit(&request, "ABORTED").await;
+    reply.send(StructuredResponse::spoken("new insertion")).unwrap();
+    second.status("SUCCESS").await;
+    assert!(calls.try_recv().is_err());
+    drop(second);
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_insertion_and_sandbox_selection_fence_history_and_delivery() {
     let _lock = TEST_LOCK.lock().await;
     let (app, mut game, mut calls) = setup().await;

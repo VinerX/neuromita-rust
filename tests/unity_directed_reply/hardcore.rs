@@ -325,6 +325,67 @@ async fn sandbox_retry_voice_and_gift_receipt_follow_the_attempt_after_reconnect
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sandbox_retry_moves_only_after_the_new_client_confirms_the_exact_turn() {
+    let _lock = TEST_LOCK.lock().await;
+    let db = Database::new();
+    let mut game = db.start().await;
+    let (request, origin, failed) = failed_sandbox_turn(&mut game).await;
+    let link = game.app.game_link().unwrap().clone();
+    let retry = link.observe_unity_retry();
+    let mut game = game.redial().await;
+    assert!(retry.borrow().is_none());
+    let mut altered = request.clone();
+    altered["data"]["message"] = json!("Another turn");
+    game.send(altered).await;
+    let rejected = receive_unity(&mut game.read, "task_update", true).await;
+    assert_eq!(rejected["status"], "ABORTED");
+    assert!(retry.borrow().is_none());
+
+    game.send(request.clone()).await;
+    let replay = receive_unity(&mut game.read, "task_update", true).await;
+    assert_eq!(replay["uid"], json!(failed));
+    assert_eq!(replay["status"], "FAILED_ON_GENERATION");
+    let recipient = Uuid::parse_str(replay["body"]["data"]["client_id"].as_str().unwrap()).unwrap();
+    assert_ne!(recipient, origin);
+    assert_eq!(*retry.borrow(), Some(neuromita::game_link::UnityRetry { origin, recipient, failed }));
+    assert!(game.calls.try_recv().is_err());
+    assert!(link.retry_unity_reply(origin, failed).is_err());
+    let attempt = link.retry_unity_reply(recipient, failed).unwrap();
+    assert!(link.retry_unity_reply(recipient, failed).is_err());
+    let pending = receive_unity(&mut game.read, "task_update", false).await;
+    assert_eq!(pending["uid"], json!(attempt));
+    let call = tokio::time::timeout(std::time::Duration::from_secs(10), game.calls.recv()).await.unwrap().unwrap();
+    call.reply.send("After reconnect".into()).unwrap();
+    let reply = receive_unity(&mut game.read, "task_update", true).await;
+    assert_eq!(reply["status"], "SUCCESS", "{reply}");
+    assert_eq!(reply["body"]["data"]["req_id"], request["req_id"]);
+    assert_eq!(reply["body"]["data"]["client_id"], replay["body"]["data"]["client_id"]);
+    assert!(retry.borrow().is_none());
+    game.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sandbox_retry_cannot_be_revived_by_replaying_a_superseded_failure() {
+    let _lock = TEST_LOCK.lock().await;
+    let db = Database::new();
+    let mut game = db.start().await;
+    let (request, _, failed) = failed_sandbox_turn(&mut game).await;
+    let mut next = request.clone();
+    next["req_id"] = json!(uid());
+    next["data"]["message"] = json!("A newer turn");
+    game.accepted(&next).await;
+    let mut game = game.redial().await;
+    game.send(request).await;
+    let replay = receive_unity(&mut game.read, "task_update", true).await;
+    assert_eq!(replay["uid"], json!(failed));
+    let recipient = Uuid::parse_str(replay["body"]["data"]["client_id"].as_str().unwrap()).unwrap();
+    let link = game.app.game_link().unwrap();
+    assert!(link.observe_unity_retry().borrow().is_none());
+    assert!(link.retry_unity_reply(recipient, failed).is_err());
+    game.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sandbox_retry_rejects_reconnect_and_switch_to_hardcore() {
     let _lock = TEST_LOCK.lock().await;
     for reconnect in [true, false] {
@@ -357,7 +418,9 @@ async fn sandbox_explicit_retry_is_single_use_and_recovers_accepted_attempt() {
     assert!(initialized > 0, "exercise bundled first-contact initialization");
     let link = game.app.game_link().unwrap().clone();
     let availability = link.observe_unity_retry();
-    assert_eq!(*availability.borrow(), Some((session, failed_id)));
+    assert_eq!(*availability.borrow(), Some(neuromita::game_link::UnityRetry {
+        origin: session, recipient: session, failed: failed_id,
+    }));
     assert!(link.retry_unity_reply(Uuid::new_v4(), failed_id).is_err());
     let attempt = link.retry_unity_reply(session, failed_id).unwrap();
     assert_ne!(attempt, failed_id);

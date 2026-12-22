@@ -74,6 +74,14 @@ impl GameLinkConfig {
     }
 }
 
+/// The original failure and the current game client that confirmed its exact request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UnityRetry {
+    pub origin: Uuid,
+    pub recipient: Uuid,
+    pub failed: Uuid,
+}
+
 #[derive(Clone)]
 pub struct GameLinkHandle {
     address: SocketAddr,
@@ -96,7 +104,7 @@ impl GameLinkHandle {
     }
 
     /// Local session and attempt eligible for a manual retry, if any.
-    pub fn observe_unity_retry(&self) -> watch::Receiver<Option<(Uuid, Uuid)>> {
+    pub fn observe_unity_retry(&self) -> watch::Receiver<Option<UnityRetry>> {
         self.sessions.2.observe_retry()
     }
 

@@ -1,6 +1,7 @@
 //! Unity transport ownership and task ownership are independent. A new game
 //! can take input immediately, but only an exact retry can move a task to it.
 use super::*;
+use crate::game_link::UnityRetry;
 use crate::{
     request::unity_service::Observation, presentation::speech_capture::SharedSpeechCapture,
     timeline::selection::TimelineTurn,
@@ -147,7 +148,7 @@ impl Entry {
 #[derive(Default)]
 struct State {
     // Only the current failed attempt owns the captured game context.
-    retry: Option<(crate::timeline::ContextAnchor, TaskRoute)>,
+    retry: Option<retry::Failure>,
     games: Vec<Peer>,
     cartridges: cartridge_link::Cartridges,
     requests: HashMap<Uuid, Entry>,
@@ -190,7 +191,7 @@ impl State {
 
 #[derive(Default)]
 pub(in crate::game_link) struct Hub {
-    retry_available: watch::Sender<Option<(Uuid, Uuid)>>,
+    retry_available: watch::Sender<Option<UnityRetry>>,
     state: Mutex<State>,
     observation: Arc<AsyncMutex<()>>,
     shutdown: CancellationToken,
@@ -223,7 +224,7 @@ impl Hub {
         };
         peer.activate();
         state.games.push(peer);
-        self.clear_retry(&mut state);
+        self.retry_available.send_replace(None);
     }
 
     pub(in crate::game_link) fn disconnect(&self, connection: Uuid) {
@@ -232,7 +233,7 @@ impl Hub {
             return;
         };
         if index + 1 == state.games.len() {
-            self.clear_retry(&mut state);
+            self.retry_available.send_replace(None);
         }
         state.games.remove(index).deactivate();
         if index == state.games.len()
@@ -285,9 +286,8 @@ impl Hub {
             "Only the current game input owner can modify Unity sessions",
         ))?;
         let result = apply()?;
-        let retry = *self.retry_available.borrow();
-        if let Some((_, uid)) = retry
-            && peer.api.upgrade().is_none_or(|api| state.lookup(connection, uid, &api).is_none())
+        if let Some(failure) = &state.retry
+            && peer.api.upgrade().is_none_or(|api| !failure.current(&state, &api))
         {
             self.clear_retry(&mut state);
         }
@@ -348,6 +348,9 @@ impl Hub {
             .session;
         let mut receipt = cartridge_runtime::Receipt::capture(&mut wire)?;
         state.expire(config);
+        if state.retry.as_ref().is_some_and(|failure| !state.uids.contains_key(&failure.uid)) {
+            self.clear_retry(&mut state);
+        }
         let id = match &task {
             Submission::Actor(task) => task.req_id,
             Submission::Cartridge(turn) => request_identity(&turn.request),
@@ -358,7 +361,9 @@ impl Hub {
                 return Err("Game request is no longer available".into());
             }
             entry.recipient = session;
+            let uid = entry.uid;
             let frame = entry.frame(session);
+            self.confirm_retry(&state, api, session, uid);
             state
                 .owner(lease.connection)
                 .ok_or("game disconnected")?
@@ -626,12 +631,12 @@ impl Hub {
             tracing::warn!(%id, %error, "Unity delivery receipt could not be persisted");
         }
         let retry = if generation_failed && !entry.revoked
-            && route.retry.as_ref().is_some_and(|(owner, _)| *owner == entry.recipient)
+            && route.retry.is_some()
             && let Authority::Actor(access) = &entry.access
             && let Ok(timeline) = api.timeline.lock()
             && let Ok(at) = timeline.unity_retry_anchor(access.turn.character, RequestId(id))
         {
-            Some((at, route))
+            Some(retry::Failure { at, route, uid })
         } else {
             None
         };
@@ -639,11 +644,11 @@ impl Hub {
         entry.latest = frame;
         let session = entry.recipient;
         let frame = entry.frame(session);
+        if retry.is_some() {
+            state.retry = retry;
+        }
         if state.games.last().is_some_and(|peer| peer.session == session && !peer.stop.is_cancelled()) {
-            if retry.is_some() {
-                state.retry = retry;
-                self.retry_available.send_replace(Some((session, uid)));
-            }
+            self.confirm_retry(&state, &api, session, uid);
             state.games.last().expect("locked game owner").send(frame);
         }
     }

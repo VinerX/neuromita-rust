@@ -1353,7 +1353,7 @@ async fn paired_player_retry(
             tokio::select! {
                 change = retry.changed() => {
                     change.unwrap();
-                    if let Some(binding) = *retry.borrow_and_update() { break binding; }
+                    if let Some(binding) = *retry.borrow_and_update() { break (binding.recipient, binding.failed); }
                 }
                 call = calls.recv() => drop(call.unwrap()),
             }

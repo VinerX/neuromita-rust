@@ -39,11 +39,16 @@ fn game_generation_retry_requires_exact_session_and_attempt() {
     };
     publish(&mut rt, Update::GameGeneration(error));
     for wrong in [None, Some((Uuid::new_v4(), error.request.0)), Some((error.session, Uuid::new_v4()))] {
-        publish(&mut rt, Update::UnityRetry(wrong));
+        publish(&mut rt, Update::UnityRetry(wrong.map(|(origin, failed)| neuromita::game_link::UnityRetry {
+            origin, recipient: error.session, failed,
+        })));
         settle(&mut rt);
         assert!(rt.find("game-generation-retry").is_none());
     }
-    publish(&mut rt, Update::UnityRetry(Some((error.session, error.request.0))));
+    let recipient = Uuid::new_v4();
+    publish(&mut rt, Update::UnityRetry(Some(neuromita::game_link::UnityRetry {
+        origin: error.session, recipient, failed: error.request.0,
+    })));
     settle(&mut rt);
     assert!(contains(&rt, "Добрая Мита") && contains(&rt, "Повторить ответ"));
     let (x, y) = rt.find("game-generation-retry").unwrap();
@@ -51,6 +56,7 @@ fn game_generation_retry_requires_exact_session_and_attempt() {
     rt.pointer_up(x, y);
     settle(&mut rt);
     assert!(rt.find("game-generation-retry").is_none());
+    let error = GameGeneration { session: recipient, ..error };
     assert!(matches!(rx.try_recv().unwrap(), Command::RetryUnityReply(sent) if sent == error));
     assert!(rx.try_recv().is_err());
     publish(&mut rt, Update::UnityRetryRejected(error));

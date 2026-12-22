@@ -675,7 +675,7 @@ pub enum Update {
     #[cfg(feature = "rune-ui")]
     GameGeneration(GameGeneration),
     #[cfg(feature = "rune-ui")]
-    UnityRetry(Option<(Uuid, Uuid)>),
+    UnityRetry(Option<neuromita::game_link::UnityRetry>),
     #[cfg(feature = "rune-ui")]
     UnityRetryRejected(GameGeneration),
     Administration(Box<AdministrationSnapshot>),
