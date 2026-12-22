@@ -898,6 +898,21 @@ async fn profile_action(
     native: &neuromita::presentation::NativeHubApi,
 ) -> Result<ProfileResult, String> {
     match action {
+        ProfileAction::PythonFolder(path) => {
+            let current = settings.snapshot().map_err(|e| e.to_string())?;
+            let review = tokio::task::spawn_blocking(move ||
+                neuromita::settings::PythonFolderReview::inspect(path, &current)
+            ).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+            Ok(ProfileResult::PythonReview(Box::new(review)))
+        }
+        ProfileAction::PythonApply(review) => {
+            let undo = settings.apply_python_folder(*review).await.map_err(|e| e.to_string())?;
+            Ok(ProfileResult::PythonApplied(Box::new(undo)))
+        }
+        ProfileAction::PythonUndo(undo) => {
+            settings.undo_python_folder(*undo).await.map_err(|e| e.to_string())?;
+            Ok(ProfileResult::PythonReverted)
+        }
         ProfileAction::Export(path, requirements) => {
             let profile = settings.export_profile(requirements).map_err(|e| e.to_string())?;
             tokio::task::spawn_blocking(move || profile.save_profile_copy(&path))

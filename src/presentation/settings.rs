@@ -930,6 +930,14 @@ impl SettingsPresenter {
         Ok(Some(super::ai_hub_catalog::ProfileReview::inspect(list, &catalog)))
     }
 
+    pub async fn apply_python_folder(&self, review: crate::settings::PythonFolderReview) -> Result<crate::settings::PythonUndo, SettingsError> {
+        self.owner.apply_python_folder(review).await
+    }
+
+    pub async fn undo_python_folder(&self, undo: crate::settings::PythonUndo) -> Result<(), SettingsError> {
+        self.owner.undo_python_folder(undo).await
+    }
+
     pub async fn apply_profile(&self, expected: u64, profile: SettingsTransfer) -> Result<u64, SettingsError> {
         let applied = self.import(expected, profile)?;
         self.owner.flush().await?;

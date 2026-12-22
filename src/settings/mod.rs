@@ -12,6 +12,8 @@ pub use persistence::SettingsDomain;
 pub(crate) mod storage;
 mod transfer;
 mod profile;
+mod python_folder;
+pub use python_folder::{PythonFolderReview, PythonUndo};
 pub use profile::{ProfileRequirements, ModelRequirement};
 mod worker_inference;
 mod workers;

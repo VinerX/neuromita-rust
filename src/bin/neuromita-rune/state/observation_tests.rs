@@ -858,6 +858,49 @@ fn rune_reactivity_release_feed_observes_only_visible_records_and_current_action
 }
 
 #[test]
+fn rune_python_folder_previews_visible_fields_and_dispatches_only_selection() {
+    use crate::desktop_common::contracts::{ProfileAction, ProfileResult};
+    use neuromita::settings::PythonFolderReview;
+    use rune::rune_a11y::Action;
+    let (mut state, mut rx) = State::fixture_with_command_channel();
+    state.connection = Connection::Connected("fixture".into());
+    let mut rt = runtime(state);
+    tab(&mut rt, Tab::General);
+    rt.update(|s, _| s.set_settings_section_open("profile-transfer", true));
+    settle(&mut rt);
+    assert!(rt.accessibility_action("profile-python", Action::Click, None));
+    settle(&mut rt);
+    assert_eq!(rt.file_dialog().unwrap().0, rune::FileDialogKind::Folder);
+    let root = std::env::temp_dir().join(format!("rune-profile-{}", uuid::Uuid::new_v4()));
+    let folder = root.join("Settings");
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("settings.json");
+    std::fs::write(&file, br#"{"CHAT_FONT_SIZE":33,"SILERO_TIME":"27","API_KEY":"secret-marker"}"#).unwrap();
+    rt.resolve_file_dialog(Some(root.clone())).unwrap();
+    settle(&mut rt);
+    let Command::Profile(ticket, ProfileAction::PythonFolder(path)) = rx.try_recv().unwrap()
+        else { panic!("expected preview request") };
+    assert_eq!(path, root);
+    let review = PythonFolderReview::inspect(path, rt.state.settings.as_deref().unwrap()).unwrap();
+    publish(&mut rt, Update::Profile(ticket, Ok(ProfileResult::PythonReview(Box::new(review)))));
+    settle(&mut rt);
+    assert!(contains(&rt, "CHAT_FONT_SIZE = 33"));
+    assert!(contains(&rt, "SILERO_TIME = 27"));
+    assert!(!contains(&rt, "secret-marker"));
+    assert!(rt.accessibility_action("python-field-0", Action::Click, None));
+    settle(&mut rt);
+    assert!(rt.accessibility_action("profile-python-confirm", Action::Click, None));
+    settle(&mut rt);
+    let Command::Profile(_, ProfileAction::PythonApply(review)) = rx.try_recv().unwrap()
+        else { panic!("expected reviewed preferences") };
+    assert!(!review.selected(0));
+    assert!(review.selected(1));
+    std::fs::remove_file(file).unwrap();
+    std::fs::remove_dir(folder).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[test]
 fn rune_reactivity_beat_folder_rejects_stale_native_dialog() {
     use neuromita::presentation::StandardSettingsEdit;
     let (mut s,mut rx)=State::fixture_with_command_channel();

@@ -165,12 +165,18 @@ pub enum ChatSubmission {
 }
 
 pub enum ProfileAction {
+    PythonFolder(std::path::PathBuf),
+    PythonApply(Box<neuromita::settings::PythonFolderReview>),
+    PythonUndo(Box<neuromita::settings::PythonUndo>),
     Export(std::path::PathBuf, bool),
     Preview(std::path::PathBuf),
     Apply(u64, Box<neuromita::settings::SettingsTransfer>),
 }
 
 pub enum ProfileResult {
+    PythonReview(Box<neuromita::settings::PythonFolderReview>),
+    PythonApplied(Box<neuromita::settings::PythonUndo>),
+    PythonReverted,
     Exported,
     Preview(u64, Box<neuromita::settings::SettingsTransfer>, Option<neuromita::presentation::ai_hub_catalog::ProfileReview>),
     Applied,

@@ -1,0 +1,347 @@
+//! A folder import only carries reviewed preferences. Credentials, access grants,
+//! active model assignments and timeline files never enter the UI receipt.
+use super::{
+    AppSettings, PythonSettingsMigration, SettingsError, SettingsOwner, SettingsSnapshot,
+    StoredSettings,
+};
+use crate::portable::sha256_hex;
+use std::{
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+};
+
+pub struct PythonFolderReview {
+    source: PathBuf,
+    fingerprint: String,
+    revision: u64,
+    imported: Vec<String>,
+    details: Vec<String>,
+    selected: Vec<bool>,
+    skipped: Vec<String>,
+    changed: Vec<bool>,
+}
+
+pub struct PythonUndo {
+    revision: u64,
+    previous: AppSettings,
+}
+
+impl PythonUndo {
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+}
+
+fn invalid(message: &str) -> SettingsError {
+    SettingsError::Validation(message.into())
+}
+
+fn entry(path: &Path, directory: bool) -> Result<(), SettingsError> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|_| invalid("Python Settings/settings.json is missing or inaccessible"))?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err(invalid("Python profile cannot use reparse points"));
+        }
+    }
+    if if directory {
+        !meta.is_dir()
+    } else {
+        !meta.is_file()
+    } {
+        return Err(invalid(
+            "Expected a regular Python profile directory and file",
+        ));
+    }
+    Ok(())
+}
+
+fn read(root: &Path) -> Result<Vec<u8>, SettingsError> {
+    if !root.is_absolute() {
+        return Err(invalid("Select the Python application folder"));
+    }
+    entry(root, true)?;
+    let dir = if root
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("Settings"))
+    {
+        root.to_owned()
+    } else {
+        root.join("Settings")
+    };
+    entry(&dir, true)?;
+    let file = dir.join("settings.json");
+    entry(&file, false)?;
+    let mut bytes = Vec::new();
+    fs::File::open(file)
+        .and_then(|f| f.take(8 * 1024 * 1024 + 1).read_to_end(&mut bytes))
+        .map_err(|_| invalid("Cannot read Python settings"))?;
+    if bytes.len() > 8 * 1024 * 1024 {
+        return Err(invalid("Python settings exceed 8 MiB"));
+    }
+    Ok(bytes)
+}
+
+impl PythonFolderReview {
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    pub fn imported(&self) -> &[String] {
+        &self.imported
+    }
+    pub fn details(&self) -> &[String] {
+        &self.details
+    }
+    pub fn skipped(&self) -> &[String] {
+        &self.skipped
+    }
+    pub fn changed(&self) -> bool {
+        self.changed
+            .iter()
+            .zip(&self.selected)
+            .any(|(changed, selected)| *changed && *selected)
+    }
+    pub fn selected(&self, index: usize) -> bool {
+        self.selected.get(index).copied().unwrap_or(false)
+    }
+    pub fn select(&mut self, index: usize, enabled: bool) {
+        if let Some(slot) = self.selected.get_mut(index) {
+            *slot = enabled;
+        }
+    }
+
+    pub fn inspect(root: PathBuf, current: &SettingsSnapshot) -> Result<Self, SettingsError> {
+        let bytes = read(&root)?;
+        Self::prepare(root, current, bytes).map(|(review, _)| review)
+    }
+
+    fn prepare(
+        source: PathBuf,
+        current: &SettingsSnapshot,
+        bytes: Vec<u8>,
+    ) -> Result<(Self, AppSettings), SettingsError> {
+        let plan = PythonSettingsMigration
+            .preview(
+                &bytes,
+                &StoredSettings {
+                    revision: current.revision,
+                    settings: current.values.clone(),
+                },
+            )
+            .map_err(|_| invalid("Invalid or incompatible Python settings"))?;
+        let mut next = current.values.clone();
+        plan.transfer.apply_preferences(&mut next);
+        // Consent and worker startup are local decisions. Telegram timing is safe
+        // to carry without changing the configured bot, session or connection.
+        next.onboarding.eula_accepted = current.values.onboarding.eula_accepted;
+        let tts = &plan.transfer.stored().settings.speech.tts;
+        next.speech.tts.telegram_wait_seconds = tts.telegram_wait_seconds;
+        next.speech.tts.telegram_interval_seconds = tts.telegram_interval_seconds;
+        let mut skipped = plan.skipped_keys;
+        let mut imported = Vec::new();
+        for key in plan.imported_keys {
+            if key.starts_with("PROMPT_SET_")
+                || matches!(key.as_str(), "LOCAL_VOICE_LOAD_LAST" | "EULA_ACCEPTED")
+            {
+                skipped.push(key);
+            } else {
+                imported.push(key);
+            }
+        }
+        // Only values validated as portable scalar preferences may be displayed.
+        // Never echo arbitrary source fields, credential values or file contents.
+        let raw: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|_| invalid("Invalid Python settings"))?;
+        let details = imported
+            .iter()
+            .map(|key| {
+                let value = &raw[key];
+                let display = value.as_str().unwrap_or("").trim();
+                if value.is_boolean() || value.is_number() {
+                    format!("{key} = {value}")
+                } else if !display.is_empty()
+                    && display.len() <= 32
+                    && display
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+                {
+                    format!("{key} = {display}")
+                } else {
+                    key.clone()
+                }
+            })
+            .collect();
+        let baseline = StoredSettings {
+            revision: current.revision,
+            settings: current.values.clone(),
+        };
+        let changed = imported
+            .iter()
+            .map(|key| {
+                let item = serde_json::json!({(key.as_str()):raw[key].clone()});
+                PythonSettingsMigration
+                    .preview(item.to_string().as_bytes(), &baseline)
+                    .map(|field| field.changed)
+                    .map_err(|_| invalid("Invalid Python preference"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        skipped.sort();
+        Ok((
+            Self {
+                source,
+                fingerprint: sha256_hex(&bytes),
+                revision: current.revision,
+                selected: changed.clone(),
+                imported,
+                details,
+                skipped,
+                changed,
+            },
+            next,
+        ))
+    }
+
+    pub(crate) fn recheck(self, current: &SettingsSnapshot) -> Result<AppSettings, SettingsError> {
+        if current.revision != self.revision {
+            return Err(SettingsError::Conflict {
+                expected: self.revision,
+                actual: current.revision,
+            });
+        }
+        let bytes = read(&self.source)?;
+        if sha256_hex(&bytes) != self.fingerprint {
+            return Err(invalid("Python settings changed. Review again."));
+        }
+        let raw: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|_| invalid("Invalid Python settings"))?;
+        let fields = self
+            .imported
+            .iter()
+            .zip(&self.selected)
+            .filter(|(_, on)| **on)
+            .map(|(key, _)| (key.clone(), raw[key].clone()))
+            .collect::<serde_json::Map<_, _>>();
+        let selected = serde_json::to_vec(&fields).map_err(|_| invalid("Invalid selection"))?;
+        let (actual, next) = Self::prepare(self.source, current, selected)?;
+        if !actual.skipped.is_empty() || !actual.changed() {
+            return Err(invalid(
+                "Python profile changed or has no changes. Review again.",
+            ));
+        }
+        Ok(next)
+    }
+}
+
+impl SettingsOwner {
+    pub(crate) async fn apply_python_folder(
+        &self,
+        review: PythonFolderReview,
+    ) -> Result<PythonUndo, SettingsError> {
+        let current = self.snapshot_all()?;
+        let expected = review.revision;
+        let previous = current.values.clone();
+        let next = tokio::task::spawn_blocking(move || review.recheck(&current))
+            .await
+            .map_err(|_| invalid("Python profile inspection failed"))??;
+        let applied = self.change(Some(expected), |settings| *settings = next)?;
+        let undo = PythonUndo {
+            revision: applied.revision,
+            previous,
+        };
+        if let Err(error) = self.flush().await {
+            self.undo_python_folder(undo).await?;
+            return Err(error);
+        }
+        Ok(undo)
+    }
+
+    pub(crate) async fn undo_python_folder(&self, undo: PythonUndo) -> Result<(), SettingsError> {
+        self.change(Some(undo.revision), |settings| {
+            super::profile::UserPreferences::read(&undo.previous).apply(settings);
+            settings.speech.tts.telegram_wait_seconds =
+                undo.previous.speech.tts.telegram_wait_seconds;
+            settings.speech.tts.telegram_interval_seconds =
+                undo.previous.speech.tts.telegram_interval_seconds;
+        })?;
+        self.flush().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::{
+        CancellationToken, Lifecycle, MemorySettingsRepository, SettingsConfig, SettingsLifecycle,
+        SettingsRepository, SettingsSource,
+    };
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn review_python_folder_apply_undo_and_reject_stale_source() {
+        let root = std::env::temp_dir().join(format!("python-профиль {}", uuid::Uuid::new_v4()));
+        let dir = root.join("Settings");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("settings.json");
+        let bytes = br#"{"CHAT_FONT_SIZE":33,"TG_MIN_REQUEST_INTERVAL":"5","SILERO_TIME":"15",
+           "ASR_INPUT_MODE":"ptt","RAG_CONTINUITY_MAX_RECORDS":12,"RAG_CONTINUITY_DECAY":"0.81",
+           "RAG_CONTINUITY_TURNS":9,"TG_AUTOCONNECT":true,"EULA_ACCEPTED":true,
+           "NM_TELEGRAM_API_HASH":"private-example","MIC_ACTIVE":true}"#;
+        fs::write(&file, bytes).unwrap();
+        let repo = Arc::new(MemorySettingsRepository::new());
+        let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
+            source: SettingsSource::initial(AppSettings::initial_profile()),
+            repository: repo.clone(),
+        })
+        .await
+        .unwrap();
+        let owner = lifecycle.owner();
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(lifecycle.run(stop.clone()));
+        let initial = owner.snapshot_all().unwrap();
+        let stale = PythonFolderReview::inspect(root.clone(), &initial).unwrap();
+        fs::write(&file, br#"{"CHAT_FONT_SIZE":31}"#).unwrap();
+        assert!(owner.apply_python_folder(stale).await.is_err());
+        assert_eq!(owner.snapshot_all().unwrap().revision, initial.revision);
+        fs::write(&file, bytes).unwrap();
+        let review = PythonFolderReview::inspect(dir.clone(), &initial).unwrap();
+        assert!(
+            review
+                .skipped()
+                .iter()
+                .any(|k| k == "RAG_CONTINUITY_MAX_RECORDS")
+        );
+        assert_eq!(review.imported().len(), 6);
+        assert!(review.details().contains(&"CHAT_FONT_SIZE = 33".to_owned()));
+        assert!(!review.details().join(" ").contains("private-example"));
+        let stale_target = PythonFolderReview::inspect(root.clone(), &initial).unwrap();
+        let mut review = review;
+        let index = review
+            .imported()
+            .iter()
+            .position(|key| key == "ASR_INPUT_MODE")
+            .unwrap();
+        review.select(index, false);
+        assert!(!review.selected(index));
+        let undo = owner.apply_python_folder(review).await.unwrap();
+        let mut expected = initial.values.clone();
+        expected.interface.font_size = 33;
+        expected.speech.tts.telegram_interval_seconds = 5;
+        expected.speech.tts.telegram_wait_seconds = 15;
+
+        expected.history_generation.continuity.decay_percent = 81;
+        expected.history_generation.continuity.turns = 9;
+        assert_eq!(repo.load().unwrap().settings, expected);
+        assert!(owner.apply_python_folder(stale_target).await.is_err());
+        owner.undo_python_folder(undo).await.unwrap();
+        assert_eq!(repo.load().unwrap().settings, initial.values);
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+        stop.cancel();
+        task.await.unwrap().unwrap();
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(dir).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+}

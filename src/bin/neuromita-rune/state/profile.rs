@@ -1,4 +1,5 @@
 use super::State;
+use neuromita::localization::i18n;
 use crate::desktop::{settings_kit as sk, settings_state::Tab};
 use crate::desktop_common::contracts::{Command, ProfileAction, ProfileResult};
 use neuromita::presentation::ai_hub_catalog::ComponentStatus;
@@ -126,6 +127,25 @@ pub(in crate::desktop) fn panel(s: &State) -> El {
                 .build(),
         );
     }
+    let title = s.t(i18n("rune.python.folder", "Выбрать папку Python"));
+    body = body.child(sk::hint(s.t(i18n("rune.python.scope", "Выберите папку приложения или Settings. Переносятся совместимые настройки из settings.json. Пресеты, ключи, сеансы Telegram, устройства и история остаются без изменений.")))).child(
+        sk::button_enabled("profile-python", title.clone(), None, false, enabled, |v| v.h(38.0))
+            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                if !current(s, epoch) || s.profile_ui.ticket.is_some() { return; }
+                let ticket = Uuid::new_v4();
+                s.profile_ui.ticket = Some(ticket);
+                tx.open_folder(FileDialogOptions { title: title.clone(), ..Default::default() },
+                    move |s: &mut State, result, _| {
+                        if s.profile_ui.ticket != Some(ticket) { return; }
+                        if !current(s, epoch) { s.profile_ui.ticket = None; return; }
+                        match result {
+                            Ok(Some(path)) => send(s, ticket, ProfileAction::PythonFolder(path)),
+                            Ok(None) => s.profile_ui.ticket = None,
+                            Err(error) => { s.profile_ui.finish(ticket, Err(error.to_string())); }
+                        }
+                    });
+            }).build(),
+    );
     if ui.ticket.is_some() {
         body = body.child(sk::hint(t("Обработка…", "Working…")));
     }
@@ -195,6 +215,51 @@ pub(in crate::desktop) fn panel(s: &State) -> El {
                 .build(),
             );
         }
+        Some(Ok(result @ (ProfileResult::PythonReview(_) | ProfileResult::PythonApplied(_)))) => {
+            let preview = ui.preview_id;
+            let (revision, label, changed) = match result {
+                ProfileResult::PythonReview(review) => {
+                    body = body.child(sk::hint(format!("{} · {}", s.t(i18n("rune.python.included", "Совместимые параметры")), review.imported().len())));
+                    for (index, detail) in review.details().iter().enumerate() {
+                        let on = review.selected(index);
+                        body = body.child(sk::labeled_checkbox_for(&format!("python-field-{index}"),
+                            detail.clone(), on, enabled, move |s: &mut State| {
+                                if !current(s, epoch) || s.profile_ui.preview_id != preview
+                                    || s.profile_ui.ticket.is_some() { return; }
+                                if let Some(Ok(ProfileResult::PythonReview(review))) = &mut s.profile_ui.result {
+                                    review.select(index, !on);
+                                }
+                            }));
+                    }
+                    body = body.child(sk::hint(format!("{} · {}", s.t(i18n("rune.python.skipped", "Пропущено параметров")), review.skipped().len())));
+                    if !review.changed() { body = body.child(sk::hint(s.t(i18n("rune.python.same", "Нет выбранных изменений.")))); }
+                    (review.revision(), s.t(i18n("rune.python.apply", "Применить выбранный профиль")), review.changed())
+                }
+                ProfileResult::PythonApplied(undo) => {
+                    body = body.child(sk::hint(s.t(i18n("rune.python.done", "Настройки применены. Откат доступен до следующего изменения настроек или закрытия этого результата."))));
+                    (undo.revision(), s.t(i18n("rune.python.undo", "Отменить импорт")), true)
+                }
+                _ => unreachable!(),
+            };
+            let fresh = s.settings.as_ref().is_some_and(|v| v.revision == revision);
+            if !fresh { body = body.child(sk::hint(s.t(i18n("rune.python.stale", "Настройки изменились. Повторите предпросмотр.")))); }
+            body = body.child(sk::button_enabled("profile-python-confirm", label, None, true,
+                enabled && fresh && changed, |v| v.h(38.0))
+                .on_press(move |s: &mut State| {
+                    if !current(s, epoch) || s.profile_ui.ticket.is_some() || !changed
+                        || s.profile_ui.preview_id != preview
+                        || !s.settings.as_ref().is_some_and(|v| v.revision == revision) { return; }
+                    let action = match s.profile_ui.result.take() {
+                        Some(Ok(ProfileResult::PythonReview(review))) => ProfileAction::PythonApply(review),
+                        Some(Ok(ProfileResult::PythonApplied(undo))) => ProfileAction::PythonUndo(undo),
+                        _ => return,
+                    };
+                    let ticket = Uuid::new_v4();
+                    s.profile_ui.ticket = Some(ticket);
+                    send(s, ticket, action);
+                }).build());
+        }
+        Some(Ok(ProfileResult::PythonReverted)) => body = body.child(sk::hint(s.t(i18n("rune.python.reverted", "Восстановлены предыдущие настройки.")))),
         Some(Ok(ProfileResult::Applied)) => {
             body = body.child(sk::hint(t("Настройки сохранены", "Preferences saved")))
         }

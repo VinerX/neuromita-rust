@@ -159,6 +159,65 @@ impl PythonSettingsMigration {
                 "REMINDERS_ENABLED" => {
                     proposed.settings.reminders.enabled = python_bool(key, value)?;
                 }
+                "ASR_INPUT_MODE" => {
+                    proposed.settings.speech.asr.input_mode = match value.as_str() {
+                        Some("radio") => "radio",
+                        Some("ptt") => "push_to_talk",
+                        Some("vad") => "continuous",
+                        _ => {
+                            skipped_keys.push(key.clone());
+                            continue;
+                        }
+                    }.into();
+                }
+                "MIC_MUTE_WHILE_SPEAKING" => {
+                    proposed.settings.speech.asr.pause_while_speaking = python_bool(key, value)?;
+                }
+                "VOICEOVER_LOCAL_CHAT" => {
+                    proposed.settings.voice.in_launcher = python_bool(key, value)?;
+                }
+                "SILERO_TIME" | "TG_MIN_REQUEST_INTERVAL" => {
+                    let seconds = python_u64(value, key, "expected whole seconds");
+                    let minimum = u64::from(key == "SILERO_TIME");
+                    let Some(seconds) = seconds.ok().filter(|n| (minimum..=600).contains(n)) else {
+                        skipped_keys.push(key.clone());
+                        continue;
+                    };
+                    let tts = &mut proposed.settings.speech.tts;
+                    if key == "SILERO_TIME" {
+                        tts.telegram_wait_seconds = seconds as u16;
+                    } else {
+                        tts.telegram_interval_seconds = seconds as u16;
+                    }
+                }
+                "RAG_CONTINUITY_ENABLED" => {
+                    proposed.settings.history_generation.continuity.enabled = python_bool(key, value)?;
+                }
+                "RAG_CONTINUITY_TURNS" | "RAG_CONTINUITY_MAX_RECORDS" => {
+                    let turns = key == "RAG_CONTINUITY_TURNS";
+                    let max = if turns { super::HistoryContinuity::MAX_TURNS }
+                        else { super::HistoryContinuity::MAX_RECORDS };
+                    let Some(count) = python_u64(value, key, "expected whole count").ok()
+                        .filter(|n| (1..=u64::from(max)).contains(n)) else {
+                        skipped_keys.push(key.clone());
+                        continue;
+                    };
+                    let continuity = &mut proposed.settings.history_generation.continuity;
+                    if turns { continuity.turns = count as u8; }
+                    else { continuity.max_records = count as u8; }
+                }
+                "RAG_CONTINUITY_DECAY" => {
+                    let percent = value.as_f64().or_else(|| value.as_str()?.trim().parse().ok())
+                        .map(|n| n * 100.0)
+                        .filter(|n| (n.round() - n).abs() < 1e-9)
+                        .filter(|n| (f64::from(super::HistoryContinuity::MIN_DECAY)
+                            ..=f64::from(super::HistoryContinuity::MAX_DECAY)).contains(&n.round()));
+                    let Some(percent) = percent else {
+                        skipped_keys.push(key.clone());
+                        continue;
+                    };
+                    proposed.settings.history_generation.continuity.decay_percent = percent.round() as u8;
+                }
                 "VOICE_LANGUAGE" => {
                     let language = value
                         .as_str()

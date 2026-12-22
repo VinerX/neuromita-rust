@@ -39,6 +39,45 @@ fn baseline() -> StoredSettings {
 }
 
 #[test]
+fn python_speech_and_continuity_preserve_local_bindings_and_flag_lossy_values() {
+    let current = baseline();
+    for (mode, expected) in [("radio", "radio"), ("ptt", "push_to_talk"), ("vad", "continuous")] {
+        let bytes = source(json!({
+            "ASR_INPUT_MODE":mode, "MIC_MUTE_WHILE_SPEAKING":"yes",
+            "VOICEOVER_LOCAL_CHAT":false, "RAG_CONTINUITY_ENABLED":false,
+            "RAG_CONTINUITY_TURNS":"20", "RAG_CONTINUITY_MAX_RECORDS":8,
+            "RAG_CONTINUITY_DECAY":0.29, "SILERO_TIME":"15", "TG_MIN_REQUEST_INTERVAL":"0",
+            "TG_AUTOCONNECT":true, "NM_TELEGRAM_API_HASH":"private-example",
+            "MIC_ACTIVE":true, "RAG_EMBED_MODEL":"uninstalled"
+        }));
+        let preview = PythonSettingsMigration.preview(&bytes, &current).unwrap();
+        assert_eq!(preview.imported_keys.len(), 9);
+        assert_eq!(preview.skipped_keys.len(), 4);
+        let mut desired = current.settings.clone();
+        desired.speech.asr.input_mode = expected.into();
+        desired.speech.asr.pause_while_speaking = true;
+        desired.voice.in_launcher = false;
+        desired.history_generation.continuity.enabled = false;
+        desired.history_generation.continuity.turns = 20;
+        desired.history_generation.continuity.max_records = 8;
+        desired.history_generation.continuity.decay_percent = 29;
+        desired.speech.tts.telegram_wait_seconds = 15;
+        desired.speech.tts.telegram_interval_seconds = 0;
+        assert_eq!(preview.transfer.stored().settings, desired);
+    }
+    let bytes = source(json!({
+        "CHAT_FONT_SIZE":27, "RAG_CONTINUITY_DECAY":"0.825", "RAG_CONTINUITY_TURNS":21,
+        "RAG_CONTINUITY_MAX_RECORDS":9, "ASR_INPUT_MODE":"unknown",
+        "TG_MIN_REQUEST_INTERVAL":1.5, "SILERO_TIME":0
+    }));
+    let preview = PythonSettingsMigration.preview(&bytes, &current).unwrap();
+    assert_eq!(preview.skipped_keys.len(), 6);
+    let mut desired = current.settings.clone();
+    desired.interface.font_size = 27;
+    assert_eq!(preview.transfer.stored().settings, desired);
+}
+
+#[test]
 fn preview_overlays_only_confirmed_python_fields_and_lists_omissions() {
     let current = baseline();
     let input = source(json!({
@@ -99,7 +138,7 @@ fn imports_pyqt_chat_presentation_values() {
     let current=baseline();
     let preview=PythonSettingsMigration.preview(&source(json!({"CHAT_MAX_BUBBLE_WIDTH":"0","SHOW_CHAT_TIMESTAMPS":false,"SHOW_SYSTEM_MESSAGES":false})),&current).unwrap();
     assert_eq!(preview.imported_keys.len(),3);
-    assert_eq!(preview.transfer.stored().settings.interface.chat_presentation,neuromita::settings::ChatPresentationSettings{max_bubble_width:0,show_timestamps:false,show_system_messages:false});
+    assert_eq!(preview.transfer.stored().settings.interface.chat_presentation,neuromita::settings::ChatPresentationSettings{max_bubble_width:0,show_timestamps:false,show_system_messages:false,structured_expanded_by_default:current.settings.interface.chat_presentation.structured_expanded_by_default});
     for input in [json!({"CHAT_MAX_BUBBLE_WIDTH":8193}),json!({"SHOW_CHAT_TIMESTAMPS":"invalid"})] {assert!(PythonSettingsMigration.preview(&source(input),&current).is_err());}
 }
 

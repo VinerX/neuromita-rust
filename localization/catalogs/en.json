@@ -3124,6 +3124,46 @@
     "source": "Сохранённая трасса запроса недоступна.",
     "translation": "The saved request trace is unavailable."
   },
+  "rune.python.folder": {
+    "source": "Выбрать папку Python",
+    "translation": "Choose Python folder"
+  },
+  "rune.python.scope": {
+    "source": "Выберите папку приложения или Settings. Переносятся совместимые настройки из settings.json. Пресеты, ключи, сеансы Telegram, устройства и история остаются без изменений.",
+    "translation": "Choose the application folder or Settings. Only compatible settings.json preferences are imported. Presets, keys, Telegram sessions, devices and history stay unchanged."
+  },
+  "rune.python.apply": {
+    "source": "Применить выбранный профиль",
+    "translation": "Apply selected profile"
+  },
+  "rune.python.undo": {
+    "source": "Отменить импорт",
+    "translation": "Undo import"
+  },
+  "rune.python.done": {
+    "source": "Настройки применены. Откат доступен до следующего изменения настроек или закрытия этого результата.",
+    "translation": "Preferences applied. Undo is available until preferences change or this result closes."
+  },
+  "rune.python.same": {
+    "source": "Нет выбранных изменений.",
+    "translation": "No changes selected."
+  },
+  "rune.python.stale": {
+    "source": "Настройки изменились. Повторите предпросмотр.",
+    "translation": "Settings changed. Preview again."
+  },
+  "rune.python.included": {
+    "source": "Совместимые параметры",
+    "translation": "Compatible preferences"
+  },
+  "rune.python.skipped": {
+    "source": "Пропущено параметров",
+    "translation": "Skipped preferences"
+  },
+  "rune.python.reverted": {
+    "source": "Восстановлены предыдущие настройки.",
+    "translation": "Previous preferences restored."
+  },
   "rune.display.expanded": {
     "source": "Разворачивать детали ответа по умолчанию",
     "translation": "Expand response details by default"
