@@ -422,6 +422,8 @@ impl PresetCredentials for EnvironmentPresetCredentials {
 
 mod assignments;
 pub use assignments::PresetAssignments;
+mod python_catalog;
+pub use python_catalog::{PythonCatalogReview, PythonCatalogUndo};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1245,6 +1247,67 @@ mod tests {
                 Err(error) => panic!("credential read: {error}"),
             }
         }
+    }
+
+    #[test]
+    fn python_catalog_live_import_rekeys_routes_rechecks_and_undoes_one_publication() {
+        use serde_json::json;
+        use crate::identity::CharacterId;
+        let fixture = CredentialFixture::new();
+        let root = fixture.root.join("Settings");
+        std::fs::create_dir(&root).unwrap();
+        let source = root.join("settings.json");
+        let settings = json!({"LAST_API_PRESET_ID":1,"CHAR_PROVIDER_Crazy":"1","CHAR_PROVIDER_Kind":999});
+        std::fs::write(&source, settings.to_string()).unwrap();
+        std::fs::write(root.join("api_templates.json"), json!({"templates":{"3":{
+            "name":"Google","protocol_id":"google_gemini_default","url":"","default_model":"gemini-2.5-flash"
+        }}}).to_string()).unwrap();
+        let preset = json!({"id":1,"name":"Fixture","base":3,"protocol_id":"","protocol_overrides":{},
+            "url":"","default_model":"gemini-2.5-flash","key":"private-fixture",
+            "model_settings":{"values":{"temperature":1.0,"max_tokens":3000,"thinking_level":"minimal"},
+            "enabled":["max_tokens","thinking_level"]}});
+        std::fs::write(root.join("api_presets.json"), json!({"presets":{"1":preset,"7":{"id":7,"base":999}},
+            "order":[7,1]}).to_string()).unwrap();
+        let catalog = Arc::new(fixture.catalog());
+        catalog.create(example("local-zero")).unwrap();
+        let original = catalog.create(example("local-one")).unwrap();
+        assert_eq!(original, PresetId(1));
+        let before = std::fs::read(fixture.root.join("presets.json")).unwrap();
+        let stale = catalog.python_review(root.clone()).unwrap();
+        std::fs::write(&source, "{}").unwrap();
+        assert!(catalog.python_apply(stale).is_err());
+        assert_eq!(std::fs::read(fixture.root.join("presets.json")).unwrap(), before);
+        assert!(fixture.keys().is_empty());
+        std::fs::write(&source, settings.to_string()).unwrap();
+        let mut review = catalog.python_review(root.clone()).unwrap();
+        let imported = review.mapping()[&1];
+        assert_ne!(imported, original);
+        assert_eq!((review.added(), review.blocked(), review.keys(), review.skipped_routes()),(1,1,1,1));
+        assert!(!review.assign_characters && !review.switch_active);
+        review.assign_characters = true;
+        review.switch_active = true;
+        let stale = catalog.python_review(root.clone()).unwrap();
+        let undo = catalog.python_apply(review).unwrap();
+        assert!(catalog.python_apply(stale).is_err());
+        let restored = fixture.catalog();
+        let state = restored.state.read().unwrap();
+        assert_eq!(state.stored.assignments.active, Some(imported));
+        assert!(state.stored.assignments.characters.contains_key(&CharacterId::Crazy));
+        assert!(!state.stored.assignments.characters.contains_key(&CharacterId::Kind));
+        assert_eq!(state.stored.entries[&original].name,"local-one");
+        drop(state);
+        assert!(!std::fs::read_to_string(fixture.root.join("presets.json")).unwrap().contains("private-fixture"));
+        assert_eq!(fixture.keys().len(),1);
+        assert!(!catalog.python_review(root.clone()).unwrap().actionable());
+        catalog.python_undo(undo).unwrap();
+        assert!(fixture.keys().is_empty());
+        assert!(!fixture.catalog().contains(imported));
+        let review = catalog.python_review(root).unwrap();
+        assert!(review.mapping()[&1].0 > imported.0);
+        let undo = catalog.python_apply(review).unwrap();
+        assert!(catalog.state.read().unwrap().stored.assignments.active.is_none());
+        catalog.create(example("later")).unwrap();
+        assert!(catalog.python_undo(undo).is_err());
     }
 
     impl Drop for CredentialFixture {

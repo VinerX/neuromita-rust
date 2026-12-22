@@ -858,6 +858,36 @@ fn rune_reactivity_release_feed_observes_only_visible_records_and_current_action
 }
 
 #[test]
+fn rune_python_presets_folder_only_requests_a_preview_and_rejects_stale_navigation() {
+    use crate::desktop_common::contracts::ProfileAction;
+    use rune::rune_a11y::Action;
+    let (mut state, mut rx) = State::fixture_with_command_channel();
+    state.connection = Connection::Connected("fixture".into());
+    let mut rt = runtime(state);
+    tab(&mut rt, Tab::General);
+    rt.update(|s, _| s.set_settings_section_open("profile-transfer", true));
+    settle(&mut rt);
+    let path = std::env::temp_dir().join("unopened-python-folder");
+    assert!(rt.accessibility_action("profile-python-presets", Action::Click, None));
+    settle(&mut rt);
+    assert_eq!(rt.file_dialog().unwrap().0, rune::FileDialogKind::Folder);
+    rt.update(|s, _| s.navigate(Page::Home));
+    settle(&mut rt);
+    rt.resolve_file_dialog(Some(path.clone())).unwrap();
+    settle(&mut rt);
+    assert!(rx.try_recv().is_err());
+    tab(&mut rt, Tab::General);
+    rt.update(|s, _| s.set_settings_section_open("profile-transfer", true));
+    settle(&mut rt);
+    assert!(rt.accessibility_action("profile-python-presets", Action::Click, None));
+    settle(&mut rt);
+    rt.resolve_file_dialog(Some(path.clone())).unwrap();
+    settle(&mut rt);
+    assert!(matches!(rx.try_recv(), Ok(Command::Profile(_, ProfileAction::CatalogFolder(p))) if p == path));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
 fn rune_python_folder_previews_visible_fields_and_dispatches_only_selection() {
     use crate::desktop_common::contracts::{ProfileAction, ProfileResult};
     use neuromita::settings::PythonFolderReview;

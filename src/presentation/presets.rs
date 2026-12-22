@@ -135,6 +135,15 @@ pub struct PresetsPresenter {
 }
 
 impl PresetsPresenter {
+    pub fn preview_python_presets(&self, root: std::path::PathBuf) -> Result<crate::generation::PythonCatalogReview, PresetCatalogError> {
+        self.catalog.python_review(root)
+    }
+    pub fn apply_python_presets(&self, review: crate::generation::PythonCatalogReview) -> Result<crate::generation::PythonCatalogUndo, PresetCatalogError> {
+        self.catalog.python_apply(review)
+    }
+    pub fn undo_python_presets(&self, undo: crate::generation::PythonCatalogUndo) -> Result<(), PresetCatalogError> {
+        self.catalog.python_undo(undo)
+    }
     pub fn template(id: &str) -> Result<crate::generation::PresetTemplate, PresetCatalogError> {
         crate::generation::PresetTemplate::named(id)
     }

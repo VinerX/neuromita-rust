@@ -76,6 +76,26 @@ pub struct PythonPresetStage {
 }
 
 impl PythonPresetStage {
+    /// Live import may omit explicitly reported unsupported records. Offline
+    /// staging remains all-or-nothing. Revalidate the subset through the same parser.
+    pub(crate) fn compatible(presets: &[u8], templates: &[u8]) -> Result<(Self, usize), PythonPresetStageError> {
+        let stage = Self::prepare(presets, templates)?;
+        let blocked = stage.preview.blocked_count();
+        if blocked == 0 { return Ok((stage, 0)); }
+        let allowed: BTreeSet<_> = stage.preview.converted_ids.into_iter().collect();
+        let mut source = normalize_python_preset_source(&parse_unique_json(presets)?)?;
+        let invalid = || PythonPresetStageError::Invalid("Unsupported preset subset".into());
+        source["presets"].as_object_mut().ok_or_else(invalid)?.retain(|key, _| {
+            key.parse::<u32>().is_ok_and(|id| allowed.contains(&id))
+        });
+        if let Some(order) = source.get_mut("order").and_then(Value::as_array_mut) {
+            order.retain(|entry| user_id(entry).is_some_and(|id| allowed.contains(&id)));
+        }
+        let subset = Self::prepare(&serde_json::to_vec(&source).map_err(|_| invalid())?, templates)?;
+        if subset.preview.blocked_count() != 0 { return Err(invalid()); }
+        Ok((subset, blocked))
+    }
+
     pub fn prepare(presets: &[u8], templates: &[u8]) -> Result<Self, PythonPresetStageError> {
         if presets.len() > MAX_SOURCE_BYTES || templates.len() > MAX_SOURCE_BYTES {
             return Err(PythonPresetStageError::Invalid(
@@ -384,7 +404,7 @@ impl PythonPresetStage {
         Ok(Self { preview, files })
     }
 
-    pub(super) fn file(&self, name: &str) -> Result<&[u8], PythonPresetStageError> {
+    pub(crate) fn file(&self, name: &str) -> Result<&[u8], PythonPresetStageError> {
         self.files
             .iter()
             .find_map(|(path, bytes)| (*path == name).then_some(bytes.as_slice()))
@@ -754,7 +774,7 @@ fn normalized_python_order(
     Ok(result)
 }
 
-pub(super) fn parse_unique_json(bytes: &[u8]) -> Result<Value, PythonPresetStageError> {
+pub(crate) fn parse_unique_json(bytes: &[u8]) -> Result<Value, PythonPresetStageError> {
     let mut decoder = serde_json::Deserializer::from_slice(bytes);
     let parsed = StrictJson::deserialize(&mut decoder)
         .map_err(|_| PythonPresetStageError::Invalid("malformed or duplicate-key JSON".into()))?;

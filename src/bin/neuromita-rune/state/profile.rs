@@ -128,8 +128,12 @@ pub(in crate::desktop) fn panel(s: &State) -> El {
         );
     }
     let title = s.t(i18n("rune.python.folder", "Выбрать папку Python"));
-    body = body.child(sk::hint(s.t(i18n("rune.python.scope", "Выберите папку приложения или Settings. Переносятся совместимые настройки из settings.json. Пресеты, ключи, сеансы Telegram, устройства и история остаются без изменений.")))).child(
-        sk::button_enabled("profile-python", title.clone(), None, false, enabled, |v| v.h(38.0))
+    body = body.child(sk::hint(s.t(i18n("rune.python.scope", "Выберите папку приложения или Settings. Переносятся совместимые настройки из settings.json. Пресеты, ключи, сеансы Telegram, устройства и история остаются без изменений."))));
+    for (key, title, catalog) in [
+        ("profile-python", title, false),
+        ("profile-python-presets", s.t(i18n("rune.python.presets.folder", "Проверить API-пресеты Python")), true),
+    ] {
+        body = body.child(sk::button_enabled(key, title.clone(), None, false, enabled, |v| v.h(38.0))
             .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                 if !current(s, epoch) || s.profile_ui.ticket.is_some() { return; }
                 let ticket = Uuid::new_v4();
@@ -139,17 +143,74 @@ pub(in crate::desktop) fn panel(s: &State) -> El {
                         if s.profile_ui.ticket != Some(ticket) { return; }
                         if !current(s, epoch) { s.profile_ui.ticket = None; return; }
                         match result {
-                            Ok(Some(path)) => send(s, ticket, ProfileAction::PythonFolder(path)),
+                            Ok(Some(path)) => send(s, ticket, if catalog {
+                                ProfileAction::CatalogFolder(path)
+                            } else { ProfileAction::PythonFolder(path) }),
                             Ok(None) => s.profile_ui.ticket = None,
                             Err(error) => { s.profile_ui.finish(ticket, Err(error.to_string())); }
                         }
                     });
-            }).build(),
-    );
+            }).build());
+    }
     if ui.ticket.is_some() {
         body = body.child(sk::hint(t("Обработка…", "Working…")));
     }
     match &ui.result {
+        Some(Ok(result @ (ProfileResult::CatalogReview(_) | ProfileResult::CatalogApplied(_)))) => {
+            let preview = ui.preview_id;
+            let (label, actionable) = if let ProfileResult::CatalogReview(review) = result {
+                body = body.child(sk::hint(format!("{} · {} / {} / {}",
+                    s.t(i18n("rune.python.presets.summary", "Новые / несовместимые / с ключами")), review.added(), review.blocked(), review.keys())));
+                for (source, target) in review.mapping() {
+                    body = body.child(sk::hint(format!("Python #{source} → Rust #{}", target.0)));
+                }
+                if review.added() == 0 { body = body.child(sk::hint(s.t(i18n("rune.python.presets.same", "Все совместимые пресеты уже есть в Rust.")))); }
+                if review.keys() > 0 { body = body.child(sk::hint(s.t(i18n("rune.python.presets.note", "При импорте ключи новых пресетов сохранятся в локальном хранилище. Старые пресеты и их ключи сохранятся.")))); }
+                if review.skipped_routes() > 0 {
+                    body = body.child(sk::hint(format!("{} · {}", s.t(i18n("rune.python.presets.skipped", "Пропущено назначений")), review.skipped_routes())));
+                }
+                if let Some(active) = review.active() {
+                    body = body.child(sk::labeled_checkbox_for("python-preset-active",
+                        format!("{} #{}", s.t(i18n("rune.python.presets.active", "Сделать активным пресет Rust")), active.0),
+                        review.switch_active, enabled, move |s: &mut State| {
+                            if !current(s, epoch) || s.profile_ui.preview_id != preview || s.profile_ui.ticket.is_some() { return; }
+                            if let Some(Ok(ProfileResult::CatalogReview(r))) = &mut s.profile_ui.result {
+                                r.switch_active = !r.switch_active;
+                            }
+                        }));
+                }
+                if !review.assignments().is_empty() {
+                    for (actor, target) in review.assignments() {
+                        body = body.child(sk::hint(format!("{} → Rust #{}", actor.as_str(), target.0)));
+                    }
+                    body = body.child(sk::labeled_checkbox_for("python-preset-actors",
+                        s.t(i18n("rune.python.presets.actors", "Заменить назначения для перечисленных персонажей во всех типах реплик")), review.assign_characters, enabled, move |s: &mut State| {
+                            if !current(s, epoch) || s.profile_ui.preview_id != preview || s.profile_ui.ticket.is_some() { return; }
+                            if let Some(Ok(ProfileResult::CatalogReview(r))) = &mut s.profile_ui.result {
+                                r.assign_characters = !r.assign_characters;
+                            }
+                        }));
+                }
+                (s.t(i18n("rune.python.presets.apply", "Импортировать пресеты с ключами")), review.actionable())
+            } else {
+                body = body.child(sk::hint(s.t(i18n("rune.python.presets.done", "Пресеты сохранены. Отмена доступна до изменения каталога или закрытия этого результата."))));
+                (s.t(i18n("rune.python.presets.undo", "Отменить импорт пресетов")), true)
+            };
+            body = body.child(sk::button_enabled("profile-python-presets-confirm", label, None, true,
+                enabled && actionable, |v| v.h(38.0)).on_press(move |s: &mut State| {
+                    if !current(s, epoch) || s.profile_ui.preview_id != preview
+                        || s.profile_ui.ticket.is_some() || !actionable { return; }
+                    let action = match s.profile_ui.result.take() {
+                        Some(Ok(ProfileResult::CatalogReview(review))) => ProfileAction::CatalogApply(review),
+                        Some(Ok(ProfileResult::CatalogApplied(undo))) => ProfileAction::CatalogUndo(undo),
+                        _ => return,
+                    };
+                    let ticket = Uuid::new_v4();
+                    s.profile_ui.ticket = Some(ticket);
+                    send(s, ticket, action);
+                }).build());
+        }
+        Some(Ok(ProfileResult::CatalogReverted)) => body = body.child(sk::hint(s.t(i18n("rune.python.presets.restored", "Прежние пресеты и назначения восстановлены.")))),
         Some(Ok(ProfileResult::Preview(revision, _, review))) => {
             let preview = ui.preview_id;
             if let Some(review) = review {

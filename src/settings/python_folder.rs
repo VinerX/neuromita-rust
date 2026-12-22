@@ -60,6 +60,13 @@ fn entry(path: &Path, directory: bool) -> Result<(), SettingsError> {
 }
 
 fn read(root: &Path) -> Result<Vec<u8>, SettingsError> {
+    read_file(root, "settings.json")
+}
+
+pub(crate) fn read_file(root: &Path, name: &'static str) -> Result<Vec<u8>, SettingsError> {
+    if !matches!(name, "settings.json" | "api_presets.json" | "api_templates.json") {
+        return Err(invalid("Unsupported Python profile file"));
+    }
     if !root.is_absolute() {
         return Err(invalid("Select the Python application folder"));
     }
@@ -73,7 +80,7 @@ fn read(root: &Path) -> Result<Vec<u8>, SettingsError> {
         root.join("Settings")
     };
     entry(&dir, true)?;
-    let file = dir.join("settings.json");
+    let file = dir.join(name);
     entry(&file, false)?;
     let mut bytes = Vec::new();
     fs::File::open(file)

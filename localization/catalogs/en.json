@@ -3124,6 +3124,50 @@
     "source": "Сохранённая трасса запроса недоступна.",
     "translation": "The saved request trace is unavailable."
   },
+  "rune.python.presets.folder": {
+    "source": "Проверить API-пресеты Python",
+    "translation": "Review Python API presets"
+  },
+  "rune.python.presets.summary": {
+    "source": "Новые / несовместимые / с ключами",
+    "translation": "New / incompatible / with keys"
+  },
+  "rune.python.presets.note": {
+    "source": "При импорте ключи новых пресетов сохранятся в локальном хранилище. Старые пресеты и их ключи сохранятся.",
+    "translation": "Imported API keys go into the local credential store. Existing presets and keys are preserved."
+  },
+  "rune.python.presets.active": {
+    "source": "Сделать активным пресет Rust",
+    "translation": "Set active Rust preset"
+  },
+  "rune.python.presets.actors": {
+    "source": "Заменить назначения для перечисленных персонажей во всех типах реплик",
+    "translation": "Replace assignments for listed characters across all dialogue actions"
+  },
+  "rune.python.presets.skipped": {
+    "source": "Пропущено назначений",
+    "translation": "Skipped assignments"
+  },
+  "rune.python.presets.apply": {
+    "source": "Импортировать пресеты с ключами",
+    "translation": "Import presets with keys"
+  },
+  "rune.python.presets.undo": {
+    "source": "Отменить импорт пресетов",
+    "translation": "Undo preset import"
+  },
+  "rune.python.presets.done": {
+    "source": "Пресеты сохранены. Отмена доступна до изменения каталога или закрытия этого результата.",
+    "translation": "Presets saved. Undo is available until the catalog changes or this result closes."
+  },
+  "rune.python.presets.restored": {
+    "source": "Прежние пресеты и назначения восстановлены.",
+    "translation": "Previous presets and assignments restored."
+  },
+  "rune.python.presets.same": {
+    "source": "Все совместимые пресеты уже есть в Rust.",
+    "translation": "All compatible presets already exist in Rust."
+  },
   "rune.python.folder": {
     "source": "Выбрать папку Python",
     "translation": "Choose Python folder"

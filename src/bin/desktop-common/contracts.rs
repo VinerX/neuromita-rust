@@ -165,6 +165,9 @@ pub enum ChatSubmission {
 }
 
 pub enum ProfileAction {
+    CatalogFolder(std::path::PathBuf),
+    CatalogApply(Box<neuromita::generation::PythonCatalogReview>),
+    CatalogUndo(Box<neuromita::generation::PythonCatalogUndo>),
     PythonFolder(std::path::PathBuf),
     PythonApply(Box<neuromita::settings::PythonFolderReview>),
     PythonUndo(Box<neuromita::settings::PythonUndo>),
@@ -174,6 +177,9 @@ pub enum ProfileAction {
 }
 
 pub enum ProfileResult {
+    CatalogReview(Box<neuromita::generation::PythonCatalogReview>),
+    CatalogApplied(Box<neuromita::generation::PythonCatalogUndo>),
+    CatalogReverted,
     PythonReview(Box<neuromita::settings::PythonFolderReview>),
     PythonApplied(Box<neuromita::settings::PythonUndo>),
     PythonReverted,

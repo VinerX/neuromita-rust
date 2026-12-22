@@ -519,8 +519,9 @@ async fn observe(
                 Some(Command::Profile(ticket, action)) => {
                     let settings = administration.settings.clone();
                     let native = native_owner.clone();
+                    let presets = administration.presets.clone();
                     settings_jobs.spawn(async move {
-                        let outcome = profile_action(action, &settings, &native).await;
+                        let outcome = profile_action(action, &settings, &native, presets).await;
                         Update::Profile(ticket, outcome)
                     });
                 },
@@ -896,8 +897,24 @@ async fn profile_action(
     action: ProfileAction,
     settings: &neuromita::presentation::SettingsPresenter,
     native: &neuromita::presentation::NativeHubApi,
+    presets: neuromita::presentation::PresetsPresenter,
 ) -> Result<ProfileResult, String> {
     match action {
+        ProfileAction::CatalogFolder(root) => {
+            let review = tokio::task::spawn_blocking(move || presets.preview_python_presets(root))
+                .await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+            Ok(ProfileResult::CatalogReview(Box::new(review)))
+        }
+        ProfileAction::CatalogApply(review) => {
+            let undo = tokio::task::spawn_blocking(move || presets.apply_python_presets(*review))
+                .await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+            Ok(ProfileResult::CatalogApplied(Box::new(undo)))
+        }
+        ProfileAction::CatalogUndo(undo) => {
+            tokio::task::spawn_blocking(move || presets.undo_python_presets(*undo))
+                .await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+            Ok(ProfileResult::CatalogReverted)
+        }
         ProfileAction::PythonFolder(path) => {
             let current = settings.snapshot().map_err(|e| e.to_string())?;
             let review = tokio::task::spawn_blocking(move ||

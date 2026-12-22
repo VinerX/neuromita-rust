@@ -27,7 +27,7 @@ mod transforms;
 mod web_tools;
 pub use effects::ResponseEffect;
 pub use presets::{
-    PresetAssignments,
+    PresetAssignments, PythonCatalogReview, PythonCatalogUndo,
     EnvironmentPresetCredentials, GeminiPresetDefinition, JsonPresetRepository, PresetCatalog,
     PresetAdvancedEdit, PresetCatalogError, PresetCatalogSnapshot, PresetConnectionEdit, PresetCredentials,
     PresetDefinition, PresetGenerationEdit, PresetId, PresetProtocol, PresetRecord,
