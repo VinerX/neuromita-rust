@@ -19,6 +19,32 @@ impl Failure {
 }
 
 impl Hub {
+    // A reconnect may re-enable a manual retry, never create a new turn or replay an action.
+    pub(in crate::game_link::unity) fn resume_retry(
+        &self, connection: Uuid, api: &GameLinkServices, config: &GameLinkConfig, proof: RetryConfirmation,
+    ) {
+        let mut state = self.state();
+        let Some(peer) = state.owner(connection) else { return };
+        let recipient = peer.session;
+        let Some(failure) = &state.retry else { return };
+        if failure.uid != proof.failed || failure.route.data["req_id"] != proof.req_id
+            || failure.route.retry.as_ref().is_none_or(|(origin, _)| *origin != proof.origin)
+        {
+            return;
+        }
+        let id = request_identity(&proof.req_id);
+        let Some(entry) = state.requests.get(&id) else { return };
+        if entry.uid != proof.failed || entry.recipient == recipient { return; }
+        if entry.completed.is_none_or(|at| at.elapsed() >= config.disconnected_session_ttl)
+            || !failure.current(&state, api)
+        {
+            self.clear_retry(&mut state);
+            return;
+        }
+        state.requests.get_mut(&id).expect("locked failed request").recipient = recipient;
+        self.confirm_retry(&state, api, recipient, proof.failed);
+    }
+
     // Only the owner of the verified wire request may receive a new attempt.
     pub(super) fn confirm_retry(&self, state: &State, api: &GameLinkServices, recipient: Uuid, uid: Uuid) {
         let Some(failure) = state.retry.as_ref().filter(|failure| failure.uid == uid) else { return };

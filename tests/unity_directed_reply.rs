@@ -1292,7 +1292,7 @@ async fn unity_silero_retry_play_mode() {
         s.in_launcher = false;
     }).unwrap();
     prepare_silero(&app).await;
-    paired_player_retry(app, &mut calls, "UNITY_SILERO_RETRY_PORT", |_| {
+    paired_player_retry(app, &mut calls, "UNITY_SILERO_RETRY_PORT", false, |_| {
         let mut answer = neuromita::generation::StructuredResponse::spoken("Сейчас проверю.");
         let mut last = neuromita::turn::ResponseSegment::spoken("Пять.");
         last.hint = Some("Проверь результат".into());
@@ -1305,6 +1305,18 @@ async fn unity_silero_retry_play_mode() {
 #[cfg(feature = "sqlite-system")]
 #[ignore = "pair with RustRetriedGift in isolated Unity Play Mode"]
 async fn unity_gift_retry_play_mode() {
+    check_gift_retry(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg(feature = "sqlite-system")]
+#[ignore = "pair with RustReconnectedGift in isolated Unity Play Mode"]
+async fn unity_gift_reconnect_play_mode() {
+    check_gift_retry(true).await;
+}
+
+#[cfg(feature = "sqlite-system")]
+async fn check_gift_retry(reconnect: bool) {
     let _lock = TEST_LOCK.lock().await;
     let (sent, mut calls) = mpsc::unbounded_channel();
     let mut cfg = config(sent);
@@ -1312,7 +1324,7 @@ async fn unity_gift_retry_play_mode() {
     cfg.timeline = TimelineConfig::Persistent { database: root.path() };
     cfg.game_link = Some(neuromita::game_link::GameLinkConfig::new("127.0.0.1:0".parse().unwrap()));
     let app = ApplicationLifecycle::start(cfg).await.unwrap();
-    let attempt = paired_player_retry(app, &mut calls, "UNITY_GIFT_RETRY_PORT", |token| {
+    let attempt = paired_player_retry(app, &mut calls, "UNITY_GIFT_RETRY_PORT", reconnect, |token| {
         let mut answer = neuromita::generation::StructuredResponse::spoken("Спасибо!");
         answer.segments[0].intents.push(serde_json::from_value(json!({
             "type":"inventory.respond_to_mita_offer",
@@ -1337,6 +1349,7 @@ async fn paired_player_retry(
     app: ApplicationLifecycle,
     calls: &mut mpsc::UnboundedReceiver<LlmCall>,
     port_label: &str,
+    reconnect: bool,
     respond: impl FnOnce(Option<&str>) -> neuromita::generation::StructuredResponse,
 ) -> Uuid {
     fn offer(call: &LlmCall) -> Option<&str> {
@@ -1353,7 +1366,11 @@ async fn paired_player_retry(
             tokio::select! {
                 change = retry.changed() => {
                     change.unwrap();
-                    if let Some(binding) = *retry.borrow_and_update() { break (binding.recipient, binding.failed); }
+                    if let Some(binding) = *retry.borrow_and_update()
+                        && (binding.origin != binding.recipient) == reconnect
+                    {
+                        break (binding.recipient, binding.failed);
+                    }
                 }
                 call = calls.recv() => drop(call.unwrap()),
             }

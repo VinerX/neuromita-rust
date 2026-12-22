@@ -72,6 +72,9 @@ impl Database {
 
 impl Game {
     async fn redial(self) -> Self {
+        self.redial_with(None).await
+    }
+    async fn redial_with(self, proof: Option<Value>) -> Self {
         let link = self.app.game_link().unwrap();
         let mut updates = link.observe_connections();
         drop(self.write);
@@ -83,9 +86,12 @@ impl Game {
         })
         .await
         .unwrap();
-        Self::connect(self.app, self.calls).await
+        Self::connect_with(self.app, self.calls, proof).await
     }
     async fn connect(app: ApplicationLifecycle, calls: mpsc::UnboundedReceiver<LlmCall>) -> Self {
+        Self::connect_with(app, calls, None).await
+    }
+    async fn connect_with(app: ApplicationLifecycle, calls: mpsc::UnboundedReceiver<LlmCall>, proof: Option<Value>) -> Self {
         let (read, write) = TcpStream::connect(app.game_link().unwrap().address())
             .await
             .unwrap()
@@ -96,8 +102,9 @@ impl Game {
             read: BufReader::new(read),
             write,
         };
-        game.send(json!({"action":"hello","client_role":"game"}))
-            .await;
+        let mut greeting = json!({"action":"hello","client_role":"game"});
+        if let Some(proof) = proof { greeting["sandbox_retry"] = proof; }
+        game.send(greeting).await;
         let hello = receive_unity(&mut game.read, "hello_ack", false).await;
         assert_eq!(hello["protocol_version"], 1);
         assert_eq!(hello["owns_player_input"], true);
@@ -382,6 +389,41 @@ async fn sandbox_retry_cannot_be_revived_by_replaying_a_superseded_failure() {
     let link = game.app.game_link().unwrap();
     assert!(link.observe_unity_retry().borrow().is_none());
     assert!(link.retry_unity_reply(recipient, failed).is_err());
+    game.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sandbox_retry_hello_confirms_all_identifiers_without_replaying_the_turn() {
+    let _lock = TEST_LOCK.lock().await;
+    let db = Database::new();
+    let mut game = db.start().await;
+    let (request, origin, failed) = failed_sandbox_turn(&mut game).await;
+    let link = game.app.game_link().unwrap().clone();
+    let mut updates = link.observe_unity_retry();
+    let proof = json!({"req_id":request["req_id"],"origin":origin,"failed":failed});
+    for field in ["origin", "failed", "req_id"] {
+        let mut stale = proof.clone();
+        stale[field] = json!(uid());
+        game = game.redial_with(Some(stale)).await;
+        game.ready().await;
+        assert!(updates.borrow().is_none(), "{field}");
+    }
+    game = game.redial().await;
+    game.send(json!({"action":"hello","client_role":"game","sandbox_retry":proof})).await;
+    let binding = *tokio::time::timeout(std::time::Duration::from_secs(5),
+        updates.wait_for(Option::is_some)).await.unwrap().unwrap();
+    let binding = binding.unwrap();
+    assert_eq!((binding.origin, binding.failed), (origin, failed));
+    assert_ne!(binding.recipient, origin);
+    game = game.redial_with(Some(proof.clone())).await;
+    game.ready().await;
+    assert_ne!(updates.borrow().unwrap().recipient, binding.recipient);
+    assert!(game.calls.try_recv().is_err());
+    assert!(link.retry_unity_reply(origin, failed).is_err());
+    game.stop().await;
+    let mut game = db.start().await.redial_with(Some(proof)).await;
+    game.ready().await;
+    assert!(game.app.game_link().unwrap().observe_unity_retry().borrow().is_none());
     game.stop().await;
 }
 

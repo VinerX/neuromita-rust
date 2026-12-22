@@ -50,6 +50,7 @@ pub(super) fn is_unity_frame(line: &str) -> bool {
 enum Command {
     Hello {
         client_role: String,
+        sandbox_retry: Option<RetryConfirmation>,
     },
     GetSettings {},
     GetTaskStatus { task_uid: Uuid },
@@ -63,6 +64,13 @@ enum Command {
     ActionReceipt { character: CharacterId, data: ActionReceiptData },
     SpeechState { active: bool, character: String },
     AsrPttState { active: bool, session_id: String, generation: u64, cancelled: bool },
+}
+
+#[derive(Deserialize)]
+struct RetryConfirmation {
+    origin: Uuid,
+    failed: Uuid,
+    req_id: String,
 }
 
 #[derive(Deserialize)]
@@ -180,7 +188,7 @@ impl Connection {
             }
         };
         match command {
-            Command::Hello { client_role } => {
+            Command::Hello { client_role, sandbox_retry } => {
                 let session = match lease.session {
                     Some(session) => session,
                     None => {
@@ -209,6 +217,9 @@ impl Connection {
                 if self.role == Some(SessionProtocol::Unity) {
                     let snapshot = api.settings.snapshot_all().map_err(io::Error::other)?;
                     send(tx, settings_frame(&snapshot)).await?;
+                    if client_role == "game" && let Some(proof) = sandbox_retry {
+                        hub.resume_retry(lease.connection, api, config, proof);
+                    }
                 }
                 Ok(())
             }
