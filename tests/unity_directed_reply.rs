@@ -1151,12 +1151,23 @@ async fn unity_dialogue_settings_reach_the_game_and_preserve_direct_replies() {
 
     let task = json!({
         "action":"create_task","req_id":Uuid::new_v4(),"type":"answer","character":"Kind","sender":"Player",
-        "participants":["Kind"],"data":{"message":"Can you hear me?"},"context":{}
+        "participants":["Kind"],"data":{"message":"Can you hear me?", "unity_retry_message_id":"forged"},"context":{}
     });
     write.write_all(format!("{task}\n").as_bytes()).await.unwrap();
+    let key = format!("in:{}", task["req_id"].as_str().unwrap());
+    let pending = receive_unity(&mut reader, "task_update", false).await;
+    assert_eq!(pending["status"], "PENDING");
+    assert_eq!(pending["body"]["data"]["unity_retry_message_id"], key);
     let call = timeout(Duration::from_secs(10), calls.recv()).await.unwrap().unwrap();
     call.reply.send(Arc::from("Yes.")).unwrap();
-    assert_eq!(receive_unity(&mut reader, "task_update", true).await["status"], "SUCCESS");
+    let reply = receive_unity(&mut reader, "task_update", true).await;
+    assert_eq!(reply["status"], "SUCCESS");
+    assert_eq!(reply["body"]["data"]["unity_retry_message_id"], key);
+    write.write_all(format!("{task}\n").as_bytes()).await.unwrap();
+    let repeat = receive_unity(&mut reader, "task_update", true).await;
+    assert_eq!(repeat["uid"], reply["uid"]);
+    assert_eq!(repeat["body"]["data"]["unity_retry_message_id"], key);
+    assert!(calls.try_recv().is_err());
     app.shutdown().await.unwrap();
 }
 

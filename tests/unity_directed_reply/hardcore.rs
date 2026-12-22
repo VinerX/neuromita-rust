@@ -195,6 +195,34 @@ fn binding(op: &Value, actor: &str) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sandbox_recovery_preserves_wire_identity_without_generating_twice() {
+    let _lock = TEST_LOCK.lock().await;
+    let db = Database::new();
+    let mut game = db.start().await;
+    let request = json!({
+        "action":"create_task","req_id":"player:turn-19","type":"answer",
+        "character":"Kind","sender":"Player","participants":["Kind"],
+        "data":{"message":"Can you hear me?"},"context":{}
+    });
+    let accepted = game.accepted(&request).await;
+    assert_eq!(accepted["body"]["data"]["unity_retry_message_id"], "in:player:turn-19");
+    game.stop().await;
+
+    // Simulate interruption after the reply commit but before the delivery receipt.
+    assert_eq!(db.sql().execute(
+        "UPDATE timeline_unity_player_tasks SET terminal_json='' WHERE terminal_json<>''", [],
+    ).unwrap(), 1);
+    let mut game = db.start().await;
+    game.send(request.clone()).await;
+    let recovered = receive_unity(&mut game.read, "task_update", true).await;
+    assert_eq!(recovered["status"], "SUCCESS", "{recovered}");
+    assert_eq!(recovered["body"]["data"]["req_id"], request["req_id"]);
+    assert_eq!(recovered["body"]["data"]["unity_retry_message_id"], "in:player:turn-19");
+    assert_eq!(recovered["body"]["result"]["segments"], accepted["body"]["result"]["segments"]);
+    game.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn corrupted_epoch_blocks_readiness_and_actor_access() {
     let _lock = TEST_LOCK.lock().await;
     let db = Database::new();
@@ -472,6 +500,9 @@ impl Game {
             .unwrap()
             .unwrap();
         assert_eq!(pending["body"]["data"]["req_id"], frame["req_id"]);
+        if frame["context"]["hardcore_actor_memory"].is_object() {
+            assert!(pending["body"]["data"].get("unity_retry_message_id").is_none());
+        }
         assert_eq!(
             pending["body"]["data"]["hardcore_actor_memory"],
             frame["context"]["hardcore_actor_memory"]
@@ -486,6 +517,9 @@ impl Game {
         let reply = receive_unity(&mut self.read, "task_update", true).await;
         assert_eq!(reply["uid"], id);
         assert_eq!(reply["status"], "SUCCESS", "{reply}");
+        if frame["context"]["hardcore_actor_memory"].is_object() {
+            assert!(reply["body"]["data"].get("unity_retry_message_id").is_none());
+        }
         assert_eq!(
             reply["body"]["data"]["hardcore_actor_memory"],
             frame["context"]["hardcore_actor_memory"]

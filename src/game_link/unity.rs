@@ -344,8 +344,7 @@ fn recover_player_task(
     let fingerprint = fingerprint.as_ref().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
     let active = api.chat.active_request(id).map_err(|error| error.to_string())?;
     let timeline = api.timeline.lock().map_err(|_| "timeline poisoned")?;
-    if let Some(mut frame) = timeline.unity_player_task(id, task.character, &fingerprint).map_err(|error| error.to_string())? {
-        frame["body"]["data"]["event_type"] = route.data["event_type"].clone();
+    if let Some(frame) = timeline.unity_player_task(id, task.character, &fingerprint).map_err(|error| error.to_string())? {
         return Ok(PlayerRecovery::Terminal(frame));
     }
     if let Some(handle) = active {

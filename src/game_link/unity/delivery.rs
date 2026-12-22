@@ -349,6 +349,13 @@ impl Hub {
         if state.requests.len() >= config.max_requests_per_session {
             return Err("game request capacity reached".into());
         }
+        // Unity promotes the pending context on the first frame. A retry key
+        // on a Hardcore frame would cause Unity to reject the whole turn.
+        let retry_key = match &task {
+            Submission::Actor(t) if t.kind == "answer" && t.is_player_reply() => route.data["req_id"].as_str(),
+            Submission::Cartridge(t) if t.event == "answer" => Some(t.request.as_str()),
+            _ => None,
+        }.map(|id| format!("in:{}", id.trim()));
         let (access, job, durable) = match task {
             Submission::Actor(task) => self.prepare_actor(api, session, task, &wire, route)?,
             Submission::Cartridge(turn) => {
@@ -360,13 +367,27 @@ impl Hub {
                 )
             }
         };
+        if !access.exact() && let Some(key) = retry_key {
+            route.data["unity_retry_message_id"] = json!(key);
+        }
         let uid = match &job {
             Job::Request(handle) => handle.id().0,
             Job::Observe(..) | Job::Cartridge(_) => Uuid::new_v4(),
             Job::Recovered(_) => id,
         };
         let (latest, completed) = match &job {
-            Job::Recovered(frame) => (frame.clone(), Some(Instant::now())),
+            Job::Recovered(frame) => {
+                // Startup recovery only knows the internal UUID. The verified
+                // resubmission supplies the original (possibly opaque) wire ID.
+                let mut frame = frame.clone();
+                let data = &mut frame["body"]["data"];
+                for field in ["req_id", "event_type", "unity_retry_message_id"] {
+                    if let Some(value) = route.data.get(field) {
+                        data[field] = value.clone();
+                    }
+                }
+                (frame, Some(Instant::now()))
+            }
             _ => (route.frame(uid, 0, "PENDING", json!({}), None), None),
         };
         let entry = Entry {
