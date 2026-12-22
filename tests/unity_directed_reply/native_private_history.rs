@@ -1,0 +1,191 @@
+//! Opt-in GameLink test. Only the dialogue provider is simulated.
+//! NEUROMITA_TEST_SEMANTIC_ROOT points to a QA data root with settings.json
+//! and AIData/WorkerPackages/semantic. Never open its databases or presets.
+use super::*;
+use neuromita::{
+    knowledge::history_selection::{Decision, Selection},
+    settings::{AppSettings, HistoryGenerationMode, SettingsSource},
+};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+fn copy_package(source: &Path, destination: &Path) {
+    std::fs::create_dir_all(destination).unwrap();
+    for entry in std::fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        let kind = entry.file_type().unwrap();
+        let target = destination.join(entry.file_name());
+        if kind.is_dir() {
+            copy_package(&entry.path(), &target);
+        } else {
+            assert!(kind.is_file());
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+async fn start_native(db: &Database) -> Game {
+    let source = PathBuf::from(std::env::var_os("NEUROMITA_TEST_SEMANTIC_ROOT").unwrap());
+    let package = "AIData/WorkerPackages/semantic";
+    copy_package(&source.join(package), &db.0.join(package));
+    let data: Value =
+        serde_json::from_slice(&std::fs::read(source.join("settings.json")).unwrap()).unwrap();
+    let mut profile = AppSettings::initial_profile();
+    profile.native_workers = serde_json::from_value(json!({
+        "semantic": data["settings"]["native_workers"]["semantic"]
+    }))
+    .unwrap();
+    profile.native_knowledge =
+        serde_json::from_value(data["settings"]["native_knowledge"].clone()).unwrap();
+    let selection = profile.native_knowledge.0.as_ref().unwrap();
+    assert_eq!(
+        selection.embedding.model_id,
+        "intfloat/multilingual-e5-base"
+    );
+    assert_eq!(
+        selection.reranker.as_ref().unwrap().model.model_id,
+        "qwen3_reranker_0_6b"
+    );
+    let (sent, calls) = mpsc::unbounded_channel();
+    let mut cfg = config(sent).with_ai_hub_install_root(db.0.clone());
+    cfg.settings.source = SettingsSource::initial(profile);
+    cfg.game_link = Some(GameLinkConfig::new("127.0.0.1:0".parse().unwrap()));
+    cfg.timeline = TimelineConfig::Persistent {
+        database: db.path(),
+    };
+    Game::connect(ApplicationLifecycle::start(cfg).await.unwrap(), calls).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires isolated E5 and Qwen3 packages in NEUROMITA_TEST_SEMANTIC_ROOT"]
+async fn native_private_rerank_matches_each_actor_prompt() {
+    let _lock = TEST_LOCK.lock().await;
+    let db = Database::new();
+    let mut game = start_native(&db).await;
+    let (a, b) = game.pair().await;
+    let actors = [(&a, "КварцА", "КварцБ"), (&b, "КварцБ", "КварцА")];
+    policy(HistoryGenerationMode::Off);
+    for (actor, own, _) in actors {
+        let request = player(actor, 0, "Где спрятан кварц?");
+        let (task, call) = game.begin(&request).await;
+        let mut response =
+            neuromita::generation::StructuredResponse::spoken(format!("Кварц лежит в ящике {own}"));
+        response.memory_add = Some(vec![format!("normal|Кварц в ящике {own}")]);
+        call.reply.structured(response);
+        let reply = receive_unity(&mut game.read, "task_update", true).await;
+        assert_eq!(reply["uid"], task);
+        assert_eq!(reply["status"], "SUCCESS");
+        assert_eq!(game.poll_exact(&task, "SUCCESS").await, reply["body"]);
+    }
+    let current = SettingsApi::snapshot::<HistoryGenerationSettings>().unwrap();
+    SettingsApi::replace(
+        current.revision,
+        HistoryGenerationSettings {
+            mode: HistoryGenerationMode::Fusion,
+            max_results: 2,
+            active_messages: 1,
+            ..current.value
+        },
+    )
+    .unwrap();
+    let mut owners = std::collections::BTreeSet::new();
+    for (actor, own, foreign) in actors {
+        let request = player(actor, 0, "Напомни, в каком ящике лежит кварц?");
+        let start = Instant::now();
+        game.send(request.clone()).await;
+        let pending = receive_unity(&mut game.read, "task_update", false).await;
+        assert_eq!(pending["status"], "PENDING");
+        let call = tokio::time::timeout(Duration::from_secs(120), async {
+            tokio::select! {
+                call = game.calls.recv() => call.expect("dialogue provider stopped"),
+                line = async {
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        assert!(game.read.read_line(&mut line).await.unwrap() > 0);
+                        let frame: Value = serde_json::from_str(&line).unwrap();
+                        if frame["type"] == "task_update" && frame["uid"] == pending["uid"]
+                            && frame["status"] != "PENDING" {
+                            break frame["status"].clone();
+                        }
+                    }
+                } => panic!("task ended before provider admission: {line}"),
+            }
+        })
+        .await
+        .expect("native retrieval timeout");
+        let input = &call.context;
+        let summary = game
+            .app
+            .presenter()
+            .chat
+            .latest_diagnostic_view(input.character_id)
+            .unwrap()
+            .context
+            .unwrap();
+        assert_eq!(summary.owner, Some(input.actor_key()));
+        assert!(owners.insert(input.actor_key()));
+        assert_eq!(summary.branch_id, input.view.branch.0);
+        let trace = summary.history_selection.unwrap();
+        assert_eq!(trace.outcome, Selection::Selected);
+        assert!(trace.native_vectors);
+        assert_eq!(trace.limit, 2);
+        assert_eq!(trace.reranked, 3);
+        assert_eq!(trace.candidates.len(), 3);
+        assert_eq!(trace.candidates[2].decision, Decision::Limit);
+        assert!(
+            trace.candidates[..2]
+                .iter()
+                .all(|row| row.decision == Decision::Included)
+        );
+        let prompt = input.prepared_knowledge.as_deref().unwrap();
+        assert!(prompt.contains(own) && !prompt.contains(foreign));
+        let messages = input.view.messages();
+        let window = input.history_window.as_ref().unwrap();
+        for row in &trace.candidates {
+            if row.history {
+                assert!(
+                    messages
+                        .iter()
+                        .any(|m| m.event_id.0 == row.id && window.is_archived(m.event_id))
+                );
+            } else {
+                assert!(
+                    input
+                        .memories
+                        .iter()
+                        .any(|m| m.id.0 == row.id && m.content.contains(own))
+                );
+            }
+            assert_eq!(
+                prompt.contains(&row.id.to_string()),
+                row.decision == Decision::Included
+            );
+        }
+        assert!(
+            trace
+                .candidates
+                .iter()
+                .any(|row| !row.history && row.decision == Decision::Included)
+        );
+        assert!(
+            trace
+                .candidates
+                .iter()
+                .any(|row| row.history && row.vector.is_some())
+        );
+        eprintln!(
+            "native elapsed_ms={} reranked={} ranks={:?}",
+            start.elapsed().as_millis(),
+            trace.reranked,
+            trace
+                .candidates
+                .iter()
+                .map(|row| (row.initial_rank, row.final_score, row.decision))
+                .collect::<Vec<_>>()
+        );
+        game.finish_turn(&request, &pending["uid"], call, "confirmed")
+            .await;
+    }
+    game.stop().await;
+}

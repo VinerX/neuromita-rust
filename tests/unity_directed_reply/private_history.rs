@@ -1,4 +1,7 @@
 use super::*;
+
+#[path = "native_private_history.rs"]
+mod native_private_history;
 use neuromita::settings::{HistoryGenerationMode, HistoryGenerationSettings, SettingsApi};
 
 fn policy(mode: HistoryGenerationMode) {
