@@ -3124,6 +3124,14 @@
     "source": "Сохранённая трасса запроса недоступна.",
     "translation": "The saved request trace is unavailable."
   },
+  "rune.chat.saved_reply": {
+    "source": "Сохранённый ответ",
+    "translation": "Saved response"
+  },
+  "rune.chat.applied_changes": {
+    "source": "Принятые изменения",
+    "translation": "Applied changes"
+  },
   "rune.python.presets.folder": {
     "source": "Проверить API-пресеты Python",
     "translation": "Review Python API presets"

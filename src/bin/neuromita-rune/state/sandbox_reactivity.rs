@@ -477,6 +477,35 @@ fn stream_runtime(viewport: (f32,f32), scale: f32, count: usize) -> (Runtime<Sta
     (rt, origin, current)
 }
 
+#[test]
+fn game_request_progress_tracks_text_and_voice_without_sandbox_actions() {
+    let (mut rt, origin, mut current) = stream_runtime((1120.0, 680.0), 1.0, 1);
+    let game = RequestSource::Game(uuid::Uuid::new_v4());
+    for (revision, source, stage, visible) in [
+        (2, RequestSource::Presenter, ProcessingStage::GeneratingText, false),
+        (3, game, ProcessingStage::GeneratingText, true),
+        (4, game, ProcessingStage::GeneratingVoice { text: "Ответ".into() }, true),
+    ] {
+        current.metadata.source = source;
+        let r = Arc::make_mut(&mut current.snapshot);
+        r.metadata = current.metadata.clone();
+        r.revision = revision;
+        r.state = RequestState::Processing(stage);
+        let mut next = request_tick(rt.state.chat.conversation().snapshot().unwrap(), revision, vec![current.clone()]);
+        next.read_only = true;
+        next.hardcore = true;
+        rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(origin, next), tx));
+        rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+        assert_eq!(rt.presented("game-request-progress").is_some(), visible, "revision {revision}");
+        assert!(rt.presented("chat-composer").is_none());
+        assert!(rt.presented("sandbox-request-status").is_none());
+    }
+    let next = request_tick(rt.state.chat.conversation().snapshot().unwrap(), 5, vec![]);
+    rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(origin, next), tx));
+    rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+    assert!(rt.presented("game-request-progress").is_none());
+}
+
 fn stream_tick(rt: &mut Runtime<State>, origin: ChatOrigin, current: &mut RequestView, value: &str, force_root: bool) {
     let r = Arc::make_mut(&mut current.snapshot);
     r.revision += 1;

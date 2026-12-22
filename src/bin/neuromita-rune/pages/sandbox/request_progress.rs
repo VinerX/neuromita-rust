@@ -4,6 +4,39 @@ use crate::desktop::{features::chat::RequestPhase, settings_kit as sk, state::{S
 use neuromita::{character::character_definition, presentation::{ConversationSnapshot, GroupPhase}};
 use rune::{El, LoopSpec, Transition, col, el, row};
 
+fn phase_text(s: &State, phase: RequestPhase) -> String {
+    match phase {
+        RequestPhase::Waiting => local(s,"Ожидает…","Waiting…"),
+        RequestPhase::Thinking => local(s,"Думает…","Thinking…"),
+        RequestPhase::Typing => local(s,"Печатает…","Typing…"),
+        RequestPhase::TextReady => local(s,"Ответ готов…","Response ready…"),
+        RequestPhase::Voice => local(s,"Озвучивает…","Generating voice…"),
+        RequestPhase::Accepting => local(s,"Завершает ответ…","Finishing response…"),
+        RequestPhase::VoiceFailed => local(s,"Не удалось озвучить ответ","Voice generation failed"),
+        RequestPhase::TextFailed => local(s,"Не удалось получить ответ","Response failed"),
+        RequestPhase::InternalError => local(s,"Ошибка диалога","Conversation error"),
+        RequestPhase::Stopped => local(s,"Ответ остановлен","Response stopped"),
+    }
+}
+
+pub(super) fn game_status(s: &State) -> Option<El> {
+    use neuromita::request::RequestSource;
+    if !s.sandbox_connected() || !s.game_history_read_only() || s.all_mitas_history() {
+        return None;
+    }
+    let conversation = s.chat().conversation();
+    let active = conversation.active_request()?;
+    if !matches!(active.metadata.source, RequestSource::Game(_) | RequestSource::GameFollowUp) {
+        return None;
+    }
+    let request = conversation.request_visual()?;
+    let name = s.t(character_definition(request.character).name);
+    Some(row().key("game-request-progress").w_full().items_center().gap(8.0)
+        .child(label(name,12.0,700.0,"#FF8FC8").truncate())
+        .child(label(phase_text(s, request.phase),12.0,550.0,MUTED))
+        .child(dots()))
+}
+
 fn dots() -> El {
     row().gap(4.0).items_center().children((0..3).map(|i| {
         el().key(format!("thinking-dot-{i}")).size(5.0,5.0).radius(2.5).fill(c(ACCENT_HOVER))
@@ -33,18 +66,7 @@ pub(super) fn view(s: &State, snapshot: &ConversationSnapshot) -> Option<El> {
         }
     };
     let id = request.id;
-    let status = match request.phase {
-        RequestPhase::Waiting => local(s,"Ожидает…","Waiting…"),
-        RequestPhase::Thinking => local(s,"Думает…","Thinking…"),
-        RequestPhase::Typing => local(s,"Печатает…","Typing…"),
-        RequestPhase::TextReady => local(s,"Ответ готов…","Response ready…"),
-        RequestPhase::Voice => local(s,"Озвучивает…","Generating voice…"),
-        RequestPhase::Accepting => local(s,"Завершает ответ…","Finishing response…"),
-        RequestPhase::VoiceFailed => local(s,"Не удалось озвучить ответ","Voice generation failed"),
-        RequestPhase::TextFailed => local(s,"Не удалось получить ответ","Response failed"),
-        RequestPhase::InternalError => local(s,"Ошибка диалога","Conversation error"),
-        RequestPhase::Stopped => local(s,"Ответ остановлен","Response stopped"),
-    };
+    let status = phase_text(s, request.phase);
     let (busy, retry, error, partial) = (request.busy, request.retry, request.error.as_deref(), request.partial.as_deref());
     let scope=s.chat_surface_stamp();
     let name=s.t(character_definition(request.character).name);

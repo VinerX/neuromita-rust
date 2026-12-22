@@ -216,6 +216,7 @@ pub fn view(s: &State) -> El {
     let header=header_bar(s,&mut layer);
     let chat=col().key("sandbox-chat-host").w_full().max_w(CHAT_WIDTH).grow(1.0).min_w(0.0).min_h(0.0).gap(10.0).items_center()
         .child(chat_history(s,empty,centered))
+        .children(request_progress::game_status(s))
         .children(confirmation(s))
         .child(sk::operation_feedback("sandbox-operation-feedback", s.group_action_error().or_else(|| error_message(s)).map(|error| (error.to_owned(), DANGER))))
         .children(s.game_history_read_only().then(|| label(s.t(i18n("rune.conversation.game-readonly", "Игровая история доступна только для чтения. Режим задаёт Unity. Выбор персонажа меняет только просмотр.")), 12.0, 500.0, MUTED).wrap()))

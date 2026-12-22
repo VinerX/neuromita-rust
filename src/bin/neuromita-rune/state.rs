@@ -3345,6 +3345,13 @@ mod api_acceptance {
         screenshots.capture_at(&mut rt,"sandbox-messages-brief",Some(&avatar));
         rt.update_if(|s,_|{std::sync::Arc::make_mut(s.settings.as_mut().unwrap()).values.interface.structured_display=StructuredDisplayMode::Json;true});
         screenshots.capture_at(&mut rt,"sandbox-messages-json",Some(&disclosure));
+        let json_key = format!("sandbox-structured-json-{}", reply_id.0);
+        let changes_key = format!("sandbox-structured-changes-{}", reply_id.0);
+        rt.frame(0.016);
+        assert!(rt.presented(&json_key).is_some());
+        assert!(rt.presented(&changes_key).is_some());
+        rt.update_if(|s,_|{s.locale=neuromita::localization::LocaleId::english();true});
+        screenshots.capture_at(&mut rt,"sandbox-messages-json-en",Some(&json_key));
         rt.update_if(move|s,_|{s.chat.conversation_fixture().edit_snapshot(|snapshot| { snapshot.messages=saved; Arc::make_mut(&mut snapshot.accepted_replies).remove(&reply_id); });true});
     }
 

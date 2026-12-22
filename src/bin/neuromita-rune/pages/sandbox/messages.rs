@@ -299,21 +299,23 @@ fn display_state_value(value: f64) -> f64 {
     if rounded == 0.0 { 0.0 } else { rounded }
 }
 
-fn structured_json(segments: &[ResponseSegment], details: Option<&AcceptedReplyDetails>) -> String {
-    let mut value = serde_json::Map::new();
-    if !segments.is_empty() {
-        value.insert("segments".into(), serde_json::to_value(segments).expect("accepted segments serialize"));
-    }
-    if let Some(details) = details {
-        let mut displayed = details.clone();
-        if let Some(delta) = displayed.state_change.as_mut() {
-            delta.attitude = display_state_value(delta.attitude);
-            delta.boredom = display_state_value(delta.boredom);
-            delta.stress = display_state_value(delta.stress);
+fn accepted_details_json(details: &AcceptedReplyDetails) -> String {
+    let mut displayed = serde_json::to_value(details).expect("accepted details serialize");
+    if let Some(delta) = displayed.get_mut("state_change").and_then(serde_json::Value::as_object_mut) {
+        for key in ["attitude", "boredom", "stress"] {
+            if let Some(value) = delta.get(key).and_then(serde_json::Value::as_f64) {
+                delta.insert(key.into(), serde_json::json!(display_state_value(value)));
+            }
         }
-        value.insert("accepted".into(), serde_json::to_value(displayed).expect("accepted effects serialize"));
     }
-    serde_json::to_string_pretty(&value).unwrap_or_default()
+    serde_json::to_string_pretty(&displayed).unwrap_or_default()
+}
+
+fn json_section(title: String, json: String, size: f32, key: String) -> El {
+    col().key(key).w_full().min_w(0.0).gap(4.0)
+        .child(label(title, size, 650.0, "#C4B5FD").wrap())
+        .child(label(json, size, 400.0, "#9CA3AF").wrap_anywhere().selectable(true)
+            .padding(8.0).radius(8.0).fill(c("#00000033")).border(1.0, c("#FFFFFF1A")))
 }
 
 fn state_badge(name:&str,value:f64,name_color:&str,size:f32) -> El {
@@ -350,7 +352,17 @@ fn structured(s: &State, snapshot: &ConversationSnapshot, message: &ProjectedMes
     if expanded {
         let mut detail=col().key(format!("sandbox-structured-body-{key}")).w_full().min_w(0.0).gap(4.0);
         if mode==StructuredDisplayMode::Json {
-            detail=detail.child(label(structured_json(segments, details),size,400.0,"#9CA3AF").wrap_anywhere().selectable(true).padding(8.0).radius(8.0).fill(c("#00000033")).border(1.0,c("#FFFFFF1A")));
+            if let Some(content) = message.fields.get("content") {
+                detail = detail.child(json_section(
+                    s.t(i18n("rune.chat.saved_reply", "Сохранённый ответ")),
+                    serde_json::to_string_pretty(content).unwrap_or_default(),
+                    size, format!("sandbox-structured-json-{key}")));
+            }
+            if let Some(details) = details {
+                detail = detail.child(json_section(
+                    s.t(i18n("rune.chat.applied_changes", "Принятые изменения")),
+                    accepted_details_json(details), size, format!("sandbox-structured-changes-{key}")));
+            }
         } else {
             detail=detail.children(segments.iter().enumerate().map(|(i,seg)|segment_card(i,seg,size)));
             if let Some(details)=details { detail=detail.children(structured_effects::cards(id,&details.effects,size)); }
@@ -406,9 +418,22 @@ mod tests {
             }),
             ..Default::default()
         };
-        let displayed: serde_json::Value = serde_json::from_str(&structured_json(&[], Some(&details))).unwrap();
-        assert_eq!(displayed["accepted"]["state_change"], serde_json::json!({"attitude": 0.5, "boredom": -0.5, "stress": -0.2}));
+        let displayed: serde_json::Value = serde_json::from_str(&accepted_details_json(&details)).unwrap();
+        assert_eq!(displayed["state_change"], serde_json::json!({"attitude": 0.5, "boredom": -0.5, "stress": -0.2}));
+        assert!(displayed.get("accepted").is_none());
         assert_eq!(details.state_change.unwrap().stress, -0.20000000000000018);
         assert_eq!(display_state_value(-0.000000000000001).to_bits(), 0.0f64.to_bits());
+    }
+
+    #[test]
+    fn accepted_changes_keep_effects_without_wrapping_the_message() {
+        let details = AcceptedReplyDetails {
+            effects: vec![neuromita::character::AcceptedReplyEffect::ReminderToolResult("kept".into())],
+            ..Default::default()
+        };
+        let displayed: serde_json::Value = serde_json::from_str(&accepted_details_json(&details)).unwrap();
+        assert_eq!(displayed["effects"].as_array().unwrap().len(), 1);
+        assert!(displayed.get("accepted").is_none());
+        assert!(displayed.get("segments").is_none());
     }
 }
