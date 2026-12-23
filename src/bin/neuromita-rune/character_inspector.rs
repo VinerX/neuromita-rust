@@ -4,9 +4,11 @@ use crate::desktop_common::contracts::{Command, InspectorAction, InspectorOutcom
 use neuromita::{character::{CharacterId, character_definition}, presentation::character_inspector::{InspectorKind, InspectorSnapshot}, settings::SettingsArea};
 use rune::{AppHandle, El, FileDialogOptions, Image, ImageCache, ScrollSpec, SurfaceFit, col, el, row};
 use rune_kit::{ComboboxOption, Dialog};
+use neuromita::localization::i18n;
 use uuid::Uuid;
 use std::sync::Arc;
 const PREVIEW_PT: f32 = 160.0;
+const PREVIEW_HEIGHT: f32 = 120.0;
 const PREVIEW_CAP: u32 = 512;
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct InspectorScope { navigation: u64, epoch: InspectorEpoch }
@@ -64,7 +66,7 @@ impl State {
         if !self.characters_live() { return; }
         let Some(i) = self.characters_ui.data.inspector().filter(|i| i.ready() && i.data.character() == self.characters_ui.profile().selected()) else { return; };
         let character = i.data.character();
-        let (action, kind) = match intent { Intent::Read => (InspectorAction::Read, Pending::Read), Intent::Image(fence, image) => (InspectorAction::Image(fence, image), Pending::Image), Intent::Export(path, bytes) => (InspectorAction::Export(path, bytes), Pending::Export) };
+        let (action, kind) = match intent { Intent::Caption(fence, image, value) => (InspectorAction::Caption(fence, image, value), Pending::Caption), Intent::Read => (InspectorAction::Read, Pending::Read), Intent::Image(fence, image) => (InspectorAction::Image(fence, image), Pending::Image), Intent::Export(path, bytes) => (InspectorAction::Export(path, bytes), Pending::Export) };
         let ticket = Uuid::new_v4();
         let sent = self.dispatch(Command::CharacterInspector(ticket, character, action));
         let result = if sent { Ok(()) } else { Err(self.error.clone().unwrap_or_else(|| "Inspector dispatch failed".into())) };
@@ -79,8 +81,13 @@ impl State {
     pub(super) fn inspector_result(&mut self,ticket:Uuid,character:CharacterId,result:Result<InspectorOutcome,String>)->bool {
         if self.characters_ui.profile().selected()!=character {return false;}
         let Some(i) = self.characters_ui.data.inspector_mut() else { return false; };
-        let result = result.map(|outcome| match outcome { InspectorOutcome::Snapshot(snapshot) => Receipt::Snapshot(snapshot), InspectorOutcome::Image(bytes) => Receipt::Image(bytes), InspectorOutcome::Exported(publication) => Receipt::Exported(publication) });
+        let result = result.map(|outcome| match outcome { InspectorOutcome::CaptionSaved => Receipt::CaptionSaved, InspectorOutcome::Snapshot(snapshot) => Receipt::Snapshot(snapshot), InspectorOutcome::Image(bytes) => Receipt::Image(bytes), InspectorOutcome::Exported(publication) => Receipt::Exported(publication) });
         match i.data.receipt(ticket, character, result) {
+            Effect::Reload => {
+                i.clear_preview();
+                i.retire_controls();
+                self.inspector_request(Intent::Read, false);
+            }
             Effect::Ignored => return false,
             Effect::ResetPreview => i.clear_preview(),
             Effect::Image(bytes) => { i.image = Some(i.cache.load_scaled_with_limits(bytes, i.preview_side as f32, 1.0, static_limits(PREVIEW_CAP, 16 * 1024 * 1024))); i.decoded_side = Some(i.preview_side); i.ready_observed = i.image.as_ref().is_some_and(Image::is_ready); }
@@ -179,12 +186,49 @@ fn table(s:&State,i:&InspectorUi,indices:&[usize],enabled:bool)->El {
     if indices.is_empty(){rows=rows.child(col().padding(12.0).child(sk::hint(local(s,"Нет записей или совпадений.","No records or matches."))));}
     col().key("inspector-table").w_full().h(270.0).shrink().min_h(80.0).radius(7.0).border(1.0,c(SETTINGS_BORDER)).clip_rounded(7.0).child(head).child(col().key("inspector-table-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(rows))
 }
+fn caption_editor(s: &State, i: &InspectorUi, enabled: bool) -> Option<El> {
+    let record = &i.data.caption_row()?.record;
+    let scope = i.scope(s.navigation_epoch());
+    let title = if record["caption_scope"] == "sequence" {
+        s.t(i18n("rune.inspector.caption-sequence", "Общее описание серии кадров"))
+    } else {
+        s.t(i18n("rune.inspector.caption-image", "Описание изображения"))
+    };
+    let count = i.data.caption().text.chars().count();
+    let limit = neuromita::generation::MAX_CAPTION_CHARS;
+    let editor = sk::line_edit_opt_changed(
+        i.data.caption(), "inspector-caption", &title, s.t(i18n("rune.inspector.caption-hint", "Когда кадр уйдёт из последних, Мита увидит это описание.")), enabled,
+        move |s: &mut State| s.inspector_at(scope)?.data.caption_mut(), |_, _| {},
+    );
+    let button = |reset: bool, key: &'static str, text: String| {
+        sk::button_enabled(key, text, None, false, enabled && i.data.caption_intent(reset).is_some(), std::convert::identity)
+            .on_press(move |s: &mut State| {
+                if let Some(intent) = s.inspector_at(scope).and_then(|i| i.data.caption_intent(reset)) {
+                    s.inspector_request(intent, false);
+                }
+            }).build()
+    };
+    let mut actions = row().w_full().items_center().gap(6.0)
+        .child(label(format!("{count} / {limit}"), 11.0, 500.0, if count > limit { DANGER } else { MUTED }))
+        .child(spacer());
+    if record.get("manual").is_some() {
+        actions = actions.child(button(true, "inspector-caption-reset", s.t(i18n("rune.inspector.caption-reset", "Убрать ручное описание"))));
+    }
+    Some(col().w_full().gap(4.0)
+        .child(sk::ink(title))
+        .child(editor)
+        .child(actions.child(button(false, "inspector-caption-save", s.t(i18n("rune.inspector.caption-save", "Сохранить"))))))
+}
+
 fn detail(s:&State,i:&InspectorUi)->El {
     let scope=i.scope(s.navigation_epoch());
     let selected=i.data.selected().and_then(|n|i.data.rows().get(n));let text=selected.map(|r|serde_json::to_string_pretty(&r.record).unwrap_or_default()).unwrap_or_else(||local(s,"Выберите строку для просмотра.","Select a row to inspect."));let mut content=col().w_full().gap(3.0).grow(1.0).min_w(0.0);
     if let Some(r)=selected {let value=serde_json::to_string_pretty(&r.record).unwrap_or_default();content=content.child(row().key("inspector-detail-heading").w_full().items_center().child(label(local(s,"Детали записи","Record details"),12.0,600.0,TEXT).grow(1.0)).child(sk::button("inspector-copy",local(s,"Копировать","Copy"),None,false, |visual| visual.h(26.0)).on_press(move|s:&mut State,tx: &mut rune::Tx|if s.inspector_scope_current(scope) {tx.copy(value.clone());}).build()));}
     content=content.child(col().key("inspector-details").w_full().grow(1.0).min_h(0.0).padding(7.0).radius(6.0).fill(c(SETTINGS_FIELD)).scroll(ScrollSpec::default()).child(label(text,11.0,400.0,TEXT).wrap_anywhere().selectable(true)));
-    let mut body=row().w_full().h(130.0).shrink().min_h(85.0).gap(8.0).child(content);if i.data.kind()==InspectorKind::Images {let frame=el().key("inspector-image-preview").size(PREVIEW_PT,120.0).on_layout_tx(move |s: &mut State, _, tx| {
+    let images = i.data.kind() == InspectorKind::Images;
+    let min_height = if images { PREVIEW_HEIGHT } else { 85.0 };
+    let mut body=row().w_full().h(130.0).shrink().min_h(min_height).gap(8.0).child(content);
+    if images {let frame=el().key("inspector-image-preview").size(PREVIEW_PT,PREVIEW_HEIGHT).on_layout_tx(move |s: &mut State, _, tx| {
         if !s.inspector_preview_scale(scope, tx.scale()) { tx.live_only(); }
     }).radius(6.0).border(1.0,c(SETTINGS_BORDER)).fill(c(SETTINGS_FIELD)).clip_rounded(6.0);let preview=if let Some(image)=&i.image{if let Some(error)=image.error(){frame.center().child(sk::hint(error.to_string()))}else if image.is_ready(){frame.pixels_fit(image.pixels(),SurfaceFit::Fit)}else{frame.center().child(sk::hint(local(s,"Загрузка…","Loading…")))}}else{frame.center().child(sk::hint(if i.data.pending()==Some(Pending::Image){local(s,"Загрузка…","Loading…")}else{local(s,"Нет превью","No preview")}))};body=body.child(preview);}body
 }
@@ -193,7 +237,8 @@ pub(super) fn view(s:&State,layer:&mut Vec<El>, tabs: El) {
     let mut body=col().w_full().gap(6.0).padding(12.0).shrink().min_h(0.0).child(row().w_full().items_center().gap(18.0).child(check("inspector-extended",local(s,"Расширенный вывод (все колонки)","Extended output (all columns)"),i.extended,enabled,move|s|update(s,scope,|i|i.extended=!i.extended))).child(check("inspector-wrap",local(s,"Перенос текста + авто высота строк","Wrap text + auto row height"),i.wrap,enabled,move|s|update(s,scope,|i|i.wrap=!i.wrap))).child(spacer())).child(tabs).child(toolbar(s,i,enabled&&i.data.snapshot().is_some(),&mut menus));
     if let Some(snapshot)=i.data.snapshot() {if i.data.kind()==InspectorKind::Images&&snapshot.image_total>i.data.rows().len(){body=body.child(sk::hint(format!("{} {} / {}",local(s,"Снимок последних вложений; поиск и экспорт только в пределах снимка:","Latest attachments snapshot; search and export are scoped to retained rows:"),i.data.rows().len(),snapshot.image_total)).key("inspector-image-snapshot-info"));}if i.data.kind()==InspectorKind::Embeddings {body=body.child(sk::hint(if let Some(e)=&snapshot.embedding_error{e.clone()}else{local(s,"Производный кеш текущей модели; только метаданные, без векторов.","Current model's derived cache; metadata only, no vectors.")}).key("inspector-embedding-info"));}}else if !i.ready(){body=body.child(sk::hint(local(s,"Чтение данных…","Reading data…")).key("inspector-loading"));}
     if let Some(e)=i.data.error(){body=body.child(label(e,12.0,400.0,DANGER).wrap().key("inspector-error"));}if i.data.exported(){body=body.child(label(local(s,"Экспорт сохранён","Export saved"),12.0,500.0,SUCCESS).wrap().key("inspector-notice"));}
-    body=body.child(table(s,i,&indices,enabled)).child(row().w_full().items_center().gap(6.0).child(sk::button_enabled("inspector-prev","‹".into(),None,false,enabled&&i.data.offset()>0, |visual| visual.h(28.0)).on_press(move|s:&mut State|update(s,scope,|i|{if i.data.paginate(false){i.clear_preview();}})).build()).child(sk::hint(format!("{}–{} / {}",if count==0{0}else{i.data.offset()+1},(i.data.offset()+PAGE).min(count),count))).child(sk::button_enabled("inspector-next","›".into(),None,false,enabled&&next, |visual| visual.h(28.0)).on_press(move|s:&mut State|update(s,scope,|i|{if i.data.paginate(true){i.clear_preview();}})).build()).child(spacer()).child(sk::hint(local(s,"Только чтение · снимок","Read only · snapshot")))).child(detail(s,i));
+    body=body.child(table(s,i,&indices,enabled)).child(row().w_full().items_center().gap(6.0).child(sk::button_enabled("inspector-prev","‹".into(),None,false,enabled&&i.data.offset()>0, |visual| visual.h(28.0)).on_press(move|s:&mut State|update(s,scope,|i|{if i.data.paginate(false){i.clear_preview();}})).build()).child(sk::hint(format!("{}–{} / {}",if count==0{0}else{i.data.offset()+1},(i.data.offset()+PAGE).min(count),count))).child(sk::button_enabled("inspector-next","›".into(),None,false,enabled&&next, |visual| visual.h(28.0)).on_press(move|s:&mut State|update(s,scope,|i|{if i.data.paginate(true){i.clear_preview();}})).build()).child(spacer()).child(sk::hint(if i.data.caption_row().is_some() { s.t(i18n("rune.inspector.caption-scope", "Правки только для выбранной Миты")) } else { local(s,"Только чтение · снимок","Read only · snapshot") }))).child(detail(s,i));
+    if let Some(editor) = caption_editor(s, i, enabled) { body = body.child(editor); }
     let footer=row().w_full().items_center().gap(8.0).padding(10.0).child(sk::button_enabled("inspector-refresh",local(s,"Обновить","Refresh"),None,false,enabled, std::convert::identity).on_press(move|s:&mut State|s.inspector_refresh(scope)).build()).child(sk::button_enabled("inspector-export",local(s,"Экспорт строк","Export rows"),None,false,enabled&&i.data.snapshot().is_some()&&count>0&&!i.data.export_picker_pending(), std::convert::identity).on_press(move|s:&mut State,tx:&mut rune::Tx|s.inspector_export(scope,tx)).build()).child(spacer()).child(sk::button("inspector-close",local(s,"Закрыть","Close"),None,false, std::convert::identity).on_press(move|s:&mut State|s.inspector_close_at(scope)).build());
     Dialog::new("characters-data",title).width(1080.0).fit().open(true).close_label(local(s,"Закрыть","Close")).on_close(move|s:&mut State|s.inspector_close_at(scope)).child(col().w_full().shrink().min_h(0.0).scroll(ScrollSpec::default()).child(body)).child(footer).build(&sk::form_kit(),layer);layer.extend(menus);
 }

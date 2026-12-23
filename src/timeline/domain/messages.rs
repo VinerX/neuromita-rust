@@ -81,9 +81,14 @@ pub struct ImageDescriptionTarget {
 
 impl ImageDescriptionTarget {
     pub(crate) fn capture(message: &ProjectedMessage) -> Option<Self> {
-        if !matches!(message.kind, EventKind::PlayerMessage | EventKind::CharacterObservation)
-            || message.image_description().is_some()
-        {
+        if message.image_description().is_some() {
+            return None;
+        }
+        Self::for_edit(message)
+    }
+
+    pub(crate) fn for_edit(message: &ProjectedMessage) -> Option<Self> {
+        if !matches!(message.kind, EventKind::PlayerMessage | EventKind::CharacterObservation) {
             return None;
         }
         let content = message.fields.get("content")?;

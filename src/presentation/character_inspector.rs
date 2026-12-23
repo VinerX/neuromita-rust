@@ -1,4 +1,4 @@
-//! Trusted local, read-only inspection of canonical character data and derived cache metadata.
+//! Trusted local inspection of canonical character data and derived cache metadata.
 use crate::{character::{CharacterId, CharacterVariablesSnapshot}, identity::EventId, knowledge::semantic_memory::EmbeddingCachePreview, request::TimelineFence, timeline::domain::{ProjectedMessage, TimelineMessagePart, parse_message_content}};
 use serde_json::{Value, json};
 
@@ -26,6 +26,7 @@ pub struct InspectorSnapshot {
     variables: Vec<InspectorRow>,
     images: Vec<InspectorRow>,
     pub image_total: usize,
+    pub can_edit_captions: bool,
     embeddings: Vec<InspectorRow>,
     pub embedding_error: Option<String>,
 }
@@ -70,12 +71,47 @@ impl InspectorQuery {
     }
 }
 fn value_kind(value: &Value) -> &'static str { match value { Value::Null => "null", Value::Bool(_) => "bool", Value::Number(_) => "number", Value::String(_) => "string", Value::Array(_) => "array", Value::Object(_) => "object" } }
+pub(crate) fn caption_revision(
+    message: &ProjectedMessage,
+    image: ImageId,
+    manual: Option<&str>,
+) -> Result<crate::timeline::message_actions::MessageAction, String> {
+    use crate::timeline::domain::ImageDescriptionTarget;
+    let target = ImageDescriptionTarget::for_edit(message).ok_or("Unsupported image attachment")?;
+    let content = &message.fields["content"];
+    let parts = parse_message_content(content).map_err(|e| e.to_string())?;
+    if message.event_id != image.event || !matches!(parts.get(image.part), Some(TimelineMessagePart::Image { .. })) {
+        return Err("Image no longer visible".into());
+    }
+    let mut variants = message.fields.get("image_descriptions").and_then(Value::as_object)
+        .cloned().unwrap_or_default();
+    if let Some(text) = manual {
+        let text = text.trim();
+        if text.is_empty() || text.chars().count() > crate::generation::MAX_CAPTION_CHARS {
+            return Err("Invalid image description length".into());
+        }
+        variants.insert("manual".into(), Value::String(text.to_owned()));
+    } else if variants.remove("manual").is_none() {
+        return Err("No manual description to remove".into());
+    }
+    let mut changes = serde_json::Map::new();
+    changes.insert("content".into(), content.clone());
+    if let Some(auto) = message.fields.get("image_description") {
+        changes.insert("image_description".into(), auto.clone());
+    }
+    if !variants.is_empty() {
+        changes.insert("image_descriptions".into(), Value::Object(variants));
+    }
+    Ok(crate::timeline::message_actions::MessageAction::Revise { target: target.event, changes })
+}
+
 fn image_rows(messages: &[ProjectedMessage]) -> (Vec<InspectorRow>, usize) {
     let mut total = 0;
     let mut rows = Vec::new();
     for message in messages.iter().rev() {
         let Some(parts) = message.fields.get("content").and_then(|v| parse_message_content(v).ok()) else { continue; };
         let single = parts.iter().filter(|part| matches!(part, TimelineMessagePart::Image { .. })).count() == 1;
+        let editable = crate::timeline::domain::ImageDescriptionTarget::for_edit(message).is_some();
         for (part, value) in parts.into_iter().enumerate() {
             let TimelineMessagePart::Image { asset } = value else { continue; };
             total += 1;
@@ -83,7 +119,14 @@ fn image_rows(messages: &[ProjectedMessage]) -> (Vec<InspectorRow>, usize) {
             let time = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(message.occurred_at_unix_ms.try_into().unwrap_or(i64::MAX)).map(|d| d.format("%Y-%m-%d %H:%M:%S UTC").to_string()).unwrap_or_else(|| message.occurred_at_unix_ms.to_string());
             let speaker = message.speaker.clone().unwrap_or_else(|| format!("{:?}", message.role));
             let mut record = json!({"event":message.event_id,"sequence":message.sequence,"occurred_at_unix_ms":message.occurred_at_unix_ms,"speaker":speaker,"part":part,"asset":asset});
-            if single && let Some(description) = message.image_description() {
+            if editable {
+                record["caption_scope"] = json!(if single { "image" } else { "sequence" });
+                if let Some(manual) = message.fields.get("image_descriptions")
+                    .and_then(|v| v.get("manual")).and_then(Value::as_str) {
+                    record["manual"] = json!(manual);
+                }
+            }
+            if (single || editable) && let Some(description) = message.image_description() {
                 record["image_description"] = Value::String(description);
             }
             rows.push(InspectorRow {
@@ -112,7 +155,7 @@ impl InspectorSnapshot {
             }
             Err(error) => (Vec::new(), Some(error)),
         };
-        Self { character, fence, variables, images, image_total, embeddings, embedding_error }
+        Self { character, fence, variables, images, image_total, can_edit_captions: false, embeddings, embedding_error }
     }
     pub fn rows(&self, kind: InspectorKind) -> &[InspectorRow] {
         match kind { InspectorKind::Variables => &self.variables, InspectorKind::Images => &self.images, InspectorKind::Embeddings => &self.embeddings }

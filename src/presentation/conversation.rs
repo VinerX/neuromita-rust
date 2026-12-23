@@ -1192,9 +1192,30 @@ impl ConversationPresenter {
         let messages = captured.view.messages();
         let cache = self.knowledge.upgrade().ok_or_else(|| "application is unavailable".to_owned())
             .and_then(|knowledge| knowledge.preview_cache().ok_or_else(|| "semantic embedding cache is not configured".to_owned()));
-        let result = super::character_inspector::InspectorSnapshot::new(variables, fence, &messages, cache);
+        let mut result = super::character_inspector::InspectorSnapshot::new(variables, fence, &messages, cache);
+        result.can_edit_captions = !self.history_access_at(fence)?.0;
         self.require_history_fence(fence)?;
         Ok(result)
+    }
+
+    pub async fn set_character_image_caption(
+        &self,
+        character: CharacterId,
+        fence: TimelineFence,
+        image: super::character_inspector::ImageId,
+        manual: Option<&str>,
+    ) -> Result<(), String> {
+        self.require_history_fence(fence).map_err(|e| e.to_string())?;
+        let captured = self.characters.context(character, fence.at).await.map_err(|e| e.to_string())?;
+        let message = captured.view.message_by_event(image.event).ok_or("Image no longer visible")?;
+        let action = super::character_inspector::caption_revision(message, image, manual)?;
+        let mut timeline = self.timeline.lock().map_err(|_| ConversationError::TimelineUnavailable.to_string())?;
+        if timeline.anchor() != fence.at || timeline.selection() != fence.selection {
+            return Err(ConversationError::StalePreview.to_string());
+        }
+        timeline.change_message_for(fence.selection, [character], crate::identity::EventId(uuid::Uuid::new_v4()), action)
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     /// Only read an image visible to the inspected character at the displayed prefix.
@@ -1377,6 +1398,58 @@ mod capture_tests {
         generation::{GenerationProvider, ResponseGenerator, gemini::GeminiProvider},
         timeline::domain::parse_message_content,
     };
+
+    #[tokio::test]
+    async fn manual_caption_preserves_original_and_rejects_foreign_or_stale_writes() {
+        use crate::presentation::character_inspector::InspectorKind;
+        use crate::timeline::{domain::ImageDescriptionTarget, message_actions::MessageAction};
+        let _serial = crate::runtime::CORE_TEST_MUTEX.lock().await;
+        let directory = std::env::temp_dir().join(format!("neuromita-attachment-{}", uuid::Uuid::new_v4()));
+        let provider: Arc<dyn GenerationProvider> = Arc::new(GeminiProvider::new().unwrap());
+        let limit = std::num::NonZeroUsize::new(8).unwrap();
+        let config = ApplicationConfig::persistent_unconfigured(
+            ResponseGenerator::new([provider]).unwrap(),
+            RuntimeLimits { request_queue: limit, discovery_buffer: limit, character_commands: limit, presenter_updates: limit, retained_finished: limit },
+            "127.0.0.1:0".parse().unwrap(), &directory,
+        ).unwrap();
+        let app = ApplicationLifecycle::start(config).await.unwrap();
+        let presenter = &app.presenter().conversation;
+        let character = CharacterId::Kind;
+        let path = directory.join("fixture.png");
+        let bytes = include_bytes!("../../assets/avatars/kind.png");
+        std::fs::write(&path, bytes).unwrap();
+        let event = presenter.attach_file_async(character, "drawing".into(), path,
+            presenter.current_fence().unwrap()).await.unwrap();
+        let fence = presenter.current_fence().unwrap();
+        let context = presenter.characters.context(character, fence.at).await.unwrap();
+        let target = ImageDescriptionTarget::capture(context.view.message_by_event(event).unwrap()).unwrap();
+        presenter.timeline.lock().unwrap().change_message_for(
+            fence.selection, [character], crate::identity::EventId::new(),
+            MessageAction::Revise { target: event, changes: target.revision("original".into()) },
+        ).unwrap();
+        let before = presenter.inspect_character_data(character).await.unwrap();
+        let row = &before.rows(InspectorKind::Images)[0];
+        let image = row.image.unwrap();
+        assert_eq!(row.record["image_description"], "original");
+        assert!(presenter.set_character_image_caption(CharacterId::Crazy, before.fence, image, Some("foreign")).await.is_err());
+        assert!(presenter.set_character_image_caption(character, before.fence, image, Some(" ")).await.is_err());
+        assert!(presenter.set_character_image_caption(character, before.fence, image, Some(&"x".repeat(2049))).await.is_err());
+        let mut wrong = image;
+        wrong.part = usize::MAX;
+        assert!(presenter.set_character_image_caption(character, before.fence, wrong, Some("wrong")).await.is_err());
+        presenter.set_character_image_caption(character, before.fence, image, Some(" corrected ")).await.unwrap();
+        assert!(presenter.set_character_image_caption(character, before.fence, image, None).await.is_err());
+        let edited = presenter.inspect_character_data(character).await.unwrap();
+        assert_eq!(edited.rows(InspectorKind::Images)[0].record["image_description"], "corrected");
+        let context = presenter.characters.context(character, edited.fence.at).await.unwrap();
+        assert_eq!(context.view.message_by_event(event).unwrap().image_description().as_deref(), Some("corrected"));
+        presenter.set_character_image_caption(character, edited.fence, image, None).await.unwrap();
+        let restored = presenter.inspect_character_data(character).await.unwrap();
+        assert_eq!(restored.rows(InspectorKind::Images)[0].record["image_description"], "original");
+        assert_eq!(presenter.read_character_image(character, restored.fence, image).await.unwrap().as_slice(), bytes);
+        app.shutdown().await.unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[tokio::test]
     async fn staged_attachment_is_bounded_and_stale_commit_does_not_publish() {

@@ -11,10 +11,10 @@ pub const PAGE: usize = 50;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InspectorEpoch(Uuid, u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Pending { Read, Image, Export }
-pub enum Intent { Read, Image(TimelineFence, ImageId), Export(PathBuf, Vec<u8>) }
-pub enum Receipt { Snapshot(Box<InspectorSnapshot>), Image(Vec<u8>), Exported(ExportPublication) }
-pub enum Effect { Ignored, Changed, ResetPreview, Image(Vec<u8>), Exported }
+pub enum Pending { Read, Image, Export, Caption }
+pub enum Intent { Caption(TimelineFence, ImageId, Option<String>), Read, Image(TimelineFence, ImageId), Export(PathBuf, Vec<u8>) }
+pub enum Receipt { CaptionSaved, Snapshot(Box<InspectorSnapshot>), Image(Vec<u8>), Exported(ExportPublication) }
+pub enum Effect { Reload, Ignored, Changed, ResetPreview, Image(Vec<u8>), Exported }
 
 pub struct InspectorData {
     character: CharacterId,
@@ -30,6 +30,7 @@ pub struct InspectorData {
     filter_text: TextEdit,
     filter_column: usize,
     filter_exact: bool,
+    caption: TextEdit,
     search: TextEdit,
     offset: usize,
     selected: Option<usize>,
@@ -39,7 +40,7 @@ impl InspectorData {
         Self { character, session: Uuid::new_v4(), generation: 0, kind, snapshot: None,
             pending: None, export_picker: Default::default(), error: None, exported: false, query: Default::default(),
             filter_text: TextEdit::new(""), filter_column: 0, filter_exact: false,
-            search: TextEdit::new(""), offset: 0, selected: None }
+            caption: TextEdit::new(""), search: TextEdit::new(""), offset: 0, selected: None }
     }
     pub fn character(&self) -> CharacterId { self.character }
     pub fn epoch(&self) -> InspectorEpoch { InspectorEpoch(self.session, self.generation) }
@@ -61,7 +62,7 @@ impl InspectorData {
     pub fn search_mut(&mut self) -> Option<&mut TextEdit> { (self.ready() && self.snapshot.is_some()).then_some(&mut self.search) }
     pub fn offset(&self) -> usize { self.offset }
     pub fn selected(&self) -> Option<usize> { self.selected }
-    fn reset_selection(&mut self) { self.selected = None; self.offset = 0; self.retire_actions(); }
+    fn reset_selection(&mut self) { self.caption = TextEdit::new(""); self.selected = None; self.offset = 0; self.retire_actions(); }
     pub fn select_kind(&mut self, kind: InspectorKind) -> bool {
         if !self.ready() || self.kind == kind { return false; }
         self.kind = kind;
@@ -108,7 +109,37 @@ impl InspectorData {
     }
     pub fn select_row(&mut self, index: usize) -> bool {
         if !self.ready() || !self.indices().into_iter().skip(self.offset).take(PAGE).any(|n| n == index) { return false; }
+        let initial = self.rows()[index].record.get("image_description")
+            .and_then(|v| v.as_str()).unwrap_or_default().to_owned();
+        self.caption = TextEdit::new(&initial);
         self.selected = Some(index); self.error = None; self.retire_actions(); true
+    }
+    pub fn caption_row(&self) -> Option<&InspectorRow> {
+        let snapshot = self.snapshot()?;
+        let row = self.rows().get(self.selected?)?;
+        (self.kind == InspectorKind::Images && snapshot.can_edit_captions
+            && row.image.is_some() && row.record.get("caption_scope").is_some()).then_some(row)
+    }
+    pub fn caption(&self) -> &TextEdit { &self.caption }
+    pub fn caption_mut(&mut self) -> Option<&mut TextEdit> {
+        self.caption_row()?;
+        self.ready().then_some(&mut self.caption)
+    }
+    pub fn caption_intent(&self, reset: bool) -> Option<Intent> {
+        if !self.ready() { return None; }
+        let row = self.caption_row()?;
+        let text = self.caption.text.trim();
+        let value = if reset {
+            row.record.get("manual")?;
+            None
+        } else {
+            if text.is_empty() || text.chars().count() > neuromita::generation::MAX_CAPTION_CHARS
+                || row.record.get("image_description").and_then(|v| v.as_str()) == Some(text) {
+                return None;
+            }
+            Some(text.to_owned())
+        };
+        Some(Intent::Caption(self.snapshot()?.fence, row.image?, value))
     }
     pub fn image_intent(&self) -> Option<Intent> {
         if !self.ready() { return None; }
@@ -148,6 +179,11 @@ impl InspectorData {
         self.retire_actions();
         match (pending, result) {
             (Pending::Read, Ok(Receipt::Snapshot(snapshot))) if snapshot.character == character => { self.snapshot = Some(snapshot); self.reset_selection(); Effect::ResetPreview }
+            (Pending::Caption, Ok(Receipt::CaptionSaved)) => {
+                self.snapshot = None;
+                self.reset_selection();
+                Effect::Reload
+            }
             (Pending::Image, Ok(Receipt::Image(bytes))) => Effect::Image(bytes),
             (Pending::Export, Ok(Receipt::Exported(ExportPublication::Durable))) => { self.exported = true; Effect::Exported }
             (Pending::Export, Ok(Receipt::Exported(ExportPublication::PublishedDurabilityUnconfirmed(warning)))) => { self.error = Some(warning); Effect::Changed }

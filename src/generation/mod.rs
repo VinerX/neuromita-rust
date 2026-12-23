@@ -41,6 +41,7 @@ pub use tools::ToolSettings;
 pub use transforms::{MessageTransform, MessageTransformKind, apply_message_transforms};
 pub use web_tools::WebToolSettings;
 
+pub use provider::MAX_CAPTION_CHARS;
 pub use provider::{
     GenerationError, GenerationInput, GenerationObserver, GenerationProvider, GenerationRequest,
     PreparedPrompt, PreparedRequest, PromptMessage, PromptRole, ProposedResponse, ProviderFuture,

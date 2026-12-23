@@ -2634,6 +2634,11 @@ mod api_acceptance {
                 rt.set_viewport((w as f32,h as f32),1.0);rt.frame(0.016);rt.settle_all();rt.frame(0.016);
                 if let Some(key)=focus { let key=key.to_owned(); rt.update_if(move|_,tx|{tx.scroll_into_view(&key);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016); }
                 for _ in 0..24 { rt.frame(0.05); }
+                if let (Some((preview, _)), Some((caption, _))) =
+                    (rt.presented("inspector-image-preview"), rt.presented("inspector-caption"))
+                {
+                    assert!(preview[1] + preview[3] <= caption[1], "image overlaps caption at {w}x{h}");
+                }
                 for key in ["memory-close","characters-history-close","inspector-close"] {
                     if let Some((r,_))=rt.presented(key) { assert!(r[1]>=0.0 && r[1]+r[3]<=h as f32, "footer {key} clipped: {r:?}"); }
                 }
@@ -5248,6 +5253,16 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         rt.set_viewport((1440.0, 900.0), 1.0); rt.frame(0.016); rt.frame(0.016);
         ready(&mut rt, &rx);
         screenshots.capture(&mut rt,"character-inspector-images");
+        click(&mut rt,"inspector-caption");
+        rt.paste("Синий рисунок".to_owned()); rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+        click(&mut rt,"inspector-caption-save"); ready(&mut rt,&rx);
+        let row = &rt.state.characters_ui.data.inspector().unwrap().snapshot().unwrap().rows(InspectorKind::Images)[0];
+        assert_eq!(row.record["image_description"], "Синий рисунок");
+        assert_eq!(row.image.unwrap().event, event);
+        click(&mut rt,"inspector-row-0"); ready(&mut rt,&rx);
+        click(&mut rt,"inspector-caption-reset"); ready(&mut rt,&rx);
+        let row = &rt.state.characters_ui.data.inspector().unwrap().snapshot().unwrap().rows(InspectorKind::Images)[0];
+        assert!(row.record.get("image_description").is_none());
         click(&mut rt,"inspector-tab-embeddings");screenshots.capture(&mut rt,"character-inspector-embeddings");
         click(&mut rt,"inspector-tab-history");wait_for(&mut rt,&rx,|s|s.characters_ui.data.history().is_some_and(|h|h.pending().is_none()));assert!(rt.state.characters_ui.data.inspector().is_none());
         click(&mut rt,"inspector-tab-variables");ready(&mut rt,&rx);assert_eq!(rt.state.selection,Some(active));

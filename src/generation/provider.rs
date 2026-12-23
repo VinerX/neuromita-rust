@@ -304,7 +304,7 @@ pub trait GenerationProvider: Send + Sync {
     }
 }
 
-pub(super) const MAX_CAPTION_CHARS: usize = 2048;
+pub const MAX_CAPTION_CHARS: usize = 2048;
 
 pub struct ResponseGenerator {
     providers: HashMap<ProviderKind, Arc<dyn GenerationProvider>>,

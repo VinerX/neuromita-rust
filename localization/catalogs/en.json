@@ -3683,6 +3683,30 @@
     "source": "Снижение за сообщение",
     "translation": "Reduction per message"
   },
+  "rune.inspector.caption-image": {
+    "source": "Описание изображения",
+    "translation": "Image description"
+  },
+  "rune.inspector.caption-sequence": {
+    "source": "Общее описание серии кадров",
+    "translation": "Description for the whole sequence"
+  },
+  "rune.inspector.caption-save": {
+    "source": "Сохранить",
+    "translation": "Save"
+  },
+  "rune.inspector.caption-reset": {
+    "source": "Убрать ручное описание",
+    "translation": "Remove manual description"
+  },
+  "rune.inspector.caption-hint": {
+    "source": "Когда кадр уйдёт из последних, Мита увидит это описание.",
+    "translation": "Mita will see this description when the image leaves the recent window."
+  },
+  "rune.inspector.caption-scope": {
+    "source": "Правки только для выбранной Миты",
+    "translation": "Changes affect only the selected character"
+  },
   "rune.controls.image-description-help": {
     "source": "Просить основную модель описать кадр или серию кадров для будущих разговоров. Оригиналы останутся в истории.",
     "translation": "Ask the main model to describe an image or frame sequence for future conversations. Originals stay in history."

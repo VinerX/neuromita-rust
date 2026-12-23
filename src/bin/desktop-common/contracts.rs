@@ -138,11 +138,13 @@ pub enum CharacterMemoryOutcome {
 #[cfg(feature = "rune-ui")]
 pub enum InspectorAction {
     Read,
+    Caption(neuromita::request::TimelineFence, neuromita::presentation::character_inspector::ImageId, Option<String>),
     Image(neuromita::request::TimelineFence, neuromita::presentation::character_inspector::ImageId),
     Export(PathBuf, Vec<u8>),
 }
 #[cfg(feature = "rune-ui")]
 pub enum InspectorOutcome {
+    CaptionSaved,
     Snapshot(Box<neuromita::presentation::character_inspector::InspectorSnapshot>),
     Image(Vec<u8>),
     Exported(neuromita::export_publication::ExportPublication),

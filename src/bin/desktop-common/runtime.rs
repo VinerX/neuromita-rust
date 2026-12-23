@@ -760,6 +760,9 @@ async fn observe(
                 #[cfg(feature = "rune-ui")]
                 Some(Command::CharacterInspector(ticket, character, action)) => {
                     let result = match action {
+                        InspectorAction::Caption(fence, image, manual) => presenter
+                            .set_character_image_caption(character, fence, image, manual.as_deref())
+                            .await.map(|()| InspectorOutcome::CaptionSaved),
                         InspectorAction::Read => presenter.inspect_character_data(character).await.map(|s| InspectorOutcome::Snapshot(Box::new(s))).map_err(|e|e.to_string()),
                         InspectorAction::Image(fence, image) => presenter.read_character_image(character, fence, image).await.map(InspectorOutcome::Image),
                         InspectorAction::Export(path, bytes) => super::administration::publish_export(path, bytes, neuromita::presentation::character_inspector::EXPORT_LIMIT).await.map(InspectorOutcome::Exported),
