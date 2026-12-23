@@ -19,17 +19,21 @@ pub(crate) struct ToolAvailability<'a> {
     skill_runtime: Option<&'a GameRuntimeContext>,
     executor: GameExecutor,
     allows_memory_search: bool,
+    secret_pending: bool,
     pub(super) image_description: bool,
 }
 
 impl<'a> ToolAvailability<'a> {
     pub(crate) fn for_context(settings: &'a ToolSettings, context: &'a CharacterContext) -> Self {
-        Self::for_turn(
-            settings,
-            context.character_id,
-            GameExecutor::for_context(context),
-            context.runtime_context.as_deref(),
-        )
+        Self {
+            secret_pending: context.secret_pending(),
+            ..Self::for_turn(
+                settings,
+                context.character_id,
+                GameExecutor::for_context(context),
+                context.runtime_context.as_deref(),
+            )
+        }
     }
 
     fn for_turn(
@@ -42,6 +46,7 @@ impl<'a> ToolAvailability<'a> {
             settings,
             executor,
             image_description: false,
+            secret_pending: false,
             allows_memory_search: character != CharacterId::GameMaster
                 && runtime.is_none_or(|runtime| runtime.hardcore_scope.is_none()),
             skill_runtime: runtime.filter(|runtime| {
@@ -116,6 +121,14 @@ pub(crate) fn response_schema(settings: ToolAvailability<'_>) -> Value {
         }});
     }
     let mut schema = super::structured::gemini_message_schema();
+    if settings.secret_pending {
+        schema["properties"]["secret_exposed"] = serde_json::json!({
+            "type": "boolean",
+            "description": "True only when this reply actually reveals your secret. Otherwise false, including intermediate tool calls."
+        });
+        schema["required"].as_array_mut().expect("message schema required fields")
+            .push(Value::String("secret_exposed".into()));
+    }
     if settings.image_description {
         schema["properties"]["image_description"] = serde_json::json!({
             "type":"string", "description":"Brief factual description of the current image for future history"

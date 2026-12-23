@@ -240,6 +240,40 @@ fn supplied_custom_params_apply_real_formulas_and_boolean_fields() {
 }
 
 #[test]
+fn crazy_keeps_private_lore_and_switches_persona_once() {
+    use neuromita::prompts::PromptInitializationDeclaration;
+    let catalog = PromptCatalog::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Prompts"));
+    for preset in ["Default", "Lite"] {
+        let snapshot = catalog.capture(CharacterId::Crazy, Some(preset)).unwrap().unwrap();
+        let base = catalog.root().join("Crazy").join(preset);
+        let mut variables = BTreeMap::from([
+            ("SEED_CHARACTER_MEMORIES".into(), Value::Bool(true)),
+            ("secretExposedFirst".into(), Value::Bool(false)),
+        ]);
+        for (exposed, transition) in [(false, false), (true, true), (true, false)] {
+            variables.insert("secretExposed".into(), Value::Bool(exposed));
+            let out = snapshot.render(variables.clone(), "main_template.txt").unwrap();
+            let text = out.stable.join("\n");
+            let path = if exposed { "Main/mainCrazy.txt" } else { "Main/main.txt" };
+            let persona = std::fs::read_to_string(base.join(path)).unwrap().replace("\r\n", "\n");
+            let event = std::fs::read_to_string(base.join("Events/SecretExposed.txt")).unwrap()
+                .replace("\r\n", "\n");
+            assert!(text.contains(persona.trim()), "{preset} {path}");
+            assert_eq!(text.matches(event.trim()).count(), usize::from(transition), "{preset}");
+            let guard = out.initialization.iter().filter(|d| matches!(d,
+                PromptInitializationDeclaration::Memory { content, rag_only: false, .. }
+                    if content.starts_with("Ты помнишь свою жестокость")
+            )).count();
+            assert_eq!(guard, 1, "{preset}");
+            assert_eq!(out.initialization.iter().filter(|d| matches!(d,
+                PromptInitializationDeclaration::Relation { subject, .. } if subject == "Цифровой игрок"
+            )).count(), 1);
+            variables.extend(out.variable_updates);
+        }
+    }
+}
+
+#[test]
 fn dated_lore_is_character_scoped_and_opt_in() {
     use neuromita::prompts::PromptInitializationDeclaration;
     let catalog = PromptCatalog::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Prompts"));
@@ -342,7 +376,7 @@ fn personal_knowledge_is_opt_in_and_visible_only_to_its_owner() {
     let catalog = PromptCatalog::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Prompts"));
     let mut facts = Vec::new();
     for (actor, name) in [
-        (CharacterId::Kind, "Kind"), (CharacterId::Mila, "Mila"),
+        (CharacterId::Crazy, "Crazy"), (CharacterId::Kind, "Kind"), (CharacterId::Mila, "Mila"),
         (CharacterId::Cappie, "Cappie"), (CharacterId::ShortHair, "ShortHair"),
     ] {
         let path = catalog.root().join(format!("Common/CharacterSeeds/{name}.script"));
@@ -352,7 +386,7 @@ fn personal_knowledge_is_opt_in_and_visible_only_to_its_owner() {
             }
         }
     }
-    assert_eq!(facts.len(), 17);
+    assert_eq!(facts.len(), 54);
     for actor in [CharacterId::Kind, CharacterId::Mila, CharacterId::Cappie, CharacterId::ShortHair, CharacterId::Crazy] {
         for set in ["Default", "Lite"] {
             let snapshot = catalog.capture(actor, Some(set)).unwrap().unwrap();

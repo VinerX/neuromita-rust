@@ -1034,7 +1034,7 @@ async fn presenter_to_provider_observation_cancellation_and_commit() {
     );
     assert_eq!(
         first_call.body["generationConfig"]["responseSchema"]["required"],
-        json!(["segments"])
+        json!(["segments", "secret_exposed"])
     );
     assert!(
         first_call.body["systemInstruction"]["parts"]
@@ -3123,6 +3123,60 @@ async fn generated_character_messages_use_shared_conversation_audience() {
     ));
     assert_eq!(app.at().through, previous_head + 1);
 
+    app.shutdown().await.unwrap();
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn secret_reveal_is_character_scoped_and_committed_only_with_a_valid_reply() {
+    use neuromita::prompts::PromptCatalog;
+    let _serial = CORE_TEST_MUTEX.lock().await;
+    let mut server = GeminiServer::start().await;
+    let config = ApplicationConfig::minimal(
+        preset(&server.endpoint),
+        ResponseGenerator::new([
+            Arc::new(GeminiProvider::new().unwrap()) as Arc<dyn GenerationProvider>
+        ]).unwrap(),
+        limits(),
+        "127.0.0.1:0".parse().unwrap(),
+    ).with_prompt_catalog(PromptCatalog::new(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Prompts")
+    ));
+    let app = ApplicationLifecycle::start(config).await.unwrap();
+    let no = r#"{"segments":[{"text":"Wait."}],"secret_exposed":false}"#;
+    let yes = r#"{"segments":[{"text":"Now you know."}],"secret_exposed":true}"#;
+    let invalid = r#"{"segments":[{"text":"Wrong","commands":["move"]}],"secret_exposed":true}"#;
+    for (actor, answer, pending, accepted, revealed) in [
+        (CharacterId::Crazy, no, true, true, false),
+        (CharacterId::Crazy, invalid, true, false, false),
+        (CharacterId::Crazy, yes, true, true, true),
+        (CharacterId::Crazy, yes, false, true, true),
+        (CharacterId::Crazy, no, false, true, true),
+        (CharacterId::Kind, yes, false, false, false),
+        (CharacterId::Ghost, yes, true, true, true),
+        (CharacterId::Creepy, yes, true, true, true),
+    ] {
+        let handle = app.presenter().conversation.reply(actor, "Hello".into()).unwrap();
+        let incoming = server.next().await;
+        let system = &incoming.body["systemInstruction"]["parts"];
+        let schema = system.as_array().unwrap().iter().find_map(|part| {
+            let raw = part["text"].as_str()?.strip_prefix("Return only JSON conforming to this response schema:\n")?;
+            Some(serde_json::from_str::<Value>(raw).unwrap())
+        }).unwrap_or_else(|| incoming.body["generationConfig"]["responseSchema"].clone());
+        assert!(schema["properties"]["segments"].is_object());
+        assert_eq!(schema["properties"]["secret_exposed"].is_object(), pending, "{actor}");
+        assert_eq!(schema["required"].as_array().unwrap().iter().any(|k| k == "secret_exposed"), pending);
+        if actor == CharacterId::Crazy {
+            let text = system.to_string();
+            assert_eq!(text.contains("теперь ты раскрываешь свою истинную сущность"), !pending);
+            assert_eq!(text.contains("Следующие фразы — твой первый шаг"), !pending && answer == yes);
+        }
+        incoming.respond.send(Reply::Structured(answer)).unwrap();
+        let state = &finished(&handle).await.state;
+        assert_eq!(matches!(state, RequestState::Finished(RequestOutcome::Success(_))), accepted, "{actor} {state:?}");
+        let variables = app.character(actor).unwrap().debug_variables().await.unwrap();
+        assert_eq!(variables.get("secretExposed").and_then(Value::as_bool).unwrap_or_default(), revealed, "{actor}");
+    }
     app.shutdown().await.unwrap();
     server.shutdown().await;
 }

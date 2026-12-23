@@ -476,6 +476,9 @@ impl ResponseGenerator {
             // An intermediate tool step must not carry changes that could be
             // discarded while another provider turn is being prepared.
             output.tool_call = None;
+            if input.context.secret_pending() && output.secret_exposed == Some(false) {
+                output.secret_exposed = None;
+            }
             output.ensure_supported_effects()?;
             if !output.proposed_effects()?.is_empty() {
                 return Err(GenerationError::Response(
@@ -590,6 +593,13 @@ impl ResponseGenerator {
         }
         let mut variables = prompt_variables;
         variables.extend(post_variables);
+        // Keep the transition in the same acceptance transaction as the final reply.
+        if input.context.supports_secret_reveal()
+            && structured.secret_exposed.take() == Some(true)
+            && input.context.secret_pending()
+        {
+            variables.insert("secretExposed".into(), Value::Bool(true));
+        }
         let executor = GameExecutor::for_context(&input.context);
         if let Some((target, caption)) = external_caption {
             structured.image_description = Some(caption);
