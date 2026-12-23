@@ -811,6 +811,9 @@ impl Task {
                 CameraMode::OnDemand => Err("in-game camera snapshots are disabled".into()),
             };
         }
+        if self.context.get("image_source").and_then(Value::as_str) != Some("mita_camera") {
+            return Err("camera observation requires a Mita camera source".into());
+        }
         if self.context.get("image_manifest_path").is_some_and(|path| !path.is_null()) {
             return Err("in-game camera requires socket transfer".into());
         }
@@ -844,7 +847,7 @@ impl Task {
         let prepared = visual_assets::prepare(assets, VisualSource::MitaCamera, Perspective::Character, trigger, &inputs)
             .map_err(|error| error.to_string())?;
         let current = api.settings.snapshot_all().map_err(|error| error.to_string())?;
-        if current.values.capture.effective_game_camera() != camera || current.values.game_link.ignore_requests {
+        if current.revision != settings.revision {
             return Err("camera settings changed during capture".into());
         }
         let event_id = if mode == CameraMode::OnDemand {

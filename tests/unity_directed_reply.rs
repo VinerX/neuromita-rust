@@ -1097,6 +1097,47 @@ async fn unity_continuous_camera_frames_follow_the_recipient_and_turn() {
     call.reply.send(Arc::from("Yes.")).unwrap();
     assert_eq!(receive_unity(&mut reader, "task_update", true).await["status"], "SUCCESS");
 
+    task["type"] = json!("camera_snapshot_result");
+    task["data"] = json!({"message":"Camera snapshot taken"});
+    task["context"]["image_base64_list"] = json!([STANDARD.encode(new)]);
+    let head = app.at().through;
+    for (disabled, sources) in [
+        (true, vec![json!("mita_camera")]),
+        (false, vec![json!("tv_observer"), json!("easel"), json!(null)]),
+    ] {
+        if !disabled {
+            let edited = SettingsApi::edit::<CaptureSettings>(|settings| {
+                settings.game_images_allowed = true;
+                settings.game_camera.continuous = false;
+                settings.game_camera.on_demand = true;
+            }).unwrap();
+            let wire = receive_settings_revision(&mut reader, edited.revision).await;
+            assert_eq!(wire["body"]["MITA_CAMERA_ON_DEMAND"], true);
+        }
+        for source in sources {
+            task["req_id"] = json!(Uuid::new_v4());
+            task["context"]["image_source"] = source;
+            write.write_all(format!("{task}\n").as_bytes()).await.unwrap();
+            let reply = receive_unity(&mut reader, "task_update", true).await;
+            assert_eq!(reply["status"], "ABORTED", "{reply}");
+            let reason = if disabled { "snapshots are disabled" } else { "Mita camera source" };
+            assert!(reply["body"]["error"].as_str().unwrap().contains(reason), "{reply}");
+            assert_eq!(app.at().through, head);
+            assert!(calls.try_recv().is_err());
+        }
+    }
+    task["req_id"] = json!(Uuid::new_v4());
+    task["context"]["image_source"] = json!("mita_camera");
+    write.write_all(format!("{task}\n").as_bytes()).await.unwrap();
+    let call = timeout(Duration::from_secs(10), calls.recv()).await.unwrap().unwrap();
+    let id = call.context.runtime_context.as_ref().unwrap().current_observation.unwrap();
+    let observation = call.context.view.messages().into_iter().find(|row| row.event_id == id).unwrap();
+    assert_eq!(observation.fields["provenance"]["mode"], "on_demand");
+    let other = app.character(CharacterId::Crazy).unwrap().get_context(app.at()).await.unwrap();
+    assert!(other.view.messages().iter().all(|message| message.event_id != id));
+    call.reply.send(Arc::from("I see the room again.")).unwrap();
+    assert_eq!(receive_unity(&mut reader, "task_update", true).await["status"], "SUCCESS");
+
     app.shutdown().await.unwrap();
     std::fs::remove_dir_all(root).ok();
 }
