@@ -1325,7 +1325,7 @@ impl ApplicationLifecycle {
         }
         let conversation_presenter = ConversationPresenter::new(
             chat.clone(),
-            CharactersPresenter::new(bindings.characters.clone(), Arc::downgrade(&knowledge), owner.server_stop.clone()),
+            CharactersPresenter::new(bindings.characters.clone(), Arc::downgrade(&knowledge), owner.server_stop.clone(), settings_presenter.memory.state.clone()),
             Arc::clone(&timeline),
             Arc::clone(&bindings.settings),
             Arc::clone(&presets),
@@ -1397,7 +1397,7 @@ impl ApplicationLifecycle {
             conversation: conversation_presenter,
             personal_sandbox: crate::presentation::PersonalSandboxPresenter(ConversationPresenter::new(
                 personal_chat,
-                CharactersPresenter::new(personal_characters, std::sync::Weak::new(), owner.server_stop.clone()),
+                CharactersPresenter::new(personal_characters, std::sync::Weak::new(), owner.server_stop.clone(), settings_presenter.memory.state.clone()),
                 personal_timeline,
                 Arc::clone(&bindings.settings),
                 Arc::clone(&presets),
@@ -1405,9 +1405,9 @@ impl ApplicationLifecycle {
                 std::sync::Weak::new(),
             )),
             chat,
-            settings: settings_presenter,
+            settings: Arc::clone(&settings_presenter),
             presets: presets_presenter,
-            characters: CharactersPresenter::new(bindings.characters.clone(), Arc::downgrade(&knowledge), owner.server_stop.clone()),
+            characters: CharactersPresenter::new(bindings.characters.clone(), Arc::downgrade(&knowledge), owner.server_stop.clone(), settings_presenter.memory.state.clone()),
             graph: graph_presenter,
             guide_persistence,
             prompt_folder,

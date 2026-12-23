@@ -20,7 +20,7 @@ use super::{
 };
 use crate::{
     character::memory_access::{
-        CharacterMemorySnapshot, MemoryEditResult, edit_memory_snapshot, read_memory_snapshot,
+        CharacterMemorySnapshot, MemoryEditResult, edit_memory_with_capacity, read_memory_snapshot,
     },
     character::portable_access::{
         CharacterPortableResult, CharacterPortableSnapshot, import_portable_snapshot,
@@ -163,6 +163,7 @@ enum Command {
         reply: oneshot::Sender<Result<CharacterVariablesSnapshot, CharacterError>>,
     },
     EditMemory {
+        capacity: Option<u16>,
         expected: CharacterMemorySnapshot,
         commands: Vec<MemoryCommand>,
         reply: oneshot::Sender<Result<MemoryEditResult, CharacterError>>,
@@ -284,9 +285,19 @@ impl CharacterHandle {
         expected: CharacterMemorySnapshot,
         commands: Vec<MemoryCommand>,
     ) -> Result<MemoryEditResult, CharacterError> {
+        self.edit_memories_with_capacity(expected, commands, None).await
+    }
+
+    pub(crate) async fn edit_memories_with_capacity(
+        &self,
+        expected: CharacterMemorySnapshot,
+        commands: Vec<MemoryCommand>,
+        capacity: Option<u16>,
+    ) -> Result<MemoryEditResult, CharacterError> {
         let (reply, receive) = oneshot::channel();
         self.commands
             .send(Command::EditMemory {
+                capacity,
                 expected,
                 commands,
                 reply,
@@ -891,6 +902,7 @@ impl CharacterHandler {
                     let _ = reply.send(result);
                 }
                 Command::EditMemory {
+                    capacity,
                     expected,
                     commands,
                     reply,
@@ -902,11 +914,12 @@ impl CharacterHandler {
                         .and_then(|mut timeline| {
                             self.assert_owner(&timeline)?;
                             timeline.assert_sandbox_write().map_err(|error| CharacterError::Internal(error.to_string()))?;
-                            edit_memory_snapshot(
+                            edit_memory_with_capacity(
                                 &mut timeline,
                                 self.character.id,
                                 &expected,
                                 &commands,
+                                capacity,
                             )
                             .map_err(|error| match error {
                                 crate::timeline::domain::TimelineError::ConcurrentWrite => {

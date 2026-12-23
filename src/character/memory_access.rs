@@ -134,13 +134,24 @@ fn lore_world_start(world: &[crate::timeline::domain::TimelineFact], now: u64) -
 
 /// Resolve the command inside the character boundary, then atomically persist
 /// the derived changes with Timeline's existing guarded append operation.
+#[cfg(test)]
 pub(crate) fn edit_memory_snapshot(
     timeline: &mut SessionTimeline,
     character: CharacterId,
     expected: &CharacterMemorySnapshot,
     commands: &[MemoryCommand],
 ) -> Result<MemoryEditResult, TimelineError> {
-    apply_memory_batch(timeline, character, expected, commands, MemoryBatch::Edit)
+    edit_memory_with_capacity(timeline, character, expected, commands, None)
+}
+
+pub(super) fn edit_memory_with_capacity(
+    timeline: &mut SessionTimeline,
+    character: CharacterId,
+    expected: &CharacterMemorySnapshot,
+    commands: &[MemoryCommand],
+    capacity: Option<u16>,
+) -> Result<MemoryEditResult, TimelineError> {
+    apply_memory_batch(timeline, character, expected, commands, MemoryBatch::Edit(capacity))
 }
 
 pub(super) fn initialize_prompt_memory(
@@ -160,7 +171,7 @@ pub(super) fn initialize_prompt_memory(
 }
 
 enum MemoryBatch<'a> {
-    Edit,
+    Edit(Option<u16>),
     Initialize(Option<&'a crate::identity::HardcoreTurnScope>),
 }
 
@@ -208,7 +219,7 @@ fn apply_memory_batch(
     )).then(|| lore_world_start(&world, chrono::Utc::now().timestamp_millis() as u64));
     let (changes, scope) = match batch {
         MemoryBatch::Initialize(scope) => (memories.resolve_prompt(commands, start), scope),
-        MemoryBatch::Edit => (memories.resolve_at_world_start(commands, start), None),
+        MemoryBatch::Edit(capacity) => (memories.resolve_batch(commands, start, capacity), None),
     };
     let changes = changes.map_err(TimelineError::Invalid)?;
     if !changes.is_empty() {

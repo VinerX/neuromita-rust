@@ -733,7 +733,7 @@ impl CharacterMemories {
         Ok(())
     }
 
-    fn resolve_batch(
+    pub(crate) fn resolve_batch(
         &self,
         commands: &[MemoryCommand],
         world_start: Option<u64>,

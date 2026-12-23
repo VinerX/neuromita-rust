@@ -357,6 +357,10 @@ impl Default for MemorySettings {
 
 impl MemorySettings {
     pub const CAPACITY_RANGE: std::ops::RangeInclusive<u16> = 1..=crate::memory::MAX_ACTIVE_FACTS as u16;
+    pub fn eviction_limit(self) -> Option<u16> {
+        self.auto_forget.then_some(self.active_capacity)
+    }
+
     pub const SHORTLIST: u16 = 12;
     pub const SHORTLIST_CHARS: u32 = 6_000;
     pub const MAX_PROMPT_CHARS: u32 = Self::profile_chars(Self::MAX_PROMPT_FACTS);

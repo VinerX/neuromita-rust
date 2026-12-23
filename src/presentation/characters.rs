@@ -310,6 +310,7 @@ pub(crate) fn project_debug_values(
 #[derive(Clone)]
 pub struct CharactersPresenter {
     registry: CharacterRegistry,
+    memory_settings: super::ObservedProperty<crate::settings::MemorySettings>,
     knowledge: std::sync::Weak<crate::knowledge::runtime::KnowledgeRuntime>,
     stop: tokio_util::sync::CancellationToken,
 }
@@ -318,8 +319,9 @@ impl CharactersPresenter {
         registry: CharacterRegistry,
         knowledge: std::sync::Weak<crate::knowledge::runtime::KnowledgeRuntime>,
         stop: tokio_util::sync::CancellationToken,
+        memory_settings: super::ObservedProperty<crate::settings::MemorySettings>,
     ) -> Self {
-        Self { registry, knowledge, stop }
+        Self { registry, knowledge, stop, memory_settings }
     }
     pub(super) fn get(&self, id: CharacterId) -> Result<CharacterHandle, CharacterError> {
         self.registry.get(id).ok_or(CharacterError::Unavailable)
@@ -422,7 +424,8 @@ impl CharactersPresenter {
         expected: CharacterMemorySnapshot,
         commands: Vec<MemoryCommand>,
     ) -> Result<MemoryEditResult, CharacterError> {
-        self.get(id)?.edit_memories(expected, commands).await
+        let capacity = self.memory_settings.get().eviction_limit();
+        self.get(id)?.edit_memories_with_capacity(expected, commands, capacity).await
     }
     /// UI receives the same definitions used to instantiate owned characters.
     pub fn catalog(&self) -> Vec<CharacterDefinition> {
