@@ -14,7 +14,7 @@ pub(crate) const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CAPTURE_PIXELS: u64 = 4096 * 2048;
 const MAX_FILE_PIXELS: u64 = 8192 * 4096;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum VisualSource {
     File,

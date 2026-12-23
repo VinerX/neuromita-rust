@@ -146,6 +146,11 @@ impl MitaView {
         self.projection.contains(message_id)
     }
 
+    /// Only changes this detached generation view, never the archive or its assets.
+    pub(crate) fn restrict_images(&mut self, allowed: impl Fn(&ProjectedMessage) -> bool) {
+        self.projection.restrict_images(allowed);
+    }
+
     pub fn messages(&self) -> Vec<ProjectedMessage> {
         self.projection.messages()
     }

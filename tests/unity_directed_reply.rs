@@ -1094,6 +1094,14 @@ async fn unity_continuous_camera_frames_follow_the_recipient_and_turn() {
     write.write_all(format!("{task}\n").as_bytes()).await.unwrap();
     let call = timeout(Duration::from_secs(10), calls.recv()).await.unwrap().unwrap();
     assert!(call.context.runtime_context.as_ref().unwrap().current_observation.is_none());
+    let retained = call.context.view.message_by_event(event).unwrap();
+    assert!(retained.content.contains("Image withheld"));
+    assert!(parse_message_content(&retained.fields["content"]).unwrap()
+        .iter().all(|part| part.asset().is_none()));
+    let archived = app.character(CharacterId::Kind).unwrap().get_context(app.at()).await.unwrap();
+    let original = archived.view.message_by_event(event).unwrap();
+    assert_eq!(parse_message_content(&original.fields["content"]).unwrap()
+        .iter().filter(|part| part.asset().is_some()).count(), 2);
     call.reply.send(Arc::from("Yes.")).unwrap();
     assert_eq!(receive_unity(&mut reader, "task_update", true).await["status"], "SUCCESS");
 

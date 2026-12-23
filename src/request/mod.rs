@@ -4,6 +4,7 @@ mod admission;
 pub(crate) mod unity_service;
 mod diagnostics;
 mod handler;
+mod image_access;
 mod model;
 mod prompt_initialization;
 pub(crate) mod prompt_preparation;

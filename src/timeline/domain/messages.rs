@@ -429,6 +429,21 @@ impl CharacterMessageProjection {
         self.fold.visible.contains(&id).then(|| &self.fold.known[&id])
     }
 
+    pub(crate) fn restrict_images(&mut self, allowed: impl Fn(&ProjectedMessage) -> bool) {
+        for id in &self.fold.visible {
+            let Some(message) = self.fold.known.get_mut(id) else { continue };
+            let Some(parts) = message.fields.get("content").and_then(Value::as_array) else { continue };
+            if !parts.iter().any(|part| part["type"] == "image") || allowed(message) {
+                continue;
+            }
+            let mut filtered: Vec<_> = parts.iter().filter(|part| part["type"] != "image").cloned().collect();
+            filtered.push(serde_json::json!({"type": "text", "text": "[Image withheld by source permissions]"}));
+            let content = Value::Array(filtered);
+            message.content = projected_text(&content);
+            message.fields.insert("content".into(), content);
+        }
+    }
+
     pub fn messages(&self) -> Vec<ProjectedMessage> {
         self.fold.messages()
     }

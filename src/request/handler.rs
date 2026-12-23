@@ -538,6 +538,11 @@ impl MessageHandler {
                     tools.enabled = false;
                     tools.max_depth = 0;
                 }
+                // Consent may have changed while this turn was queued or retrieving context.
+                let current_capture = self.admission.upgrade().and_then(|state| state.current_capture());
+                context.view.restrict_images(|message| {
+                    super::image_access::allowed(&settings.values.capture, current_capture.as_ref(), message)
+                });
                 let request = GenerationRequest::new(context, preset, selected)
                     .with_active_memory(active_memory)
                     .with_retries(settings.values.dialogue.retries)

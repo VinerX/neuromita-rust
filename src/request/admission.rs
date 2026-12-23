@@ -282,6 +282,10 @@ impl ChatApiState {
         self.submit(request, Submission::Regenerate(Regeneration::SameBranch(source, fence)), None)
     }
 
+    pub(super) fn current_capture(&self) -> Option<crate::settings::CaptureSettings> {
+        self.settings.snapshot::<crate::settings::CaptureSettings>().ok().map(|section| section.value)
+    }
+
     pub(crate) fn capture_model(
         &self, character: CharacterId, intent: TurnIntent,
     ) -> Result<(crate::generation::PresetId, crate::generation::GenerationPreset,
