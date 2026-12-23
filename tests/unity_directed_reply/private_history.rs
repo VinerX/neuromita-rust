@@ -84,6 +84,8 @@ async fn archived_evidence_stays_with_each_kind_owner() {
     for (actor, own, _) in actors {
         let request = player(actor, 0, "remember quartz");
         let (task, call) = game.begin(&request).await;
+        let payload = crate::local_gemini_payload(call.context.clone()).await;
+        assert_eq!(payload.to_string().matches("[First Encounter]").count(), 1);
         game.finish_turn(&request, &task, call, &format!("quartz {own}"))
             .await;
     }
@@ -107,6 +109,9 @@ async fn archived_evidence_stays_with_each_kind_owner() {
             let (task, call) = game.begin(&request).await;
             let input = &call.context;
             let window = input.history_window.as_ref().expect("private archive");
+            let payload = crate::local_gemini_payload(input.clone()).await.to_string();
+            assert!(!payload.contains("[First Encounter]"), "{mode:?}");
+            assert!(payload.contains(own) && !payload.contains(foreign), "{mode:?}");
             let evidence = input
                 .prepared_knowledge
                 .as_deref()

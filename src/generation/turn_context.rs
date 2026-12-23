@@ -114,11 +114,8 @@ pub(super) fn sections(
     }
     let mut parts = Vec::new();
     let mut player_reply = false;
-    if context
-        .runtime_context
-        .as_ref()
-        .is_some_and(|r| r.hardcore_scope.is_some())
-        && context.character_id != CharacterId::GameMaster
+    let hardcore = context.runtime_context.as_ref().and_then(|r| r.hardcore_scope.as_ref());
+    if hardcore.is_some() && context.character_id != CharacterId::GameMaster
     {
         parts.push("Normally speak to the player in segments[].text, including when giving a task. Reserve an empty string for a deliberate silent reaction with a visible action or emotion. Keep the HUD objective in hint and word the spoken line naturally. Use intents for decisions, including inventory.respond_to_mita_offer for an active item offer. Wait for the game to confirm any transfer.".to_owned());
     }
@@ -140,7 +137,9 @@ pub(super) fn sections(
         // Canonical backstory memories can be seeded before the first player turn.
         if (phase.is_empty() || phase.eq_ignore_ascii_case("unmet"))
             && !has_summary
-            && context.state.accepted_replies == 0
+            // Reply revisions survive death. The full view below is scoped to the current
+            // life and is independent of the provider's shortened history window.
+            && (context.state.accepted_replies == 0 || hardcore.is_some_and(|scope| scope.epoch > 0))
             && context.view.count() == usize::from(target.is_some())
             && context.working_state.is_empty()
         {

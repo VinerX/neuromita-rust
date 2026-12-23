@@ -346,7 +346,7 @@ async fn secondary_kind_player_answer_replays_across_reconnect_and_own_death_rev
         &["PrivateBetaInput", "PrivateBetaResponse"],
         &["FreshAlphaInput", "FreshAlphaResponse"],
     );
-    death_while_pending(&mut game.read, &mut game.write, b, &pending, || {
+    death_while_pending(&mut game.read, &mut game.write, b.clone(), &pending, || {
         let _ = late.reply.send(Arc::from("ExpiredBetaResponse"));
     })
     .await;
@@ -355,6 +355,44 @@ async fn secondary_kind_player_answer_replays_across_reconnect_and_own_death_rev
     game.poll_exact(&alpha, "SUCCESS").await;
     game.blocked(answer).await;
     game.blocked(delayed).await;
+    let mut game = game.redial().await;
+    game.poll_exact(&pending, "error").await;
+    let reborn = player(&b, 1, "RebornBetaInput");
+    let (task, call) = game.begin(&reborn).await;
+    knowledge(
+        &call,
+        &["RebornBetaInput"],
+        &[
+            "PrivateBetaInput", "PrivateBetaResponse", "ExpiredBetaInput",
+            "ExpiredBetaResponse", "FreshAlphaInput", "FreshAlphaResponse",
+        ],
+    );
+    let payload = crate::local_gemini_payload(call.context.clone()).await;
+    assert_eq!(payload.to_string().matches("[First Encounter]").count(), 1);
+    game.finish_turn(&reborn, &task, call, "RebornBetaResponse").await;
+
+    let followup = player(&b, 1, "RebornBetaFollowup");
+    let (task, call) = game.begin(&followup).await;
+    knowledge(
+        &call,
+        &["RebornBetaInput", "RebornBetaResponse", "RebornBetaFollowup"],
+        &["PrivateBetaInput", "ExpiredBetaResponse", "FreshAlphaResponse"],
+    );
+    let payload = crate::local_gemini_payload(call.context.clone()).await;
+    assert!(!payload.to_string().contains("[First Encounter]"));
+    game.finish_turn(&followup, &task, call, "RebornBetaSecondResponse").await;
+
+    game.blocked(player(&a, 0, "StaleAlphaInput")).await;
+    let survivor = player(&a, 1, "SurvivorAlphaInput");
+    let (task, call) = game.begin(&survivor).await;
+    knowledge(
+        &call,
+        &["FreshAlphaInput", "FreshAlphaResponse", "SurvivorAlphaInput"],
+        &["ExpiredBetaInput", "ExpiredBetaResponse", "RebornBetaInput", "RebornBetaResponse"],
+    );
+    let payload = crate::local_gemini_payload(call.context.clone()).await;
+    assert!(!payload.to_string().contains("[First Encounter]"));
+    game.finish_turn(&survivor, &task, call, "SurvivorAlphaResponse").await;
     game.stop().await;
 }
 
