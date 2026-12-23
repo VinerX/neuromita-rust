@@ -1519,13 +1519,20 @@ mod live_http_tests {
         assert_eq!(admitted.diagnostic_redaction_values(),vec!["fixture-main-key","fixture-reserve-key","fixture-backup-key"]);
         assert!(!format!("{admitted:?}").contains("fixture-reserve-key"));
         let server = tokio::spawn(async move {
-            let expected = [("fixture-main-key","primary-model","429 Too Many Requests"),("fixture-reserve-key","primary-model","503 Service Unavailable"),("fixture-backup-key","backup-model","200 OK"),("fixture-reserve-key","primary-model","200 OK")];
+            let expected = [("fixture-main-key","primary-model","429 Too Many Requests"),("fixture-reserve-key","primary-model","503 Service Unavailable"),("fixture-backup-key","backup-model","200 OK"),("fixture-reserve-key","primary-model","200 OK"),
+                ("fixture-main-key","primary-model","503 Service Unavailable"),
+                ("fixture-reserve-key","primary-model","429 Too Many Requests"),
+                ("fixture-main-key","primary-model","200 OK"),
+                ("fixture-backup-key","backup-model","503 Service Unavailable"),
+                ("fixture-backup-key","backup-model","429 Too Many Requests"),
+                ("fixture-backup-key","backup-model","200 OK")];
             for (key,model,status) in expected {
                 let (mut stream,headers,payload) = read_failover_request(&listener).await;
                 assert!(headers.to_ascii_lowercase().contains(&format!("authorization: bearer {key}")));
                 assert_eq!(payload["model"],model);
                 let answer = json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"segments\":[{\"text\":\"ack\"}]}"}}]}).to_string();
-                failover_reply(&mut stream,status,"application/json",if status=="200 OK" { &answer } else { "{}" }).await;
+                let mime = if status.starts_with("429") { "application/json\r\nRetry-After: 3" } else { "application/json" };
+                failover_reply(&mut stream,status,mime,if status=="200 OK" { &answer } else { "{}" }).await;
             }
         });
         let generator = ResponseGenerator::new([Arc::new(OpenAiProvider::new().unwrap()) as Arc<dyn crate::generation::GenerationProvider>]).unwrap();
@@ -1535,6 +1542,24 @@ mod live_http_tests {
         assert_eq!(observation.0.iter().map(|r| r.model.as_ref()).collect::<Vec<_>>(),["primary-model","primary-model","backup-model"]);
         let response = generator.generate(GenerationRequest::new(failover_context(),catalog.get(main).unwrap().unwrap(),None)).await.unwrap();
         assert_eq!(response.text().as_ref(),"ack");
+        #[derive(Default)]
+        struct Schedule(Vec<(Option<u16>, usize, u8, u64)>);
+        impl GenerationObserver for Schedule {
+            fn retry_scheduled(&mut self, status: Option<u16>, next: usize, total: u8, delay: u64) {
+                self.0.push((status, next, total, delay));
+            }
+        }
+        let policy = crate::settings::DialogueRetries {
+            attempts: 3, fixed_delay: true, delay_ms: 5, max_delay_ms: 25,
+        };
+        for preset in [main, fallback] {
+            let mut observed = Schedule::default();
+            let request = GenerationRequest::new(failover_context(), catalog.get(preset).unwrap().unwrap(), None)
+                .with_retries(policy);
+            let result = generator.generate_observed(request, &mut observed).await.unwrap();
+            assert_eq!(result.text().as_ref(), "ack");
+            assert_eq!(observed.0, [(Some(503), 2, 3, 5), (Some(429), 3, 3, 25)]);
+        }
         server.await.unwrap();
         let main_record = catalog.list().into_iter().find(|(id,_)|*id==main).unwrap().1;
         assert!(matches!(main_record.definition,PresetDefinition::OpenAi(_)));

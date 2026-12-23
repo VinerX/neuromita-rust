@@ -323,7 +323,7 @@ fn generation(s: &State, wide: bool, layer: &mut Vec<El>) -> El {
             _ => input(s,if p.id=="timeout" {Field::Timeout}else{Field::Retries},&key,&title,p.default_value.into(),enabled),
         };
         let hint = if p.id == "max_retries" {
-            s.t(neuromita::localization::i18n("rune.help.retries", "Число повторов после первой попытки. При значении 2 возможны три попытки. Повторяются временные сбои, например HTTP 503. Ошибка ключа повтором не исправляется."))
+            s.t(neuromita::localization::i18n("rune.help.retries", "Повторы после первого запроса. Значение 2 даёт три попытки. В разделе «Диалоги» можно задать общее число попыток для каждого пресета."))
         } else {
             s.t(p.description.clone())
         };

@@ -130,6 +130,7 @@ impl ResponseGenerator {
             let mut observer = AttemptObserver {
                 inner: &mut sink,
                 body_started: false,
+                suggested: None,
             };
             let result = match self.providers.get(&kind) {
                 Some(provider) => tokio::time::timeout_at(

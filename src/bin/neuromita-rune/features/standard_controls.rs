@@ -16,6 +16,7 @@ pub enum GameCameraField { Enabled, Continuous, OnDemand }
 pub enum ControlEdit {
     Minigame { field: MinigameField, observed: bool },
     AutomaticDialogue { observed: bool },
+    FixedRetryDelay { observed: bool },
     CurrentGap { observed: bool },
     HistoryGaps { observed: bool },
     ImageDescription { observed: bool },
@@ -64,9 +65,11 @@ impl ControlEdit {
                 next.roleplay_mode = desired;
                 StandardSettingsEdit::Dialogue(next)
             }
-            Self::CurrentGap { observed } | Self::HistoryGaps { observed } => {
+            Self::FixedRetryDelay { observed } | Self::CurrentGap { observed } | Self::HistoryGaps { observed } => {
                 let mut next = current.dialogue;
-                let field = if matches!(self, Self::CurrentGap { .. }) {
+                let field = if matches!(self, Self::FixedRetryDelay { .. }) {
+                    &mut next.retries.fixed_delay
+                } else if matches!(self, Self::CurrentGap { .. }) {
                     &mut next.timing.current_gap
                 } else { &mut next.timing.history_markers };
                 if *field != observed { return None; }

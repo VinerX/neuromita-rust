@@ -308,7 +308,7 @@ impl OpenAiProvider {
             media.attach_tracked(&prompt, contents, dialect)?;
         }
         let encoded = EncodedRequest { prompt, body, media_present: media.is_some() };
-        self.send_encoded(encoded, template, mode, None, observer).await
+        self.send_encoded(encoded, template, mode, None, input.retries, observer).await
     }
 
     async fn send_encoded(
@@ -317,6 +317,7 @@ impl OpenAiProvider {
         template: OpenAiTemplate,
         mode: ResponseMode,
         permission: Option<super::VirtualPrompt<'_>>,
+        policy: crate::settings::DialogueRetries,
         observer: &mut dyn GenerationObserver,
     ) -> Result<StructuredResponse, GenerationError> {
         let EncodedRequest { prompt, body, media_present } = encoded;
@@ -361,7 +362,7 @@ impl OpenAiProvider {
             let result = if permission.is_none() && config.options.stream && config.options.parameters.as_ref().is_none_or(|p|p.streaming()) {
                 let result = send_sse(
                     request,
-                    config.options.max_retries,
+                    super::http::RetryPlan::new(config.options.max_retries, policy),
                     observer,
                     |event| stream_event(event, config.protocol),
                     config.protocol != OpenAiProtocol::Responses,
@@ -393,7 +394,7 @@ impl OpenAiProvider {
                     )),
                 }
             } else {
-                let bytes = send_json(permission, request, config.options.max_retries, observer, |bytes| {
+                let bytes = send_json(permission, request, super::http::RetryPlan::new(config.options.max_retries, policy), observer, |bytes| {
                     observe(bytes, config.protocol)
                 })
                 .await?;
@@ -465,7 +466,7 @@ impl GenerationProvider for OpenAiProvider {
                     GenerationError::Response("invalid caption prompt container".into()))?, dialect)?;
                 encoded.media_present = true;
             }
-            self.send_encoded(encoded, template, ResponseMode::Speech, Some(prompt), observer).await
+            self.send_encoded(encoded, template, ResponseMode::Speech, Some(prompt), Default::default(), observer).await
         })
     }
 

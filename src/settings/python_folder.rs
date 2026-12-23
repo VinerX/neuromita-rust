@@ -462,6 +462,7 @@ mod tests {
         let file = dir.join("settings.json");
         let bytes = br#"{"CHAT_FONT_SIZE":33,"TG_MIN_REQUEST_INTERVAL":"5","SILERO_TIME":"15",
            "USE_VOICEOVER":false,"VOICEOVER_LOCAL_CHAT":true,
+           "MODEL_MESSAGE_ATTEMPTS_COUNT":4,"MODEL_MESSAGE_ATTEMPTS_TIME":"0.4","LLM_MAX_RETRY_DELAY_SECONDS":20,
            "RAG_MAX_RESULTS":"7","RAG_CLIP_MAX_CHARS":750,
            "RAG_QUERY_TAIL_MESSAGES":"3","RAG_QUERY_TAIL_ROLE_FILTER":"assistant_only",
            "ASR_INPUT_MODE":"ptt","RAG_CONTINUITY_MAX_RECORDS":12,"RAG_CONTINUITY_DECAY":"0.81",
@@ -491,7 +492,7 @@ mod tests {
                 .iter()
                 .any(|k| k == "RAG_CONTINUITY_MAX_RECORDS")
         );
-        assert_eq!(review.imported().len(), 12);
+        assert_eq!(review.imported().len(), 15);
         assert!(
             review
                 .details()
@@ -507,7 +508,7 @@ mod tests {
             .position(|key| key == "ASR_INPUT_MODE")
             .unwrap();
         review.select(index, false);
-        for key in ["USE_VOICEOVER", "RAG_QUERY_TAIL_ROLE_FILTER"] {
+        for key in ["USE_VOICEOVER", "RAG_QUERY_TAIL_ROLE_FILTER", "LLM_MAX_RETRY_DELAY_SECONDS"] {
             let i = review.imported().iter().position(|k| k == key).unwrap();
             review.select(i, false);
         }
@@ -521,6 +522,9 @@ mod tests {
         let undo = owner.apply_python_folder(review).await.unwrap();
         let mut expected = initial.values.clone();
         expected.interface.font_size = 33;
+        expected.dialogue.retries = crate::settings::DialogueRetries {
+            attempts: 4, fixed_delay: true, delay_ms: 400, max_delay_ms: 120_000,
+        };
         expected.speech.tts.telegram_interval_seconds = 5;
         expected.speech.tts.telegram_wait_seconds = 15;
 

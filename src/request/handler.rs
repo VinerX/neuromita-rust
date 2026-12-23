@@ -540,6 +540,7 @@ impl MessageHandler {
                 }
                 let request = GenerationRequest::new(context, preset, selected)
                     .with_active_memory(active_memory)
+                    .with_retries(settings.values.dialogue.retries)
                     .with_timing(settings.values.dialogue.timing)
                     .with_image_history(
                         exact.is_none() && settings.values.dialogue.image_inline_description,

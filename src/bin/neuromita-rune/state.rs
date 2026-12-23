@@ -4560,6 +4560,15 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         assert!(!rt.state.settings.as_ref().unwrap().values.dialogue.image_inline_description);
         click(&mut rt, "current-gap");
         wait_for(&mut rt, &rx, |s| s.standard_editable() && !s.settings.as_ref().unwrap().values.dialogue.timing.current_gap);
+        click(&mut rt, "retry-attempts-up");
+        wait_for(&mut rt, &rx, |s| s.standard_editable() && s.settings.as_ref().unwrap().values.dialogue.retries.attempts == 1);
+        click(&mut rt, "fixed-retry-delay");
+        wait_for(&mut rt, &rx, |s| s.standard_editable() && s.settings.as_ref().unwrap().values.dialogue.retries.fixed_delay);
+        click(&mut rt, "retry-delay-down");
+        wait_for(&mut rt, &rx, |s| s.standard_editable() && s.settings.as_ref().unwrap().values.dialogue.retries.delay_ms == 199);
+        click(&mut rt, "retry-maximum-up");
+        wait_for(&mut rt, &rx, |s| s.standard_editable() && s.settings.as_ref().unwrap().values.dialogue.retries.max_delay_ms == 120_001);
+        screenshots.capture_at(&mut rt, "dialogue-retries", Some("fixed-retry-delay"));
         click(&mut rt, "history-gap-minutes-up");
         wait_for(&mut rt, &rx, |s| s.standard_editable() && s.settings.as_ref().unwrap().values.dialogue.timing.minimum_minutes == 61);
         click(&mut rt, "history-gaps");
@@ -4575,7 +4584,9 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         click(&mut rt, "game-master-repeat-up");
         wait_for(&mut rt, &rx, |s| s.standard_editable() && s.settings.as_ref().unwrap().values.dialogue.game_master_repeat == 3);
         click(&mut rt, "dialogue-continuations-down");
-        let expected = DialogueSettings { timing: neuromita::settings::DialogueTiming { current_gap: false, history_markers: false, minimum_minutes: 61 }, history_image_keep_recent: 0, image_inline_description: true, roleplay_mode: RoleplayMode::Full, game_master_enabled: true, game_master_repeat: 3, automatic: false, minimum_rounds: 2, maximum_chain_turns: 25, maximum_continuations: 2 };
+        let expected = DialogueSettings {
+            retries: neuromita::settings::DialogueRetries { attempts: 1, fixed_delay: true, delay_ms: 199, max_delay_ms: 120_001 },
+            timing: neuromita::settings::DialogueTiming { current_gap: false, history_markers: false, minimum_minutes: 61 }, history_image_keep_recent: 0, image_inline_description: true, roleplay_mode: RoleplayMode::Full, game_master_enabled: true, game_master_repeat: 3, automatic: false, minimum_rounds: 2, maximum_chain_turns: 25, maximum_continuations: 2 };
         wait_for(&mut rt, &rx, |s| s.standard_editable() && s.settings.as_ref().is_some_and(|v| v.values.dialogue == expected && v.persisted_revision == Some(v.revision)));
         screenshots.capture_at(&mut rt, "dialogue-settings", Some("dialogue-automatic"));
         drop(rt); drop(rx);

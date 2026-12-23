@@ -90,11 +90,11 @@ impl PresetResilience {
 #[derive(Debug, Clone)]
 pub(super) struct AttemptGroup {
     templates: Vec<ProviderTemplate>,
-    attempts: usize,
+    attempts: Option<usize>,
     rotation: Option<Arc<AtomicUsize>>,
 }
 impl AttemptGroup {
-    pub(super) fn single(template: ProviderTemplate) -> Self { Self { templates: vec![template], attempts: 1, rotation: None } }
+    pub(super) fn single(template: ProviderTemplate) -> Self { Self { templates: vec![template], attempts: None, rotation: None } }
     pub(super) fn primary(&self) -> &ProviderTemplate { &self.templates[0] }
     pub(super) fn redaction_values(&self) -> impl Iterator<Item = String> + '_ {
         self.templates.iter().flat_map(ProviderTemplate::diagnostic_redaction_values)
@@ -126,7 +126,7 @@ impl AttemptGroup {
             }
         }
         if templates.is_empty() { return Err(last_error.unwrap_or_else(|| invalid("no usable provider credentials"))); }
-        Ok(Self { templates, attempts: usize::from(retries) + 1, rotation: policy.distribute.then_some(rotation) })
+        Ok(Self { templates, attempts: Some(usize::from(retries) + 1), rotation: policy.distribute.then_some(rotation) })
     }
 }
 
@@ -153,13 +153,38 @@ impl AttemptCursor {
     pub(super) fn template(&self) -> &ProviderTemplate { &self.template }
     pub(super) fn lock(&mut self) { self.locked = true; }
     pub(super) fn advance(&mut self, error: &GenerationError) -> Option<std::time::Duration> {
+        self.advance_dialogue(error, Default::default(), None)
+    }
+
+    pub(super) fn http_policy(&self, mut policy: crate::settings::DialogueRetries) -> crate::settings::DialogueRetries {
+        if self.groups[self.group].attempts.is_some() {
+            // Reserve credentials share one outer budget. Their templates disable HTTP retries.
+            policy.attempts = 0;
+        }
+        policy
+    }
+
+    pub(super) fn progress(&self, policy: crate::settings::DialogueRetries) -> Option<(usize, u8)> {
+        let total = self.groups[self.group].attempts?;
+        let limit = if policy.attempts == 0 { total as u8 } else { policy.attempts };
+        Some((self.attempt + 1, limit))
+    }
+
+    pub(super) fn advance_dialogue(
+        &mut self,
+        error: &GenerationError,
+        policy: crate::settings::DialogueRetries,
+        suggested: Option<u64>,
+    ) -> Option<std::time::Duration> {
         if self.locked { return None; }
         let retry = matches!(error, GenerationError::Http(401 | 403 | 408 | 429 | 500 | 502 | 503 | 504) | GenerationError::Transport(_) | GenerationError::DeadlineExceeded);
         let group = &self.groups[self.group];
-        if retry && self.attempt + 1 < group.attempts {
+        if retry && self.progress(policy).is_some_and(|(current, total)| current < usize::from(total)) {
             self.attempt += 1;
             self.template = group.templates[(self.base + self.attempt) % group.templates.len()].clone();
-            return Some(std::time::Duration::from_millis((200_u64 << (self.attempt - 1).min(3)).min(1600)));
+            let delay = super::http::RetryPlan::new(0, policy)
+                .delay(self.attempt - 1, suggested.filter(|_| policy.fixed_delay));
+            return Some(std::time::Duration::from_millis(delay));
         }
         if matches!(error, GenerationError::EmptySpoken | GenerationError::Duplicate(_)) || self.group+1 >= self.groups.len() { return None; }
         self.group += 1;

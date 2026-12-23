@@ -92,6 +92,15 @@ pub fn game(s:&State,v:&AppSettings)->El{
         ))
         .child(section(s,"game-dialogues",s.t(i18n("rune.controls.dialogues", "Диалоги")),s.t(i18n("rune.controls.dialogues-help", "Автоматические разговоры персонажей и продолжения.")),'\u{f086}',false,col().gap(8.0)
             .child(roleplay(s, v.dialogue.roleplay_mode))
+            .child(dialogue_limit(s, v, Number::RetryAttempts, s.t(i18n("rune.controls.retry-attempts", "Попытки на пресет (0 — как в пресете)"))))
+            .child(control_toggle(s, "fixed-retry-delay", s.t(i18n("rune.controls.fixed-retry-delay", "Задать паузу между попытками")), Some(s.t(i18n("rune.controls.fixed-retry-help", "Число попыток включает первый запрос и смену ключей. По умолчанию пауза растёт. Здесь можно задать постоянную паузу. Сервер может попросить подождать дольше, но в пределах лимита и таймаута запроса."))),
+                v.dialogue.retries.fixed_delay, true, StandardSurface::Dialogue,
+                ControlEdit::FixedRetryDelay { observed: v.dialogue.retries.fixed_delay }))
+            .child(if v.dialogue.retries.fixed_delay {
+                col().gap(8.0)
+                    .child(dialogue_limit(s, v, Number::RetryDelay, s.t(i18n("rune.controls.retry-delay", "Пауза между попытками, мс"))))
+                    .child(dialogue_limit(s, v, Number::RetryMaximum, s.t(i18n("rune.controls.retry-maximum", "Максимальная пауза, мс"))))
+            } else { col() })
             .child(control_toggle(s, "current-gap", s.t(i18n("rune.controls.current-gap", "Время с прошлого сообщения")), Some(s.t(i18n("rune.controls.current-gap-help", "Мита узнает длительность паузы. После получаса она может отреагировать на возвращение игрока."))),
                 v.dialogue.timing.current_gap, true, StandardSurface::Dialogue,
                 ControlEdit::CurrentGap { observed: v.dialogue.timing.current_gap }))

@@ -35,7 +35,7 @@ impl GeminiProvider {
     ) -> Result<super::StructuredResponse, GenerationError> {
         let mode = context.response_mode();
         let encoded = wire::encode_observed(&context, &template)?;
-        self.send_encoded(encoded, template, mode, None, observer).await
+        self.send_encoded(encoded, template, mode, None, context.retries, observer).await
     }
 
     async fn send_encoded(
@@ -44,6 +44,7 @@ impl GeminiProvider {
         template: GeminiTemplate,
         mode: ResponseMode,
         permission: Option<super::VirtualPrompt<'_>>,
+        policy: crate::settings::DialogueRetries,
         observer: &mut dyn GenerationObserver,
     ) -> Result<super::StructuredResponse, GenerationError> {
         let payload_json = serde_json::to_string(&encoded.body).map_err(|error| {
@@ -77,7 +78,7 @@ impl GeminiProvider {
                         .timeout(template.settings().timeout())
                         .header(reqwest::header::CONTENT_TYPE, "application/json")
                         .body(payload_json),
-                    template.options().max_retries,
+                    super::http::RetryPlan::new(template.options().max_retries, policy),
                     observer,
                     |event| parser.event(event),
                     false,
@@ -100,7 +101,7 @@ impl GeminiProvider {
                         .timeout(template.settings().timeout())
                         .header(reqwest::header::CONTENT_TYPE, "application/json")
                         .body(payload_json),
-                    template.options().max_retries,
+                    super::http::RetryPlan::new(template.options().max_retries, policy),
                     observer,
                     wire::observation_metadata,
                 )
@@ -147,7 +148,7 @@ impl GenerationProvider for GeminiProvider {
             if let Some(frame) = prompt.frame {
                 encoded.attach_frame(frame)?;
             }
-            self.send_encoded(encoded, template, ResponseMode::Speech, Some(prompt), observer).await
+            self.send_encoded(encoded, template, ResponseMode::Speech, Some(prompt), Default::default(), observer).await
         })
     }
 

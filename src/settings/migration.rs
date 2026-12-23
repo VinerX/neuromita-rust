@@ -205,6 +205,27 @@ impl PythonSettingsMigration {
                         continue;
                     }
                 }
+                "MODEL_MESSAGE_ATTEMPTS_COUNT" => {
+                    let Some(count) = python_u64(value, key, "expected whole attempts")
+                        .ok().filter(|n| (1..=5).contains(n)) else {
+                        skipped_keys.push(key.clone());
+                        continue;
+                    };
+                    proposed.settings.dialogue.retries.attempts = count as u8;
+                }
+                "MODEL_MESSAGE_ATTEMPTS_TIME" | "LLM_MAX_RETRY_DELAY_SECONDS" => {
+                    let Some(ms) = python_milliseconds(value) else {
+                        skipped_keys.push(key.clone());
+                        continue;
+                    };
+                    let policy = &mut proposed.settings.dialogue.retries;
+                    policy.fixed_delay = true;
+                    if key == "MODEL_MESSAGE_ATTEMPTS_TIME" {
+                        policy.delay_ms = ms;
+                    } else {
+                        policy.max_delay_ms = ms;
+                    }
+                }
                 "CURRENT_STATE_GAP_ENABLED" => {
                     proposed.settings.dialogue.timing.current_gap = python_bool(key, value)?;
                 }
@@ -403,6 +424,13 @@ impl<'de> Deserialize<'de> for PythonSettingsObject {
         }
         deserializer.deserialize_map(FlatObject)
     }
+}
+
+fn python_milliseconds(value: &serde_json::Value) -> Option<u32> {
+    let ms = value.as_f64().or_else(|| value.as_str()?.trim().parse().ok())? * 1000.0;
+    let rounded = ms.round();
+    (ms >= 0.0 && rounded <= u32::MAX as f64 && (ms - rounded).abs() <= 1e-7
+        && (ms == 0.0 || rounded > 0.0)).then_some(rounded as u32)
 }
 
 fn python_u64(

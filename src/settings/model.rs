@@ -625,7 +625,29 @@ impl DialogueTiming {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+pub struct DialogueRetries {
+    /// Zero inherits the provider preset. Otherwise includes the first request.
+    pub attempts: u8,
+    pub fixed_delay: bool,
+    pub delay_ms: u32,
+    pub max_delay_ms: u32,
+}
+
+impl Default for DialogueRetries {
+    fn default() -> Self {
+        Self { attempts: 0, fixed_delay: false, delay_ms: 200, max_delay_ms: 120_000 }
+    }
+}
+
+impl DialogueRetries {
+    fn is_default(&self) -> bool { *self == Self::default() }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct DialogueSettings {
+    #[serde(skip_serializing_if = "DialogueRetries::is_default")]
+    pub retries: DialogueRetries,
     #[serde(skip_serializing_if = "DialogueTiming::is_default")]
     pub timing: DialogueTiming,
     pub image_inline_description: bool,
@@ -642,6 +664,7 @@ pub struct DialogueSettings {
 impl Default for DialogueSettings {
     fn default() -> Self {
         Self {
+            retries: DialogueRetries::default(),
             timing: DialogueTiming::default(),
             image_inline_description: false,
             history_image_keep_recent: crate::generation_contract::DEFAULT_RECENT_IMAGES,
@@ -664,7 +687,8 @@ impl DialogueSettings {
     pub const CONTINUATIONS: std::ops::RangeInclusive<u8> = 0..=12;
 
     pub fn validate(&self) -> Result<(), SettingsError> {
-        if !Self::HISTORY_IMAGE_KEEP_RECENT.contains(&self.history_image_keep_recent)
+        if self.retries.attempts > 5
+            || !Self::HISTORY_IMAGE_KEEP_RECENT.contains(&self.history_image_keep_recent)
             || !Self::GAME_MASTER_REPEAT.contains(&self.game_master_repeat)
             || !Self::ROUNDS.contains(&self.minimum_rounds)
             || !Self::CHAIN_TURNS.contains(&self.maximum_chain_turns)

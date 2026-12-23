@@ -39,6 +39,36 @@ fn baseline() -> StoredSettings {
 }
 
 #[test]
+fn python_retry_settings_are_explicit_and_never_silently_clamped() {
+    use neuromita::settings::DialogueRetries;
+    let mut current = baseline();
+    let bytes = source(json!({
+        "MODEL_MESSAGE_ATTEMPTS_COUNT": "5", "MODEL_MESSAGE_ATTEMPTS_TIME": "0.201",
+        "LLM_MAX_RETRY_DELAY_SECONDS": 120
+    }));
+    let preview = PythonSettingsMigration.preview(&bytes, &current).unwrap();
+    current.settings.dialogue.retries = DialogueRetries {
+        attempts: 5, fixed_delay: true, delay_ms: 201, max_delay_ms: 120_000,
+    };
+    assert_eq!(preview.transfer.stored().settings, current.settings);
+    assert!(preview.skipped_keys.is_empty());
+    let bytes = source(json!({
+        "MODEL_MESSAGE_ATTEMPTS_TIME": 0, "MODEL_MESSAGE_ATTEMPTS_COUNT": 6,
+        "LLM_MAX_RETRY_DELAY_SECONDS": "NaN"
+    }));
+    let preview = PythonSettingsMigration.preview(&bytes, &current).unwrap();
+    assert_eq!(preview.skipped_keys.len(), 2);
+    current.settings.dialogue.retries.delay_ms = 0;
+    assert_eq!(preview.transfer.stored().settings, current.settings);
+    for bad in [json!(-1), json!(0.0004), json!(1e12), json!("inf")] {
+        let bytes = source(json!({"MODEL_MESSAGE_ATTEMPTS_TIME": bad, "MODEL_MESSAGE_ATTEMPTS_COUNT": 1}));
+        let preview = PythonSettingsMigration.preview(&bytes, &current).unwrap();
+        assert_eq!(preview.skipped_keys, vec!["MODEL_MESSAGE_ATTEMPTS_TIME"]);
+        assert_eq!(preview.transfer.stored().settings.dialogue.retries.attempts, 1);
+    }
+}
+
+#[test]
 fn python_dialogue_timing_preserves_independent_switches_and_threshold() {
     let current = baseline();
     let bytes = source(json!({

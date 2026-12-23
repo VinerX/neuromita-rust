@@ -50,6 +50,7 @@ pub struct GenerationRequest {
     /// Request-local nonlocal SET changes, owned by accepted response only.
     pub prompt_variables: BTreeMap<String, Value>,
     pub preset: GenerationPreset,
+    pub(crate) retries: crate::settings::DialogueRetries,
     pub(crate) active_memory: Option<String>,
     pub prepared_knowledge: Option<String>,
     pub history_window: Option<HistoryWindow>,
@@ -74,6 +75,7 @@ impl GenerationRequest {
             prompt_variables: BTreeMap::new(),
             preset,
             prepared_knowledge,
+            retries: Default::default(),
             active_memory: None,
             history_window: None,
             tools: ToolSettings::default(),
@@ -88,6 +90,11 @@ impl GenerationRequest {
     /// Capture the model-write policy with this request, never from mutable global state.
     pub fn with_model_memory_policy(mut self, policy: ModelMemoryAddPolicy) -> Self {
         self.model_memory_policy = policy;
+        self
+    }
+
+    pub fn with_retries(mut self, retries: crate::settings::DialogueRetries) -> Self {
+        self.retries = retries;
         self
     }
 
@@ -150,6 +157,7 @@ pub struct GenerationInput {
     pub(crate) turn_time: chrono::DateTime<chrono_tz::Tz>,
     pub context: CharacterContext,
     pub prompt: Option<PreparedPrompt>,
+    pub(crate) retries: crate::settings::DialogueRetries,
     pub(crate) active_memory: Option<String>,
     pub prepared_knowledge: Option<String>,
     pub history_window: Option<HistoryWindow>,
@@ -365,6 +373,7 @@ impl ResponseGenerator {
             history_image_keep_recent: request.history_image_keep_recent,
             context: request.context,
             prompt: request.prompt,
+            retries: request.retries,
             active_memory: request.active_memory,
             prepared_knowledge: request.prepared_knowledge,
             history_window: request.history_window,
@@ -386,7 +395,8 @@ impl ResponseGenerator {
         let structured = loop {
             let template = attempts.template().clone();
             let kind = template.kind();
-            let mut attempt = AttemptObserver { inner: observer, body_started: false };
+            input.retries = attempts.http_policy(request.retries);
+            let mut attempt = AttemptObserver { inner: observer, body_started: false, suggested: None };
             let result = if let Some(provider) = self.providers.get(&kind) {
                 tokio::time::timeout_at(deadline, provider.generate_observed(input.clone(), template, &mut attempt))
                     .await.unwrap_or(Err(GenerationError::DeadlineExceeded))
@@ -405,10 +415,24 @@ impl ResponseGenerator {
                     continue;
                 }
                 Err(error) => {
-                    if !attempt.body_started && let Some(delay) = attempts.advance(&error) {
+                    if !attempt.body_started
+                        && let Some(delay) = attempts.advance_dialogue(&error, request.retries, attempt.suggested)
+                    {
                         observer.stream_reset();
-                        if !delay.is_zero() { tokio::time::sleep(delay).await; } else { tokio::task::yield_now().await; }
-                        deadline = attempt_deadline(attempts.template())?;
+                        let rotation = attempts.progress(request.retries).filter(|(next, _)| *next > 1);
+                        if let Some((next, total)) = rotation {
+                            let status = match error { GenerationError::Http(code) => Some(code), _ => None };
+                            observer.retry_scheduled(status, next, total, delay.as_millis() as u64);
+                        }
+                        if rotation.is_some() && request.retries.fixed_delay {
+                            if tokio::time::timeout_at(deadline, tokio::time::sleep(delay)).await.is_err() {
+                                observer.failed(&GenerationError::DeadlineExceeded);
+                                return Err(GenerationError::DeadlineExceeded);
+                            }
+                        } else {
+                            if !delay.is_zero() { tokio::time::sleep(delay).await; } else { tokio::task::yield_now().await; }
+                            deadline = attempt_deadline(attempts.template())?;
+                        }
                         continue;
                     }
                     observer.failed(&error);
@@ -595,8 +619,11 @@ fn attempt_deadline(template: &ProviderTemplate) -> Result<tokio::time::Instant,
 struct AttemptObserver<'a> {
     inner: &'a mut dyn GenerationObserver,
     body_started: bool,
+    suggested: Option<u64>,
 }
 impl GenerationObserver for AttemptObserver<'_> {
+    fn retry_after(&mut self, ms: u64) { self.suggested = Some(ms); }
+
     fn retry_scheduled(&mut self, status: Option<u16>, next: usize, total: u8, delay_ms: u64) {
         self.inner.retry_scheduled(status, next, total, delay_ms);
     }

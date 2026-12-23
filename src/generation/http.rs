@@ -57,8 +57,23 @@ pub(crate) struct StreamResult {
     pub finish_reason: Option<String>,
 }
 
-fn retry_delay(attempt: usize) -> u64 {
-    (200_u64 << attempt.min(3)).min(1600)
+pub(super) struct RetryPlan {
+    retries: u8,
+    policy: crate::settings::DialogueRetries,
+}
+
+impl RetryPlan {
+    pub(super) fn new(preset: u8, policy: crate::settings::DialogueRetries) -> Self {
+        Self { retries: policy.attempts.checked_sub(1).unwrap_or(preset), policy }
+    }
+
+    pub(super) fn delay(&self, attempt: usize, suggested: Option<u64>) -> u64 {
+        if self.policy.fixed_delay {
+            return suggested.unwrap_or_default().max(u64::from(self.policy.delay_ms))
+                .min(u64::from(self.policy.max_delay_ms));
+        }
+        suggested.map(|ms| ms.min(2000)).unwrap_or_else(|| 200_u64 << attempt.min(3))
+    }
 }
 
 fn provider_request_error(error: reqwest::Error) -> GenerationError {
@@ -71,10 +86,11 @@ fn provider_request_error(error: reqwest::Error) -> GenerationError {
 
 async fn send_with_retry(
     request: reqwest::RequestBuilder,
-    retries: u8,
+    plan: RetryPlan,
     observer: &mut dyn GenerationObserver,
     permission: Option<super::VirtualPrompt<'_>>,
 ) -> Result<reqwest::Response, GenerationError> {
+    let retries = plan.retries;
     if retries > MAX_RETRIES {
         return Err(GenerationError::Response("invalid retry count".into()));
     }
@@ -90,17 +106,18 @@ async fn send_with_retry(
             Ok(response) => {
                 let status = response.status();
                 if !matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504)
-                    || attempt == usize::from(retries)
                 {
                     return Ok(response);
                 }
-                let delay = response
-                    .headers()
-                    .get(reqwest::header::RETRY_AFTER)
+                let suggested = response.headers().get(reqwest::header::RETRY_AFTER)
                     .and_then(|value| value.to_str().ok())
                     .and_then(|value| value.parse::<u64>().ok())
-                    .map(|seconds| seconds.saturating_mul(1000).min(2000))
-                    .unwrap_or(retry_delay(attempt));
+                    .map(|seconds| seconds.saturating_mul(1000));
+                if attempt == usize::from(retries) {
+                    if let Some(ms) = suggested { observer.retry_after(ms); }
+                    return Ok(response);
+                }
+                let delay = plan.delay(attempt, suggested);
                 drop(response);
                 observer.retry_scheduled(Some(status.as_u16()), attempt + 2, retries + 1, delay);
                 tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
@@ -109,7 +126,7 @@ async fn send_with_retry(
                 if attempt == usize::from(retries) || !error.is_connect() {
                     return Err(provider_request_error(error));
                 }
-                let delay = retry_delay(attempt);
+                let delay = plan.delay(attempt, None);
                 observer.retry_scheduled(None, attempt + 2, retries + 1, delay);
                 tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
             }
@@ -118,15 +135,15 @@ async fn send_with_retry(
     unreachable!("all retry attempts return")
 }
 
-pub(crate) async fn send_json(
+pub(super) async fn send_json(
     permission: Option<super::VirtualPrompt<'_>>,
     request: reqwest::RequestBuilder,
-    retries: u8,
+    plan: RetryPlan,
     observer: &mut dyn GenerationObserver,
     metadata: impl Fn(&[u8]) -> ResponseMetadata,
 ) -> Result<Vec<u8>, GenerationError> {
     let started = Instant::now();
-    let mut response = match send_with_retry(request, retries, observer, permission).await {
+    let mut response = match send_with_retry(request, plan, observer, permission).await {
         Ok(response) => response,
         Err(error) => {
             observer.failed(&error);
@@ -240,15 +257,15 @@ impl SseDecoder {
     }
 }
 
-pub(crate) async fn send_sse(
+pub(super) async fn send_sse(
     request: reqwest::RequestBuilder,
-    retries: u8,
+    plan: RetryPlan,
     observer: &mut dyn GenerationObserver,
     mut parse: impl FnMut(&str) -> Result<StreamUpdate, GenerationError>,
     requires_done: bool,
 ) -> Result<StreamResult, GenerationError> {
     let started = Instant::now();
-    let mut response = match send_with_retry(request, retries, observer, None).await {
+    let mut response = match send_with_retry(request, plan, observer, None).await {
         Ok(response) => response,
         Err(error) => {
             observer.failed(&error);
