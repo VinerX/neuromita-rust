@@ -275,6 +275,11 @@ impl SettingsOwner {
         self.save.notify_one();
         Ok(())
     }
+    pub(crate) fn apply_memory_profile(&self, revision: u64, profile: MemoryProfile) -> Result<(), SettingsError> {
+        self.change(Some(revision), |values| profile.apply(values))?;
+        Ok(())
+    }
+
     fn change(
         &self,
         expected: Option<u64>,

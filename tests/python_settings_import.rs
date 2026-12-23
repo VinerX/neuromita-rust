@@ -84,6 +84,37 @@ fn python_dialogue_timing_preserves_independent_switches_and_threshold() {
 }
 
 #[test]
+fn python_memory_profiles_match_rune_without_activating_forgetting() {
+    use neuromita::settings::MemoryProfile;
+    let current = baseline();
+    for (profile, messages, capacity) in [
+        (MemoryProfile::Optimized, 20, 20),
+        (MemoryProfile::Balanced, 35, 50),
+        (MemoryProfile::Large, 50, 75),
+    ] {
+        let bytes = source(json!({
+            "MEMORY_CAPACITY": capacity.to_string(), "RAG_MAX_RESULTS": capacity,
+            "MODEL_MESSAGE_LIMIT": messages
+        }));
+        let preview = PythonSettingsMigration.preview(&bytes, &current).unwrap();
+        let values = &preview.transfer.stored().settings;
+        assert_eq!(MemoryProfile::detect(values), Some(profile));
+        assert!(!values.memory.auto_forget);
+        let mut manual = current.settings.clone();
+        profile.apply(&mut manual);
+        assert_eq!(&manual, values);
+        manual.memory.active_capacity += 1;
+        assert_eq!(MemoryProfile::detect(&manual), None);
+    }
+    for capacity in [0, 257, 65537] {
+        let bytes = source(json!({"MEMORY_CAPACITY":capacity, "CHAT_FONT_SIZE":33}));
+        let preview = PythonSettingsMigration.preview(&bytes, &current).unwrap();
+        assert_eq!(preview.skipped_keys, ["MEMORY_CAPACITY"]);
+        assert_eq!(preview.transfer.stored().settings.memory, current.settings.memory);
+    }
+}
+
+#[test]
 fn python_search_limits_and_voice_switches_preserve_provider_and_retrieval_mode() {
     use neuromita::settings::{HistoryGenerationMode, HistoryQueryRole, HistoryQueryTail};
     let mut current = baseline();

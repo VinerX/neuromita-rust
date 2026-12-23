@@ -294,10 +294,48 @@ pub use crate::generation_contract::{OperationPresets, PresetSelection};
 
 pub use crate::generation_contract::{CharacterSettings, PresetDeletion};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryProfile {
+    Optimized,
+    Balanced,
+    Large,
+}
+
+impl MemoryProfile {
+    pub fn limits(self) -> (u8, u8, u8) {
+        match self {
+            Self::Optimized => (20, 20, 20),
+            Self::Balanced => (35, 50, 50),
+            Self::Large => (50, 75, 75),
+        }
+    }
+
+    pub fn apply(self, values: &mut AppSettings) {
+        let (messages, capacity, results) = self.limits();
+        values.history_generation.active_messages = messages;
+        values.history_generation.limit_without_retrieval = true;
+        values.history_generation.max_results = results;
+        values.memory.active_capacity = capacity.into();
+        values.memory.prompt_fact_limit = capacity.into();
+    }
+
+    pub fn detect(values: &AppSettings) -> Option<Self> {
+        let history = values.history_generation;
+        [Self::Optimized, Self::Balanced, Self::Large].into_iter().find(|profile| {
+            let (messages, capacity, results) = profile.limits();
+            history.limit_without_retrieval && history.active_messages == messages
+                && history.max_results == results && values.memory.active_capacity == u16::from(capacity)
+                && values.memory.prompt_fact_limit == u16::from(capacity)
+        })
+    }
+}
+
 /// Prompt admission and model-proposed writes. Manual edits use MemoryCommand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MemorySettings {
+    pub active_capacity: u16,
+    pub auto_forget: bool,
     pub prompt_fact_limit: u16,
     pub model_add_dedup_enabled: bool,
     pub threshold_per_mille: u16,
@@ -306,6 +344,8 @@ pub struct MemorySettings {
 impl Default for MemorySettings {
     fn default() -> Self {
         Self {
+            active_capacity: 50,
+            auto_forget: false,
             prompt_fact_limit: Self::SHORTLIST,
             model_add_dedup_enabled: false,
             threshold_per_mille: 800,
@@ -314,10 +354,14 @@ impl Default for MemorySettings {
 }
 
 impl MemorySettings {
+    pub const CAPACITY_RANGE: std::ops::RangeInclusive<u16> = 1..=crate::memory::MAX_ACTIVE_FACTS as u16;
     pub const SHORTLIST: u16 = 12;
     pub const MAX_PROMPT_FACTS: u16 = crate::memory::MAX_ACTIVE_FACTS as u16;
 
     pub fn validate(self) -> Result<(), SettingsError> {
+        if !Self::CAPACITY_RANGE.contains(&self.active_capacity) {
+            return Err(SettingsError::Validation("invalid active memory capacity".into()));
+        }
         if !(Self::SHORTLIST..=Self::MAX_PROMPT_FACTS).contains(&self.prompt_fact_limit) {
             return Err(SettingsError::Validation("invalid prompt fact limit".into()));
         }

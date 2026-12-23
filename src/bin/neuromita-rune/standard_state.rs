@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq,Ord,PartialOrd)]
 pub(super) enum Number {
-    ChatFont, BubbleWidth, ToolDepth, Dedup, PromptFacts, Results, Content, Window,
+    ChatFont, BubbleWidth, ToolDepth, Dedup, Capacity, PromptFacts, Results, Content, Window,
     DialogueRounds, DialogueChainTurns, DialogueContinuations, GameMasterRepeat, HistoryImageKeepRecent, QualityStart, QualityInitial, QualityMinimum, QualityStep, HistoryGapMinutes, RetryAttempts, RetryDelay, RetryMaximum,
     ScreenQuality, ScreenWidth, ScreenHeight,
     WebcamQuality, WebcamWidth, WebcamHeight,
@@ -27,8 +27,8 @@ enum NumericChange {
 }
 
 impl Number {
-    const ALL: [Self; 41] = [
-        Self::ChatFont, Self::BubbleWidth, Self::ToolDepth, Self::Dedup, Self::PromptFacts,
+    const ALL: [Self; 42] = [
+        Self::ChatFont, Self::BubbleWidth, Self::ToolDepth, Self::Dedup, Self::Capacity, Self::PromptFacts,
         Self::Results, Self::Content, Self::Window,
         Self::DialogueRounds, Self::DialogueChainTurns, Self::DialogueContinuations, Self::GameMasterRepeat, Self::HistoryImageKeepRecent, Self::QualityStart, Self::QualityInitial, Self::QualityMinimum, Self::QualityStep, Self::HistoryGapMinutes, Self::RetryAttempts, Self::RetryDelay, Self::RetryMaximum,
         Self::ScreenQuality, Self::ScreenWidth, Self::ScreenHeight,
@@ -41,6 +41,7 @@ impl Number {
         match self {
             Self::ChatFont => "chat-font", Self::BubbleWidth => "chat-bubble-width",
             Self::ToolDepth => "tool-depth", Self::Dedup => "dedup-threshold",
+            Self::Capacity => "memory-capacity",
             Self::PromptFacts => "memory-prompt-limit",
             Self::Results => "rag-results", Self::Content => "rag-chars", Self::Window => "rag-window",
             Self::DialogueRounds => "dialogue-rounds", Self::DialogueChainTurns => "dialogue-chain-turns",
@@ -75,7 +76,7 @@ impl Number {
         match self {
             Self::ChatFont | Self::BubbleWidth => StandardSurface::Chat,
             Self::ToolDepth => StandardSurface::Request,
-            Self::Dedup | Self::PromptFacts => StandardSurface::Memory,
+            Self::Dedup | Self::Capacity | Self::PromptFacts => StandardSurface::Memory,
             Self::Results | Self::Content | Self::Window | Self::RagTopicTurns | Self::RagTopicRecords | Self::RagTopicDecay | Self::RagTailMessages | Self::RagTailChars
                 | Self::RagCache | Self::RagRrfK
                 | Self::RagMinMethods | Self::RagRerankWeight | Self::RagRerankLimit => StandardSurface::Rag,
@@ -94,6 +95,10 @@ impl Number {
             Self::QualityStart | Self::HistoryGapMinutes | Self::RetryDelay | Self::RetryMaximum => (0, u32::MAX, 1),
             Self::ChatFont => (6, 96, 1), Self::BubbleWidth => (0, 8192, 50),
             Self::ToolDepth => (1, 5, 1), Self::Dedup => (500, 1000, 10),
+            Self::Capacity => {
+                let range = neuromita::settings::MemorySettings::CAPACITY_RANGE;
+                ((*range.start()).into(), (*range.end()).into(), 1)
+            }
             Self::PromptFacts => {
                 use neuromita::settings::MemorySettings;
                 (MemorySettings::SHORTLIST.into(), MemorySettings::MAX_PROMPT_FACTS.into(), 1)
@@ -150,6 +155,7 @@ impl Number {
             Self::HistoryImageKeepRecent => v.dialogue.history_image_keep_recent.into(),
             Self::DialogueContinuations => v.dialogue.maximum_continuations.into(),
             Self::Dedup => v.memory.threshold_per_mille.into(),
+            Self::Capacity => v.memory.active_capacity.into(),
             Self::PromptFacts => v.memory.prompt_fact_limit.into(),
             Self::Results => v.history_generation.max_results.into(),
             Self::Content => v.history_generation.max_content_chars.into(),
@@ -257,6 +263,11 @@ impl Number {
                 _ => unreachable!(),
             }
             Section::Dialogue(next)
+        },
+        Self::Capacity => {
+            let mut next = v.memory;
+            next.active_capacity = n as u16;
+            Section::Memory(next)
         },
         Self::PromptFacts => {
             let mut next = v.memory;
@@ -449,6 +460,8 @@ pub(super) enum ModelsEdit {
         observed: neuromita::generation_contract::SkillLoadingMode,
         next: neuromita::generation_contract::SkillLoadingMode,
     },
+    MemoryProfile(neuromita::settings::MemoryProfile),
+    AutoForget { observed: bool },
     MemoryDedup { observed: bool },
     LimitWithoutRetrieval { observed: bool },
     TopicEnabled { observed: bool },
@@ -461,7 +474,7 @@ impl ModelsEdit {
         match self {
             Self::Tools { field: ToolToggle::LoadSkill, .. } | Self::SkillMode { .. } => StandardSurface::Skills,
             Self::Tools { .. } => StandardSurface::Request,
-            Self::MemoryDedup { .. } => StandardSurface::Memory,
+            Self::MemoryProfile(_) | Self::AutoForget { .. } | Self::MemoryDedup { .. } => StandardSurface::Memory,
             Self::LimitWithoutRetrieval { .. } | Self::TopicEnabled { .. } | Self::QueryTailEnabled { .. } | Self::QueryTailRole { .. } => StandardSurface::Rag,
             Self::Reminders(_) => StandardSurface::Reminders,
         }
@@ -474,6 +487,14 @@ impl ModelsEdit {
                 tools.skill_loading_mode = next;
                 Some(Section::Tools(tools))
             },
+            Self::MemoryProfile(profile) if neuromita::settings::MemoryProfile::detect(values) != Some(profile) => {
+                Some(Section::MemoryProfile(profile))
+            }
+            Self::AutoForget { observed } if observed == values.memory.auto_forget => {
+                let mut next = values.memory;
+                next.auto_forget = !observed;
+                Some(Section::Memory(next))
+            }
             Self::MemoryDedup { observed } if observed == values.memory.model_add_dedup_enabled => {
                 let mut next = values.memory;
                 next.model_add_dedup_enabled = !observed;
@@ -962,6 +983,20 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn memory_profile_and_forgetting_are_independent_revision_checked_edits() {
+        use neuromita::settings::MemoryProfile;
+        let mut values = AppSettings::initial_profile();
+        let profile = ModelsEdit::MemoryProfile(MemoryProfile::Large);
+        profile.candidate(&values).unwrap().project(&mut values);
+        assert_eq!(MemoryProfile::detect(&values), Some(MemoryProfile::Large));
+        assert!(!values.memory.auto_forget);
+        ModelsEdit::AutoForget { observed: false }.candidate(&values).unwrap().project(&mut values);
+        assert!(values.memory.auto_forget);
+        assert!(ModelsEdit::AutoForget { observed: false }.candidate(&values).is_none());
+        assert_eq!(MemoryProfile::detect(&values), Some(MemoryProfile::Large));
+    }
+
     #[test]
     fn dialogue_arrows_use_visible_input_and_reject_invalid_drafts() {
         for (field, observed, text, step, expected) in [

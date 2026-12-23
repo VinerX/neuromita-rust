@@ -195,6 +195,16 @@ impl PythonSettingsMigration {
                         tts.telegram_interval_seconds = seconds as u16;
                     }
                 }
+                "MEMORY_CAPACITY" => {
+                    let Some(n) = python_u64(value, key, "expected whole count").ok()
+                        .and_then(|n| u16::try_from(n).ok())
+                        .filter(|n| super::MemorySettings::CAPACITY_RANGE.contains(n)) else {
+                            skipped_keys.push(key.clone());
+                            continue;
+                        };
+                    proposed.settings.memory.active_capacity = n;
+                    proposed.settings.memory.prompt_fact_limit = n.max(super::MemorySettings::SHORTLIST);
+                }
                 "MODEL_MESSAGE_LIMIT" | "RAG_MAX_RESULTS" | "RAG_CLIP_MAX_CHARS" | "RAG_QUERY_TAIL_MESSAGES"
                 | "RAG_QUERY_TAIL_MAX_CHARS" | "RAG_QUERY_TAIL_ROLE_FILTER" => {
                     let inactive = matches!(key.as_str(), "RAG_QUERY_TAIL_ROLE_FILTER" | "RAG_QUERY_TAIL_MAX_CHARS")

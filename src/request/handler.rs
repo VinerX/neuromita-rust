@@ -245,8 +245,9 @@ impl MessageHandler {
             turn: context.turn,
             game: context.game_key,
             game_guard: context.game_guard,
+            memory_capacity: settings.values.memory.auto_forget.then_some(settings.values.memory.active_capacity),
             require_exact_timeline_prefix: settings.values.history_generation.mode
-                != HistoryGenerationMode::Off,
+                != HistoryGenerationMode::Off || settings.values.history_generation.limit_without_retrieval,
         };
         record.prepared(context.clone());
         let preset = record.admitted_preset();

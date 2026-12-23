@@ -378,6 +378,7 @@ pub enum StandardSettingsEdit {
     History(crate::settings::HistoryGenerationSettings),
     Tools(ToolSettings),
     Memory(MemorySettings),
+    MemoryProfile(crate::settings::MemoryProfile),
     Mcp(crate::settings::McpSettings),
     GameLink(crate::settings::GameLinkSettings),
     Minigames(crate::settings::MinigameSettings),
@@ -394,6 +395,7 @@ impl StandardSettingsEdit {
             Self::History(v) => values.history_generation = *v,
             Self::Tools(v) => values.tools = v.clone(),
             Self::Memory(v) => values.memory = *v,
+            Self::MemoryProfile(profile) => profile.apply(values),
             Self::Mcp(v) => values.mcp = v.clone(),
             Self::GameLink(v) => values.game_link = *v,
             Self::Minigames(v) => values.minigames = *v,
@@ -674,6 +676,7 @@ impl SettingsPresenter {
             StandardSettingsEdit::History(v) => { self.owner.replace(revision, v)?; }
             StandardSettingsEdit::Tools(v) => { self.owner.replace(revision, v)?; }
             StandardSettingsEdit::Memory(v) => { self.owner.replace(revision, v)?; }
+            StandardSettingsEdit::MemoryProfile(profile) => self.owner.apply_memory_profile(revision, profile)?,
             StandardSettingsEdit::Mcp(v) => { self.owner.replace(revision, v)?; }
             StandardSettingsEdit::GameLink(v) => { self.owner.replace(revision, v)?; }
             StandardSettingsEdit::Minigames(v) => { self.owner.replace(revision, v)?; }

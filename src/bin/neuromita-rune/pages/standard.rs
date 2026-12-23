@@ -435,6 +435,30 @@ fn history_query_tail(s: &State, v: &AppSettings) -> El {
     body
 }
 
+fn memory_profiles(s: &State, v: &AppSettings) -> El {
+    use neuromita::settings::MemoryProfile;
+    let selected = MemoryProfile::detect(v);
+    let stamp = s.standard_stamp(StandardSurface::Memory);
+    let mut body = col().w_full().gap(6.0);
+    if selected.is_none() {
+        body = body.child(sk::hint(s.t(i18n("rune.memory.profile-custom", "Свой профиль"))));
+    }
+    for (profile, key, title) in [
+        (MemoryProfile::Optimized, "memory-optimized", s.t(i18n("rune.memory.profile-optimized", "Оптимизированный"))),
+        (MemoryProfile::Balanced, "memory-balanced", s.t(i18n("rune.memory.profile-balanced", "Сбалансированный"))),
+        (MemoryProfile::Large, "memory-large", s.t(i18n("rune.memory.profile-large", "Большой"))),
+    ] {
+        let (messages, capacity, results) = profile.limits();
+        let current = selected == Some(profile);
+        body = body.child(sk::button_enabled(key,
+            format!("{title}   {messages} / {capacity} / {results}"), None, current,
+            s.standard_editable() && !current, std::convert::identity)
+            .on_press(move |s: &mut State| s.models_edit_at(stamp, ModelsEdit::MemoryProfile(profile)))
+            .build());
+    }
+    body.child(sk::hint(s.t(i18n("rune.memory.profile-info", "Числа означают сообщения диалога, активные воспоминания и результаты RAG. Для своего профиля измените поля здесь и в разделе RAG."))).wrap())
+}
+
 pub fn models(s:&State,v:&AppSettings,layer:&mut Vec<El>)->El{
     let history=v.history_generation;let stamp=s.standard_stamp(StandardSurface::Rag);let modes=[(HistoryGenerationMode::Off,"Off"),(HistoryGenerationMode::Keyword,"Keyword"),(HistoryGenerationMode::Fts,"FTS"),(HistoryGenerationMode::Vector,"Vector"),(HistoryGenerationMode::Fusion,"Fusion")];
     let rag=col().gap(8.0).child(sk::ink(local(s,"Режим поиска по истории","History retrieval mode"))).child(row().gap(6.0).children(modes.into_iter().map(|(mode,title)|{let available=s.standard_editable()&&super::super::features::knowledge::KnowledgeFeature::mode_available(mode,history.mode,v.native_knowledge.0.is_some());sk::button_enabled(&format!("models-rag-{title}"),title.into(),None,mode==history.mode,available, std::convert::identity).on_press(move|s:&mut State|if available{s.knowledge_mode_at(stamp,history.mode,mode);}).build().help(rag_help::mode(s, mode))})))
@@ -462,6 +486,11 @@ pub fn models(s:&State,v:&AppSettings,layer:&mut Vec<El>)->El{
             '\u{f12e}', true, skills(s, &v.tools)))
         .child(section(s,"models-reactions",local(s,"Настройки реакций","Reaction settings"),local(s,"Провайдеры Reply, React и Initiate назначаются персонажу.","Reply, React and Initiate providers are assigned per character."),'\u{f0e7}',false,button(s,"models-open-characters",local(s,"Настроить персонажей","Configure characters"),true,|s|s.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Characters)))))
         .child(section(s,"models-memory",local(s,"Память","Memory"),local(s,"Управление тем, что персонаж запоминает.","Manage what the character remembers."),'\u{f004}',true,col().gap(8.0)
+            .child(memory_profiles(s, v))
+            .child(number(s, Number::Capacity, s.t(i18n("rune.memory.profile-capacity", "Лимит активных воспоминаний"))))
+            .child(models_toggle(s, "memory-auto-forget", s.t(i18n("rune.memory.profile-forget", "Забывать при добавлении новых воспоминаний")),
+                v.memory.auto_forget, true, ModelsEdit::AutoForget { observed: v.memory.auto_forget }))
+            .child(sk::hint(s.t(i18n("rune.memory.profile-help", "При включении Мита освобождает место для новой записи, начиная с наименее важных и самых старых. Критические и защищённые записи остаются. Забытые можно восстановить."))).wrap())
             .child(number(s, Number::PromptFacts, s.t(i18n("rune.memory.prompt-limit", "Воспоминаний в запросе"))))
             .child(sk::hint(s.t(i18n("rune.memory.prompt-limit-help", "Сколько воспоминаний можно отправить модели за раз. Общий предел — 6000 символов. Сохранённые записи не меняются."))).wrap())
             .child(models_toggle(s,"models-dedup",local(s,"Дедуп при добавлении","Deduplicate on add"),v.memory.model_add_dedup_enabled,true,ModelsEdit::MemoryDedup{observed:v.memory.model_add_dedup_enabled})).child(note(s,"Только воспоминания, предложенные моделью; ручной редактор не затрагивается.","Only model-proposed memories are affected; manual edits are unchanged.")).child(number(s,Number::Dedup,local(s,"Порог дедупа (0.5–1.0)","Dedup threshold (0.5–1.0)")))))

@@ -3470,6 +3470,42 @@
     "source": "Символьные триграммы",
     "translation": "Character trigrams"
   },
+  "rune.memory.profile-optimized": {
+    "source": "Оптимизированный",
+    "translation": "Optimized"
+  },
+  "rune.memory.profile-balanced": {
+    "source": "Сбалансированный",
+    "translation": "Balanced"
+  },
+  "rune.memory.profile-large": {
+    "source": "Большой",
+    "translation": "Large"
+  },
+  "rune.memory.profile-custom": {
+    "source": "Свой профиль",
+    "translation": "Custom profile"
+  },
+  "rune.memory.profile-info": {
+    "source": "Числа означают сообщения диалога, активные воспоминания и результаты RAG. Для своего профиля измените поля здесь и в разделе RAG.",
+    "translation": "Numbers show dialogue messages, active memories and RAG results. For a custom profile, edit the fields here and under RAG."
+  },
+  "rune.memory.profile-capacity": {
+    "source": "Лимит активных воспоминаний",
+    "translation": "Active memory limit"
+  },
+  "rune.memory.profile-forget": {
+    "source": "Забывать при добавлении новых воспоминаний",
+    "translation": "Forget older memories when adding new ones"
+  },
+  "rune.memory.profile-help": {
+    "source": "При включении Мита освобождает место для новой записи, начиная с наименее важных и самых старых. Критические и защищённые записи остаются. Забытые можно восстановить.",
+    "translation": "When enabled, Mita makes room for new memories starting with the lowest priority and oldest entries. Critical and protected entries stay active. Forgotten entries can be restored."
+  },
+  "rune.memory.profile-review": {
+    "source": "Вместимость памяти также задаёт лимит воспоминаний в запросе (минимум 12). Настройка автоматического забывания останется прежней.",
+    "translation": "Memory capacity also sets the per-request memory limit (minimum 12). The automatic forgetting setting stays unchanged."
+  },
   "rune.memory.prompt-limit": {
     "source": "Воспоминаний в запросе",
     "translation": "Memories per request"

@@ -122,6 +122,7 @@ pub(crate) struct AcceptanceContext {
     /// An explicitly opted-in external evidence selection must still have the
     /// exact same authoritative Timeline head when the turn is accepted.
     pub require_exact_timeline_prefix: bool,
+    pub memory_capacity: Option<u16>,
 }
 
 enum Command {
@@ -1292,7 +1293,7 @@ impl CharacterHandler {
                 }
                 ResponseEffect::MutateMemory(commands) => {
                     let changes = current_memories
-                        .resolve(commands)
+                        .resolve_model(commands, context.memory_capacity)
                         .map_err(|reason| CharacterError::Internal(reason.into()))?;
                     effects.extend(
                         changes
@@ -1774,6 +1775,7 @@ mod turn_tests {
             game: context.game_key,
             game_guard: context.game_guard,
             require_exact_timeline_prefix: false,
+            memory_capacity: None,
         }
     }
 

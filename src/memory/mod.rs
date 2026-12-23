@@ -385,6 +385,7 @@ pub enum MemoryChange {
 pub struct CharacterMemories {
     records: BTreeMap<MemoryId, MemoryRecord>,
     revision_counter: u64,
+    creation_order: BTreeMap<MemoryId, u64>,
     revisions: BTreeMap<MemoryId, u64>,
     relations: BTreeSet<MemoryRelation>,
     extracted: BTreeMap<MemoryId, ExtractedRelations>,
@@ -632,6 +633,7 @@ impl CharacterMemories {
                         .revision_counter
                         .checked_add(1)
                         .ok_or("memory revision overflow")?;
+                    self.creation_order.entry(record.id).or_insert(self.revision_counter);
                     self.revisions.insert(record.id, self.revision_counter);
                     self.extracted.remove(&record.id);
                 }
@@ -644,6 +646,7 @@ impl CharacterMemories {
                     return Err("protected memory must be unprotected before purge");
                 }
                 self.records.remove(id);
+                self.creation_order.remove(id);
                 self.revisions.remove(id);
                 self.extracted.remove(id);
             }
@@ -687,6 +690,53 @@ impl CharacterMemories {
         &self,
         commands: &[MemoryCommand],
         world_start: Option<u64>,
+    ) -> Result<Vec<MemoryChange>, &'static str> {
+        self.resolve_batch(commands, world_start, None)
+    }
+
+    pub(crate) fn resolve_model(
+        &self,
+        commands: &[MemoryCommand],
+        capacity: Option<u16>,
+    ) -> Result<Vec<MemoryChange>, &'static str> {
+        self.resolve_batch(commands, None, capacity)
+    }
+
+    fn reserve_fact_slot(
+        &mut self,
+        limit: usize,
+        changes: &mut Vec<MemoryChange>,
+    ) -> Result<(), &'static str> {
+        if !(1..=MAX_ACTIVE_FACTS).contains(&limit) {
+            return Err("invalid active memory capacity");
+        }
+        let active = self.records.values().filter(|record| {
+            record.state == MemoryState::Active && record.kind == MemoryKind::Fact
+        });
+        let needed = (active.clone().count() + 1).saturating_sub(limit);
+        if needed == 0 {
+            return Ok(());
+        }
+        let mut candidates = active
+            .filter(|record| !record.protected && record.priority != MemoryPriority::Critical)
+            .map(|record| (record.priority, self.creation_order[&record.id], record.id))
+            .collect::<Vec<_>>();
+        candidates.sort_unstable();
+        for (_, _, id) in candidates.into_iter().take(needed) {
+            let mut record = self.records[&id].clone();
+            record.state = MemoryState::Forgotten;
+            let change = MemoryChange::Upsert(record);
+            self.apply_committed(&change)?;
+            changes.push(change);
+        }
+        Ok(())
+    }
+
+    fn resolve_batch(
+        &self,
+        commands: &[MemoryCommand],
+        world_start: Option<u64>,
+        capacity: Option<u16>,
     ) -> Result<Vec<MemoryChange>, &'static str> {
         let mut next = self.clone();
         let mut changes = Vec::new();
@@ -743,6 +793,9 @@ impl CharacterMemories {
                             changes.push(change);
                         }
                         continue;
+                    }
+                    if let Some(limit) = capacity {
+                        next.reserve_fact_slot(limit.into(), &mut changes)?;
                     }
                     let change = MemoryChange::Upsert(MemoryRecord::fact(
                         MemoryId::new(),
@@ -1235,6 +1288,55 @@ mod tests {
         for change in changes {
             book.apply_committed(&change).expect("committed change");
         }
+    }
+
+    #[test]
+    fn model_capacity_is_atomic_and_uses_priority_then_creation_instead_of_uuid() {
+        let mut book = CharacterMemories::default();
+        for (number, priority) in [
+            (9, MemoryPriority::High), (8, MemoryPriority::Normal),
+            (1, MemoryPriority::Normal), (4, MemoryPriority::Critical), (3, MemoryPriority::Low),
+        ] {
+            let mut fact = MemoryRecord::fact(MemoryId(Uuid::from_u128(number)), priority, format!("item {number}"));
+            fact.protected = number == 3;
+            book.apply_committed(&MemoryChange::Upsert(fact)).unwrap();
+        }
+        let old = MemoryId(Uuid::from_u128(8));
+        let mut edited = book.get(old).unwrap().clone();
+        edited.content = "edited".into();
+        book.apply_committed(&MemoryChange::Upsert(edited)).unwrap();
+        let add = |content: &str| MemoryCommand::Add { priority: MemoryPriority::Normal, content: content.into() };
+        let before = book.clone();
+        assert!(book.resolve_model(&[add("edited")], Some(3)).unwrap().is_empty());
+        assert_eq!(book.resolve_model(&[add("new")], None).unwrap().len(), 1);
+        assert!(book.resolve_model(&[add("new"), add("")], Some(5)).is_err());
+        assert_eq!(book, before);
+        let changes = book.resolve_model(&[add("first"), add("second")], Some(5)).unwrap();
+        assert_eq!(changes.len(), 4);
+        for change in changes {
+            book.apply_committed(&change).unwrap();
+        }
+        assert_eq!(book.list().len(), 5);
+        assert_eq!(book.forgotten().len(), 2);
+        assert_eq!(book.get(old).unwrap().state, MemoryState::Forgotten);
+        assert_eq!(book.get(MemoryId(Uuid::from_u128(1))).unwrap().state, MemoryState::Forgotten);
+        apply(&mut book, &[MemoryCommand::Restore { id: old }]);
+        assert_eq!(book.get(old).unwrap().state, MemoryState::Active);
+    }
+
+    #[test]
+    fn protected_and_critical_facts_can_exceed_soft_capacity() {
+        let mut book = CharacterMemories::default();
+        apply(&mut book, &[MemoryCommand::Add {
+            priority: MemoryPriority::Critical, content: "protected lore".into(),
+        }]);
+        let changes = book.resolve_model(&[MemoryCommand::Add {
+            priority: MemoryPriority::Normal, content: "fresh".into(),
+        }], Some(1)).unwrap();
+        assert_eq!(changes.len(), 1);
+        book.apply_committed(&changes[0]).unwrap();
+        assert_eq!(book.list().len(), 2);
+        assert!(book.forgotten().is_empty());
     }
 
     #[test]
