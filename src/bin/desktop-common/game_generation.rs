@@ -56,6 +56,7 @@ impl Cursor {
 
 fn classify(error: &GenerationError, status: impl FnOnce() -> Option<u16>) -> GenerationIssue {
     let fallback = match error {
+        GenerationError::Retrieval(_) => return GenerationIssue::Retrieval,
         GenerationError::Transport(_) | GenerationError::DeadlineExceeded => {
             GenerationIssue::Connection
         }
@@ -84,6 +85,10 @@ mod tests {
     #[test]
     fn game_generation_uses_only_typed_diagnostics() {
         let secret = "https://private/?key=secret HTTP 401";
+        assert_eq!(
+            classify(&GenerationError::Retrieval(secret.into()), || panic!()),
+            GenerationIssue::Retrieval
+        );
         assert_eq!(
             classify(&GenerationError::Http(503), || panic!()),
             GenerationIssue::Http(503)

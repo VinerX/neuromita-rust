@@ -431,6 +431,7 @@ pub struct DiagnosticTransition {
 pub enum FailureStage {
     Queue,
     PromptPreparation,
+    ContextRetrieval,
     ProviderConfiguration,
     ProviderTransport,
     ProviderTimeout,
@@ -451,6 +452,7 @@ impl FailureStage {
             GenerationError::Transport(_) => Self::ProviderTransport,
             GenerationError::DeadlineExceeded => Self::ProviderTimeout,
             GenerationError::Http(_) => Self::ProviderHttp,
+            GenerationError::Retrieval(_) => Self::ContextRetrieval,
             GenerationError::Response(_) if malformed => Self::ProviderResponseMalformed,
             GenerationError::Response(_) => Self::ProviderResponse,
             GenerationError::EmptySpoken => Self::ProviderResponse,

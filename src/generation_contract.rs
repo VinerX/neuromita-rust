@@ -28,6 +28,8 @@ pub enum GenerationError {
     DeadlineExceeded,
     #[error("provider returned HTTP {0}")]
     Http(u16),
+    #[error("context retrieval failed: {0}")]
+    Retrieval(String),
     #[error("invalid provider response: {0}")]
     Response(String),
     #[error("structured response has no spoken segments")]

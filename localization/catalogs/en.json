@@ -3482,6 +3482,38 @@
     "source": "Поиск всего",
     "translation": "Total retrieval"
   },
+  "rune.generation.access": {
+    "source": "Проверьте ключ API и доступ к модели.",
+    "translation": "Check the API key and model access."
+  },
+  "rune.generation.quota": {
+    "source": "Проверьте квоту и повторите позже.",
+    "translation": "Check your quota and retry later."
+  },
+  "rune.generation.service": {
+    "source": "Сервис недоступен. Повторите позже или смените модель.",
+    "translation": "Service unavailable. Retry later or switch models."
+  },
+  "rune.generation.configuration": {
+    "source": "Проверьте адрес API и выбранную модель.",
+    "translation": "Check the API endpoint and selected model."
+  },
+  "rune.generation.connection": {
+    "source": "Проверьте подключение к API и повторите запрос.",
+    "translation": "Check the API connection and retry."
+  },
+  "rune.generation.response": {
+    "source": "Проверьте формат ответа или смените модель.",
+    "translation": "Check the response format or switch models."
+  },
+  "rune.generation.retrieval": {
+    "source": "Не удалось получить контекст. Проверьте настройки RAG и доступность моделей в AI Hub.",
+    "translation": "Context retrieval failed. Check RAG settings and model availability in AI Hub."
+  },
+  "rune.generation.failure": {
+    "source": "{character} — не удалось создать ответ{code}. {advice}",
+    "translation": "{character} — response generation failed{code}. {advice}"
+  },
   "rune.retrieval.time-ready": {
     "source": "Ожидание моделей",
     "translation": "Model wait"

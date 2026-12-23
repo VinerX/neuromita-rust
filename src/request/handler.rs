@@ -313,18 +313,18 @@ impl MessageHandler {
                                 || context.turn.selection.branch_id != scope.branch_id
                         })
                     {
-                        return Err(GenerationError::Response("Private history scope changed".into()));
+                        return Err(GenerationError::Retrieval("Private history scope changed".into()));
                     }
                     if history_policy.mode != HistoryGenerationMode::Off {
                         let validate = || async {
                             let latest = character.memories().await.map_err(|_| {
-                                GenerationError::Response("Private history snapshot unavailable".into())
+                                GenerationError::Retrieval("Private history snapshot unavailable".into())
                             })?;
                             if latest.anchor() != context.anchor || latest.selection != context.turn.selection
                                 || latest.context_epoch != context.turn.context_epoch
                                 || exact.is_some_and(|scope| !self.characters.exact_owner_current(owner, scope))
                             {
-                                return Err(GenerationError::Response("Private history lease expired".into()));
+                                return Err(GenerationError::Retrieval("Private history lease expired".into()));
                             }
                             Ok(())
                         };
@@ -356,25 +356,25 @@ impl MessageHandler {
                             trace.candidates.clear();
                         }
                         record.history_selection(trace);
-                        let selected = result.map_err(|_| GenerationError::Response("private history retrieval failed".into()))?;
+                        let selected = result.map_err(|_| GenerationError::Retrieval("private history retrieval failed".into()))?;
                         (selected.uses_archive.then_some(window), selected.text)
                     } else {
                         let query = LlmConversation::memory_query(&context);
                         let facts = crate::knowledge::KnowledgeRetrieval::lexical()
                             .select_with_relations_at(context.character_id, &context.memories,
                                 &context.memory_islands, &context.memory_relations, &query, context.turn)
-                            .await.map_err(|_| GenerationError::Response("private memory retrieval failed".into()))?;
+                            .await.map_err(|_| GenerationError::Retrieval("private memory retrieval failed".into()))?;
                         (None, facts)
                     }
                 } else {
-                    let knowledge = self.knowledge.read().await.map_err(|error| GenerationError::Response(format!("knowledge runtime unavailable: {error}")))?;
+                    let knowledge = self.knowledge.read().await.map_err(|error| GenerationError::Retrieval(format!("knowledge runtime unavailable: {error}")))?;
                     let history_window = (history_policy.mode != HistoryGenerationMode::Off).then(|| {
                         HistoryWindow::capture(&context.view, focus, usize::from(history_policy.active_messages))
                     });
                     let checks_knowledge = !knowledge.is_lexical() || history_policy.mode != HistoryGenerationMode::Off;
                     let latest = matches!(message.at(), crate::timeline::ContextPosition::Latest);
                     if checks_knowledge {
-                        self.dispatch_fence.validate_knowledge(context.turn, latest).map_err(GenerationError::Response)?;
+                        self.dispatch_fence.validate_knowledge(context.turn, latest).map_err(GenerationError::Retrieval)?;
                     }
                     let joint_semantic = !knowledge.is_lexical()
                         && matches!(history_policy.mode, HistoryGenerationMode::Vector | HistoryGenerationMode::Fusion);
@@ -401,7 +401,7 @@ impl MessageHandler {
                         knowledge
                             .select_with_relations_at(context.character_id, &context.memories, &context.memory_islands, &context.memory_relations, &query, context.turn)
                             .await
-                            .map_err(|error| GenerationError::Response(
+                            .map_err(|error| GenerationError::Retrieval(
                                 format!("knowledge retrieval failed: {error}")
                             ))?
                     };
@@ -431,7 +431,7 @@ impl MessageHandler {
                                 history_policy.mode == HistoryGenerationMode::Fusion,
                                 topic.as_mut(),
                                 context.turn,
-                            ).await.map_err(|error| GenerationError::Response(
+                            ).await.map_err(|error| GenerationError::Retrieval(
                                 format!("combined semantic generation evidence rejected: {error}")
                             ))?;
                         } else {
@@ -462,7 +462,7 @@ impl MessageHandler {
                                         context.turn,
                                     ).await
                                 }
-                            }.map_err(|error| GenerationError::Response(format!(
+                            }.map_err(|error| GenerationError::Retrieval(format!(
                                 "selected history retrieval failed: {error}"
                             )))?;
                             if joint_lexical {
@@ -476,14 +476,14 @@ impl MessageHandler {
                                     &history_result,
                                     method,
                                     topic.as_mut(),
-                                ).map_err(|error| GenerationError::Response(format!(
+                                ).map_err(|error| GenerationError::Retrieval(format!(
                                     "combined generation evidence rejected: {error}"
                                 )))?;
                             } else if let Some(evidence) = render_archived_history_evidence(
                                 context.character_id, &context.view, window, &history_result,
                                 usize::from(history_policy.max_results),
                                 usize::from(history_policy.max_content_chars),
-                            ).map_err(|error| GenerationError::Response(format!(
+                            ).map_err(|error| GenerationError::Retrieval(format!(
                                 "history evidence rejected: {error}"
                             )))? {
                                 match &mut selected {
@@ -502,9 +502,9 @@ impl MessageHandler {
                         let max_content_chars = usize::from(settings.values.document_generation.max_content_chars);
                         let documents = tokio::task::spawn_blocking(move || {
                             select_document_generation(character, &source.root, &source.index, &document_query, max_results, max_content_chars)
-                        }).await.map_err(|error| GenerationError::Response(format!(
+                        }).await.map_err(|error| GenerationError::Retrieval(format!(
                             "document retrieval task failed: {error}"
-                        )))?.map_err(|error| GenerationError::Response(format!(
+                        )))?.map_err(|error| GenerationError::Retrieval(format!(
                             "selected document retrieval failed: {error}"
                         )))?;
                         if let Some(documents) = documents {
@@ -515,16 +515,16 @@ impl MessageHandler {
                         }
                     }
                     if checks_knowledge {
-                        self.dispatch_fence.validate_knowledge(context.turn, latest).map_err(GenerationError::Response)?;
+                        self.dispatch_fence.validate_knowledge(context.turn, latest).map_err(GenerationError::Retrieval)?;
                     }
                     (history_window, selected)
                 };
                 if exact.is_none() && profile.knowledge_enabled && history_window.is_some() {
                     let latest = character.memories().await.map_err(|error| {
-                        GenerationError::Response(format!("history selection check failed: {error}"))
+                        GenerationError::Retrieval(format!("history selection check failed: {error}"))
                     })?;
                     if latest.anchor() != context.anchor {
-                        return Err(GenerationError::Response("history Timeline prefix changed during retrieval".into()));
+                        return Err(GenerationError::Retrieval("history Timeline prefix changed during retrieval".into()));
                     }
                 }
                 let mut tools = settings.values.tools.clone();

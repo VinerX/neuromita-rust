@@ -2,49 +2,33 @@ use super::{components, state::State, strings, theme::*};
 use crate::desktop_common::contracts::{Command, GenerationIssue};
 use rune::{El, row};
 
-fn message(character: String, issue: GenerationIssue, russian: bool) -> String {
+fn message(character: String, issue: GenerationIssue) -> neuromita::localization::LocalizedText {
     use GenerationIssue::*;
-    let (ru, en) = match issue {
-        Http(401 | 403) => (
-            "Проверьте ключ API и доступ к модели.",
-            "Check the API key and model access.",
-        ),
-        Http(429) => (
-            "Проверьте квоту и повторите позже.",
-            "Check your quota and retry later.",
-        ),
-        Http(500..=599) => (
-            "Сервис недоступен. Повторите позже или смените модель.",
-            "Service unavailable. Retry later or switch models.",
-        ),
-        Http(_) | Configuration => (
-            "Проверьте адрес API и выбранную модель.",
-            "Check the API endpoint and selected model.",
-        ),
-        Connection => (
-            "Проверьте подключение к API и повторите запрос.",
-            "Check the API connection and retry.",
-        ),
-        Response => (
-            "Проверьте формат ответа или смените модель.",
-            "Check the response format or switch models.",
-        ),
+    use neuromita::localization::i18n;
+
+    let advice = match issue {
+        Http(401 | 403) => i18n("rune.generation.access", "Проверьте ключ API и доступ к модели."),
+        Http(429) => i18n("rune.generation.quota", "Проверьте квоту и повторите позже."),
+        Http(500..=599) => i18n("rune.generation.service", "Сервис недоступен. Повторите позже или смените модель."),
+        Http(_) | Configuration => i18n("rune.generation.configuration", "Проверьте адрес API и выбранную модель."),
+        Connection => i18n("rune.generation.connection", "Проверьте подключение к API и повторите запрос."),
+        Response => i18n("rune.generation.response", "Проверьте формат ответа или смените модель."),
+        Retrieval => i18n("rune.generation.retrieval", "Не удалось получить контекст. Проверьте настройки RAG и доступность моделей в AI Hub."),
     };
     let code = match issue {
         Http(code) => format!(" (HTTP {code})"),
         _ => String::new(),
     };
-    if russian {
-        format!("{character} — не удалось создать ответ{code}. {ru}")
-    } else {
-        format!("{character} — response generation failed{code}. {en}")
-    }
+    i18n("rune.generation.failure", "{character} — не удалось создать ответ{code}. {advice}")
+        .arg("character", character)
+        .arg("code", code)
+        .arg("advice", advice)
 }
 
 pub(super) fn status(s: &State) -> Option<El> {
     let event = s.generation_error?;
     let character = s.t(neuromita::character::character_definition(event.character).name);
-    let text = message(character, event.issue?, s.locale.as_str() == "ru");
+    let text = s.t(message(character, event.issue?));
     let binding = s.unity_retry.filter(|b| b.origin == event.session && b.failed == event.request.0);
     Some(
         row()

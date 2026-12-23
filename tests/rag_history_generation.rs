@@ -292,7 +292,7 @@ async fn vector_generation_requires_backend_and_does_not_silently_fall_back() {
     assert!(
         matches!(
             finished.state,
-            RequestState::Finished(RequestOutcome::TextGenerationFailed(_))
+            RequestState::Finished(RequestOutcome::TextGenerationFailed(GenerationError::Retrieval(_)))
         ),
         "{:?}",
         finished.state
@@ -301,6 +301,14 @@ async fn vector_generation_requires_backend_and_does_not_silently_fall_back() {
         calls.try_recv().is_err(),
         "provider invoked after unavailable vector backend"
     );
+    use neuromita::request::{DiagnosticOutcome, DiagnosticScope, FailureStage};
+    let scope = DiagnosticScope::owner(CharacterId::Crazy, RequestSource::Presenter);
+    let diagnostics = ChatApi::diagnostics_for(scope).unwrap();
+    let record = diagnostics.request(request.id()).unwrap();
+    assert!(matches!(
+        record.trace.view().outcome,
+        Some(DiagnosticOutcome::Failed { stage: FailureStage::ContextRetrieval, .. })
+    ));
     app.shutdown().await.unwrap();
 }
 
