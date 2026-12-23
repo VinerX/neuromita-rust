@@ -237,3 +237,4 @@ fn run_retry_loopback(reconnect: bool) {
 }
 
 mod hardcore_outage;
+mod hardcore_personal;

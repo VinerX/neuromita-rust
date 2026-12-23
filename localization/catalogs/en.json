@@ -2870,6 +2870,10 @@
     "source": "История пуста",
     "translation": "No messages"
   },
+  "rune.conversation.view-as": {
+    "source": "Просмотр",
+    "translation": "Viewing as"
+  },
   "rune.conversation.game-readonly": {
     "source": "Игровая история доступна только для чтения. Режим задаёт Unity. Выбор персонажа меняет только просмотр.",
     "translation": "Game history is read-only. Unity sets the mode. Selecting a character only changes the view."
