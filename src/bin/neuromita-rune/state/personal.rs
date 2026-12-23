@@ -10,6 +10,7 @@ pub(in crate::desktop) struct PersonalUi {
     selected: Option<CharacterId>,
     threads: HashMap<CharacterId, Thread>,
     pub picker: bool,
+    playback: tokio_util::sync::CancellationToken,
 }
 
 pub(in crate::desktop) struct Thread {
@@ -44,8 +45,14 @@ impl Thread {
 }
 
 impl PersonalUi {
-    pub(super) fn disconnect(&mut self) {
+    pub(super) fn leave_view(&mut self) {
         self.picker = false;
+        self.playback.cancel();
+        self.playback = Default::default();
+    }
+
+    pub(super) fn disconnect(&mut self) {
+        self.leave_view();
         for thread in self.threads.values_mut() {
             thread.interrupted |= thread.sending();
             thread.pending = None;
@@ -182,7 +189,7 @@ impl State {
             character,
             id: Uuid::new_v4(),
         };
-        let sending = matches!(action, PersonalAction::Reply(_));
+        let sending = matches!(action, PersonalAction::Reply(..));
         if let Some(runtime) = &self.runtime
             && runtime
                 .commands
@@ -243,7 +250,10 @@ impl State {
         {
             return;
         }
-        self.queue_personal(PersonalAction::Reply(thread.editor.text.clone()));
+        self.queue_personal(PersonalAction::Reply(
+            thread.editor.text.clone(),
+            self.personal.playback.clone(),
+        ));
     }
 
     pub(in crate::desktop) fn personal_reload(&mut self, epoch: u64) {

@@ -44,6 +44,11 @@ struct DraftState {
     revision: u64,
 }
 
+pub(super) enum PlaybackScope {
+    Game(ChatSelection),
+    Personal(CancellationToken),
+}
+
 #[derive(Clone)]
 pub struct SpeechChatPresenter {
     state: Arc<Mutex<DraftState>>,
@@ -55,7 +60,7 @@ pub struct SpeechChatPresenter {
     conversation: super::ConversationPresenter,
     settings: Arc<SettingsPresenter>,
     stop: CancellationToken,
-    playback: mpsc::Sender<(ChatSelection, RequestHandle)>,
+    playback: mpsc::Sender<(PlaybackScope, RequestHandle)>,
     group: GroupDialogue,
 }
 
@@ -374,7 +379,26 @@ impl SpeechChatPresenter {
         {
             return;
         }
-        if let Err(error) = self.playback.try_send((expected, handle.clone())) {
+        self.queue_playback(PlaybackScope::Game(expected), handle);
+    }
+
+    pub fn play_personal_reply(
+        &self,
+        character: crate::character::CharacterId,
+        visible: CancellationToken,
+        handle: &RequestHandle,
+    ) {
+        let snapshot = handle.snapshot();
+        if snapshot.metadata.source == RequestSource::Presenter
+            && snapshot.metadata.character_id == character
+            && !visible.is_cancelled()
+        {
+            self.queue_playback(PlaybackScope::Personal(visible), handle);
+        }
+    }
+
+    fn queue_playback(&self, scope: PlaybackScope, handle: &RequestHandle) {
+        if let Err(error) = self.playback.try_send((scope, handle.clone())) {
             tracing::warn!(
                 request_id = %handle.id(),
                 %error,
@@ -484,7 +508,7 @@ impl SpeechChatPresenter {
 }
 
 async fn run_chat_playback(
-    mut jobs: mpsc::Receiver<(ChatSelection, RequestHandle)>,
+    mut jobs: mpsc::Receiver<(PlaybackScope, RequestHandle)>,
     mut selected: watch::Receiver<ChatScope>,
     settings: Arc<SettingsPresenter>,
     stop: CancellationToken,
@@ -500,7 +524,7 @@ async fn run_chat_playback(
             return;
         };
         let id = handle.id();
-        let completed = while_selected(&mut selected, expected, &stop, async {
+        let action = async {
             match handle.wait().await {
                 Ok(snapshot) => {
                     play_chat_result(
@@ -516,8 +540,16 @@ async fn run_chat_playback(
                     tracing::warn!(request_id = %id, %error, "chat reply observation failed")
                 }
             }
-        })
-        .await;
+        };
+        let completed = match expected {
+            PlaybackScope::Game(selection) => while_selected(&mut selected, selection, &stop, action).await,
+            PlaybackScope::Personal(visible) => tokio::select! {
+                biased;
+                _ = stop.cancelled() => false,
+                _ = visible.cancelled() => false,
+                () = action => true,
+            },
+        };
         if !completed {
             tracing::debug!(request_id = %id, "chat playback cancelled by selection or shutdown");
         }

@@ -818,7 +818,7 @@ async fn observe(
                 Some(Command::CancelGroup(origin, attempt)) => conversation.cancel_group(origin, attempt, publish).await,
                 #[cfg(feature = "rune-ui")]
                 Some(Command::Personal(ticket, action)) => {
-                    personal.start(administration.personal_sandbox.clone(), ticket, action);
+                    personal.start(administration.personal_sandbox.clone(), administration.speech_chat.clone(), ticket, action);
                 }
                 Some(Command::Refresh) => { demand.conversation = true; },
                 Some(Command::LoadOlder(origin, ticket, at, expected, offset)) => conversation.load_older(origin, ticket, at, expected, offset, publish).await,

@@ -1,6 +1,6 @@
 use super::contracts::{PersonalAction, PersonalReceipt, PersonalTicket, Update};
 use neuromita::{
-    presentation::PersonalSandboxPresenter,
+    presentation::{PersonalSandboxPresenter, SpeechChatPresenter},
     request::{RequestOutcome, RequestState},
 };
 use std::collections::HashMap;
@@ -16,10 +16,11 @@ impl PersonalTasks {
     pub(super) fn start(
         &mut self,
         api: PersonalSandboxPresenter,
+        speech: SpeechChatPresenter,
         ticket: PersonalTicket,
         action: PersonalAction,
     ) {
-        let handle = self.jobs.spawn(run(api, ticket, action));
+        let handle = self.jobs.spawn(run(api, speech, ticket, action));
         self.tickets.insert(handle.id(), ticket);
     }
 
@@ -46,16 +47,18 @@ impl PersonalTasks {
 
 async fn run(
     api: PersonalSandboxPresenter,
+    speech: SpeechChatPresenter,
     ticket: PersonalTicket,
     action: PersonalAction,
 ) -> PersonalReceipt {
     let mut admitted = false;
     let mut failure = None;
-    if let PersonalAction::Reply(text) = action {
+    if let PersonalAction::Reply(text, visible) = action {
         match api.reply(ticket.character, text) {
             Err(error) => failure = Some(error.to_string()),
             Ok(request) => {
                 admitted = true;
+                speech.play_personal_reply(ticket.character, visible, &request);
                 failure = match request.wait().await {
                     Err(error) => Some(error.to_string()),
                     Ok(snapshot) if snapshot.durable_resolution.is_some() => None,

@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use crate::{character::CharacterId, identity::{EventId,RequestId}, request::{RequestHandle,RequestOutcome,RequestState,TimelineFence}, timeline::selection::TimelineSelection};
-use super::{ChatPresenter,ChatScope,ChatSelection,ChatSelectionPresenter,ConversationPresenter};
+use super::{ChatPresenter,ChatScope,speech_chat::PlaybackScope,ChatSelectionPresenter,ConversationPresenter};
 
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub enum GroupPhase { Waiting, Running, Completed, Cancelled, Failed(String) }
@@ -51,7 +51,7 @@ impl GroupDialogue {
     /// publishing input, so rejection cannot leave an accidental duplicate message.
     pub fn start(&self, scope: ChatScope, chat: ChatPresenter, conversation: ConversationPresenter,
         selection: Arc<ChatSelectionPresenter>, stop: CancellationToken,
-        playback: tokio::sync::mpsc::Sender<(ChatSelection, RequestHandle)>,
+        playback: tokio::sync::mpsc::Sender<(PlaybackScope, RequestHandle)>,
         publish: impl FnOnce() -> Result<(EventId, TimelineFence), String>,
     ) -> Result<EventId, String> {
         if !scope.roster.is_group() { return Err("Group dialogue requires multiple characters".into()); }
@@ -65,7 +65,7 @@ impl GroupDialogue {
 
     pub fn retry(&self, scope: ChatScope, attempt: GroupAttemptId, chat: ChatPresenter, conversation: ConversationPresenter,
         selection: Arc<ChatSelectionPresenter>, stop: CancellationToken,
-        playback: tokio::sync::mpsc::Sender<(ChatSelection, RequestHandle)>,
+        playback: tokio::sync::mpsc::Sender<(PlaybackScope, RequestHandle)>,
     ) -> Result<(), String> {
         let mut active = self.active.lock().expect("group turn mutex poisoned");
         if active.is_some() { return Err("Previous group turn is still finishing".into()); }
@@ -79,7 +79,7 @@ impl GroupDialogue {
     fn launch(&self, active: &mut Option<CancellationToken>, scope: ChatScope, input: EventId,
         fence: TimelineFence, members: Vec<CharacterId>, chat: ChatPresenter,
         conversation: ConversationPresenter, selection: Arc<ChatSelectionPresenter>, stop: CancellationToken,
-        playback: tokio::sync::mpsc::Sender<(ChatSelection, RequestHandle)>,
+        playback: tokio::sync::mpsc::Sender<(PlaybackScope, RequestHandle)>,
     ) {
         let cancel = stop.child_token();
         *active = Some(cancel.clone());
@@ -92,7 +92,7 @@ impl GroupDialogue {
 
     async fn run(&self, mut turn: GroupTurn, members: Vec<CharacterId>, chat: ChatPresenter,
         conversation: ConversationPresenter, selection: Arc<ChatSelectionPresenter>, cancel: CancellationToken,
-        playback: tokio::sync::mpsc::Sender<(ChatSelection, RequestHandle)>,
+        playback: tokio::sync::mpsc::Sender<(PlaybackScope, RequestHandle)>,
     ) {
         let mut selected=selection.observe();
         selected.borrow_and_update();
@@ -109,7 +109,7 @@ impl GroupDialogue {
             }).await;
             let handle=match admitted {Ok(handle)=>handle,Err(error)=>{phase=if cancel.is_cancelled()||selection.scope()!=turn.scope{GroupPhase::Cancelled}else{GroupPhase::Failed(error)};break;}};
             turn.request=Some(handle.id());turn.phase=GroupPhase::Running;
-            if let Err(error)=playback.try_send((turn.scope.selection,handle.clone())){tracing::warn!(%error,"group playback queue rejected request");}
+            if let Err(error)=playback.try_send((PlaybackScope::Game(turn.scope.selection),handle.clone())){tracing::warn!(%error,"group playback queue rejected request");}
             self.updates.send_replace(Some(turn.clone()));
             // A cancellation stops remaining speakers, but an already accepting request must
             // reach its real terminal state rather than being presented as rolled back.
@@ -140,7 +140,7 @@ impl GroupDialogue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{identity::BranchId, presentation::ChatRoster};
+    use crate::{identity::BranchId, presentation::{ChatRoster, ChatSelection}};
 
     #[test]
     fn cancel_targets_attempt_not_reused_input_or_speaker() {

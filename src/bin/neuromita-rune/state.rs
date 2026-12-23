@@ -422,7 +422,7 @@ impl State {
     }
     pub(super) fn navigation_epoch(&self) -> u64 { self.navigation_epoch }
     pub(super) fn navigation_changed(&mut self) {
-        self.personal.picker = false;
+        self.personal.leave_view();
         self.ptt.retire();
         self.settings_ui.tab_scroll.retire();
         self.schema_picker.clear();

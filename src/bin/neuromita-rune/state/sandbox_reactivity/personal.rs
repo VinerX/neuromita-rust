@@ -51,12 +51,39 @@ fn send(state: &mut State, rx: &mut Receiver<Command>) -> PersonalTicket {
         .replace_text("private");
     state.personal_submit(epoch);
     state.personal_submit(epoch);
-    let Command::Personal(ticket, PersonalAction::Reply(text)) = rx.try_recv().unwrap() else {
+    let Command::Personal(ticket, PersonalAction::Reply(text, _)) = rx.try_recv().unwrap() else {
         panic!("expected personal reply")
     };
     assert_eq!(text, "private");
     assert!(rx.try_recv().is_err());
     ticket
+}
+
+#[test]
+fn personal_playback_expires_on_switch_even_after_return() {
+    for change_character in [false, true] {
+        let (mut s, mut rx) = fixture(false);
+        s.choose_history(s.navigation_epoch(), true);
+        let initial = read(&mut rx, CharacterId::Crazy);
+        assert!(s.apply(receipt(initial, false)));
+        let epoch = s.navigation_epoch();
+        s.personal_editor(epoch).unwrap().replace_text("private");
+        s.personal_submit(epoch);
+        let Command::Personal(_, PersonalAction::Reply(_, visible)) = rx.try_recv().unwrap() else {
+            panic!("expected personal reply")
+        };
+        assert!(!visible.is_cancelled());
+        if change_character {
+            s.personal.picker = true;
+            s.personal_choose(epoch, CharacterId::Kind);
+            s.personal.picker = true;
+            s.personal_choose(s.navigation_epoch(), CharacterId::Crazy);
+        } else {
+            s.choose_history(epoch, false);
+            s.choose_history(s.navigation_epoch(), true);
+        }
+        assert!(visible.is_cancelled());
+    }
 }
 
 #[test]
@@ -214,7 +241,7 @@ fn personal_native_toggle_in_hardcore_has_no_game_actions() {
     super::super::api_acceptance::Screenshots::new().capture(&mut rt, "personal-hardcore");
     click(&mut rt, "personal-send");
     assert!(
-        matches!(rx.try_recv(),Ok(Command::Personal(_,PersonalAction::Reply(value))) if value=="За детектив! А печенье с шоколадом?")
+        matches!(rx.try_recv(),Ok(Command::Personal(_,PersonalAction::Reply(value, _))) if value=="За детектив! А печенье с шоколадом?")
     );
     click(&mut rt, "personal-character-trigger");
     click(&mut rt, "personal-character-option-Kind");
