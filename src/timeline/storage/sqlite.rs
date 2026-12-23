@@ -3261,6 +3261,42 @@ mod tests {
     }
 
     #[test]
+    fn unity_retry_claim_rechecks_owner_selection_epoch_and_head_under_writer_lock() {
+        use crate::timeline::{ContextAnchor, TimelineTurn};
+        let db = TestDb::new();
+        let mut repo = SqliteTimelineRepository::open(&db.0).unwrap();
+        let (session, branch) = repo.open_or_create_session().unwrap();
+        let selection = repo.select_branch(branch, None).unwrap();
+        let character = CharacterId::Kind;
+        let owner = repo.ensure_primary_owner(session, character).unwrap().key();
+        let other = repo.ensure_primary_owner(session, CharacterId::Crazy).unwrap().key();
+        let turn = TimelineTurn {
+            selection, character, owner, context_epoch: 0, context_head: 0, trigger: None,
+        };
+        let request = Uuid::new_v4();
+        let failed = Uuid::new_v4();
+        let attempt = Uuid::new_v4();
+        let terminal = json!({"status":"FAILED_ON_GENERATION","uid":failed});
+        repo.unity_player_task(request, character, selection, 0, "wire").unwrap();
+        repo.finish_unity_player_task(request, &terminal).unwrap();
+        let at = ContextAnchor { branch_id: branch.0, through: 0 };
+        let mut stale = turn;
+        stale.selection.generation += 1;
+        for invalid in [stale, TimelineTurn { owner: other, ..turn }, TimelineTurn { context_epoch: 1, ..turn }] {
+            assert!(repo.begin_unity_retry(request, failed, attempt, invalid, at).is_err());
+        }
+        let mut second = SqliteTimelineRepository::open(&db.0).unwrap();
+        let mut input = EventDraft::new(EventKind::PlayerMessage);
+        input.actor = Some("player".into());
+        input.observers.insert(character);
+        input.payload.insert("content".into(), json!("Later message"));
+        second.append(branch, 0, "later", json!({}), vec![input]).unwrap();
+        assert!(repo.begin_unity_retry(request, failed, attempt, turn, at).is_err());
+        assert!(repo.interrupted_unity_retries().unwrap().is_empty());
+        assert_eq!(repo.unity_player_task(request, character, selection, 0, "wire").unwrap(), Some(terminal));
+    }
+
+    #[test]
     fn unity_player_delivery_receipts_survive_restart_and_reject_stale_scope() {
         let db = TestDb::new();
         let mut repo = SqliteTimelineRepository::open(&db.0).unwrap();

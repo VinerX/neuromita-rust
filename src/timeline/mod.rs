@@ -391,11 +391,16 @@ impl SessionTimeline {
 
     pub(crate) fn begin_unity_retry(
         &self, request: uuid::Uuid, previous: uuid::Uuid, attempt: uuid::Uuid,
+        turn: TimelineTurn, at: ContextAnchor,
     ) -> Result<(), domain::TimelineError> {
         self.assert_sandbox_write()?;
+        self.assert_turn(turn)?;
+        if self.unity_retry_anchor(turn.character, crate::identity::RequestId(request))? != at {
+            return Err(domain::TimelineError::Conflict);
+        }
         #[cfg(feature = "sqlite-system")]
         if let Some(repository) = &self.selection_repository {
-            return repository.begin_unity_retry(request, previous, attempt);
+            return repository.begin_unity_retry(request, previous, attempt, turn, at);
         }
         let _ = (request, previous, attempt);
         Ok(())

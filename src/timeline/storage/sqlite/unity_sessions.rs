@@ -618,15 +618,28 @@ impl SqliteTimelineRepository {
 
     pub(in crate::timeline) fn begin_unity_retry(
         &self, request: Uuid, previous: Uuid, attempt: Uuid,
+        turn: crate::timeline::TimelineTurn, at: crate::timeline::ContextAnchor,
     ) -> Result<(), TimelineError> {
         let connection = self.connection()?;
         connection.exec("BEGIN IMMEDIATE")?;
         let result = (|| {
             guard_sandbox_write(&connection)?;
+            // Recheck the admitted turn under the same writer lock as the receipt swap.
+            let selection = current_selection(&connection)?;
+            let branch = branch_info(&connection, selection.branch_id)?;
+            if selection != turn.selection || at.branch_id != selection.branch_id.0
+                || branch.head_sequence != at.through
+                || IndexedWorld::new(&connection, selection.branch_id)?.latest_reset(turn.character)? != turn.context_epoch
+                || super::read_primary_actor(&connection, branch.session_id, turn.character)?
+                    .is_none_or(|actor| actor.key() != turn.owner)
+            {
+                return Err(TimelineError::ConcurrentWrite);
+            }
             let id = request.to_string();
             let rows = connection.query(
-                "SELECT terminal_json FROM timeline_unity_player_tasks WHERE request_id=? AND branch_id=?",
-                &[&id, &current_selection(&connection)?.branch_id.0.to_string()],
+                "SELECT terminal_json FROM timeline_unity_player_tasks
+                 WHERE request_id=? AND branch_id=? AND character_id=? AND epoch=?",
+                &[&id, &selection.branch_id.0.to_string(), &turn.character.to_string(), &turn.context_epoch.to_string()],
             )?;
             let [row] = rows.as_slice() else { return Err(TimelineError::Conflict) };
             if row[0].is_empty() { return Err(TimelineError::Conflict); }

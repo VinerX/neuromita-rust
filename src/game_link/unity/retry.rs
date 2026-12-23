@@ -138,7 +138,7 @@ impl Hub {
             if at != failure.at {
                 return Err("The conversation has advanced".into());
             }
-            timeline.begin_unity_retry(id, failed, attempt).map_err(|e| e.to_string())?;
+            timeline.begin_unity_retry(id, failed, attempt, access.turn, at).map_err(|e| e.to_string())?;
             TimelineFence { at, selection: access.turn.selection }
         };
         // The fence guards admission. This is a live turn and must still run prompt initialization.
