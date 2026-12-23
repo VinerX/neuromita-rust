@@ -374,6 +374,41 @@ pub(super) enum VendorWorkerContract {
     Rvc,
 }
 
+fn worker_deadline(
+    command: &str,
+    contract: Option<VendorWorkerContract>,
+    backend: NativeBackend,
+    request_timeout: Duration,
+) -> Duration {
+    match (command, contract) {
+        ("precompile", _) => WORKER_PRECOMPILE_DEADLINE,
+        ("stream_start" | "stream_push" | "stream_finish" | "stream_cancel", _) =>
+            request_timeout.min(Duration::from_secs(10)),
+        // Semantic startup can include GPU initialization and cold weight reads.
+        ("capabilities" | "load" | "warmup", Some(VendorWorkerContract::Semantic)) =>
+            super::native_service::INDEXED_WORKER_START_DEADLINE,
+        ("warmup", Some(VendorWorkerContract::Rvc))
+        | ("warmup" | "infer", Some(VendorWorkerContract::F5)) =>
+            request_timeout.max(Duration::from_secs(180)),
+        ("warmup" | "infer", Some(VendorWorkerContract::FishSpeech)) if backend == NativeBackend::Trt =>
+            request_timeout.max(Duration::from_secs(180)),
+        _ => request_timeout,
+    }
+}
+
+#[test]
+fn semantic_startup_uses_worker_budget_without_extending_inference() {
+    let ordinary = Duration::from_secs(45);
+    let deadline = |cmd, contract| worker_deadline(cmd, Some(contract), NativeBackend::Cpu, ordinary);
+    for command in ["capabilities", "load", "warmup"] {
+        assert_eq!(deadline(command, VendorWorkerContract::Semantic), super::native_service::INDEXED_WORKER_START_DEADLINE);
+        assert_eq!(deadline(command, VendorWorkerContract::Silero), ordinary);
+    }
+    for command in ["infer", "status", "shutdown"] {
+        assert_eq!(deadline(command, VendorWorkerContract::Semantic), ordinary);
+    }
+}
+
 impl VendorWorkerContract {
     fn advertises_contract(self, capabilities: &Value) -> bool {
         let field = match self {
@@ -721,20 +756,9 @@ impl NativeModelProcess {
         } else {
             MAX_FRAME_BYTES
         };
-        let deadline = if command == "precompile" {
-            WORKER_PRECOMPILE_DEADLINE
-        } else if matches!(command, "stream_start" | "stream_push" | "stream_finish" | "stream_cancel") {
-            self.launch.request_timeout.min(Duration::from_secs(10))
-        } else if (command == "warmup" && matches!(self.vendor_contract, Some(VendorWorkerContract::Rvc)))
-            || (matches!(command, "warmup" | "infer")
-                && (matches!(self.vendor_contract, Some(VendorWorkerContract::F5))
-                    || (self.launch.backend == NativeBackend::Trt
-                        && matches!(self.vendor_contract, Some(VendorWorkerContract::FishSpeech)))))
-        {
-            self.launch.request_timeout.max(Duration::from_secs(180))
-        } else {
-            self.launch.request_timeout
-        };
+        let deadline = worker_deadline(
+            command, self.vendor_contract, self.launch.backend, self.launch.request_timeout,
+        );
         let request_id = Uuid::new_v4();
         let started = Instant::now();
         let mut stage = "start";

@@ -332,6 +332,7 @@ pub(crate) async fn select_semantic_generation(
     topic: Option<&mut super::continuity::Topic>,
     turn: crate::timeline::selection::TimelineTurn,
     trace: &mut HistorySelection,
+    progress: &(dyn Fn(super::history_selection::RetrievalStage) + Sync),
 ) -> Result<RenderedSelection, GenerationFusionError> {
     let GenerationRetrieval {
         character,
@@ -364,7 +365,8 @@ pub(crate) async fn select_semantic_generation(
         .map(|record| (*record).clone())
         .collect::<Vec<_>>();
     let (space, memory_scores, history_scores, cost) = retriever
-        .score_joint_generation(character, &admitted, &messages, query, turn)
+        .score_joint_generation(character, &admitted, &messages, query, turn,
+            &mut super::history_selection::RetrievalMonitor { timing: &mut trace.timing, progress })
         .await?;
     let mut combined = vector_candidates(retrieval, VectorCandidates {
         admitted: &admitted,
@@ -381,6 +383,7 @@ pub(crate) async fn select_semantic_generation(
     let count = combined.len().min(retriever.rerank_candidate_limit());
     let rerank = retriever.rerank_fused(query, &mut combined, Some(turn));
     if count > 0 {
+        progress(super::history_selection::RetrievalStage::Reranking);
         super::history_selection::timed(&mut trace.timing.rerank_us, rerank).await?;
         trace.reranked = count;
         trace.reordered(&combined);

@@ -1355,6 +1355,9 @@ async fn joint_vector_generation_uses_one_embedding_query_and_one_cross_source_r
     assert_eq!(trace.reranked, 2);
     assert!(trace.native_vectors);
     assert!(trace.timing.rerank_us.is_some());
+    assert!(trace.timing.query_us.is_some());
+    assert!(trace.timing.documents_us.is_some());
+    assert!(trace.timing.model_wait_us.is_none());
     app.shutdown().await.unwrap();
 }
 

@@ -301,7 +301,7 @@ impl MessageHandler {
                     TurnIntent::Reply(id) | TurnIntent::React(id) => Some(id),
                     TurnIntent::Initiate => None,
                 };
-                use crate::knowledge::history_selection::{HistoryRoute, HistorySelection, Selection};
+                use crate::knowledge::history_selection::{HistoryRoute, HistorySelection, RetrievalMonitor, RetrievalStage, Selection};
                 let history_policy = settings.values.history_generation;
                 let mut game_selection = None;
                 if !profile.knowledge_enabled {
@@ -378,7 +378,18 @@ impl MessageHandler {
                         (None, facts.text)
                     }
                 } else {
-                    let knowledge = self.knowledge.read().await.map_err(|error| GenerationError::Retrieval(format!("knowledge runtime unavailable: {error}")))?;
+                    let started = std::time::Instant::now();
+                    let progress = |stage| record.retrieval_stage(Some(stage));
+                    let mut timing = Default::default();
+                    let knowledge = match self.knowledge.try_read() {
+                        Some(ready) => ready,
+                        None => {
+                            let loaded = RetrievalMonitor { timing: &mut timing, progress: &progress }
+                                .measure(RetrievalStage::WaitingForModels, self.knowledge.read()).await;
+                            record.retrieval_stage(None);
+                            loaded.map_err(|error| GenerationError::Retrieval(format!("knowledge runtime unavailable: {error}")))?
+                        }
+                    };
                     let history_window = (history_policy.mode != HistoryGenerationMode::Off).then(|| {
                         HistoryWindow::capture(&context.view, focus, usize::from(history_policy.active_messages))
                     });
@@ -442,8 +453,8 @@ impl MessageHandler {
                         };
                         let joint_search = joint_semantic || joint_lexical;
                         record.history_route(if joint_search { HistoryRoute::Joint } else { HistoryRoute::Separate });
-                        let started = std::time::Instant::now();
                         let mut trace = HistorySelection::new(history_policy, window.archived_count());
+                        trace.timing = timing;
                         if trace.archived == 0 { trace.outcome = Selection::EmptyArchive; }
                         if joint_semantic {
                             let joint = knowledge.select_joint_semantic_generation(
@@ -452,7 +463,10 @@ impl MessageHandler {
                                 topic.as_mut(),
                                 context.turn,
                                 &mut trace,
-                            ).await.map_err(|error| GenerationError::Retrieval(
+                                &progress,
+                            ).await;
+                            record.retrieval_stage(None);
+                            let joint = joint.map_err(|error| GenerationError::Retrieval(
                                 format!("combined semantic generation evidence rejected: {error}")
                             ))?;
                             reservation = joint.reservation;

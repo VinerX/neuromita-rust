@@ -728,6 +728,7 @@ impl SemanticMemoryRetriever {
         messages: &[ProjectedMessage],
         query: &str,
         turn: TimelineTurn,
+        monitor: &mut super::history_selection::RetrievalMonitor<'_>,
     ) -> Result<(EmbeddingSpace, Vec<f64>, Vec<f64>, RetrievalCost), EmbeddingError> {
         let sources = memories
             .iter()
@@ -740,7 +741,7 @@ impl SemanticMemoryRetriever {
             }))
             .collect::<Vec<_>>();
         let (space, similarities, cost, barrier) = self
-            .score_canonical_documents(character, &sources, query, Some(turn))
+            .score_monitored_documents(character, &sources, query, Some(turn), monitor)
             .await?;
         self.check_barrier(character, barrier)?;
         let (memory, history) = similarities.split_at(memories.len());
@@ -757,6 +758,20 @@ impl SemanticMemoryRetriever {
         query: &str,
         turn: Option<TimelineTurn>,
     ) -> Result<(EmbeddingSpace, Vec<f64>, RetrievalCost, RetrievalBarrier), EmbeddingError> {
+        let mut timing = Default::default();
+        let mut monitor = super::history_selection::RetrievalMonitor { timing: &mut timing, progress: &|_| {} };
+        self.score_monitored_documents(character, sources, query, turn, &mut monitor).await
+    }
+
+    async fn score_monitored_documents(
+        &self,
+        character: CharacterId,
+        sources: &[(CachedSourceId, &str)],
+        query: &str,
+        turn: Option<TimelineTurn>,
+        monitor: &mut super::history_selection::RetrievalMonitor<'_>,
+    ) -> Result<(EmbeddingSpace, Vec<f64>, RetrievalCost, RetrievalBarrier), EmbeddingError> {
+        use super::history_selection::RetrievalStage;
         let space = self.provider.space().clone();
         let mut cost = RetrievalCost {
             embedding_requests: 0,
@@ -836,9 +851,8 @@ impl SemanticMemoryRetriever {
         }
         let query_vector = {
             let _dispatch = self.admit_dispatch(turn, &evidence).await?;
-            self.provider
-                .embed(EmbeddingPurpose::Query, query.clone())
-                .await?
+            monitor.measure(RetrievalStage::EmbeddingQuery,
+                self.provider.embed(EmbeddingPurpose::Query, query.clone())).await?
         };
         self.authorize_dispatch(turn, &evidence).await?;
         cost.embedded_characters += query.chars().count();
@@ -867,7 +881,7 @@ impl SemanticMemoryRetriever {
                 texts.iter().map(|text| text.chars().count()).sum::<usize>();
             let fresh = {
                 let _dispatch = self.admit_dispatch(turn, &evidence).await?;
-                self.provider.embed_documents(texts).await?
+                monitor.measure(RetrievalStage::EmbeddingDocuments, self.provider.embed_documents(texts)).await?
             };
             self.authorize_dispatch(turn, &evidence).await?;
             cost.embedding_requests += self.provider.document_request_count(missing.len());

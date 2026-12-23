@@ -249,6 +249,7 @@ impl KnowledgeRetrieval {
         topic: Option<&mut continuity::Topic>,
         turn: crate::timeline::selection::TimelineTurn,
         trace: &mut history_selection::HistorySelection,
+        progress: &(dyn Fn(history_selection::RetrievalStage) + Sync),
     ) -> Result<generation_fusion::RenderedSelection, generation_fusion::GenerationFusionError> {
         let KnowledgeMode::Semantic { retriever, fusion } = &self.mode else {
             return Err(generation_fusion::GenerationFusionError::InvalidEvidence);
@@ -261,6 +262,7 @@ impl KnowledgeRetrieval {
             topic,
             turn,
             trace,
+            progress,
         )
         .await
     }

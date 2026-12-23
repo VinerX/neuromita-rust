@@ -21,6 +21,24 @@ pub struct RetrievalTiming {
     pub rerank_us: Option<u64>,
 }
 
+pub(crate) struct RetrievalMonitor<'a> {
+    pub timing: &'a mut RetrievalTiming,
+    pub progress: &'a (dyn Fn(RetrievalStage) + Sync),
+}
+
+impl RetrievalMonitor<'_> {
+    pub async fn measure<T>(&mut self, stage: RetrievalStage, work: impl Future<Output = T>) -> T {
+        (self.progress)(stage);
+        let slot = match stage {
+            RetrievalStage::WaitingForModels => &mut self.timing.model_wait_us,
+            RetrievalStage::EmbeddingQuery => &mut self.timing.query_us,
+            RetrievalStage::EmbeddingDocuments => &mut self.timing.documents_us,
+            RetrievalStage::Reranking => &mut self.timing.rerank_us,
+        };
+        timed(slot, work).await
+    }
+}
+
 pub(crate) async fn timed<T>(slot: &mut Option<u64>, work: impl Future<Output = T>) -> T {
     let start = std::time::Instant::now();
     let result = work.await;
