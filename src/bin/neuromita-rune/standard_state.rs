@@ -633,12 +633,20 @@ impl State {
         expected: &NativeKnowledgeSelection,
         selection: NativeKnowledgeSelection,
     ) {
-        if self.standard_surface(stamp, StandardSurface::Rag)
+        if expected != &selection && self.knowledge_selection_current(stamp, expected) {
+            self.hub_configure_knowledge(expected.clone(), selection);
+        }
+    }
+
+    fn knowledge_selection_current(&self, stamp: StandardStamp, expected: &NativeKnowledgeSelection) -> bool {
+        self.standard_surface(stamp, StandardSurface::Rag)
             && !self.hub.busy()
             && self.settings.as_ref().is_some_and(|snapshot| snapshot.values.native_knowledge.0.as_ref() == Some(expected))
-            && expected != &selection
-        {
-            self.hub_configure_knowledge(expected.clone(), selection);
+    }
+
+    pub(super) fn restart_knowledge_at(&mut self, stamp: StandardStamp, expected: &NativeKnowledgeSelection) {
+        if self.knowledge_selection_current(stamp, expected) {
+            self.hub_configure_knowledge(expected.clone(), expected.clone());
         }
     }
 

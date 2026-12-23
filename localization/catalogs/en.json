@@ -2651,6 +2651,14 @@
     "source": "Макс. кадров на запрос",
     "translation": "Maximum frames per request"
   },
+  "rune.rag.restart": {
+    "source": "Перезапустить модели RAG",
+    "translation": "Restart RAG models"
+  },
+  "rune.rag.restart-help": {
+    "source": "Если поиск не запустился, загрузите выбранные модели заново. После загрузки повторите запрос в чате.",
+    "translation": "If search failed to start, reload the selected models. Once they are ready, retry the request in chat."
+  },
   "rune.controls.fusion": {
     "source": "Стратегия объединения результатов",
     "translation": "Result fusion strategy"

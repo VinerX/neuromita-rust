@@ -328,7 +328,13 @@ fn knowledge_policy(s: &State, selection: &neuromita::settings::NativeKnowledgeS
         (FusionMode::TwoStage, "two-stage", s.t(i18n("rune.controls.fusionmode-two-stage", "Два этапа"))),
         (FusionMode::Rrf { k: 60 }, "rrf", s.t(i18n("rune.controls.fusionmode-rrf", "RRF"))),
     ];
+    let restart = selection.clone();
     let mut body = col().w_full().gap(8.0)
+        .child(sk::button_enabled("rag-restart-workers",
+            s.t(i18n("rune.rag.restart", "Перезапустить модели RAG")), None, false, enabled, std::convert::identity)
+            .on_press(move |s: &mut State| s.restart_knowledge_at(stamp, &restart))
+            .build())
+        .child(sk::hint(s.t(i18n("rune.rag.restart-help", "Если поиск не запустился, загрузите выбранные модели заново. После загрузки повторите запрос в чате."))).wrap())
         .child(sk::ink(s.t(i18n("rune.controls.fusion", "Стратегия объединения результатов"))))
         .child(row().w_full().gap(6.0).children(modes.into_iter().map(|(fusion, key, title)| {
             let selected = std::mem::discriminant(&selection.fusion) == std::mem::discriminant(&fusion);
