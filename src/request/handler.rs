@@ -300,7 +300,14 @@ impl MessageHandler {
                     TurnIntent::Reply(id) | TurnIntent::React(id) => Some(id),
                     TurnIntent::Initiate => None,
                 };
+                use crate::knowledge::history_selection::{HistoryRoute, HistorySelection, Selection};
                 let history_policy = settings.values.history_generation;
+                let mut game_selection = None;
+                if !profile.knowledge_enabled {
+                    record.history_route(HistoryRoute::KnowledgeDisabled);
+                } else if history_policy.mode == HistoryGenerationMode::Off {
+                    record.history_route(HistoryRoute::HistoryDisabled);
+                }
                 let mut active_memory = None;
                 let (history_window, selected) = if !profile.knowledge_enabled {
                     let window = profile.history_message_limit.map(|limit| HistoryWindow::capture(&context.view, focus, limit));
@@ -343,7 +350,7 @@ impl MessageHandler {
                             messages: 0, ..Default::default()
                         });
                         let query = LlmConversation::history_query(&context, &window, focus, tail, question);
-                        use crate::knowledge::history_selection::{HistorySelection, Selection};
+                        record.history_route(HistoryRoute::Private);
                         let mut trace = HistorySelection::new(history_policy, window.archived_count());
                         let mut total_us = None;
                         let result = crate::knowledge::history_selection::timed(&mut total_us,
@@ -391,11 +398,13 @@ impl MessageHandler {
                     }
                     let question = topic.as_ref().and_then(|topic| topic.previous_question());
                     let tail = history_policy.query_tail.or_else(|| question.map(|_| Default::default()));
-                    let query = match (history_window.as_ref(), tail) {
-                        (Some(window), Some(tail)) => LlmConversation::history_query(
-                            &context, window, focus, tail, question,
+                    let query = match history_window.as_ref() {
+                        Some(window) => LlmConversation::history_query(
+                            &context, window, focus,
+                            tail.unwrap_or(crate::settings::HistoryQueryTail { messages: 0, ..Default::default() }),
+                            question,
                         ),
-                        _ => LlmConversation::memory_query(&context),
+                        None => LlmConversation::memory_query(&context),
                     };
                     let mut selected = if joint_lexical || joint_semantic {
                         None
@@ -427,12 +436,18 @@ impl MessageHandler {
                             query: &history_query,
                             bounds,
                         };
+                        let joint_search = joint_semantic || joint_lexical;
+                        record.history_route(if joint_search { HistoryRoute::Joint } else { HistoryRoute::Separate });
+                        let started = std::time::Instant::now();
+                        let mut trace = HistorySelection::new(history_policy, window.archived_count());
+                        if trace.archived == 0 { trace.outcome = Selection::EmptyArchive; }
                         if joint_semantic {
                             let joint = knowledge.select_joint_semantic_generation(
                                 retrieval,
                                 history_policy.mode == HistoryGenerationMode::Fusion,
                                 topic.as_mut(),
                                 context.turn,
+                                &mut trace,
                             ).await.map_err(|error| GenerationError::Retrieval(
                                 format!("combined semantic generation evidence rejected: {error}")
                             ))?;
@@ -480,6 +495,7 @@ impl MessageHandler {
                                     &history_result,
                                     method,
                                     topic.as_mut(),
+                                    &mut trace,
                                 ).map_err(|error| GenerationError::Retrieval(format!(
                                     "combined generation evidence rejected: {error}"
                                 )))?;
@@ -497,6 +513,10 @@ impl MessageHandler {
                                     None => selected = Some(evidence),
                                 }
                             }
+                        }
+                        if joint_search {
+                            trace.timing.total_us = Some(started.elapsed().as_micros().try_into().unwrap_or(u64::MAX));
+                            game_selection = Some(trace);
                         }
                     }
                     drop(knowledge);
@@ -532,6 +552,9 @@ impl MessageHandler {
                     if latest.anchor() != context.anchor {
                         return Err(GenerationError::Retrieval("history Timeline prefix changed during retrieval".into()));
                     }
+                }
+                if let Some(trace) = game_selection {
+                    record.history_selection(trace);
                 }
                 let mut tools = settings.values.tools.clone();
                 if !profile.tools_enabled {

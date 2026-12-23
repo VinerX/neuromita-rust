@@ -205,6 +205,40 @@ async fn generation_history_is_opt_in_captured_at_admission_and_scoped_to_live_c
 }
 
 #[tokio::test]
+async fn archived_messages_cannot_supply_their_own_search_terms() {
+    let _lock = ONE_APP.lock().await;
+    let (tx, mut calls) = mpsc::unbounded_channel();
+    let app = ApplicationLifecycle::start(config(tx)).await.unwrap();
+    let previous = SettingsApi::snapshot::<HistoryGenerationSettings>().unwrap();
+    SettingsApi::replace(previous.revision, HistoryGenerationSettings {
+        mode: HistoryGenerationMode::Keyword,
+        active_messages: 1,
+        max_results: 1,
+        query_tail: None,
+        ..previous.value
+    }).unwrap();
+    let publish = |text: &str| ChatApi::publish_message(
+        CharacterId::Crazy, UserInput::new(text.into()).unwrap(),
+    ).unwrap();
+    let target = publish("Orchid growing in the garden");
+    let other = publish("Jasmine tea sugar cinnamon kettle");
+    let focus = publish("Orchid");
+    let request = ChatApi::reply(ReplyRequest::new(
+        CharacterId::Crazy, focus, RequestSource::Presenter,
+    )).unwrap();
+    let call = next_call(&mut calls).await;
+    let evidence = call.input.prepared_knowledge.clone().unwrap_or_default();
+    call.reply.send("Confirmed".into()).unwrap();
+    assert!(matches!(
+        timeout(Duration::from_secs(5), request.wait()).await.unwrap().unwrap().state,
+        RequestState::Finished(RequestOutcome::Success(_))
+    ));
+    app.shutdown().await.unwrap();
+    assert!(evidence.contains(&target.0.to_string()), "{evidence}");
+    assert!(!evidence.contains(&other.0.to_string()), "{evidence}");
+}
+
+#[tokio::test]
 async fn configured_query_tail_selects_archived_evidence_from_active_dialogue_roles() {
     let _lock = ONE_APP.lock().await;
     let (tx, mut calls) = mpsc::unbounded_channel();
@@ -781,6 +815,22 @@ async fn fts_generation_fuses_memory_and_archived_history_without_keyword_fallba
         done.state,
         RequestState::Finished(RequestOutcome::Success(_))
     ));
+    use neuromita::knowledge::history_selection::{Decision, HistoryRoute, Selection};
+    let scope = neuromita::request::DiagnosticScope::owner(CharacterId::Crazy, RequestSource::Presenter);
+    let diagnostics = ChatApi::diagnostics_for(scope).unwrap();
+    let record = diagnostics.request(request.id()).unwrap();
+    let context = record.trace.view().context.unwrap();
+    assert_eq!(context.history_route, Some(HistoryRoute::Joint));
+    let trace = context.history_selection.unwrap();
+    assert_eq!(trace.outcome, Selection::Selected);
+    assert!(trace.timing.total_us.is_some());
+    assert_eq!(trace.candidates.len(), 2);
+    for (id, history) in [(archived.0, true), (id.0, false)] {
+        let row = trace.candidates.iter().find(|row| row.id == id).unwrap();
+        assert_eq!(row.history, history);
+        assert_eq!(row.decision, Decision::Included);
+    }
+    assert_eq!(trace.reranked, 0);
     app.shutdown().await.unwrap();
 }
 
@@ -1100,6 +1150,58 @@ impl neuromita::knowledge::reranking::RerankProvider for JointReranker {
 }
 
 #[tokio::test]
+async fn separate_vector_memory_and_keyword_history_do_not_claim_a_joint_ranking() {
+    use neuromita::{
+        api::CharacterApi,
+        knowledge::{history_selection::HistoryRoute, semantic_memory::SemanticMemoryRetriever},
+        memory::{MemoryCommand, MemoryId, MemoryPriority, MemoryRecord},
+    };
+    let _lock = ONE_APP.lock().await;
+    let (tx, mut calls) = mpsc::unbounded_channel();
+    let mut application = config(tx);
+    let embedding = Arc::new(JointEmbedding::new());
+    application.knowledge = KnowledgeRetrieval::semantic(Arc::new(
+        SemanticMemoryRetriever::new(embedding.clone(), 64).unwrap(),
+    ));
+    let app = ApplicationLifecycle::start(application).await.unwrap();
+    let owner = CharacterApi::get(CharacterId::Crazy).unwrap();
+    let record = MemoryRecord::fact(MemoryId::new(), MemoryPriority::High, "Orchid on the shelf");
+    owner.edit_memories(
+        owner.memories().await.unwrap(),
+        vec![MemoryCommand::ImportRecord { record }],
+    ).await.unwrap();
+    let archived = ChatApi::publish_message(
+        CharacterId::Crazy, UserInput::new("Orchid in the garden".into()).unwrap(),
+    ).unwrap();
+    let focus = ChatApi::publish_message(
+        CharacterId::Crazy, UserInput::new("Orchid".into()).unwrap(),
+    ).unwrap();
+    let settings = SettingsApi::snapshot::<HistoryGenerationSettings>().unwrap();
+    SettingsApi::replace(settings.revision, HistoryGenerationSettings {
+        mode: HistoryGenerationMode::Keyword,
+        active_messages: 1,
+        ..settings.value
+    }).unwrap();
+    let request = ChatApi::reply(ReplyRequest::new(
+        CharacterId::Crazy, focus, RequestSource::Presenter,
+    )).unwrap();
+    let call = next_call(&mut calls).await;
+    let evidence = call.input.prepared_knowledge.clone().unwrap_or_default();
+    call.reply.send("Confirmed".into()).unwrap();
+    let done = timeout(Duration::from_secs(5), request.wait()).await.unwrap().unwrap();
+    let scope = neuromita::request::DiagnosticScope::owner(CharacterId::Crazy, RequestSource::Presenter);
+    let record = ChatApi::diagnostics_for(scope).unwrap().request(request.id()).unwrap();
+    let context = record.trace.view().context.unwrap();
+    app.shutdown().await.unwrap();
+    assert!(matches!(done.state, RequestState::Finished(RequestOutcome::Success(_))));
+    assert!(evidence.contains("Orchid on the shelf"), "{evidence}");
+    assert!(evidence.contains(&archived.0.to_string()), "{evidence}");
+    assert_eq!(embedding.queries.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(context.history_route, Some(HistoryRoute::Separate));
+    assert!(context.history_selection.is_none());
+}
+
+#[tokio::test]
 async fn joint_vector_generation_uses_one_embedding_query_and_one_cross_source_rerank() {
     use neuromita::{
         api::CharacterApi,
@@ -1191,6 +1293,24 @@ async fn joint_vector_generation_uses_one_embedding_query_and_one_cross_source_r
             .state,
         RequestState::Finished(RequestOutcome::Success(_))
     ));
+    use neuromita::knowledge::history_selection::{Decision, HistoryRoute, Selection};
+    let scope = neuromita::request::DiagnosticScope::owner(CharacterId::Crazy, RequestSource::Presenter);
+    let diagnostics = ChatApi::diagnostics_for(scope).unwrap();
+    let record = diagnostics.request(request.id()).unwrap();
+    let context = record.trace.view().context.unwrap();
+    assert_eq!(context.history_route, Some(HistoryRoute::Joint));
+    let trace = context.history_selection.unwrap();
+    assert_eq!(trace.outcome, Selection::Selected);
+    assert!(trace.timing.total_us.is_some());
+    assert_eq!(trace.candidates.len(), 2);
+    for (id, history) in [(archived.0, true), (memory_id.0, false)] {
+        let row = trace.candidates.iter().find(|row| row.id == id).unwrap();
+        assert_eq!(row.history, history);
+        assert_eq!(row.decision, Decision::Included);
+    }
+    assert_eq!(trace.reranked, 2);
+    assert!(trace.native_vectors);
+    assert!(trace.timing.rerank_us.is_some());
     app.shutdown().await.unwrap();
 }
 
@@ -1306,6 +1426,22 @@ async fn joint_fusion_one_budget_reranker_selects_history_over_memory_and_reject
                     .state,
                 RequestState::Finished(RequestOutcome::Success(_))
             ));
+        }
+        use neuromita::knowledge::history_selection::{Decision, HistoryRoute};
+        let scope = neuromita::request::DiagnosticScope::owner(CharacterId::Crazy, RequestSource::Presenter);
+        let diagnostics = ChatApi::diagnostics_for(scope).unwrap();
+        let record = diagnostics.request(request.id()).unwrap();
+        let context = record.trace.view().context.unwrap();
+        assert_eq!(context.history_route, Some(HistoryRoute::Joint));
+        if fail {
+            assert!(context.history_selection.is_none());
+        } else {
+            let trace = context.history_selection.unwrap();
+            assert_eq!(trace.candidates.len(), 2);
+            let chosen = &trace.candidates[0];
+            let rejected = &trace.candidates[1];
+            assert_eq!((chosen.id, chosen.decision), (archived.0, Decision::Included));
+            assert_eq!((rejected.id, rejected.decision), (memory_id.0, Decision::Limit));
         }
         assert_eq!(embedding.queries.load(Ordering::SeqCst), 1);
         assert_eq!(rerank.calls.load(Ordering::SeqCst), 1);

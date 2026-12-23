@@ -659,6 +659,15 @@ impl RequestRecord {
         self.updates.send_replace(Arc::clone(&inner.snapshot));
     }
 
+    pub(crate) fn history_route(&self, route: crate::knowledge::history_selection::HistoryRoute) {
+        if let Some(trace) = &mut self.inner.lock().expect("request mutex poisoned").trace
+            && let Some(context) = &mut trace.context_summary
+        {
+            context.history_route = Some(route);
+            trace.context = Some(context.clone());
+        }
+    }
+
     pub(crate) fn history_selection(&self, selection: crate::knowledge::history_selection::HistorySelection) {
         if let Some(trace) = &mut self.inner.lock().expect("request mutex poisoned").trace {
             if let Some(context) = &mut trace.context_summary {

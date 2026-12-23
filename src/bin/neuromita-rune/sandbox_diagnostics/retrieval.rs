@@ -65,7 +65,7 @@ fn selection_text(s: &State, trace: &neuromita::knowledge::history_selection::Hi
         Selection::EmptyQuery => s.t(i18n("rune.retrieval.empty-query", "Нет слов для поиска.")),
         Selection::Capacity => s.t(i18n("rune.retrieval.capacity", "Превышен лимит источников.")),
         Selection::NoMatch => s.t(i18n("rune.retrieval.no-match", "Подходящих сообщений нет.")),
-        Selection::NoHistory => s.t(i18n("rune.retrieval.no-history", "Архив не попал в отбор. Сохранён полный диалог.")),
+        Selection::NoHistory => s.t(i18n("rune.retrieval.no-history", "Архивные сообщения не попали в отбор.")),
         Selection::Selected => s.t(i18n("rune.retrieval.selected", "Архивные сообщения отобраны для запроса.")),
         Selection::Failed => s.t(i18n("rune.retrieval.failed", "Ошибка поиска.")),
     };
@@ -114,6 +114,17 @@ fn selection_text(s: &State, trace: &neuromita::knowledge::history_selection::Hi
     (text, rows)
 }
 
+fn selection_notice(s: &State, route: Option<neuromita::knowledge::history_selection::HistoryRoute>) -> String {
+    use neuromita::knowledge::history_selection::HistoryRoute::*;
+    s.t(match route {
+        Some(KnowledgeDisabled) => i18n("rune.retrieval.knowledge-off", "Поиск знаний отключён для этого запроса."),
+        Some(HistoryDisabled) => i18n("rune.retrieval.history-off", "Поиск по архиву отключён для этого запроса."),
+        Some(Separate) => i18n("rune.retrieval.separate", "Для истории и памяти выбран раздельный поиск. Общего рейтинга нет."),
+        Some(Joint | Private) => i18n("rune.retrieval.selection-missing", "Результат отбора не сохранён."),
+        None => i18n("rune.retrieval.markers", "Разделы по меткам в сохранённом запросе. Оценки поиска и порядок до повторного ранжирования в трассе отсутствуют."),
+    }).to_string()
+}
+
 pub(super) fn view(s: &State, v: &DiagnosticView, binding: DiagnosticBinding) -> El {
     let mut body=col().key("diagnostic-retrieval").w_full().grow(1.0).min_h(0.0).padding(12.0).gap(10.0)
         .scroll(ScrollSpec::default());
@@ -143,7 +154,7 @@ pub(super) fn view(s: &State, v: &DiagnosticView, binding: DiagnosticBinding) ->
             body = body.child(sk::hint(s.t(i18n("rune.retrieval.rank", "Позиция и оценка до и после повторного ранжирования. Ниже — фрагменты сохранённого запроса."))).wrap());
         }
     } else {
-        body = body.child(sk::hint(s.t(i18n("rune.retrieval.markers", "Разделы по меткам в сохранённом запросе. Оценки поиска и порядок до повторного ранжирования в трассе отсутствуют."))).wrap());
+        body = body.child(sk::hint(selection_notice(s, v.context.as_ref().and_then(|ctx| ctx.history_route))).wrap());
     }
     let Some(prompt) = &v.prompt else {
         return body.child(sk::hint(s.t(i18n("rune.retrieval.missing", "Запрос не сохранён."))));
@@ -220,6 +231,15 @@ pub(super) fn view(s: &State, v: &DiagnosticView, binding: DiagnosticBinding) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn missing_history_trace_is_not_treated_as_disabled() {
+        use neuromita::knowledge::history_selection::HistoryRoute::*;
+        let s = State::fixture();
+        let notices = [None, Some(KnowledgeDisabled), Some(HistoryDisabled), Some(Separate), Some(Joint)]
+            .map(|route| selection_notice(&s, route));
+        assert_eq!(notices.iter().collect::<std::collections::HashSet<_>>().len(), 5);
+    }
+
     #[test]
     fn private_selection_shows_both_ranks_and_the_actual_source() {
         use neuromita::knowledge::history_selection::*;

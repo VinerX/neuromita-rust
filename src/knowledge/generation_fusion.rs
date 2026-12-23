@@ -98,9 +98,11 @@ pub(crate) fn select_lexical_generation(
     history: &HistorySearchResult,
     history_method: RetrievalMethod,
     topic: Option<&mut super::continuity::Topic>,
+    trace: &mut HistorySelection,
 ) -> Result<RenderedSelection, GenerationFusionError> {
     let combined = lexical_candidates(retrieval, history, history_method)?;
-    render_generation_selection(retrieval, combined, topic, None, None)
+    trace.capture(&combined);
+    render_generation_selection(retrieval, combined, topic, None, Some(trace))
 }
 
 #[path = "private_vectors.rs"]
@@ -332,6 +334,7 @@ pub(crate) async fn select_semantic_generation(
     history_fusion: bool,
     topic: Option<&mut super::continuity::Topic>,
     turn: crate::timeline::selection::TimelineTurn,
+    trace: &mut HistorySelection,
 ) -> Result<RenderedSelection, GenerationFusionError> {
     let GenerationRetrieval {
         character,
@@ -376,11 +379,19 @@ pub(crate) async fn select_semantic_generation(
         minimum_cosine: None,
         limit: config.limit.max(retriever.rerank_candidate_limit()),
     })?;
-    retriever
-        .rerank_fused(query, &mut combined, Some(turn))
-        .await?;
+    trace.native_vectors = true;
+    trace.capture(&combined);
+    let count = combined.len().min(retriever.rerank_candidate_limit());
+    let rerank = retriever.rerank_fused(query, &mut combined, Some(turn));
+    if count > 0 {
+        super::history_selection::timed(&mut trace.timing.rerank_us, rerank).await?;
+        trace.reranked = count;
+        trace.reordered(&combined);
+    } else {
+        rerank.await?;
+    }
     combined.truncate(config.limit);
-    render_generation_selection(retrieval, combined, topic, Some((space, cost)), None)
+    render_generation_selection(retrieval, combined, topic, Some((space, cost)), Some(trace))
 }
 
 struct VectorCandidates<'a> {

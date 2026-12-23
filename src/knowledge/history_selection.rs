@@ -29,6 +29,15 @@ pub(crate) async fn timed<T>(slot: &mut Option<u64>, work: impl Future<Output = 
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HistoryRoute {
+    KnowledgeDisabled,
+    HistoryDisabled,
+    Private,
+    Joint,
+    Separate,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Selection {
     EmptyArchive,
     EmptyQuery,

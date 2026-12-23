@@ -570,6 +570,8 @@ pub struct ContextSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_selection: Option<crate::knowledge::history_selection::HistorySelection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_route: Option<crate::knowledge::history_selection::HistoryRoute>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<crate::timeline::domain::ActorKey>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hardcore: Option<HardcoreIdentity>,
@@ -784,6 +786,7 @@ impl RequestTrace {
             memories: context.memories.len(),
             memory_islands: context.memory_islands.len(),
             history_selection: None,
+            history_route: None,
             owner: Some(context.actor_key()),
             hardcore: context.runtime_context.as_ref()
                 .and_then(|runtime| runtime.hardcore_scope.as_ref())

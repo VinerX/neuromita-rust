@@ -3419,8 +3419,8 @@
     "translation": "No matching messages."
   },
   "rune.retrieval.no-history": {
-    "source": "Архив не попал в отбор. Сохранён полный диалог.",
-    "translation": "No archived message selected. Full dialogue retained."
+    "source": "Архивные сообщения не попали в отбор.",
+    "translation": "No archived messages were selected."
   },
   "rune.retrieval.selected": {
     "source": "Архивные сообщения отобраны для запроса.",
@@ -3569,6 +3569,22 @@
   "rune.retrieval.incomplete": {
     "source": "Сохранены не все сообщения или разделы. Выборка может быть неполной.",
     "translation": "Some messages or sections are incomplete. Results may be partial."
+  },
+  "rune.retrieval.knowledge-off": {
+    "source": "Поиск знаний отключён для этого запроса.",
+    "translation": "Knowledge retrieval was disabled for this request."
+  },
+  "rune.retrieval.history-off": {
+    "source": "Поиск по архиву отключён для этого запроса.",
+    "translation": "Archive search was disabled for this request."
+  },
+  "rune.retrieval.separate": {
+    "source": "Для истории и памяти выбран раздельный поиск. Общего рейтинга нет.",
+    "translation": "History and memory use separate searches. There is no combined ranking."
+  },
+  "rune.retrieval.selection-missing": {
+    "source": "Результат отбора не сохранён.",
+    "translation": "Selection results were not saved."
   },
   "rune.retrieval.markers": {
     "source": "Разделы по меткам в сохранённом запросе. Оценки поиска и порядок до повторного ранжирования в трассе отсутствуют.",
