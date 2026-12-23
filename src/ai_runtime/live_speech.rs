@@ -77,6 +77,7 @@ impl Selection {
 #[derive(Debug)]
 enum SpeechCommand {
     StartTts(SpeechModelReference),
+    LoadOnDemand(SpeechModelReference, tokio::sync::oneshot::Sender<()>),
     RestartAsr,
 }
 
@@ -123,6 +124,17 @@ impl LiveSpeechRuntime {
         self.tts_commands
             .try_send(SpeechCommand::StartTts(model))
             .map_err(|error| error.to_string())
+    }
+
+    pub(super) async fn load_on_demand(&self, model: SpeechModelReference) -> Result<(), ()> {
+        let (done, ready) = tokio::sync::oneshot::channel();
+        self.tts_commands
+            .try_send(SpeechCommand::LoadOnDemand(model, done))
+            .map_err(|_| ())?;
+        tokio::select! {
+            result = ready => result.map_err(|_| ()),
+            _ = self.tts_commands.closed() => Err(()),
+        }
     }
 
     pub(crate) fn restart_asr(&self) -> Result<(), String> {
@@ -484,23 +496,69 @@ async fn watch_service(
             command = incoming.recv() => {
                 let Some(command) = command else { break; };
                 let Ok(snapshot) = owner.snapshot_all() else { continue; };
-                let expected = match command {
-                    SpeechCommand::StartTts(model) => Some(model),
-                    SpeechCommand::RestartAsr => None,
+                let (expected, completion) = match command {
+                    SpeechCommand::StartTts(model) => (Some(model), None),
+                    SpeechCommand::RestartAsr => (None, None),
+                    SpeechCommand::LoadOnDemand(model, done) => {
+                        if done.is_closed() || !snapshot.values.speech.tts.local_lazy_init {
+                            continue;
+                        }
+                        (Some(model), Some(done))
+                    }
                 };
                 let desired = Selection::from_profile(&snapshot.values, service);
                 if desired.requested && expected.as_ref().is_none_or(|model| desired.model.as_ref() == Some(model)) {
                     runtime.reconcile_service(service, desired, owner, capture, stop, true).await;
+                    if let Some(done) = completion {
+                        let _ = done.send(());
+                    }
                 }
             },
             _ = poll.tick() => {}
         }
     }
+    incoming.close();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn on_demand_waits_for_owner_and_observes_cancellation_and_shutdown() {
+        let root = std::env::temp_dir().join(format!("tts-on-demand-{}", uuid::Uuid::new_v4()));
+        let native = AiHubNativeService::new(root);
+        let live = LiveSpeechRuntime::new(native.clone(), ServiceWorkerRegistry::new());
+        let model = SpeechModelReference::rust("shared", "a".repeat(64));
+        let mut incoming = live.tts_incoming.lock().await;
+        fn assert_pending(future: &mut std::pin::Pin<Box<impl std::future::Future>>) {
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(future.as_mut().poll(&mut context).is_pending());
+        }
+        let mut first = Box::pin(live.load_on_demand(model.clone()));
+        assert_pending(&mut first);
+        let SpeechCommand::LoadOnDemand(expected, done) = incoming.try_recv().unwrap() else {
+            panic!("expected an on-demand request");
+        };
+        assert_eq!(expected, model);
+        assert_pending(&mut first);
+        done.send(()).unwrap();
+        first.await.unwrap();
+
+        let mut abandoned = Box::pin(live.load_on_demand(model.clone()));
+        assert_pending(&mut abandoned);
+        drop(abandoned);
+        let SpeechCommand::LoadOnDemand(_, done) = incoming.try_recv().unwrap() else {
+            panic!("expected a cancelled request");
+        };
+        assert!(done.is_closed());
+
+        let mut waiting = Box::pin(live.load_on_demand(model));
+        assert_pending(&mut waiting);
+        incoming.close();
+        assert!(waiting.await.is_err());
+        native.shutdown().await;
+    }
 
     #[tokio::test]
     async fn presenter_observation_follows_owner_and_clears_on_drop() {

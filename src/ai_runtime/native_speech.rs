@@ -414,6 +414,7 @@ pub(crate) struct RoutedSpeechVoice {
     pub settings: Arc<SettingsOwner>,
     registry: Arc<ServiceWorkerRegistry>,
     worker: Option<Arc<dyn TtsWorker>>,
+    live: std::sync::Weak<super::live_speech::LiveSpeechRuntime>,
     nonlocal: Arc<dyn VoiceProvider>,
 }
 
@@ -427,9 +428,18 @@ impl RoutedSpeechVoice {
         Self {
             settings,
             registry,
+            live: Default::default(),
             worker: native.map(|owner| Arc::new(RustTtsWorker(owner)) as Arc<dyn TtsWorker>),
             nonlocal,
         }
+    }
+
+    pub(crate) fn with_runtime(
+        mut self,
+        live: Option<&Arc<super::live_speech::LiveSpeechRuntime>>,
+    ) -> Self {
+        self.live = live.map(Arc::downgrade).unwrap_or_default();
+        self
     }
 
     fn ensure_selection_unchanged(&self, speech: &SpeechSettings) -> Result<(), VoiceError> {
@@ -473,16 +483,31 @@ impl VoiceProvider for RoutedSpeechVoice {
                 return Err(VoiceError::Unavailable);
             }
             let worker = self.worker.as_ref().ok_or(VoiceError::Unavailable)?;
-            let binding = self
-                .registry
-                .connect(
+            let connect = || {
+                self.registry.connect(
                     ServiceModel {
                         service: super::AiService::Tts,
                         model: selected.clone().into(),
                     },
                     Arc::clone(worker),
                 )
-                .map_err(|_| VoiceError::Unavailable)?;
+            };
+            let binding = match connect() {
+                Ok(binding) => binding,
+                Err(_) if speech.tts.enabled && speech.tts.local_lazy_init => {
+                    // The watcher serializes first requests with preload and manual starts.
+                    // Acquire the inference permit only after it has published the worker.
+                    self.live
+                        .upgrade()
+                        .ok_or(VoiceError::Unavailable)?
+                        .load_on_demand(selected.clone())
+                        .await
+                        .map_err(|_| VoiceError::Unavailable)?;
+                    self.ensure_selection_unchanged(speech)?;
+                    connect().map_err(|_| VoiceError::Unavailable)?
+                }
+                Err(_) => return Err(VoiceError::Unavailable),
+            };
             let call = binding.begin().await.map_err(|_| VoiceError::Unavailable)?;
             let audio = call
                 .dispatch(call.backend().synthesize(

@@ -1032,7 +1032,7 @@ impl ApplicationLifecycle {
             voice,
             ai_hub_native.clone(),
             Arc::clone(&service_workers),
-        ));
+        ).with_runtime(live_speech.as_ref()));
         let remote_voice_admin = remote_voice_store
             .map(|path| {
                 crate::remote_voice::RemoteVoiceAdmin::new(crate::remote_voice::RemoteVoiceStore {
