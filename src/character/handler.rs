@@ -1097,7 +1097,7 @@ impl CharacterHandler {
         let state = captured.state;
         let working_state = captured.working_state;
         let now = CharacterRegistry::now_unix_ms();
-        let memories = captured.memories.searchable_at(now);
+        let memories = captured.memories.generation_at(now);
         let memory_relations = captured.memories.relations_at(now);
         let memory_islands = captured.memories.islands_at(now);
         let reminders = match &self.reminders {

@@ -491,6 +491,13 @@ impl CharacterMemories {
             .collect()
     }
 
+    /// Order equal-priority facts by their last committed change on this branch.
+    pub(crate) fn generation_at(&self, as_of_unix_ms: u64) -> Vec<MemoryRecord> {
+        let mut records = self.searchable_at(as_of_unix_ms);
+        records.sort_by_cached_key(|record| std::cmp::Reverse(self.source_revision(record.id)));
+        records
+    }
+
     pub fn searchable_at(&self, as_of_unix_ms: u64) -> Vec<MemoryRecord> {
         self.records
             .values()
