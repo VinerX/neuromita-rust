@@ -569,3 +569,21 @@ fn supported_capability_selection_and_empty_optional_fields_still_import() {
     assert!(!catalog.contains("private-fixture-key"));
     assert!(catalog.contains("structured_output"));
 }
+
+#[test]
+fn python_dictionary_order_skips_stale_entries_and_keeps_first_position() {
+    let (source, templates) = fixture();
+    let mut source: Value = serde_json::from_slice(&source).unwrap();
+    let mut second = source["presets"]["18"].clone();
+    second["id"] = json!(19);
+    second["name"] = json!("Second");
+    source["presets"]["19"] = second;
+    source["order"] = json!([999, "19", 19, null, "removed"]);
+    let stage =
+        PythonPresetStage::prepare(&serde_json::to_vec(&source).unwrap(), &templates).unwrap();
+    let review = stage
+        .preview_preferences(br#"{"LAST_API_PRESET_ID":18}"#)
+        .unwrap();
+    assert_eq!(review.user_order, [19, 18]);
+    assert!(review.order_explicit);
+}

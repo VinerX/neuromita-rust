@@ -66,7 +66,7 @@ impl RemoteVoicePreset {
         }
         if self.template_id != "fish_audio"
             || self.name.trim().is_empty()
-            || self.name.len() > 128
+            || self.name.chars().count() > 128
             || !MODEL_IDS.contains(&self.model.as_str())
             || !(50..=200).contains(&self.speed_percent)
             || self.api_key.len() > 1024

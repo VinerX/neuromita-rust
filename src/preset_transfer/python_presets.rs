@@ -701,7 +701,20 @@ fn normalize_python_preset_source(source: &Value) -> Result<Value, PythonPresetS
                 return Err(invalid());
             }
             match root.get("presets") {
-                Some(Value::Object(_)) => return Ok(source.clone()),
+                Some(Value::Object(records)) => {
+                    // The current Python dictionary treats order as a display preference.
+                    // Keep the historical layouts and the records themselves strictly validated.
+                    let mut normalized = source.clone();
+                    if let Some(order) = normalized.get_mut("order").and_then(Value::as_array_mut) {
+                        let mut seen = BTreeSet::new();
+                        order.retain(|entry| {
+                            user_id(entry).is_some_and(|id| {
+                                records.contains_key(&id.to_string()) && seen.insert(id)
+                            })
+                        });
+                    }
+                    return Ok(normalized);
+                }
                 Some(Value::Array(records)) => (records.clone(), root.get("order").cloned(), true),
                 _ => return Err(invalid()),
             }

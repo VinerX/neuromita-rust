@@ -123,3 +123,21 @@ fn telegram_prepares_only_complete_reviewed_fields() {
             .contains("fixture-phone")
     );
 }
+
+#[test]
+fn fish_names_count_characters_instead_of_encoded_bytes() {
+    let mut source = catalog(3);
+    for length in [80, 128, 129] {
+        let name = "Я".repeat(length);
+        source["presets"][0]["name"] = json!(name);
+        let result = merged(
+            &serde_json::to_vec(&source).unwrap(),
+            &RemoteVoiceConfig::default(),
+        );
+        if length <= 128 {
+            assert_eq!(result.unwrap().0.presets[0].name, name);
+        } else {
+            assert!(result.is_err());
+        }
+    }
+}

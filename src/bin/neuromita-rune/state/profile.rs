@@ -16,6 +16,14 @@ pub(in crate::desktop) struct ProfileUi {
 }
 
 impl ProfileUi {
+    fn begin_file_dialog(&mut self, ticket: Uuid) {
+        *self = Self {
+            ticket: Some(ticket),
+            folder: self.folder.take(),
+            ..Default::default()
+        };
+    }
+
     pub(super) fn finish(&mut self, ticket: Uuid, result: Result<ProfileResult, String>) -> bool {
         if self.ticket != Some(ticket) {
             return false;
@@ -116,10 +124,7 @@ pub(in crate::desktop) fn panel(s: &State) -> El {
                         return;
                     }
                     let ticket = Uuid::new_v4();
-                    s.profile_ui = ProfileUi {
-                        ticket: Some(ticket),
-                        ..Default::default()
-                    };
+                    s.profile_ui.begin_file_dialog(ticket);
                     let options = FileDialogOptions {
                         title: title.clone(),
                         file_name: export.map(|_| "preferences.json".into()),
@@ -747,4 +752,23 @@ pub(in crate::desktop) fn panel(s: &State) -> El {
         false,
         body,
     )
+}
+
+#[cfg(test)]
+mod folder_tests {
+    use super::*;
+    #[test]
+    fn file_dialog_keeps_the_python_folder_but_retires_old_review() {
+        let mut ui = ProfileUi {
+            folder: Some("Settings".into()),
+            preview_id: Some(Uuid::new_v4()),
+            credential_epoch: Some(1),
+            ..Default::default()
+        };
+        let ticket = Uuid::new_v4();
+        ui.begin_file_dialog(ticket);
+        assert_eq!(ui.ticket, Some(ticket));
+        assert_eq!(ui.folder.as_deref(), Some(std::path::Path::new("Settings")));
+        assert!(ui.preview_id.is_none() && ui.credential_epoch.is_none());
+    }
 }
