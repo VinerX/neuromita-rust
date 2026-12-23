@@ -100,9 +100,13 @@ fn python_memory_profiles_match_rune_without_activating_forgetting() {
         let values = &preview.transfer.stored().settings;
         assert_eq!(MemoryProfile::detect(values), Some(profile));
         assert!(!values.memory.auto_forget);
+        assert!(values.memory.prompt_char_limit >= 2_000 * u32::from(values.memory.prompt_fact_limit));
         let mut manual = current.settings.clone();
         profile.apply(&mut manual);
         assert_eq!(&manual, values);
+        manual.memory.prompt_char_limit = 6_000;
+        assert_eq!(MemoryProfile::detect(&manual), None);
+        profile.apply(&mut manual);
         manual.memory.active_capacity += 1;
         assert_eq!(MemoryProfile::detect(&manual), None);
     }

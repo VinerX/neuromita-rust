@@ -202,8 +202,7 @@ impl PythonSettingsMigration {
                             skipped_keys.push(key.clone());
                             continue;
                         };
-                    proposed.settings.memory.active_capacity = n;
-                    proposed.settings.memory.prompt_fact_limit = n.max(super::MemorySettings::SHORTLIST);
+                    proposed.settings.memory.apply_python_capacity(n);
                 }
                 "MODEL_MESSAGE_LIMIT" | "RAG_MAX_RESULTS" | "RAG_CLIP_MAX_CHARS" | "RAG_QUERY_TAIL_MESSAGES"
                 | "RAG_QUERY_TAIL_MAX_CHARS" | "RAG_QUERY_TAIL_ROLE_FILTER" => {

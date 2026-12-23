@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq,Ord,PartialOrd)]
 pub(super) enum Number {
-    ChatFont, BubbleWidth, ToolDepth, Dedup, Capacity, PromptFacts, Results, Content, Window,
+    ChatFont, BubbleWidth, ToolDepth, Dedup, Capacity, PromptFacts, PromptChars, Results, Content, Window,
     DialogueRounds, DialogueChainTurns, DialogueContinuations, GameMasterRepeat, HistoryImageKeepRecent, QualityStart, QualityInitial, QualityMinimum, QualityStep, HistoryGapMinutes, RetryAttempts, RetryDelay, RetryMaximum,
     ScreenQuality, ScreenWidth, ScreenHeight,
     WebcamQuality, WebcamWidth, WebcamHeight,
@@ -27,8 +27,8 @@ enum NumericChange {
 }
 
 impl Number {
-    const ALL: [Self; 42] = [
-        Self::ChatFont, Self::BubbleWidth, Self::ToolDepth, Self::Dedup, Self::Capacity, Self::PromptFacts,
+    const ALL: [Self; 43] = [
+        Self::ChatFont, Self::BubbleWidth, Self::ToolDepth, Self::Dedup, Self::Capacity, Self::PromptFacts, Self::PromptChars,
         Self::Results, Self::Content, Self::Window,
         Self::DialogueRounds, Self::DialogueChainTurns, Self::DialogueContinuations, Self::GameMasterRepeat, Self::HistoryImageKeepRecent, Self::QualityStart, Self::QualityInitial, Self::QualityMinimum, Self::QualityStep, Self::HistoryGapMinutes, Self::RetryAttempts, Self::RetryDelay, Self::RetryMaximum,
         Self::ScreenQuality, Self::ScreenWidth, Self::ScreenHeight,
@@ -43,6 +43,7 @@ impl Number {
             Self::ToolDepth => "tool-depth", Self::Dedup => "dedup-threshold",
             Self::Capacity => "memory-capacity",
             Self::PromptFacts => "memory-prompt-limit",
+            Self::PromptChars => "memory-prompt-chars",
             Self::Results => "rag-results", Self::Content => "rag-chars", Self::Window => "rag-window",
             Self::DialogueRounds => "dialogue-rounds", Self::DialogueChainTurns => "dialogue-chain-turns",
             Self::GameMasterRepeat => "game-master-repeat",
@@ -76,7 +77,7 @@ impl Number {
         match self {
             Self::ChatFont | Self::BubbleWidth => StandardSurface::Chat,
             Self::ToolDepth => StandardSurface::Request,
-            Self::Dedup | Self::Capacity | Self::PromptFacts => StandardSurface::Memory,
+            Self::Dedup | Self::Capacity | Self::PromptFacts | Self::PromptChars => StandardSurface::Memory,
             Self::Results | Self::Content | Self::Window | Self::RagTopicTurns | Self::RagTopicRecords | Self::RagTopicDecay | Self::RagTailMessages | Self::RagTailChars
                 | Self::RagCache | Self::RagRrfK
                 | Self::RagMinMethods | Self::RagRerankWeight | Self::RagRerankLimit => StandardSurface::Rag,
@@ -98,6 +99,10 @@ impl Number {
             Self::Capacity => {
                 let range = neuromita::settings::MemorySettings::CAPACITY_RANGE;
                 ((*range.start()).into(), (*range.end()).into(), 1)
+            }
+            Self::PromptChars => {
+                use neuromita::settings::MemorySettings;
+                (MemorySettings::SHORTLIST_CHARS, MemorySettings::MAX_PROMPT_CHARS, 1000)
             }
             Self::PromptFacts => {
                 use neuromita::settings::MemorySettings;
@@ -157,6 +162,7 @@ impl Number {
             Self::Dedup => v.memory.threshold_per_mille.into(),
             Self::Capacity => v.memory.active_capacity.into(),
             Self::PromptFacts => v.memory.prompt_fact_limit.into(),
+            Self::PromptChars => v.memory.prompt_char_limit,
             Self::Results => v.history_generation.max_results.into(),
             Self::Content => v.history_generation.max_content_chars.into(),
             Self::Window => v.history_generation.active_messages.into(),
@@ -267,6 +273,11 @@ impl Number {
         Self::Capacity => {
             let mut next = v.memory;
             next.active_capacity = n as u16;
+            Section::Memory(next)
+        },
+        Self::PromptChars => {
+            let mut next = v.memory;
+            next.prompt_char_limit = n;
             Section::Memory(next)
         },
         Self::PromptFacts => {

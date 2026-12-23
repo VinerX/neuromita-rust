@@ -315,8 +315,7 @@ impl MemoryProfile {
         values.history_generation.active_messages = messages;
         values.history_generation.limit_without_retrieval = true;
         values.history_generation.max_results = results;
-        values.memory.active_capacity = capacity.into();
-        values.memory.prompt_fact_limit = capacity.into();
+        values.memory.apply_python_capacity(capacity.into());
     }
 
     pub fn detect(values: &AppSettings) -> Option<Self> {
@@ -326,6 +325,7 @@ impl MemoryProfile {
             history.limit_without_retrieval && history.active_messages == messages
                 && history.max_results == results && values.memory.active_capacity == u16::from(capacity)
                 && values.memory.prompt_fact_limit == u16::from(capacity)
+                && values.memory.prompt_char_limit == MemorySettings::profile_chars(capacity.into())
         })
     }
 }
@@ -337,6 +337,7 @@ pub struct MemorySettings {
     pub active_capacity: u16,
     pub auto_forget: bool,
     pub prompt_fact_limit: u16,
+    pub prompt_char_limit: u32,
     pub model_add_dedup_enabled: bool,
     pub threshold_per_mille: u16,
 }
@@ -347,6 +348,7 @@ impl Default for MemorySettings {
             active_capacity: 50,
             auto_forget: false,
             prompt_fact_limit: Self::SHORTLIST,
+            prompt_char_limit: Self::SHORTLIST_CHARS,
             model_add_dedup_enabled: false,
             threshold_per_mille: 800,
         }
@@ -356,11 +358,27 @@ impl Default for MemorySettings {
 impl MemorySettings {
     pub const CAPACITY_RANGE: std::ops::RangeInclusive<u16> = 1..=crate::memory::MAX_ACTIVE_FACTS as u16;
     pub const SHORTLIST: u16 = 12;
+    pub const SHORTLIST_CHARS: u32 = 6_000;
+    pub const MAX_PROMPT_CHARS: u32 = Self::profile_chars(Self::MAX_PROMPT_FACTS);
+
+    // Keep room for the retrieval block, both delimiters and UUID/priority per active fact.
+    const fn profile_chars(count: u16) -> u32 {
+        Self::SHORTLIST_CHARS + 128 + count as u32 * (crate::memory::MAX_FACT_CHARS as u32 + 64)
+    }
+
+    pub(super) fn apply_python_capacity(&mut self, capacity: u16) {
+        self.active_capacity = capacity;
+        self.prompt_fact_limit = capacity.max(Self::SHORTLIST);
+        self.prompt_char_limit = Self::profile_chars(self.prompt_fact_limit);
+    }
     pub const MAX_PROMPT_FACTS: u16 = crate::memory::MAX_ACTIVE_FACTS as u16;
 
     pub fn validate(self) -> Result<(), SettingsError> {
         if !Self::CAPACITY_RANGE.contains(&self.active_capacity) {
             return Err(SettingsError::Validation("invalid active memory capacity".into()));
+        }
+        if !(Self::SHORTLIST_CHARS..=Self::MAX_PROMPT_CHARS).contains(&self.prompt_char_limit) {
+            return Err(SettingsError::Validation("invalid memory prompt character limit".into()));
         }
         if !(Self::SHORTLIST..=Self::MAX_PROMPT_FACTS).contains(&self.prompt_fact_limit) {
             return Err(SettingsError::Validation("invalid prompt fact limit".into()));

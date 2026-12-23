@@ -3518,9 +3518,13 @@
     "source": "Воспоминаний в запросе",
     "translation": "Memories per request"
   },
+  "rune.memory.prompt-chars": {
+    "source": "Символов на воспоминания",
+    "translation": "Memory character budget"
+  },
   "rune.memory.prompt-limit-help": {
-    "source": "Сколько воспоминаний можно отправить модели за раз. Общий предел — 6000 символов. Сохранённые записи не меняются.",
-    "translation": "How many memories can be sent to the model at once. The combined limit is 6,000 characters. Stored entries are unchanged."
+    "source": "Оба лимита учитывают уже найденные воспоминания. Записи передаются целиком. Большой объём увеличивает расход токенов. Сохранённые записи не меняются.",
+    "translation": "Both limits include retrieved memories. Entries are sent whole. Larger budgets can use more tokens. Stored entries are unchanged."
   },
   "rune.retrieval.memory-count": {
     "source": "Не вошли из-за ограничения числа воспоминаний",

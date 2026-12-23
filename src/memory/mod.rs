@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub const MAX_ACTIVE_FACTS: usize = 256;
+pub const MAX_FACT_CHARS: usize = 2_000;
 pub const MAX_RETAINED_MEMORIES: usize = 1024;
 pub const MAX_MEMORY_EDIT_CHANGES: usize = MAX_ACTIVE_FACTS;
 pub const MAX_SOURCE_RELATIONS: usize = 128;
@@ -167,7 +168,7 @@ impl MemoryRecord {
             && self.lore_date.is_none_or(|date| self.kind == MemoryKind::RagOnly
                 && date.world_start_unix_ms > 0
                 && (1..=LoreDate::MAX_DAYS).contains(&date.days_before_start))
-            && content.chars().count() <= 2000
+            && content.chars().count() <= MAX_FACT_CHARS
             && self.entities.len() <= 32
             && self
                 .entities
@@ -751,7 +752,7 @@ impl CharacterMemories {
                         ..
                     } = command
                     {
-                        if content.trim().is_empty() || content.chars().count() > 2000 {
+                        if content.trim().is_empty() || content.chars().count() > MAX_FACT_CHARS {
                             return Err("invalid memory record");
                         }
                         let duplicate = lexical_dedup::best_active_fact(
@@ -817,7 +818,7 @@ impl CharacterMemories {
                     changes.push(change);
                 }
                 MemoryCommand::EnsureFact { priority, content } => {
-                    if content.trim().is_empty() || content.chars().count() > 2000 {
+                    if content.trim().is_empty() || content.chars().count() > MAX_FACT_CHARS {
                         return Err("invalid memory record");
                     }
                     // Python skip_if_exists compares exact text, not normalized
@@ -868,7 +869,7 @@ impl CharacterMemories {
                         _ => return Err("invalid age for seeded memory"),
                     };
                     if content.trim().is_empty()
-                        || content.chars().count() > 2000
+                        || content.chars().count() > MAX_FACT_CHARS
                         || entities.len() > 32
                         || entities
                             .iter()
@@ -1068,7 +1069,7 @@ impl CharacterMemories {
                     changes.push(change);
                 }
                 MemoryCommand::SeedIsland { island, content } => {
-                    if content.trim().is_empty() || content.chars().count() > 2000 {
+                    if content.trim().is_empty() || content.chars().count() > MAX_FACT_CHARS {
                         return Err("invalid memory record");
                     }
                     if next
