@@ -5,7 +5,7 @@ use crate::desktop::{
     features::chat::media::{ThumbnailKey, image_keys},
     sandbox_messages::{
         MessageDialogBinding, MessageEditRead, MessageImageRead, MessageMenuBinding,
-        MessageMenuIntent, MessageMenuRead, MessageScope, bubble_text, segments,
+        MessageMenuIntent, MessageMenuRead, MessageScope, bubble_text,
     },
 };
 use neuromita::{
@@ -317,6 +317,100 @@ impl State {
         self.queue_thumbnail();
         true
     }
+    pub(in crate::desktop) fn message_reply(
+        &self,
+        message: &neuromita::timeline::domain::ProjectedMessage,
+    ) -> Option<&crate::desktop::sandbox_messages::ReplyRead> {
+        let entry = self.sandbox_ui.messages.replies.get(&message.event_id)?;
+        (entry.scope.current(self)
+            && self.settings.as_ref()?.values.interface.structured_display == entry.mode
+            && message.role == MessageRole::Assistant
+            && message.diagnostic_request() == Some(entry.request)
+            && self.message_expansion(message.event_id, false) == entry.expansion)
+            .then_some(entry)
+    }
+
+    pub(in crate::desktop) fn load_message_reply(
+        &mut self,
+        scope: MessageScope,
+        event: EventId,
+        request: Option<neuromita::request::RequestId>,
+        expansion: Publication<bool>,
+    ) {
+        let Some(request) = request else { return };
+        let Some(message) = scope.message(self, event) else {
+            return;
+        };
+        let Some(mode) = self
+            .settings
+            .as_ref()
+            .map(|settings| settings.values.interface.structured_display)
+        else {
+            return;
+        };
+        if !expansion.value()
+            || self.message_expansion(event, false) != expansion
+            || message.role != MessageRole::Assistant
+            || message.diagnostic_request() != Some(request)
+            || self.message_reply(message).is_some()
+            || mode == StructuredDisplayMode::Off
+        {
+            return;
+        }
+        let ticket = Uuid::new_v4();
+        let sent = self.dispatch(super::Command::ReadReplyText(
+            ticket,
+            event,
+            request,
+            mode == StructuredDisplayMode::Brief,
+        ));
+        self.sandbox_ui.messages.replies.insert(
+            event,
+            crate::desktop::sandbox_messages::ReplyRead {
+                mode,
+                ticket,
+                scope,
+                request,
+                expansion,
+                result: (!sent).then_some(None),
+            },
+        );
+    }
+
+    pub(in crate::desktop) fn receive_message_reply(
+        &mut self,
+        ticket: Uuid,
+        event: EventId,
+        result: Option<String>,
+    ) -> bool {
+        let Some(entry) = self.sandbox_ui.messages.replies.get(&event) else {
+            return false;
+        };
+        if entry.ticket != ticket || entry.result.is_some() {
+            return false;
+        }
+        let scope = entry.scope;
+        if !self
+            .settings
+            .as_ref()
+            .is_some_and(|v| v.values.interface.structured_display != StructuredDisplayMode::Off)
+            || scope
+                .message(self, event)
+                .and_then(|message| self.message_reply(message))
+                .is_none()
+        {
+            self.sandbox_ui.messages.replies.remove(&event);
+            return false;
+        }
+        self.sandbox_ui
+            .messages
+            .replies
+            .get_mut(&event)
+            .unwrap()
+            .result = Some(result);
+        true
+    }
+
     pub(in crate::desktop) fn message_structured_toggle(
         &mut self,
         scope: MessageScope,
@@ -329,17 +423,23 @@ impl State {
                 .settings
                 .as_ref()
                 .is_some_and(|v| v.values.interface.structured_display == mode)
-            || !scope.message(self, event).is_some_and(|m| {
-                segments(m).is_some()
-                    || self
-                        .chat()
-                        .conversation()
-                        .snapshot()
-                        .is_some_and(|v| v.accepted_replies.contains_key(&event))
-            })
+            || !scope
+                .message(self, event)
+                .is_some_and(|m| m.role == MessageRole::Assistant)
         {
             return false;
         }
-        self.sandbox_ui.messages.toggle_at(event, false, binding)
+        if !self.sandbox_ui.messages.toggle_at(event, false, binding) {
+            return false;
+        }
+        self.sandbox_ui.messages.replies.remove(&event);
+        let expansion = self.message_expansion(event, false);
+        if expansion.value() {
+            let request = scope
+                .message(self, event)
+                .and_then(|m| m.diagnostic_request());
+            self.load_message_reply(scope, event, request, expansion);
+        }
+        true
     }
 }

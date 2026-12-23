@@ -1,5 +1,5 @@
 //! PyQt MessageWidget, BubbleFrame and StructuredOutputPanel presentation.
-use super::{character_avatar, letter_avatar, local, message_media, structured_effects};
+use super::{character_avatar, letter_avatar, local, message_media};
 use crate::desktop::{
     sandbox_messages::{MessageMenuIntent, MessageScope, segments, speech_groups},
     settings_kit as sk,
@@ -9,11 +9,10 @@ use crate::desktop::{
 };
 use neuromita::localization::i18n;
 use neuromita::{
-    character::{AcceptedReplyDetails, CharacterId, character_definition},
+    character::{CharacterId, character_definition},
     presentation::ConversationSnapshot,
     settings::StructuredDisplayMode,
     timeline::domain::{MessageRole, ProjectedMessage, TimelineMessagePart, parse_message_content},
-    turn::ResponseSegment,
 };
 use rune::{El, LineCap, Path, ScrollSpec, Shape, SurfaceFit, TextStyle, col, el, row, text_input};
 use rune_kit::{Dialog, MenuItem, context_menu};
@@ -475,16 +474,8 @@ pub(super) fn view(s: &State, snapshot: &ConversationSnapshot, message: &Project
     let mode = s.settings.as_ref().map_or(StructuredDisplayMode::Off, |v| {
         v.values.interface.structured_display
     });
-    let details = snapshot.accepted_replies.get(&message.event_id);
-    if mode != StructuredDisplayMode::Off && (data.is_some() || details.is_some()) {
-        root = root.child(structured(
-            s,
-            snapshot,
-            message,
-            data.as_deref().unwrap_or_default(),
-            details,
-            mode,
-        ));
+    if mode != StructuredDisplayMode::Off && message.role == MessageRole::Assistant {
+        root = root.child(structured(s, snapshot, message, mode));
     }
     root
 }
@@ -625,24 +616,6 @@ pub(super) fn lazy_view(
     let mode = settings.map_or(StructuredDisplayMode::Off, |v| v.structured_display);
     let expansion = s.message_expansion(message.event_id, false);
     let expanded = expansion.value();
-    let details_source = (mode != StructuredDisplayMode::Off)
-        .then(|| snapshot.accepted_replies.get(&message.event_id))
-        .flatten();
-    let delta = details_source.and_then(|d| d.state_change).map(|d| {
-        (
-            d.attitude.to_bits(),
-            d.boredom.to_bits(),
-            d.stress.to_bits(),
-        )
-    });
-    let details = if expanded {
-        match details_source.map(serde_json::to_value).transpose() {
-            Ok(value) => value,
-            Err(_) => return view(s, snapshot, message),
-        }
-    } else {
-        None
-    };
     let style = (
         font(s).to_bits(),
         settings.map_or(600, |v| v.chat_presentation.max_bubble_width),
@@ -670,9 +643,9 @@ pub(super) fn lazy_view(
             message.fields.get("tv_observation"),
             message.fields.get("provenance"),
         ),
-        details_source.is_some(),
-        delta,
-        details.as_ref(),
+        message.diagnostic_request().map(|id| id.0),
+        s.message_reply(message)
+            .map(|entry| (entry.ticket, entry.result.is_some())),
         expanded,
         expansion.generation(),
     );
@@ -681,117 +654,6 @@ pub(super) fn lazy_view(
         (style, scope, content),
         || view(s, snapshot, message),
     )
-}
-
-fn segment_card(index: usize, segment: &ResponseSegment, size: f32) -> El {
-    let mut card = col()
-        .w_full()
-        .min_w(0.0)
-        .padding(10.0)
-        .gap(2.0)
-        .radius(8.0)
-        .fill(c("#60A5FA0D"))
-        .border(1.0, c("#60A5FA33"))
-        .child(label(format!("seg {}", index + 1), size, 700.0, "#60A5FA"));
-    let excerpt = segment.text.trim().chars().take(120).collect::<String>();
-    if !excerpt.is_empty() {
-        card = card.child(
-            label(
-                format!(
-                    "\"{excerpt}{}\"",
-                    if segment.text.trim().chars().count() > 120 {
-                        "…"
-                    } else {
-                        ""
-                    }
-                ),
-                size,
-                400.0,
-                "#D1D5DB",
-            )
-            .wrap()
-            .selectable(true),
-        );
-    }
-    for (name, values) in [
-        ("emotions", &segment.emotions),
-        ("anim", &segment.animations),
-        ("idle", &segment.idle_animations),
-        ("cmd", &segment.commands),
-        ("move", &segment.movement_modes),
-        ("fx", &segment.visual_effects),
-        ("clothes", &segment.clothes),
-        ("music", &segment.music),
-        ("interact", &segment.interactions),
-        ("face", &segment.face_params),
-    ] {
-        if !values.is_empty() {
-            card = card.child(
-                label(
-                    format!("{name}: {}", values.join(", ")),
-                    size,
-                    400.0,
-                    "#9CA3AF",
-                )
-                .wrap()
-                .selectable(true),
-            );
-        }
-    }
-    for intent in &segment.intents {
-        card = card.child(
-            label(
-                format!(
-                    "intent: {} {}",
-                    intent.kind,
-                    serde_json::to_string(&intent.payload).unwrap_or_default()
-                ),
-                size,
-                400.0,
-                "#9CA3AF",
-            )
-            .wrap()
-            .selectable(true),
-        );
-    }
-    for (name, value) in [
-        ("start_game", &segment.start_game),
-        ("end_game", &segment.end_game),
-        ("target", &segment.target),
-        ("hint", &segment.hint),
-    ] {
-        if let Some(value) = value {
-            card = card.child(
-                label(format!("{name}: {value}"), size, 400.0, "#9CA3AF")
-                    .wrap()
-                    .selectable(true),
-            );
-        }
-    }
-    if let Some(sleep) = segment.allow_sleep {
-        card = card.child(label(format!("sleep: {sleep}"), size, 400.0, "#9CA3AF"));
-    }
-    card
-}
-
-fn display_state_value(value: f64) -> f64 {
-    let rounded = (value * 100.0).round() / 100.0;
-    if rounded == 0.0 { 0.0 } else { rounded }
-}
-
-fn accepted_details_json(details: &AcceptedReplyDetails) -> String {
-    let mut displayed = serde_json::to_value(details).expect("accepted details serialize");
-    if let Some(delta) = displayed
-        .get_mut("state_change")
-        .and_then(serde_json::Value::as_object_mut)
-    {
-        for key in ["attitude", "boredom", "stress"] {
-            if let Some(value) = delta.get(key).and_then(serde_json::Value::as_f64) {
-                delta.insert(key.into(), serde_json::json!(display_state_value(value)));
-            }
-        }
-    }
-    serde_json::to_string_pretty(&displayed).unwrap_or_default()
 }
 
 fn json_section(title: String, json: String, size: f32, key: String) -> El {
@@ -812,47 +674,10 @@ fn json_section(title: String, json: String, size: f32, key: String) -> El {
         )
 }
 
-fn state_badge(name: &str, value: f64, name_color: &str, size: f32) -> El {
-    let value = display_state_value(value);
-    let text = if value == 0.0 {
-        "±0".into()
-    } else {
-        format!("{value:+.2}")
-            .trim_end_matches('0')
-            .trim_end_matches('.')
-            .to_owned()
-    };
-    row()
-        .w_fit()
-        .min_w(0.0)
-        .items_center()
-        .gap(4.0)
-        .px(8.0)
-        .py(2.0)
-        .radius(6.0)
-        .fill(c("#FFFFFF0D"))
-        .border(1.0, c("#FFFFFF1A"))
-        .child(label(name, size, 700.0, name_color))
-        .child(label(
-            text,
-            size,
-            700.0,
-            if value > 0.0 {
-                "#34D399"
-            } else if value < 0.0 {
-                "#F87171"
-            } else {
-                "#9CA3AF"
-            },
-        ))
-}
-
 fn structured(
     s: &State,
     snapshot: &ConversationSnapshot,
     message: &ProjectedMessage,
-    segments: &[ResponseSegment],
-    details: Option<&AcceptedReplyDetails>,
     mode: StructuredDisplayMode,
 ) -> El {
     let id = message.event_id;
@@ -860,8 +685,7 @@ fn structured(
     let expansion = s.message_expansion(id, false);
     let expanded = expansion.value();
     let scope = MessageScope::new(s, snapshot);
-    let title = local(s, "Принятый ответ", "Accepted response");
-    let delta = details.and_then(|details| details.state_change);
+    let title = s.t(i18n("rune.diagnostics.response", "Ответ модели"));
     let size = (font(s) - 2.0).max(8.0);
     let visual = row()
         .key(format!("sandbox-structured-{key}"))
@@ -877,14 +701,7 @@ fn structured(
             11.0,
             "#9CA3AF",
         ))
-        .children(match delta {
-            Some(delta) => vec![
-                state_badge("Attitude", delta.attitude, "#F472B6", (size - 1.0).max(7.0)),
-                state_badge("Boredom", delta.boredom, "#A78BFA", (size - 1.0).max(7.0)),
-                state_badge("Stress", delta.stress, "#FBBF24", (size - 1.0).max(7.0)),
-            ],
-            None => vec![label(&title, size, 650.0, "#9CA3AF").wrap()],
-        });
+        .child(label(&title, size, 650.0, "#9CA3AF").wrap());
     let header = rune_kit::headless::Button::new(visual)
         .label(title)
         .expanded(expanded)
@@ -903,40 +720,29 @@ fn structured(
         TAIL,
     );
     if expanded {
-        let mut detail = col()
-            .key(format!("sandbox-structured-body-{key}"))
-            .w_full()
-            .min_w(0.0)
-            .gap(4.0);
-        if mode == StructuredDisplayMode::Json {
-            if let Some(content) = message.fields.get("content") {
-                detail = detail.child(json_section(
-                    s.t(i18n("rune.chat.saved_reply", "Сохранённый ответ")),
-                    serde_json::to_string_pretty(content).unwrap_or_default(),
-                    size,
-                    format!("sandbox-structured-json-{key}"),
-                ));
+        let request = message.diagnostic_request();
+        let body = match s
+            .message_reply(message)
+            .and_then(|entry| entry.result.as_ref())
+        {
+            Some(Some(text)) => text.clone(),
+            None if request.is_some() => s.t(i18n("rune.chat.loading_answer", "Загрузка ответа…")),
+            _ => s.t(i18n(
+                "rune.chat.missing_answer",
+                "Полный ответ модели недоступен в архиве этого запроса.",
+            )),
+        };
+        let detail = json_section(
+            s.t(i18n("rune.chat.original_answer", "Исходный ответ")),
+            body,
+            size,
+            format!("sandbox-structured-body-{key}"),
+        );
+        content = content.child(detail.on_visible(move |s: &mut State, visible, _| {
+            if visible {
+                s.load_message_reply(scope, id, request, expansion);
             }
-            if let Some(details) = details {
-                detail = detail.child(json_section(
-                    s.t(i18n("rune.chat.applied_changes", "Принятые изменения")),
-                    accepted_details_json(details),
-                    size,
-                    format!("sandbox-structured-changes-{key}"),
-                ));
-            }
-        } else {
-            detail = detail.children(
-                segments
-                    .iter()
-                    .enumerate()
-                    .map(|(i, seg)| segment_card(i, seg, size)),
-            );
-            if let Some(details) = details {
-                detail = detail.children(structured_effects::cards(id, &details.effects, size));
-            }
-        }
-        content = content.child(detail);
+        }));
     }
     row()
         .w_full()
@@ -1057,49 +863,4 @@ pub(super) fn image_dialog(s: &State, layer: &mut Vec<El>) {
                 .child(body),
         )
         .build(&sk::form_kit(), layer);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use neuromita::character::state::CharacterStateDelta;
-
-    #[test]
-    fn structured_json_displays_state_changes_at_stat_precision() {
-        let details = AcceptedReplyDetails {
-            state_change: Some(CharacterStateDelta {
-                attitude: 0.5,
-                boredom: -0.5,
-                stress: -0.20000000000000018,
-            }),
-            ..Default::default()
-        };
-        let displayed: serde_json::Value =
-            serde_json::from_str(&accepted_details_json(&details)).unwrap();
-        assert_eq!(
-            displayed["state_change"],
-            serde_json::json!({"attitude": 0.5, "boredom": -0.5, "stress": -0.2})
-        );
-        assert!(displayed.get("accepted").is_none());
-        assert_eq!(details.state_change.unwrap().stress, -0.20000000000000018);
-        assert_eq!(
-            display_state_value(-0.000000000000001).to_bits(),
-            0.0f64.to_bits()
-        );
-    }
-
-    #[test]
-    fn accepted_changes_keep_effects_without_wrapping_the_message() {
-        let details = AcceptedReplyDetails {
-            effects: vec![
-                neuromita::character::AcceptedReplyEffect::ReminderToolResult("kept".into()),
-            ],
-            ..Default::default()
-        };
-        let displayed: serde_json::Value =
-            serde_json::from_str(&accepted_details_json(&details)).unwrap();
-        assert_eq!(displayed["effects"].as_array().unwrap().len(), 1);
-        assert!(displayed.get("accepted").is_none());
-        assert!(displayed.get("segments").is_none());
-    }
 }

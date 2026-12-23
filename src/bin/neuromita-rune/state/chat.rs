@@ -533,7 +533,11 @@ impl State {
         })
     }
     pub fn sandbox_select_roster(&mut self, roster: neuromita::presentation::ChatRoster) {
-        if !self.sandbox_connected() || !self.media_idle() || self.sandbox_ui.file.is_some() {
+        if !self.sandbox_connected()
+            || !self.media_idle()
+            || self.sandbox_ui.file.is_some()
+            || (roster.is_group() && self.game_history_read_only())
+        {
             return;
         }
         if self.chat_roster() == Some(roster) {

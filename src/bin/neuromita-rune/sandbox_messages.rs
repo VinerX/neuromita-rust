@@ -83,11 +83,21 @@ pub(super) struct MessageUi {
     hidden_through: Option<u64>,
     expanded: RowDisclosures,
     expanded_series: RowDisclosures,
+    pub replies: std::collections::HashMap<EventId, ReplyRead>,
     pub thumbnails: super::sandbox_thumbnails::Thumbnails,
     pub menu: SessionSlot<(EventId, usize, PointerPress)>,
     pub record: SessionSlot<EventId>,
     pub edit: SessionSlot<MessageEdit>,
     pub image: SessionSlot<MessageImage>,
+}
+
+pub(super) struct ReplyRead {
+    pub mode: neuromita::settings::StructuredDisplayMode,
+    pub ticket: Uuid,
+    pub scope: MessageScope,
+    pub request: neuromita::request::RequestId,
+    pub expansion: Publication<bool>,
+    pub result: Option<Option<String>>,
 }
 
 pub(super) struct MessageEdit {
@@ -126,6 +136,7 @@ pub(super) fn format_timestamp(
 
 impl MessageUi {
     pub fn selection_changed(&mut self) {
+        self.replies.clear();
         self.hidden_through = None;
         self.retire_epoch();
         self.clear_dialogs();
@@ -234,6 +245,9 @@ impl MessageUi {
         }
         let lookup = |id| history.message(snapshot, id);
         self.thumbnails.observe(fence, lookup);
+        self.replies.retain(|id, entry| {
+            lookup(*id).is_some_and(|m| m.diagnostic_request() == Some(entry.request))
+        });
         self.expanded.retain(|id| lookup(id).is_some());
         self.expanded_series.retain(|id| lookup(id).is_some());
         self.menu

@@ -434,7 +434,7 @@ async fn observe(
     let mut speech_model_tasks = SpeechTasks::new();
     #[cfg(feature = "rune-ui")]
     let mut personal = super::personal_tasks::PersonalTasks::default();
-    let mut settings_jobs = tokio::task::JoinSet::new();
+    let mut background_jobs = tokio::task::JoinSet::new();
     let mut core_views = CoreViews::default();
     let mut demand = ViewDemand::default();
     let mut speech_receipt = None;
@@ -527,7 +527,7 @@ async fn observe(
                 #[cfg(not(feature = "rune-ui"))]
                 { std::future::pending::<Option<Update>>().await }
             } => publish(update),
-            result = settings_jobs.join_next(), if !settings_jobs.is_empty() => {
+            result = background_jobs.join_next(), if !background_jobs.is_empty() => {
                 match result {
                     Some(Ok(update)) => publish(update),
                     Some(Err(error)) => publish(Update::Error(error.to_string())),
@@ -574,7 +574,7 @@ async fn observe(
                 Some(Command::GlobalMaintenance(ticket, intent)) => {
                     let owner = presenter.clone();
                     let root = directory.to_owned();
-                    settings_jobs.spawn(async move {
+                    background_jobs.spawn(async move {
                         let outcome = tokio::task::spawn_blocking(move || match intent {
                             GlobalIntent::Preview(action) => owner.review_global(action).map(GlobalReceipt::Preview),
                             GlobalIntent::Confirm(review) => owner.confirm_global(review, &root).map(GlobalReceipt::Applied),
@@ -586,8 +586,9 @@ async fn observe(
                     let settings = administration.settings.clone();
                     let native = native_owner.clone();
                     let presets = administration.presets.clone();
-                    settings_jobs.spawn(async move {
-                        let outcome = profile_action(action, &settings, &native, presets).await;
+                    let remote = administration.remote_voice.clone();
+                    background_jobs.spawn(async move {
+                        let outcome = profile_action(action, &settings, &native, presets, remote).await;
                         Update::Profile(ticket, outcome)
                     });
                 },
@@ -647,6 +648,11 @@ async fn observe(
                     match super::administration::execute(administration, command) {
                         Ok(()) => publish(Update::PresetSaved(id)),
                         Err(error) => publish(Update::AdminError(error)),
+                    }
+                },
+                Some(Command::SetLocalControlEnabled(enabled)) => {
+                    if let Err(error) = administration.settings.set_local_control_enabled(enabled).await {
+                        publish(Update::AdminError(error.to_string()));
                     }
                 },
                 Some(Command::SaveMcp(settings)) => {
@@ -860,6 +866,11 @@ async fn observe(
                 #[cfg(feature = "rune-ui")]
                 Some(Command::DecideChangeAt(ticket, origin, confirm)) => conversation.decide_change_at(ticket, origin, confirm, publish),
                 #[cfg(feature = "rune-ui")]
+                Some(Command::ReadReplyText(ticket, event, request, compact)) => {
+                    let chat = administration.chat.clone();
+                    background_jobs.spawn_blocking(move || Update::ReplyText(ticket, event, chat.archived_reply_text(request, compact)));
+                },
+                #[cfg(feature = "rune-ui")]
                 Some(Command::ReadMessageImage(origin, fence, event, part, ticket)) => conversation.read_message_image(origin, fence, event, part, ticket, publish).await,
                 Some(Command::Confirm(origin)) => conversation.confirm(origin, publish),
                 Some(Command::Abort(origin)) => conversation.abort(origin, publish),
@@ -976,8 +987,35 @@ async fn profile_action(
     settings: &neuromita::presentation::SettingsPresenter,
     native: &neuromita::presentation::NativeHubApi,
     presets: neuromita::presentation::PresetsPresenter,
+    remote: Option<neuromita::presentation::RemoteVoicePresenter>,
 ) -> Result<ProfileResult, String> {
     match action {
+        ProfileAction::FishFolder(_)
+        | ProfileAction::FishApply(_, _)
+        | ProfileAction::TelegramFolder(_)
+        | ProfileAction::TelegramPrepare(_) => tokio::task::spawn_blocking(move || {
+            use neuromita::settings::python_providers::{FishReview, TelegramReview};
+            let owner = || remote.as_ref().ok_or("Fish Audio unavailable".to_owned());
+            match action {
+                ProfileAction::FishFolder(root) => Ok(ProfileResult::FishReview(
+                    FishReview::inspect(root, owner()?)?,
+                    false,
+                )),
+                ProfileAction::FishApply(review, active) => {
+                    review.apply(owner()?, active)?;
+                    Ok(ProfileResult::FishApplied)
+                }
+                ProfileAction::TelegramFolder(root) => Ok(ProfileResult::TelegramReview(
+                    TelegramReview::inspect(root)?,
+                )),
+                ProfileAction::TelegramPrepare(review) => {
+                    Ok(ProfileResult::TelegramDraft(review.into_credentials()?))
+                }
+                _ => unreachable!(),
+            }
+        })
+        .await
+        .map_err(|_| "Provider profile operation failed".to_owned())?,
         ProfileAction::CatalogFolder(root) => {
             let review = tokio::task::spawn_blocking(move || presets.preview_python_presets(root))
                 .await

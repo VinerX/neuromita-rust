@@ -51,7 +51,7 @@ use crate::{
         RegenerateProtocol, RequestId, RequestIngress, RequestRegistry, SubmitError,
     },
     runtime::{self, ApiBindings, RuntimeLease},
-    server::{ServerConfig, ServerHandle, ServerLifecycle},
+    server::{ServerConfig, ServerHandle},
     settings::{
         AppSettings, LeasedJsonSettingsRepository, MemorySettingsRepository, SettingsConfig,
         SettingsError, SettingsInstanceLease, SettingsLifecycle, SettingsSource,
@@ -448,6 +448,7 @@ async fn observe_persistent_timeline(
 
 struct TimelineRequestIngress {
     timeline: Arc<Mutex<SessionTimeline>>,
+    isolated_history: bool,
 }
 
 impl ProviderDispatchFence for TimelineRequestIngress {
@@ -652,6 +653,11 @@ impl RequestIngress for TimelineRequestIngress {
         }) {
             return Err(SubmitError::StaleTimeline);
         }
+        if self.isolated_history {
+            timeline
+                .assert_sandbox_write()
+                .map_err(|_| SubmitError::StaleTimeline)?;
+        }
         let instance = timeline
             .for_game_scope(character, scope)
             .map_err(|_| SubmitError::StaleTimeline)?;
@@ -676,14 +682,23 @@ impl RequestIngress for TimelineRequestIngress {
     ) -> Result<TimelineAdmission, SubmitError> {
         use crate::timeline::conversation::{ConversationAudience, ConversationSpeaker};
         let expected = ConversationAudience::player_to(character);
+        let audience = &message.audience;
+        let allowed_audience = if self.isolated_history && scope.is_none() {
+            crate::presentation::ChatRoster::new(audience.seen_by.iter().copied()).is_ok_and(
+                |roster| {
+                    roster.contains(character)
+                        && *audience == roster.audience(ConversationSpeaker::Player)
+                },
+            )
+        } else if scope.is_some() {
+            *audience == expected
+        } else {
+            audience.targets == expected.targets
+                && audience.participants.is_superset(&expected.participants)
+                && audience.seen_by.contains(&character)
+        };
         if message.speaker != ConversationSpeaker::Player
-            || message.audience.targets != expected.targets
-            || !message
-                .audience
-                .participants
-                .is_superset(&expected.participants)
-            || !message.audience.seen_by.contains(&character)
-            || (scope.is_some() && message.audience != expected)
+            || !allowed_audience
             || message.request_id.is_some()
             || message.reply_to.is_some()
         {
@@ -695,6 +710,11 @@ impl RequestIngress for TimelineRequestIngress {
             .map_err(|_| SubmitError::TimelineUnavailable)?;
         if timeline.selection() != fence.selection || timeline.anchor() != fence.at {
             return Err(SubmitError::StaleTimeline);
+        }
+        if self.isolated_history {
+            timeline
+                .assert_sandbox_write()
+                .map_err(|_| SubmitError::StaleTimeline)?;
         }
         let mut instance = timeline
             .for_game_scope(character, scope)
@@ -982,7 +1002,15 @@ impl ApplicationLifecycle {
                     download_sources.active().clone(),
                 )
             });
-        let (server_lifecycle, server) = ServerLifecycle::bind(server).await?;
+        let local_control_settings = settings_owner.observe()?;
+        let ipc_enabled = local_control_settings.borrow().values.local_control.enabled;
+        let server_config = server;
+        let server = ServerHandle::new(server_config.bind, ipc_enabled);
+        let server_lifecycle = if ipc_enabled {
+            server.bind_configured(server_config.clone()).await
+        } else {
+            None
+        };
         let game_link = match game_link {
             Some(config) => Some(match profile_beat_cache {
                 Some(cache) if game_beats.is_none() => {
@@ -1197,6 +1225,7 @@ impl ApplicationLifecycle {
                 .observe_selection();
             let shared_ingress = Arc::new(TimelineRequestIngress {
                 timeline: Arc::clone(timeline),
+                isolated_history,
             });
             let dispatch_fence: Arc<dyn ProviderDispatchFence> = shared_ingress.clone();
             let mut handlers = HashMap::new();
@@ -1495,7 +1524,7 @@ impl ApplicationLifecycle {
             releases,
             connections: ConnectionsPresenter::new(server.observe()),
             conversation: conversation_presenter,
-            personal_sandbox: crate::presentation::PersonalSandboxPresenter(
+            personal_sandbox: crate::presentation::PersonalSandboxPresenter::new(
                 ConversationPresenter::new(
                     personal_chat,
                     CharactersPresenter::new(
@@ -1529,14 +1558,17 @@ impl ApplicationLifecycle {
         let probe = crate::presentation::PresenterProbe::new(&presenter, speech_capture.clone());
         #[cfg(feature = "mcp")]
         let diagnostic_key = probe.diagnostic_key;
-        owner.server_task = Some(tokio::spawn(server_lifecycle.run_with_presenter(
+        owner.server_task = Some(tokio::spawn(server.clone().serve_configured(
+            server_config,
+            server_lifecycle,
+            local_control_settings,
             owner.server_stop.clone(),
             Arc::clone(&bindings),
-            Some(probe),
+            probe,
         )));
         #[cfg(feature = "mcp")]
         let mcp = crate::mcp::McpRuntime::start(
-            server.address(),
+            server.observe(),
             diagnostic_key,
             presenter.settings.observe()?,
             stop.clone(),

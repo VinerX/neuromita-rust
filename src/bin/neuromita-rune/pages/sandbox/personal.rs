@@ -1,4 +1,5 @@
 use super::*;
+use neuromita::presentation::ChatRoster;
 use std::sync::Arc;
 
 pub(super) fn switcher(s: &State) -> El {
@@ -88,6 +89,7 @@ fn history(
     s: &State,
     snapshot: Arc<neuromita::presentation::ConversationSnapshot>,
     non_system: Arc<[usize]>,
+    roster: ChatRoster,
 ) -> El {
     let show = show_system(s);
     let count = if show {
@@ -105,7 +107,7 @@ fn history(
     let keys = snapshot.clone();
     let version = (snapshot.at.branch_id, snapshot.at.through, show);
     col()
-        .key(format!("personal-scroll-{}", snapshot.character.as_str()))
+        .key(roster_key("personal-scroll", roster))
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -133,52 +135,43 @@ fn history(
 
 pub(super) fn page(s: &State, layer: &mut Vec<El>) -> El {
     let epoch = s.navigation_epoch();
-    let (id, thread) = s.personal.current().expect("active personal thread");
+    let (roster, thread) = s.personal.current().expect("active personal thread");
     let hardcore = s.personal.viewing_hardcore();
     let setup = thread
         .history
         .as_ref()
         .is_some_and(|h| h.preset_setup_required);
-    let header = row()
-        .key("personal-header")
-        .w_full()
-        .gap(10.0)
-        .items_center()
-        .child(character_avatar(s, id, 34.0))
-        .child(col().w(180.0).child(picker(s, id, layer)))
-        .child(
-            label(
-                if hardcore {
-                    s.t(i18n(
-                        "rune.history.saved",
-                        "Сохранённая история Hardcore. Только чтение.",
-                    ))
-                } else {
-                    s.t(i18n(
-                        "rune.personal.note",
-                        "Сообщения сохраняются в песочнице и не влияют на Hardcore.",
-                    ))
-                },
-                12.0,
-                500.0,
-                MUTED,
-            )
-            .grow(1.0)
-            .min_w(0.0)
-            .wrap(),
+    let picker = if hardcore {
+        let id = roster.members().next().expect("nonempty roster");
+        row()
+            .items_center()
+            .gap(6.0)
+            .child(character_avatar(s, id, 26.0))
+            .child(picker(s, id, layer).grow(1.0).min_w(0.0))
+    } else {
+        inspector::character_choice(s, layer)
+    };
+    let header = chat_header(
+        s,
+        "personal-header",
+        if hardcore {
+            "Hardcore".to_owned()
+        } else {
+            s.t(strings::nav_sandbox())
+        },
+        picker,
+        thread.history.as_deref(),
+        icon_button(
+            "personal-refresh",
+            s.t(strings::refresh()),
+            '\u{f021}',
+            32.0,
+            s.personal_connected() && !thread.busy(),
+            false,
         )
-        .child(
-            icon_button(
-                "personal-refresh",
-                s.t(strings::refresh()),
-                '\u{f021}',
-                32.0,
-                s.personal_connected() && !thread.busy(),
-                false,
-            )
-            .on_press(move |s: &mut State| s.personal_reload(epoch))
-            .build(),
-        );
+        .on_press(move |s: &mut State| s.personal_reload(epoch))
+        .build(),
+    );
     col()
         .key("personal-chat")
         .w_full()
@@ -187,12 +180,20 @@ pub(super) fn page(s: &State, layer: &mut Vec<El>) -> El {
         .min_h(0.0)
         .gap(8.0)
         .child(header)
-        .child(
-            thread
-                .history
-                .as_ref()
-                .map_or_else(spacer, |h| history(s, h.clone(), thread.non_system.clone())),
-        )
+        .child(sk::hint(if hardcore {
+            s.t(i18n(
+                "rune.history.saved",
+                "Сохранённая история Hardcore. Только чтение.",
+            ))
+        } else {
+            s.t(i18n(
+                "rune.personal.note",
+                "Сообщения сохраняются в песочнице и не влияют на Hardcore.",
+            ))
+        }))
+        .child(thread.history.as_ref().map_or_else(spacer, |h| {
+            history(s, h.clone(), thread.non_system.clone(), roster)
+        }))
         .children(thread.failure.as_deref().map(|error| {
             match error {
                 "no_hardcore_history" => sk::hint(s.t(i18n(
@@ -226,7 +227,7 @@ pub(super) fn page(s: &State, layer: &mut Vec<El>) -> El {
         .children((!hardcore).then(|| {
             composer(
                 s,
-                id,
+                roster,
                 &thread.editor,
                 setup,
                 thread.busy(),
@@ -235,9 +236,18 @@ pub(super) fn page(s: &State, layer: &mut Vec<El>) -> El {
         }))
 }
 
+fn roster_key(prefix: &str, roster: ChatRoster) -> String {
+    let members = roster
+        .members()
+        .map(CharacterId::as_str)
+        .collect::<Vec<_>>()
+        .join("-");
+    format!("{prefix}-{members}")
+}
+
 fn composer(
     s: &State,
-    id: CharacterId,
+    roster: ChatRoster,
     editor: &rune::TextEdit,
     setup: bool,
     busy: bool,
@@ -248,7 +258,7 @@ fn composer(
     let can_send = editable && !setup && !editor.text.trim().is_empty();
     let title = s.t(i18n("rune.personal.message", "Сообщение в песочнице"));
     let input = text_input(editor, TextStyle::new(14.0, 450.0))
-        .key(format!("personal-input-{}", id.as_str()))
+        .key(roster_key("personal-input", roster))
         .label(&title)
         .placeholder(title, c(MUTED))
         .w_full()

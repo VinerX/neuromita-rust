@@ -479,24 +479,7 @@ async fn static_apis_restart_without_crossing_application_lifetimes() {
     stopped().await;
     release.send(()).unwrap();
 
-    let occupied = TcpListener::bind(listen).await.unwrap();
-    assert!(matches!(
-        ApplicationLifecycle::start(config(
-            "failed-bind",
-            &sent,
-            &storage,
-            SettingsSource::Stored,
-            listen
-        ))
-        .await,
-        Err(ApplicationError::Server(_))
-    ));
-    stopped().await;
-    assert!(matches!(
-        ChatApi::observe_requests(),
-        Err(SubmitError::Stopped)
-    ));
-    drop(occupied);
+    local_control_lifecycle(&sent, address).await;
 
     let (left, right) = tokio::join!(
         ApplicationLifecycle::start(config(
@@ -575,4 +558,104 @@ async fn static_apis_restart_without_crossing_application_lifetimes() {
     .unwrap();
     app.shutdown().await.unwrap();
     stopped().await;
+}
+
+#[test]
+fn legacy_profile_keeps_local_control_enabled() {
+    let profile = neuromita::settings::AppSettings::initial_profile();
+    let mut value = serde_json::to_value(&profile).unwrap();
+    value
+        .as_object_mut()
+        .unwrap()
+        .remove("local_control")
+        .unwrap();
+    let loaded: neuromita::settings::AppSettings = serde_json::from_value(value).unwrap();
+    assert!(loaded.local_control.enabled);
+    assert_eq!(loaded.mcp, profile.mcp);
+}
+
+async fn local_control_lifecycle(sent: &mpsc::UnboundedSender<Call>, ephemeral: SocketAddr) {
+    let storage = Storage::new();
+    let occupied = TcpListener::bind(ephemeral).await.unwrap();
+    let listen = occupied.local_addr().unwrap();
+    let make_config = |source| {
+        let mut settings = config("local-control", sent, &storage, source, listen);
+        settings.game_link = Some(neuromita::game_link::GameLinkConfig::new(ephemeral));
+        settings
+    };
+    let app = ApplicationLifecycle::start(make_config(initial()))
+        .await
+        .unwrap();
+    let settings = &app.presenter().settings;
+    let failed = app.server().snapshot();
+    assert!(failed.enabled);
+    assert!(!failed.running);
+    assert_eq!(failed.bound_address, None);
+    assert!(failed.last_error.is_some());
+    let game_address = app.game_link().unwrap().address();
+    TcpStream::connect(game_address).await.unwrap();
+
+    let mut status = app.server().observe();
+    settings.set_local_control_enabled(false).await.unwrap();
+    timeout(
+        Duration::from_secs(5),
+        status.wait_for(|state| !state.enabled),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    drop(occupied);
+    settings.set_local_control_enabled(true).await.unwrap();
+    let running = timeout(
+        Duration::from_secs(5),
+        status.wait_for(|state| state.running),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(running.bound_address, Some(listen));
+    assert!(running.last_error.is_none());
+    drop(running);
+
+    let mut local_client = BufReader::new(TcpStream::connect(listen).await.unwrap());
+    let mut line = String::new();
+    assert_ne!(
+        timeout(Duration::from_secs(5), local_client.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    settings.set_local_control_enabled(false).await.unwrap();
+    timeout(
+        Duration::from_secs(5),
+        status.wait_for(|state| !state.enabled),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(TcpStream::connect(listen).await.is_err());
+    timeout(Duration::from_secs(5), async {
+        while local_client.read_line(&mut line).await.unwrap() != 0 {
+            line.clear();
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(app.game_link().unwrap().address(), game_address);
+    TcpStream::connect(game_address).await.unwrap();
+    app.shutdown().await.unwrap();
+
+    let restarted = ApplicationLifecycle::start(make_config(SettingsSource::Stored))
+        .await
+        .unwrap();
+    let disabled = restarted.server().snapshot();
+    assert!(!disabled.enabled);
+    assert!(!disabled.running);
+    assert_eq!(disabled.bound_address, None);
+    assert!(disabled.last_error.is_none());
+    TcpStream::connect(restarted.game_link().unwrap().address())
+        .await
+        .unwrap();
+    restarted.shutdown().await.unwrap();
 }

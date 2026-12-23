@@ -107,6 +107,7 @@ pub struct State {
     pub preview: bool,
     pub locale: LocaleId,
     pub catalog: Localizer,
+    pub(super) game_folder: super::game_folder::GameFolder,
     pub(super) translations: super::translations::TranslationsFolder,
     pub pending_language: Option<LocaleId>,
     pub launcher: Option<LauncherUpdate>,
@@ -117,6 +118,7 @@ pub struct State {
     navigation_epoch: u64,
     ptt: super::ptt_hold::Hold<Command, neuromita::audio::controller::SpeechSessionStamp>,
     pub settings: Option<Arc<SettingsSnapshot>>,
+    pub(super) local_control: Option<Arc<neuromita::server::ServerSnapshot>>,
     // Rune's startup passes State by value through several frames on the main thread.
     pub(super) profile_ui: profile::ProfileUi,
     pub settings_ui: Box<super::settings_state::SettingsUi>,
@@ -160,6 +162,7 @@ pub struct State {
     pub onboarding: StartupState,
     guide: guide::GuideUi,
     explicit_language: bool,
+    auto_detect_game: bool,
     config: Option<LiveConfig>,
     handle: Option<AppHandle<State>>,
     runtime: Option<DesktopRuntime>,
@@ -229,6 +232,7 @@ impl State {
             navigation_epoch: 0,
             ptt: Default::default(),
             settings: None,
+            local_control: None,
             profile_ui: Default::default(),
             settings_ui: Default::default(),
             numeric_ui: Default::default(),
@@ -267,8 +271,10 @@ impl State {
             error: None,
             onboarding,
             guide: Default::default(),
+            game_folder: Default::default(),
             translations: Default::default(),
             explicit_language: false,
+            auto_detect_game: false,
             config: None,
             handle: None,
             runtime: None,
@@ -295,9 +301,11 @@ impl State {
             onboarding,
         );
         state.explicit_language = options.explicit_language;
+        state.auto_detect_game = options.auto_detect_game;
         state.translations.directory = options.translations_dir;
         state.translations.startup_error = options.translations_error;
         if let (Some(root), Some(launcher)) = (options.data, options.launcher) {
+            state.game_folder = super::game_folder::GameFolder::new(root.path());
             state.config = Some(LiveConfig {
                 data: root.path().to_owned(),
                 launcher,
@@ -472,9 +480,31 @@ impl State {
             Err(e) => self.connection = Connection::Failed(e.to_string()),
         }
         let h = handle.clone();
-        match LauncherController::start(config.launcher.clone(), move |event| {
-            h.update(move |s, _| s.launcher = Some(event))
-        }) {
+        let gallery_handle = handle.clone();
+        let gallery_changed = move |root: Option<std::path::PathBuf>| {
+            if std::env::var_os("NEUROMITA_PHOTO_ROOT").is_some_and(|p| !p.is_empty()) {
+                return;
+            }
+            gallery_handle.update(move |s, _| {
+                let (Some(config), Some(handle)) = (&s.config, s.handle.clone()) else {
+                    return;
+                };
+                if let Some(root) = root {
+                    s.gallery_ui.bind(root.join("Gallery"), Some(handle));
+                } else {
+                    s.gallery_ui.bind_launcher(&config.launcher, handle);
+                }
+                if s.page == Page::Gallery {
+                    s.refresh_resource(Page::Gallery);
+                }
+            })
+        };
+        match LauncherController::start_with_discovery(
+            config.launcher.clone(),
+            self.auto_detect_game,
+            gallery_changed,
+            move |event| h.update(move |s, _| s.launcher = Some(event)),
+        ) {
             Ok(owner) => self.launcher_owner = Some(owner),
             Err(e) => self.error = Some(e.to_string()),
         }
@@ -497,8 +527,7 @@ impl State {
     }
     pub(super) fn bind_resources(&mut self, log: std::path::PathBuf) {
         if let (Some(config), Some(handle)) = (&self.config, self.handle.clone()) {
-            self.gallery_ui
-                .bind(config.launcher.install_root.join("Gallery"), Some(handle));
+            self.gallery_ui.bind_launcher(&config.launcher, handle);
             self.log_ui.bind(log);
             self.refresh_resource(self.page);
         }
@@ -846,6 +875,17 @@ impl State {
 
     fn apply_update(&mut self, update: Update, route: Route) -> bool {
         match update {
+            Update::Connections(next) => {
+                if self.local_control.as_ref().is_some_and(|previous| {
+                    previous.enabled == next.enabled
+                        && previous.running == next.running
+                        && previous.bound_address == next.bound_address
+                        && previous.last_error == next.last_error
+                }) {
+                    return false;
+                }
+                self.local_control = Some(next);
+            }
             Update::Personal(receipt) => {
                 let wrong_mode = self.t(neuromita::localization::i18n(
                     "rune.history.unavailable",
@@ -1062,7 +1102,7 @@ impl State {
             Update::GlobalMaintenance(ticket, result) => {
                 return self.characters_ui.global.finish(ticket, result);
             }
-            Update::Profile(ticket, result) => return self.profile_ui.finish(ticket, result),
+            Update::Profile(ticket, result) => return self.finish_profile(ticket, result),
             Update::SettingsReceipt(ticket, result) => {
                 return self.finish_settings_edit(ticket, result);
             }
@@ -1293,6 +1333,9 @@ impl State {
                     }
                 }
                 return self.mount().page() == Some(Page::Sandbox);
+            }
+            Update::ReplyText(ticket, event, result) => {
+                return self.receive_message_reply(ticket, event, result);
             }
             Update::DiagnosticView(o, ticket, view) => {
                 if !self.accepts(o) || self.mount().page() != Some(Page::Sandbox) {
@@ -5387,11 +5430,11 @@ mod api_acceptance {
         rt.settle_all();
         rt.frame(0.016);
         let mut screenshots = Screenshots::new();
-        assert!(rt.find("diagnostic-group-Context").is_some());
+        assert!(rt.find("diagnostic-group-5").is_some());
         screenshots.capture(&mut rt, "diagnostic-fixture-overview");
-        tap(&mut rt, "diagnostic-group-Context");
+        tap(&mut rt, "diagnostic-group-5");
         assert!(rt.find("diagnostic-block-11").is_none());
-        tap(&mut rt, "diagnostic-group-Context");
+        tap(&mut rt, "diagnostic-group-5");
         assert!(rt.find("diagnostic-block-11").is_some());
         tap_select_option(&mut rt, "diagnostic-block-11");
         rt.key(rune::KeyEvent {
@@ -6669,7 +6712,10 @@ mod api_acceptance {
         assert!(rt.presented(&body).is_some());
         for kind in ["memory", "graph", "reminder tool result", "schedule"] {
             let key = format!("sandbox-effect-{}-{kind}", reply_id.0);
-            assert!(rt.presented(&key).is_some(), "missing {key}");
+            assert!(
+                rt.presented(&key).is_none(),
+                "internal effect exposed as a model response: {key}"
+            );
         }
         let avatar = format!("sandbox-avatar-{}", reply_id.0);
         for viewport in [(1440.0, 900.0), (1120.0, 680.0)] {
@@ -6698,16 +6744,15 @@ mod api_acceptance {
             true
         });
         screenshots.capture_at(&mut rt, "sandbox-messages-json", Some(&disclosure));
-        let json_key = format!("sandbox-structured-json-{}", reply_id.0);
         let changes_key = format!("sandbox-structured-changes-{}", reply_id.0);
         rt.frame(0.016);
-        assert!(rt.presented(&json_key).is_some());
-        assert!(rt.presented(&changes_key).is_some());
+        assert!(rt.presented(&body).is_some());
+        assert!(rt.presented(&changes_key).is_none());
         rt.update_if(|s, _| {
             s.locale = neuromita::localization::LocaleId::english();
             true
         });
-        screenshots.capture_at(&mut rt, "sandbox-messages-json-en", Some(&json_key));
+        screenshots.capture_at(&mut rt, "sandbox-messages-json-en", Some(&body));
         rt.update_if(move |s, _| {
             s.chat.conversation_fixture().edit_snapshot(|snapshot| {
                 snapshot.messages = saved;
@@ -9174,6 +9219,53 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
     }
 
     #[test]
+    fn dialogue_settings_appear_in_their_sections_in_a_narrow_window() {
+        use super::super::settings_state::Tab;
+        use neuromita::{localization::LocaleId, settings::SettingsArea};
+
+        for (locale, title) in [("ru", "Ролевой режим"), ("en", "Roleplay mode")] {
+            let mut state = State::fixture();
+            state.settings = Some(super::super::settings_state::fixture());
+            state.locale = LocaleId::new(locale).unwrap();
+            state.navigate(Page::Settings);
+            state.select_settings_tab(Tab::Section(SettingsArea::Games));
+            state.set_settings_section_open("game-dialogues", true);
+            let mut rt = Runtime::new(
+                state,
+                super::super::view,
+                (1120.0, 680.0),
+                Env::new(true, 1.0),
+            );
+            rt.frame(0.016);
+            rt.settle_all();
+            rt.frame(0.016);
+            assert!(rt.find("dialogue-automatic").is_some());
+            assert!(rt.find("game-master").is_some());
+            for key in [
+                "roleplay-full",
+                "retry-attempts-up",
+                "current-gap",
+                "image-description",
+            ] {
+                assert!(rt.find(key).is_none(), "{key} is still in Dialogues");
+            }
+
+            tap_select_option(&mut rt, "settings-section-game-roleplay");
+            assert!(rt.a11y_json().contains(title));
+            let (card, _) = rt.presented("settings-group-game-roleplay").unwrap();
+            for key in [
+                "roleplay-off",
+                "roleplay-subtle",
+                "roleplay-expressive",
+                "roleplay-full",
+            ] {
+                let (button, _) = rt.presented(key).unwrap();
+                assert!(button[0] >= card[0] && button[0] + button[2] <= card[0] + card[2]);
+            }
+        }
+    }
+
+    #[test]
     fn dialogue_settings_controls_update_and_persist() {
         use neuromita::settings::{DialogueSettings, SettingsArea};
         let _exclusive = crate::CORE_TEST_MUTEX.blocking_lock();
@@ -9182,27 +9274,23 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         std::fs::create_dir(&profile.0).unwrap();
         let (mut rt, rx) = open(&profile);
         wait_for(&mut rt, &rx, |s| s.standard_editable());
-        rt.update_if(|s, _| {
-            s.select_settings_tab(super::super::settings_state::Tab::Section(
-                SettingsArea::Games,
-            ));
-            true
-        });
-        rt.frame(0.016);
-        rt.settle_all();
-        rt.frame(0.016);
-        fn click(rt: &mut Runtime<State>, key: &str) {
-            let target = key.to_owned();
-            rt.update_if(move |_, tx| {
-                tx.scroll_into_view(&target);
+        use super::super::settings_state::Tab;
+        rt.set_viewport((1120.0, 680.0), 1.0);
+        fn open_section(rt: &mut Runtime<State>, area: SettingsArea, key: &str) {
+            rt.update_if(|s, _| {
+                s.select_settings_tab(Tab::Section(area));
                 true
             });
             rt.frame(0.016);
             rt.settle_all();
             rt.frame(0.016);
-            tap(rt, key);
+            tap_select_option(rt, key);
         }
-        click(&mut rt, "settings-section-game-dialogues");
+        open_section(
+            &mut rt,
+            SettingsArea::Games,
+            "settings-section-game-roleplay",
+        );
         use neuromita::settings::RoleplayMode;
         assert_eq!(
             rt.state
@@ -9220,7 +9308,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
             ("roleplay-off", RoleplayMode::Off),
             ("roleplay-full", RoleplayMode::Full),
         ] {
-            click(&mut rt, key);
+            tap_select_option(&mut rt, key);
             wait_for(&mut rt, &rx, |s| {
                 s.standard_editable()
                     && s.settings.as_ref().is_some_and(|v| {
@@ -9231,12 +9319,17 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         }
         let mut screenshots = Screenshots::new();
         screenshots.capture_at(&mut rt, "roleplay-settings", Some("roleplay-full"));
-        click(&mut rt, "dialogue-rounds-up");
+        open_section(
+            &mut rt,
+            SettingsArea::Games,
+            "settings-section-game-dialogues",
+        );
+        tap_select_option(&mut rt, "dialogue-rounds-up");
         wait_for(&mut rt, &rx, |s| {
             s.standard_editable()
                 && s.settings.as_ref().unwrap().values.dialogue.minimum_rounds == 2
         });
-        click(&mut rt, "dialogue-chain-turns-up");
+        tap_select_option(&mut rt, "dialogue-chain-turns-up");
         wait_for(&mut rt, &rx, |s| {
             s.standard_editable()
                 && s.settings
@@ -9247,7 +9340,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
                     .maximum_chain_turns
                     == 25
         });
-        click(&mut rt, "dialogue-automatic");
+        tap_select_option(&mut rt, "dialogue-automatic");
         wait_for(&mut rt, &rx, |s| {
             s.standard_editable() && !s.settings.as_ref().unwrap().values.dialogue.automatic
         });
@@ -9268,7 +9361,12 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
                 .dialogue
                 .image_inline_description
         );
-        click(&mut rt, "current-gap");
+        open_section(
+            &mut rt,
+            SettingsArea::Models,
+            "settings-section-models-history-context",
+        );
+        tap_select_option(&mut rt, "current-gap");
         wait_for(&mut rt, &rx, |s| {
             s.standard_editable()
                 && !s
@@ -9280,7 +9378,36 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
                     .timing
                     .current_gap
         });
-        click(&mut rt, "retry-attempts-up");
+        tap_select_option(&mut rt, "history-gap-minutes-up");
+        wait_for(&mut rt, &rx, |s| {
+            s.standard_editable()
+                && s.settings
+                    .as_ref()
+                    .unwrap()
+                    .values
+                    .dialogue
+                    .timing
+                    .minimum_minutes
+                    == 61
+        });
+        tap_select_option(&mut rt, "history-gaps");
+        wait_for(&mut rt, &rx, |s| {
+            s.standard_editable()
+                && !s
+                    .settings
+                    .as_ref()
+                    .unwrap()
+                    .values
+                    .dialogue
+                    .timing
+                    .history_markers
+        });
+        open_section(
+            &mut rt,
+            SettingsArea::Models,
+            "settings-section-models-generation",
+        );
+        tap_select_option(&mut rt, "retry-attempts-up");
         wait_for(&mut rt, &rx, |s| {
             s.standard_editable()
                 && s.settings
@@ -9292,7 +9419,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
                     .attempts
                     == 1
         });
-        click(&mut rt, "fixed-retry-delay");
+        tap_select_option(&mut rt, "fixed-retry-delay");
         wait_for(&mut rt, &rx, |s| {
             s.standard_editable()
                 && s.settings
@@ -9303,7 +9430,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
                     .retries
                     .fixed_delay
         });
-        click(&mut rt, "retry-delay-down");
+        tap_select_option(&mut rt, "retry-delay-down");
         wait_for(&mut rt, &rx, |s| {
             s.standard_editable()
                 && s.settings
@@ -9315,7 +9442,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
                     .delay_ms
                     == 199
         });
-        click(&mut rt, "retry-maximum-up");
+        tap_select_option(&mut rt, "retry-maximum-up");
         wait_for(&mut rt, &rx, |s| {
             s.standard_editable()
                 && s.settings
@@ -9328,31 +9455,12 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
                     == 120_001
         });
         screenshots.capture_at(&mut rt, "dialogue-retries", Some("fixed-retry-delay"));
-        click(&mut rt, "history-gap-minutes-up");
-        wait_for(&mut rt, &rx, |s| {
-            s.standard_editable()
-                && s.settings
-                    .as_ref()
-                    .unwrap()
-                    .values
-                    .dialogue
-                    .timing
-                    .minimum_minutes
-                    == 61
-        });
-        click(&mut rt, "history-gaps");
-        wait_for(&mut rt, &rx, |s| {
-            s.standard_editable()
-                && !s
-                    .settings
-                    .as_ref()
-                    .unwrap()
-                    .values
-                    .dialogue
-                    .timing
-                    .history_markers
-        });
-        click(&mut rt, "image-description");
+        open_section(
+            &mut rt,
+            SettingsArea::Images,
+            "settings-section-images-vision",
+        );
+        tap_select_option(&mut rt, "image-description");
         wait_for(&mut rt, &rx, |s| {
             s.standard_editable()
                 && s.settings.as_ref().is_some_and(|v| {
@@ -9361,11 +9469,11 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
                 })
         });
         assert!(!rt.state.standard_number_enabled(Number::QualityStep));
-        click(&mut rt, "image-quality-enabled");
+        tap_select_option(&mut rt, "image-quality-enabled");
         wait_for(&mut rt, &rx, |s| {
             s.standard_number_enabled(Number::QualityStep)
         });
-        click(&mut rt, "image-quality-percentage");
+        tap_select_option(&mut rt, "image-quality-percentage");
         wait_for(&mut rt, &rx, |s| {
             s.standard_editable()
                 && s.settings
@@ -9376,7 +9484,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
                     .image_quality
                     .percentage
         });
-        click(&mut rt, "image-quality-step-up");
+        tap_select_option(&mut rt, "image-quality-step-up");
         wait_for(&mut rt, &rx, |s| {
             s.standard_editable()
                 && s.settings
@@ -9388,7 +9496,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
                     .step
                     == 6
         });
-        click(&mut rt, "image-detail-detailed");
+        tap_select_option(&mut rt, "image-detail-detailed");
         wait_for(&mut rt, &rx, |s| {
             s.standard_editable()
                 && s.settings.as_ref().is_some_and(|v| {
@@ -9397,7 +9505,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
                         && v.persisted_revision == Some(v.revision)
                 })
         });
-        click(&mut rt, "history-image-keep-recent-down");
+        tap_select_option(&mut rt, "history-image-keep-recent-down");
         wait_for(&mut rt, &rx, |s| {
             s.standard_editable()
                 && s.settings.as_ref().is_some_and(|v| {
@@ -9405,11 +9513,18 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
                         && v.persisted_revision == Some(v.revision)
                 })
         });
-        click(&mut rt, "game-master");
+        rt.update_if(|s, _| {
+            s.select_settings_tab(Tab::Section(SettingsArea::Games));
+            true
+        });
+        rt.frame(0.016);
+        rt.settle_all();
+        rt.frame(0.016);
+        tap_select_option(&mut rt, "game-master");
         wait_for(&mut rt, &rx, |s| {
             s.standard_number_enabled(Number::GameMasterRepeat)
         });
-        click(&mut rt, "game-master-repeat-up");
+        tap_select_option(&mut rt, "game-master-repeat-up");
         wait_for(&mut rt, &rx, |s| {
             s.standard_editable()
                 && s.settings
@@ -9420,7 +9535,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
                     .game_master_repeat
                     == 3
         });
-        click(&mut rt, "dialogue-continuations-down");
+        tap_select_option(&mut rt, "dialogue-continuations-down");
         let expected = DialogueSettings {
             retries: neuromita::settings::DialogueRetries {
                 attempts: 1,

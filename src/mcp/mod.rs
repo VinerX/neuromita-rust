@@ -30,7 +30,7 @@ pub struct McpRuntime {
 
 impl McpRuntime {
     pub(crate) fn start(
-        core: std::net::SocketAddr,
+        mut local_control: watch::Receiver<Arc<crate::server::ServerSnapshot>>,
         diagnostic_key: uuid::Uuid,
         mut settings: watch::Receiver<Arc<crate::settings::SettingsSnapshot>>,
         stop: CancellationToken,
@@ -46,7 +46,14 @@ impl McpRuntime {
             )> = None;
             loop {
                 let configured = settings.borrow_and_update().values.mcp.clone();
-                if current.as_ref() != Some(&configured) {
+                let core = {
+                    let state = local_control.borrow_and_update();
+                    state.bound_address.filter(|_| state.running)
+                };
+                if !current
+                    .as_ref()
+                    .is_some_and(|(previous, address)| previous == &configured && *address == core)
+                {
                     if let Some((cancel, task)) = listener_task.take() {
                         cancel.cancel();
                         let _ = task.await;
@@ -55,7 +62,7 @@ impl McpRuntime {
                         endpoint: configured.endpoint.clone(),
                         ..Default::default()
                     };
-                    if configured.enabled {
+                    if let Some(core) = core.filter(|_| configured.enabled) {
                         match configured.address() {
                             Ok((address, path)) => match TcpListener::bind(address).await {
                                 Ok(listener) => {
@@ -78,13 +85,16 @@ impl McpRuntime {
                             },
                             Err(error) => state.error = Some(error.to_string()),
                         }
+                    } else if configured.enabled {
+                        state.error = Some("LocalControl listener unavailable".into());
                     }
                     send.send_replace(state);
-                    current = Some(configured.clone());
+                    current = Some((configured.clone(), core));
                 }
                 tokio::select! {
                     _ = token.cancelled() => break,
                     changed = settings.changed() => if changed.is_err() { break; },
+                    changed = local_control.changed() => if changed.is_err() { break; },
                     outcome = async { match listener_task.as_mut() {
                         Some((_, task)) => task.await,
                         None => std::future::pending().await,

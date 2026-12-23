@@ -10,6 +10,95 @@ use tokio::sync::broadcast;
 use super::{record::AdmittedConfiguration, *};
 use crate::timeline::selection::TimelineAdmission;
 
+/// Read-only projection of the redacted model answer in an exact request archive.
+#[derive(Clone, Default)]
+pub(crate) struct ReplyArchive(Option<PathBuf>);
+
+impl ReplyArchive {
+    pub(crate) fn formatted_answer(&self, id: RequestId, compact: bool) -> Option<String> {
+        self.answer(id).map(|answer| format_answer(answer, compact))
+    }
+
+    fn answer(&self, id: RequestId) -> Option<String> {
+        #[derive(serde::Deserialize)]
+        struct Identity {
+            id: uuid::Uuid,
+        }
+        #[derive(serde::Deserialize)]
+        struct Response {
+            complete: bool,
+            answer_text: Option<BoundedText>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Entry {
+            schema_version: u32,
+            request: Identity,
+            provider_response: Option<Response>,
+        }
+        let bytes = std::fs::read(self.0.as_ref()?.join(format!("{id}.json"))).ok()?;
+        let entry: Entry = serde_json::from_slice(&bytes).ok()?;
+        if entry.request.id != id.0
+            || entry.schema_version != diagnostics::DIAGNOSTIC_SCHEMA_VERSION
+        {
+            return None;
+        }
+        let response = entry.provider_response?;
+        let answer = response.answer_text?;
+        (response.complete && !answer.truncated && !answer.text.trim().is_empty())
+            .then_some(answer.text)
+    }
+}
+
+fn format_answer(answer: String, compact: bool) -> String {
+    if serde_json::from_str::<serde_json::Value>(&answer).is_err() {
+        return answer;
+    }
+    // Preserve key order, duplicate keys, numeric literals and string escapes.
+    let mut formatted = String::new();
+    let mut depth = 0usize;
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut previous = None;
+    for ch in answer.chars() {
+        if quoted {
+            formatted.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                quoted = false;
+            }
+            continue;
+        }
+        if ch.is_ascii_whitespace() {
+            continue;
+        }
+        let closing = matches!(ch, '}' | ']');
+        let after_open = matches!(previous, Some('{' | '['));
+        if closing {
+            depth -= 1;
+        }
+        if compact && (depth > 1 || (closing && depth == 1)) {
+            if previous == Some(',') {
+                formatted.push(' ');
+            }
+        } else if (closing != after_open) || previous == Some(',') {
+            formatted.push('\n');
+            formatted.extend(std::iter::repeat_n(' ', depth * 2));
+        }
+        formatted.push(ch);
+        match ch {
+            '{' | '[' => depth += 1,
+            ':' => formatted.push(' '),
+            '"' => quoted = true,
+            _ => {}
+        }
+        previous = Some(ch);
+    }
+    formatted
+}
+
 pub(crate) struct RequestRegistry {
     inner: Arc<RegistryInner>,
 }
@@ -341,6 +430,10 @@ impl RequestRegistry {
             DiagnosticsLookup::Expired { .. } | DiagnosticsLookup::Missing => None,
         }
     }
+    pub(crate) fn reply_archive(&self) -> ReplyArchive {
+        ReplyArchive(self.inner.diagnostic_archive.clone())
+    }
+
     pub(crate) fn diagnostic_view(&self, id: RequestId) -> Option<DiagnosticView> {
         self.inner
             .archived_view(id)
@@ -496,6 +589,24 @@ fn test_configuration() -> AdmittedConfiguration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn formats_only_the_model_answer() {
+        assert_eq!(
+            format_answer(r#"{"x":[1]}"#.into(), false),
+            "{\n  \"x\": [\n    1\n  ]\n}"
+        );
+        let source = r#"{"z":1e+07,"a":"a,b","z":[]}"#;
+        assert_eq!(
+            format_answer(source.into(), false),
+            "{\n  \"z\": 1e+07,\n  \"a\": \"a,b\",\n  \"z\": []\n}"
+        );
+        assert_eq!(format_answer("plain answer".into(), true), "plain answer");
+        assert_eq!(
+            format_answer(r#"{"x":[1e+07,"a,b",{"k":true}]}"#.into(), true),
+            "{\n  \"x\": [1e+07, \"a,b\", {\"k\": true}]\n}"
+        );
+    }
+
     use crate::{
         character::CharacterId,
         identity::EventId,
@@ -703,6 +814,18 @@ mod tests {
             RequestRegistry::with_archive(4, DiagnosticsLimits::default(), Some(root.clone()));
         let archived = reopened.diagnostic_view(request).unwrap();
         assert_eq!(archived.request.id, request.0);
+        assert_eq!(
+            reopened.reply_archive().answer(request).as_deref(),
+            Some(answer.text.as_str())
+        );
+        let other = RequestId::new();
+        std::fs::copy(
+            root.join(format!("{request}.json")),
+            root.join(format!("{other}.json")),
+        )
+        .unwrap();
+        assert!(reopened.reply_archive().answer(other).is_none());
+        assert!(ReplyArchive::default().answer(request).is_none());
         assert!(archived.complete);
         assert!(
             matches!(archived.outcome, Some(DiagnosticOutcome::Success { event_id }) if event_id == event.0)

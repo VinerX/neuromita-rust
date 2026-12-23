@@ -217,6 +217,16 @@ impl TelegramFeature {
             self.field_mut(field).replace_text(value);
         }
     }
+    pub fn import_credentials(
+        &mut self,
+        values: neuromita::settings::python_providers::TelegramCredentials,
+    ) {
+        self.close_secret_fields();
+        self.set(Field::ApiId, values.api_id);
+        self.set(Field::Hash, values.api_hash);
+        self.set(Field::Phone, values.phone);
+    }
+
     pub fn close_secret_fields(&mut self) {
         self.advance();
         for (field, secret) in &mut self.secrets {

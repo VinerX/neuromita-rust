@@ -503,64 +503,128 @@ impl CapturePreview {
 
 /// The personal chat has no access to the game selection, administrative actions or media.
 #[derive(Clone)]
-pub struct PersonalSandboxPresenter(pub(crate) ConversationPresenter);
+pub struct PersonalSandboxPresenter {
+    conversation: ConversationPresenter,
+    turn: Arc<tokio::sync::Semaphore>,
+}
 
 impl PersonalSandboxPresenter {
+    pub(crate) fn new(conversation: ConversationPresenter) -> Self {
+        Self {
+            conversation,
+            turn: Arc::new(tokio::sync::Semaphore::new(1)),
+        }
+    }
+
     pub fn characters(&self) -> &'static [CharacterId] {
-        self.0.characters()
+        self.conversation.characters()
     }
 
     pub fn current_fence(&self) -> Result<TimelineFence, String> {
-        self.0.current_fence()
+        self.conversation.current_fence()
     }
 
     pub async fn snapshot(
         &self,
-        character: CharacterId,
+        roster: super::ChatRoster,
     ) -> Result<ConversationSnapshot, ConversationError> {
         #[cfg(feature = "sqlite-system")]
-        self.0
+        self.conversation
             .timeline
             .lock()
             .map_err(|_| ConversationError::TimelineUnavailable)?
             .refresh_persistent_timeline(None)?;
-        self.0.snapshot(character).await
+        let character = roster.members().next().expect("nonempty roster");
+        if !roster.is_group() {
+            return self.conversation.snapshot(character).await;
+        }
+        let scope = super::ChatScope {
+            selection: super::ChatSelection {
+                character,
+                revision: 0,
+            },
+            roster,
+        };
+        let mut snapshot = self.conversation.snapshot_scope(scope, None).await?;
+        snapshot.messages = Arc::new(
+            snapshot
+                .messages
+                .iter()
+                .filter(|message| roster.matches_message(message))
+                .cloned()
+                .collect(),
+        );
+        snapshot.latest_usage = self
+            .conversation
+            .latest_visible_usage(snapshot.messages.iter().map(Arc::as_ref));
+        Ok(snapshot)
     }
 
-    pub fn reply(
+    /// The first admission commits the only player event for the whole turn.
+    /// The queue continues in roster order while the returned future observes completion.
+    pub fn start_reply<F: Fn(&RequestHandle) + Send + 'static>(
         &self,
-        character: CharacterId,
+        roster: super::ChatRoster,
         text: String,
-    ) -> Result<RequestHandle, PresenterError> {
-        use crate::request::{SubmitError, UserInput};
-        use crate::timeline::conversation::{
-            ConversationAudience, ConversationMessage, ConversationSpeaker,
-        };
+        on_request: F,
+    ) -> Result<impl Future<Output = Result<(), String>> + use<F>, String> {
+        use crate::request::{RequestOutcome, RequestState, UserInput};
+        use crate::timeline::conversation::{ConversationMessage, ConversationSpeaker};
 
-        let input = UserInput::new(text)?;
+        let permit = self
+            .turn
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| "Previous sandbox turn is still finishing")?;
+        let input = UserInput::new(text).map_err(|error| error.to_string())?;
+        let mut members = roster.members();
+        let first = members.next().expect("nonempty roster");
         let mut message = ConversationMessage::new(
             input.event_id().0.to_string(),
             ConversationSpeaker::Player,
             serde_json::json!(input.text().as_ref()),
-            [character],
+            roster.members(),
         );
         message.id = input.event_id();
-        message.audience = ConversationAudience::player_to(character);
-        let fence = {
-            let timeline = self
-                .0
-                .timeline
-                .lock()
-                .map_err(|_| SubmitError::TimelineUnavailable)?;
-            timeline
-                .assert_sandbox_write()
-                .map_err(|_| SubmitError::StaleTimeline)?;
-            TimelineFence {
-                at: timeline.anchor(),
-                selection: timeline.selection(),
+        message.audience = roster.audience(ConversationSpeaker::Player);
+        let fence = self.current_fence()?;
+        let handle = self
+            .conversation
+            .chat
+            .reply_with_group_message(first, message, roster, fence)
+            .map_err(|error| error.to_string())?;
+        let conversation = self.conversation.clone();
+        let turn = tokio::spawn(async move {
+            let _permit = permit;
+            let mut handle = handle;
+            loop {
+                on_request(&handle);
+                let snapshot = handle.wait().await.map_err(|error| error.to_string())?;
+                match &snapshot.state {
+                    _ if snapshot.durable_resolution.is_some() => {}
+                    RequestState::Finished(
+                        RequestOutcome::Success(_) | RequestOutcome::VoiceGenerationFailed { .. },
+                    ) => {}
+                    RequestState::Finished(RequestOutcome::TextGenerationFailed(error)) => {
+                        return Err(error.to_string());
+                    }
+                    RequestState::Finished(RequestOutcome::InternalError(error)) => {
+                        return Err(error.to_string());
+                    }
+                    _ => return Err("Request cancelled".into()),
+                }
+                let Some(speaker) = members.next() else {
+                    return Ok(());
+                };
+                handle = conversation.reply_to_group_input(
+                    speaker,
+                    input.event_id(),
+                    roster,
+                    fence.selection,
+                )?;
             }
-        };
-        self.0.chat.reply_with_message(character, message, fence)
+        });
+        Ok(async move { turn.await.map_err(|error| error.to_string())? })
     }
 }
 
@@ -1157,6 +1221,22 @@ impl ConversationPresenter {
                 selection,
             },
         ))
+    }
+
+    pub(super) fn reply_to_group_input(
+        &self,
+        speaker: CharacterId,
+        input: crate::identity::EventId,
+        roster: super::ChatRoster,
+        timeline: TimelineSelection,
+    ) -> Result<RequestHandle, String> {
+        let fence = self.current_fence()?;
+        if fence.selection != timeline {
+            return Err("Timeline selection changed during group turn".into());
+        }
+        self.chat
+            .reply_in_group(speaker, input, roster, fence)
+            .map_err(|error| error.to_string())
     }
 
     pub(crate) fn group_retry_plan(

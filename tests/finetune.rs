@@ -745,10 +745,20 @@ async fn actual_wire_request_and_prevalidation_response_are_captured() {
         .unwrap();
     let call = next(&mut calls).await;
     assert!(call.path.contains(":generateContent?key=fixture-secret "));
+    let actual_contents = call.body["contents"].clone();
+    assert_eq!(actual_contents[0]["role"], "user");
     assert_eq!(
-        call.body["contents"].as_array().unwrap().last().unwrap()["parts"][0]["text"],
+        actual_contents[0]["parts"][0]["text"],
         "actual wire request"
     );
+    assert_eq!(
+        actual_contents
+            .to_string()
+            .matches("actual wire request")
+            .count(),
+        1
+    );
+    assert!(actual_contents.to_string().contains("[Current State]"));
     assert!(
         (call.body["generationConfig"]["temperature"]
             .as_f64()
@@ -811,17 +821,23 @@ async fn actual_wire_request_and_prevalidation_response_are_captured() {
     );
     let payload: Value =
         serde_json::from_str(captured.request_payload.as_deref().unwrap()).unwrap();
-    assert_eq!(
-        payload["contents"].as_array().unwrap().last().unwrap()["parts"][0]["text"],
-        "actual wire request"
-    );
+    assert_eq!(payload["contents"], actual_contents);
     assert!((captured.temperature.unwrap() - 0.4).abs() < 1e-6);
     assert_eq!(captured.max_tokens, Some(256));
     assert_eq!(captured.usage.as_ref().unwrap()["total_tokens"], 12);
-    assert_eq!(
-        captured.messages.last().unwrap().content.flatten().text,
-        "actual wire request"
-    );
+    let saved_turn: Vec<_> = captured
+        .messages
+        .iter()
+        .filter(|message| message.role != MessageRole::System)
+        .map(|message| message.content.flatten().text)
+        .collect();
+    let wire_turn: Vec<_> = actual_contents
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|message| message["parts"][0]["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(saved_turn, wire_turn);
     assert!(
         !captured
             .request_payload

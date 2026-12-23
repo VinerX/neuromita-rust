@@ -222,6 +222,7 @@ pub fn game(s: &State, v: &AppSettings) -> El {
             .child(button(s,"game-chess-open",local(s,"Шахматы","Chess"),s.engine_live()&&s.selection.is_some(),move|s|s.open_game_at(super::super::game_windows::Kind::Chess,game_binding,selection)))
             .child(button(s,"sea-open",local(s,"Морской бой","Sea Battle"),s.engine_live()&&s.selection.is_some(),move|s|s.open_game_at(super::super::game_windows::Kind::SeaBattle,game_binding,selection))));
     col().w_full().gap(12.0)
+        .child(super::super::game_folder::view(s))
         .child(section(
             s, "game-mod", s.t(strings::settings_game_mod()),
             s.t(strings::settings_game_mod_hint()), '\u{f0b0}', true,
@@ -240,31 +241,6 @@ pub fn game(s: &State, v: &AppSettings) -> El {
                     StandardSurface::GameMod, ControlEdit::DesktopWatchAllowed { observed: v.game_link.desktop_watch_allowed }))
         ))
         .child(section(s,"game-dialogues",s.t(i18n("rune.controls.dialogues", "Диалоги")),s.t(i18n("rune.controls.dialogues-help", "Автоматические разговоры персонажей и продолжения.")),'\u{f086}',false,col().gap(8.0)
-            .child(roleplay(s, v.dialogue.roleplay_mode))
-            .child(dialogue_limit(s, v, Number::RetryAttempts, s.t(i18n("rune.controls.retry-attempts", "Попытки на пресет (0 — как в пресете)"))))
-            .child(control_toggle(s, "fixed-retry-delay", s.t(i18n("rune.controls.fixed-retry-delay", "Задать паузу между попытками")), Some(s.t(i18n("rune.controls.fixed-retry-help", "Число попыток включает первый запрос и смену ключей. По умолчанию пауза растёт. Здесь можно задать постоянную паузу. Сервер может попросить подождать дольше, но в пределах лимита и таймаута запроса."))),
-                v.dialogue.retries.fixed_delay, true, StandardSurface::Dialogue,
-                ControlEdit::FixedRetryDelay { observed: v.dialogue.retries.fixed_delay }))
-            .child(if v.dialogue.retries.fixed_delay {
-                col().gap(8.0)
-                    .child(dialogue_limit(s, v, Number::RetryDelay, s.t(i18n("rune.controls.retry-delay", "Пауза между попытками, мс"))))
-                    .child(dialogue_limit(s, v, Number::RetryMaximum, s.t(i18n("rune.controls.retry-maximum", "Максимальная пауза, мс"))))
-            } else { col() })
-            .child(control_toggle(s, "current-gap", s.t(i18n("rune.controls.current-gap", "Время с прошлого сообщения")), Some(s.t(i18n("rune.controls.current-gap-help", "Мита узнает длительность паузы. После получаса она может отреагировать на возвращение игрока."))),
-                v.dialogue.timing.current_gap, true, StandardSurface::Dialogue,
-                ControlEdit::CurrentGap { observed: v.dialogue.timing.current_gap }))
-            .child(control_toggle(s, "history-gaps", s.t(i18n("rune.controls.history-gaps", "Паузы в истории")), Some(s.t(i18n("rune.controls.history-gaps-help", "Перед сообщениями игрока и событиями отмечаются паузы от часа. Ноль отключает отметки."))),
-                v.dialogue.timing.history_markers, true, StandardSurface::Dialogue,
-                ControlEdit::HistoryGaps { observed: v.dialogue.timing.history_markers }))
-            .child(dialogue_limit(s, v, Number::HistoryGapMinutes, s.t(i18n("rune.controls.history-gap-minutes", "Минимальная пауза в минутах"))))
-            .child(control_toggle(s, "image-description", s.t(i18n("rune.controls.image-description", "Описания кадров в истории")),
-                Some(s.t(i18n("rune.controls.image-description-help", "Просить основную модель описать кадр или серию кадров для будущих разговоров. Оригиналы останутся в истории."))),
-                v.dialogue.image_inline_description, true, StandardSurface::Dialogue,
-                ControlEdit::ImageDescription { observed: v.dialogue.image_inline_description }))
-            .child(image_detail(s, v.dialogue.image_description_detail))
-            .child(image_quality(s, v))
-            .child(dialogue_limit(s, v, Number::HistoryImageKeepRecent,
-                s.t(i18n("rune.controls.history-image-keep-recent", "Последних сообщений с кадрами без замены описанием"))))
             .child(control_toggle(s, "game-master", s.t(i18n("rune.controls.game-master", "Режиссёр диалога")), Some(s.t(i18n("rune.controls.game-master-help", "После нескольких ответов Мит игра запрашивает у модели подсказку для персонажей."))), v.dialogue.game_master_enabled, true, StandardSurface::Dialogue, ControlEdit::GameMaster { observed: v.dialogue.game_master_enabled }))
             .child(dialogue_limit(s, v, Number::GameMasterRepeat, s.t(i18n("rune.controls.game-master-repeat", "Ответов Мит между запросами"))))
             .child(control_toggle(s,"dialogue-automatic",s.t(i18n("rune.controls.dialogue-auto", "Автодиалоги между персонажами")),Some(s.t(i18n("rune.controls.dialogue-auto-help", "Разрешать Unity планировать следующие ходы после ответа Миты."))),v.dialogue.automatic,true,StandardSurface::Dialogue,ControlEdit::AutomaticDialogue{observed:v.dialogue.automatic}))
@@ -273,6 +249,15 @@ pub fn game(s: &State, v: &AppSettings) -> El {
             .child(sk::hint(s.t(i18n("rune.controls.rounds-help", "Круг задаёт по одному ходу каждой активной Мите. Прямые обращения между Митами могут добавить ходы. Общий предел включает первый ответ и завершает цепочку даже посреди круга. При 1 следующего автоматического хода нет."))))
             .child(dialogue_limit(s, v, Number::DialogueContinuations, s.t(i18n("rune.controls.dialogue-continuations", "Продолжения одной Миты подряд"))))
             .child(sk::hint(s.t(i18n("rune.controls.continue-help", "В Sandbox продолжения одной реплики считаются отдельно от ходов. 0 отключает продолжения, но другие Миты по-прежнему могут ответить. Выключение автодиалогов не запрещает продолжения."))))))
+        .child(sk::collapsible(
+            s,
+            "game-roleplay",
+            s.t(i18n("rune.controls.game-roleplay", "Ролевой режим")),
+            None,
+            '\u{f5ad}',
+            false,
+            roleplay(s, v.dialogue.roleplay_mode),
+        ))
         .child(section(s,"game-minigames",local(s,"Игры","Games"),local(s,"Включение и выбор доступных мини-игр с Митой.","Enable and choose available minigames with Mita."),'\u{f11b}',true,games))
         .child(section(s,"game-beat",local(s,"Бит-синхронизация","Beat synchronization"),local(s,"Синхронизация покачивания головы Миты с битами музыки.","Synchronize Mita's head movement with music beats."),'\u{f001}',false,beats::view(s,&v.beats)))
 }
@@ -350,12 +335,48 @@ fn tools(s: &State, v: &AppSettings) -> El {
     ))
 }
 
+fn generation_retries(s: &State, v: &AppSettings) -> El {
+    col().w_full().gap(8.0)
+        .child(dialogue_limit(s, v, Number::RetryAttempts, s.t(i18n("rune.controls.retry-attempts", "Попытки на пресет (0 — как в пресете)"))))
+        .child(control_toggle(s, "fixed-retry-delay", s.t(i18n("rune.controls.fixed-retry-delay", "Задать паузу между попытками")), Some(s.t(i18n("rune.controls.fixed-retry-help", "Число попыток включает первый запрос и смену ключей. По умолчанию пауза растёт. Здесь можно задать постоянную паузу. Сервер может попросить подождать дольше, но в пределах лимита и таймаута запроса."))),
+            v.dialogue.retries.fixed_delay, true, StandardSurface::GenerationRetries,
+            ControlEdit::FixedRetryDelay { observed: v.dialogue.retries.fixed_delay }))
+        .children(v.dialogue.retries.fixed_delay.then(|| {
+            col().gap(8.0)
+                .child(dialogue_limit(s, v, Number::RetryDelay, s.t(i18n("rune.controls.retry-delay", "Пауза между попытками, мс"))))
+                .child(dialogue_limit(s, v, Number::RetryMaximum, s.t(i18n("rune.controls.retry-maximum", "Максимальная пауза, мс"))))
+        }))
+}
+
+fn history_timing(s: &State, v: &AppSettings) -> El {
+    col().w_full().gap(8.0)
+        .child(control_toggle(s, "current-gap", s.t(i18n("rune.controls.current-gap", "Время с прошлого сообщения")), Some(s.t(i18n("rune.controls.current-gap-help", "Мита узнает длительность паузы. После получаса она может отреагировать на возвращение игрока."))),
+            v.dialogue.timing.current_gap, true, StandardSurface::HistoryTiming,
+            ControlEdit::CurrentGap { observed: v.dialogue.timing.current_gap }))
+        .child(control_toggle(s, "history-gaps", s.t(i18n("rune.controls.history-gaps", "Паузы в истории")), Some(s.t(i18n("rune.controls.history-gaps-help", "Перед сообщениями игрока и событиями отмечаются паузы от часа. Ноль отключает отметки."))),
+            v.dialogue.timing.history_markers, true, StandardSurface::HistoryTiming,
+            ControlEdit::HistoryGaps { observed: v.dialogue.timing.history_markers }))
+        .child(dialogue_limit(s, v, Number::HistoryGapMinutes, s.t(i18n("rune.controls.history-gap-minutes", "Минимальная пауза в минутах"))))
+}
+
+fn vision_history(s: &State, v: &AppSettings) -> El {
+    col().w_full().gap(8.0)
+        .child(control_toggle(s, "image-description", s.t(i18n("rune.controls.image-description", "Описания кадров в истории")),
+            Some(s.t(i18n("rune.controls.image-description-help", "Просить основную модель описать кадр или серию кадров для будущих разговоров. Оригиналы останутся в истории."))),
+            v.dialogue.image_inline_description, true, StandardSurface::VisionHistory,
+            ControlEdit::ImageDescription { observed: v.dialogue.image_inline_description }))
+        .child(image_detail(s, v.dialogue.image_description_detail))
+        .child(image_quality(s, v))
+        .child(dialogue_limit(s, v, Number::HistoryImageKeepRecent,
+            s.t(i18n("rune.controls.history-image-keep-recent", "Последних сообщений с кадрами без замены описанием"))))
+}
+
 fn image_quality(s: &State, v: &AppSettings) -> El {
     let q = v.dialogue.image_quality;
     let controls = col().w_full().gap(6.0).child(control_toggle(
         s, "image-quality-enabled", s.t(i18n("rune.controls.image-quality-enabled", "Сжимать кадры в истории")),
         Some(s.t(i18n("rune.controls.image-quality-help", "Меняет только копии для модели. Шаг считается по сообщениям от начала окна истории. При нулевом качестве кадр пропускается."))),
-        q.enabled, true, StandardSurface::Dialogue, ControlEdit::ImageQuality { observed: q.enabled },
+        q.enabled, true, StandardSurface::VisionHistory, ControlEdit::ImageQuality { observed: q.enabled },
     ));
     if !q.enabled {
         return controls;
@@ -382,7 +403,7 @@ fn image_quality(s: &State, v: &AppSettings) -> El {
             None,
             q.percentage,
             true,
-            StandardSurface::Dialogue,
+            StandardSurface::VisionHistory,
             ControlEdit::QualityPercentage {
                 observed: q.percentage,
             },
@@ -419,7 +440,7 @@ fn image_quality(s: &State, v: &AppSettings) -> El {
 
 fn image_detail(s: &State, observed: neuromita::settings::ImageDescriptionDetail) -> El {
     use neuromita::settings::ImageDescriptionDetail::*;
-    let stamp = s.standard_stamp(StandardSurface::Dialogue);
+    let stamp = s.standard_stamp(StandardSurface::VisionHistory);
     let options = [
         (
             Brief,
@@ -443,27 +464,31 @@ fn image_detail(s: &State, observed: neuromita::settings::ImageDescriptionDetail
             "rune.controls.image-detail-title",
             "Детализация описаний кадров",
         ))))
-        .child(row().w_full().gap(6.0).children(options.into_iter().map(
-            |(desired, key, title)| {
-                sk::button_enabled(
-                    key,
-                    title,
-                    None,
-                    observed == desired,
-                    s.standard_editable(),
-                    std::convert::identity,
-                )
-                .on_press(move |s: &mut State| {
-                    s.standard_control_at(stamp, ControlEdit::ImageDetail { observed, desired })
-                })
-                .build()
-            },
-        )))
+        .child(
+            row()
+                .w_full()
+                .flex_wrap()
+                .gap(6.0)
+                .children(options.into_iter().map(|(desired, key, title)| {
+                    sk::button_enabled(
+                        key,
+                        title,
+                        None,
+                        observed == desired,
+                        s.standard_editable(),
+                        std::convert::identity,
+                    )
+                    .on_press(move |s: &mut State| {
+                        s.standard_control_at(stamp, ControlEdit::ImageDetail { observed, desired })
+                    })
+                    .build()
+                })),
+        )
 }
 
 fn roleplay(s: &State, observed: neuromita::settings::RoleplayMode) -> El {
     use neuromita::settings::RoleplayMode::*;
-    let stamp = s.standard_stamp(StandardSurface::Dialogue);
+    let stamp = s.standard_stamp(StandardSurface::Roleplay);
     let options = [
         (
             Off,
@@ -492,22 +517,26 @@ fn roleplay(s: &State, observed: neuromita::settings::RoleplayMode) -> El {
             "rune.controls.roleplay",
             "Описание действий в репликах",
         ))))
-        .child(row().w_full().gap(6.0).children(options.into_iter().map(
-            |(desired, key, title)| {
-                sk::button_enabled(
-                    key,
-                    title,
-                    None,
-                    observed == desired,
-                    s.standard_editable(),
-                    std::convert::identity,
-                )
-                .on_press(move |s: &mut State| {
-                    s.standard_control_at(stamp, ControlEdit::Roleplay { observed, desired })
-                })
-                .build()
-            },
-        )))
+        .child(
+            row()
+                .w_full()
+                .flex_wrap()
+                .gap(6.0)
+                .children(options.into_iter().map(|(desired, key, title)| {
+                    sk::button_enabled(
+                        key,
+                        title,
+                        None,
+                        observed == desired,
+                        s.standard_editable(),
+                        std::convert::identity,
+                    )
+                    .on_press(move |s: &mut State| {
+                        s.standard_control_at(stamp, ControlEdit::Roleplay { observed, desired })
+                    })
+                    .build()
+                })),
+        )
         .child(sk::hint(s.t(i18n(
             "rune.controls.roleplay-help",
             "Мита может описывать жесты между звёздочками. Они видны в тексте и не озвучиваются.",
@@ -1037,6 +1066,24 @@ pub fn models(s: &State, v: &AppSettings, layer: &mut Vec<El>) -> El {
         }));
     col().w_full().gap(12.0)
         .child(section(s,"models-request",local(s,"Поведение запросов","Request behavior"),local(s,"Поведение запросов и работа инструментов. Параметры генерации — в API-пресете.","Request behavior and tools. Generation parameters belong to API presets."),'\u{f085}',true,tools(s,v)))
+        .child(sk::collapsible(
+            s,
+            "models-generation",
+            s.t(i18n("rune.controls.models-generation", "Настройки генерации")),
+            Some(s.t(i18n("rune.controls.models-generation-help", "Общие параметры повторных попыток для запросов к модели."))),
+            '\u{f021}',
+            false,
+            generation_retries(s, v),
+        ))
+        .child(sk::collapsible(
+            s,
+            "models-history-context",
+            s.t(i18n("rune.controls.models-history-context", "История и контекст")),
+            Some(s.t(i18n("rune.controls.models-history-context-help", "Отметки о времени и паузах в контексте модели."))),
+            '\u{f017}',
+            false,
+            history_timing(s, v),
+        ))
         .child(section(s, "models-skills", s.t(i18n("rune.controls.skills", "Навыки (Skills)")),
             s.t(i18n("rune.controls.skills-help", "Инструкции для игровых механик текущей сцены.")),
             '\u{f12e}', true, skills(s, &v.tools)))
@@ -1355,6 +1402,18 @@ pub fn images(s: &State, v: &AppSettings, layer: &mut Vec<El>) -> El {
             '\u{f03d}',
             false,
             game_camera,
+        ))
+        .child(sk::collapsible(
+            s,
+            "images-vision",
+            s.t(i18n("rune.controls.images-vision", "Кадры и Vision")),
+            Some(s.t(i18n(
+                "rune.controls.images-vision-help",
+                "Описания кадров и качество изображений из истории для модели.",
+            ))),
+            '\u{f03e}',
+            false,
+            vision_history(s, v),
         ))
         .child(section(
             s,

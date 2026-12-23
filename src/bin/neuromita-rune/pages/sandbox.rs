@@ -10,7 +10,6 @@ mod messages;
 mod participants;
 mod personal;
 mod request_progress;
-mod structured_effects;
 
 use super::super::{
     features::chat::{ChangeKind, ChangePhase},
@@ -53,25 +52,86 @@ const CHAT_WIDTH: f32 = 900.0;
 const MESSAGE_GAP: f32 = 6.0;
 
 fn header_bar(s: &State, layer: &mut Vec<El>) -> El {
-    let model = inspector::model_name(s);
     let stamp = s.chat_surface_stamp();
-    row().key("sandbox-header").w_full().max_w(CHAT_WIDTH).h(44.0).gap(10.0).items_center()
-        .child(row().grow(1.0).min_w(0.0).items_center().gap(8.0)
-            .child(sk::glyph('\u{f0c3}',19.0,SETTINGS_HERO_ICON))
-            .child(label(s.active_chat_mode(),22.0,750.0,TEXT).truncate()))
-        .children(s.game_history_read_only().then(|| label(s.t(i18n("rune.conversation.view-as", "Просмотр")), 12.0, 500.0, MUTED)))
-        .child(inspector::character_choice(s,layer).w(176.0))
-        .child(row().grow(1.0).min_w(0.0).gap(12.0).items_center().justify_end()
-            .child(col().key("sandbox-active-model").grow(1.0).min_w(0.0).gap(2.0).items_end()
-                .child(label(&model,12.0,550.0,MUTED).w_full().truncate().help(model).align(rune::Align::End))
-                .children(token_usage(s)))
-            .child(icon_button("sandbox-request-context", s.t(i18n("rune.conversation.last-context", "Последний ответ в игровой ленте. Для другой реплики нажмите на неё правой кнопкой и выберите «RAG и память».")), '\u{f121}', 36.0, s.sandbox_connected(), false)
-                .on_press(move |s: &mut State| if s.chat_surface_current(stamp) { s.sandbox_diagnostics(); }).build())
-            .child(inspector::trigger(s)))
+    let picker = inspector::character_choice(s, layer);
+    let title = if s.game_history_read_only() {
+        format!(
+            "{} · {}",
+            s.active_chat_mode(),
+            s.t(i18n("rune.conversation.view-as", "Просмотр"))
+        )
+    } else {
+        s.active_chat_mode()
+    };
+    let actions = row().gap(8.0).items_center()
+        .child(icon_button("sandbox-request-context", s.t(i18n("rune.conversation.last-context", "Последний ответ в игровой ленте. Для другой реплики нажмите на неё правой кнопкой и выберите «RAG и память».")), '\u{f121}', 36.0, s.sandbox_connected(), false)
+            .on_press(move |s: &mut State| if s.chat_surface_current(stamp) { s.sandbox_diagnostics(); }).build())
+        .child(inspector::trigger(s));
+    chat_header(
+        s,
+        "sandbox-header",
+        title,
+        picker,
+        s.chat().conversation().snapshot(),
+        actions,
+    )
 }
 
-fn token_usage(s: &State) -> Option<El> {
-    let usage = s.chat().conversation().snapshot()?.latest_usage.as_ref()?;
+fn chat_header(
+    s: &State,
+    key: &'static str,
+    title: String,
+    picker: El,
+    snapshot: Option<&neuromita::presentation::ConversationSnapshot>,
+    actions: El,
+) -> El {
+    let model = inspector::snapshot_model_name(s, snapshot);
+    row()
+        .key(key)
+        .w_full()
+        .max_w(CHAT_WIDTH)
+        .h(44.0)
+        .gap(10.0)
+        .items_center()
+        .child(
+            label(title, 22.0, 750.0, TEXT)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(picker.w(176.0))
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(12.0)
+                .items_center()
+                .justify_end()
+                .child(
+                    col()
+                        .key("sandbox-active-model")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .items_end()
+                        .child(
+                            label(&model, 12.0, 550.0, MUTED)
+                                .w_full()
+                                .truncate()
+                                .help(model)
+                                .align(rune::Align::End),
+                        )
+                        .children(token_usage(s, snapshot)),
+                )
+                .child(actions),
+        )
+}
+
+fn token_usage(
+    s: &State,
+    snapshot: Option<&neuromita::presentation::ConversationSnapshot>,
+) -> Option<El> {
+    let usage = snapshot?.latest_usage.as_ref()?;
     let actual = usage.actual.as_ref();
     let estimate = &usage.estimated;
     let count = |reported: Option<u64>, estimated: u64| {

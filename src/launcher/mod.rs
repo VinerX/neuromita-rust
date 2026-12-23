@@ -4,6 +4,7 @@ mod controller;
 mod discovery;
 mod opener;
 mod process;
+mod registration;
 mod session;
 
 use std::{

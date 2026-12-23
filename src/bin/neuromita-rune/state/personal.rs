@@ -1,6 +1,13 @@
 use super::{Connection, Page, State};
+use crate::desktop::{
+    features::chat::disclosure::{Publication, RosterMenu},
+    sandbox_state::RosterIntent,
+};
 use crate::desktop_common::contracts::{Command, PersonalAction, PersonalReceipt, PersonalTicket};
-use neuromita::{character::CharacterId, presentation::ConversationSnapshot};
+use neuromita::{
+    character::CharacterId,
+    presentation::{ChatRoster, ConversationSnapshot},
+};
 use std::{collections::HashMap, sync::Arc};
 use uuid::Uuid;
 
@@ -8,9 +15,11 @@ use uuid::Uuid;
 pub(in crate::desktop) struct PersonalUi {
     pub active: bool,
     live_hardcore: Option<bool>,
-    selected: Option<CharacterId>,
-    sandbox: HashMap<CharacterId, Thread>,
-    saved: HashMap<CharacterId, Thread>,
+    sandbox_roster: Option<ChatRoster>,
+    saved_character: Option<CharacterId>,
+    sandbox: HashMap<ChatRoster, Thread>,
+    saved: HashMap<ChatRoster, Thread>,
+    pub roster_menu: RosterMenu,
     pub picker: bool,
     playback: tokio_util::sync::CancellationToken,
 }
@@ -47,7 +56,7 @@ impl Thread {
 }
 
 impl PersonalUi {
-    fn threads_mut(&mut self) -> &mut HashMap<CharacterId, Thread> {
+    fn threads_mut(&mut self) -> &mut HashMap<ChatRoster, Thread> {
         if self.live_hardcore == Some(false) {
             &mut self.saved
         } else {
@@ -65,6 +74,7 @@ impl PersonalUi {
 
     pub(super) fn leave_view(&mut self) {
         self.picker = false;
+        self.roster_menu.dismiss();
         self.playback.cancel();
         self.playback = Default::default();
     }
@@ -79,8 +89,16 @@ impl PersonalUi {
         }
     }
 
-    pub fn current(&self) -> Option<(CharacterId, &Thread)> {
-        let id = self.selected?;
+    fn selected(&self) -> Option<ChatRoster> {
+        if self.live_hardcore == Some(false) {
+            self.saved_character.map(ChatRoster::single)
+        } else {
+            self.sandbox_roster
+        }
+    }
+
+    pub fn current(&self) -> Option<(ChatRoster, &Thread)> {
+        let id = self.selected()?;
         let threads = if self.live_hardcore == Some(false) {
             &self.saved
         } else {
@@ -98,23 +116,27 @@ impl PersonalUi {
         } = receipt;
         let saved_hardcore = self
             .saved
-            .get(&ticket.character)
+            .get(&ticket.roster)
             .is_some_and(|t| t.pending.is_some_and(|(id, _)| id == ticket.id));
         let threads = if saved_hardcore {
             &mut self.saved
         } else {
             &mut self.sandbox
         };
-        let Some(thread) = threads.get_mut(&ticket.character) else {
+        let Some(thread) = threads.get_mut(&ticket.roster) else {
             return false;
         };
         let Some((id, sending)) = thread.pending else {
             return false;
         };
         if id != ticket.id
-            || history
-                .as_ref()
-                .is_ok_and(|v| v.character != ticket.character || v.group.is_some())
+            || history.as_ref().is_ok_and(|v| {
+                let roster = v
+                    .group
+                    .as_ref()
+                    .map_or_else(|| ChatRoster::single(v.character), |group| group.roster);
+                roster != ticket.roster || !roster.contains(v.character)
+            })
         {
             return false;
         }
@@ -150,7 +172,7 @@ impl PersonalUi {
         }
         self.active
             && saved_hardcore == self.viewing_hardcore()
-            && self.selected == Some(ticket.character)
+            && self.selected() == Some(ticket.roster)
     }
 }
 
@@ -198,17 +220,19 @@ impl State {
             return;
         }
         if personal {
-            let Some(id) = self
+            let roster = self
                 .personal
-                .selected
-                .or_else(|| self.selection.map(|s| s.character))
-            else {
-                return;
-            };
+                .selected()
+                .or_else(|| self.selection.map(|s| ChatRoster::single(s.character)));
+            let Some(roster) = roster else { return };
             self.sandbox_ui.dismiss_menus();
             self.sandbox_ui.messages.clear_dialogs();
-            self.personal.selected = Some(id);
-            self.personal.threads_mut().entry(id).or_default();
+            if live {
+                self.personal.sandbox_roster = Some(roster);
+            } else {
+                self.personal.saved_character = roster.members().next();
+            }
+            self.personal.threads_mut().entry(roster).or_default();
         }
         self.navigation_changed();
         self.personal.active = personal;
@@ -227,13 +251,65 @@ impl State {
     }
 
     pub(in crate::desktop) fn personal_choose(&mut self, epoch: u64, id: CharacterId) {
-        if !self.personal_current(epoch) || !self.personal.picker {
+        if !self.personal_current(epoch)
+            || !self.personal.viewing_hardcore()
+            || !self.personal.picker
+        {
             return;
         }
         self.navigation_changed();
-        self.personal.selected = Some(id);
-        self.personal.threads_mut().entry(id).or_default();
+        self.personal.saved_character = Some(id);
+        self.personal
+            .saved
+            .entry(ChatRoster::single(id))
+            .or_default();
         self.refresh_personal();
+    }
+
+    pub(in crate::desktop) fn personal_roster_intent(
+        &mut self,
+        epoch: u64,
+        binding: Publication<bool>,
+        intent: RosterIntent,
+    ) {
+        if !self.personal_current(epoch)
+            || self.personal.viewing_hardcore()
+            || !self.personal_connected()
+        {
+            return;
+        }
+        let Some(current) = self.personal.sandbox_roster else {
+            return;
+        };
+        let menu = &mut self.personal.roster_menu;
+        if !menu.admits(binding) {
+            return;
+        }
+        let roster = match intent {
+            RosterIntent::Toggle if !menu.open() => {
+                menu.begin(binding, current);
+                None
+            }
+            RosterIntent::Toggle | RosterIntent::Finish => {
+                menu.finish(binding, current.members().next().expect("nonempty roster"))
+            }
+            RosterIntent::Select(id) => menu.select(binding, id),
+            RosterIntent::Member(id, expected) => {
+                menu.toggle_member(binding, id, expected);
+                None
+            }
+            RosterIntent::Group(expected) => {
+                menu.toggle_group(binding, expected, current);
+                None
+            }
+            RosterIntent::AllHistory => None,
+        };
+        if let Some(roster) = roster.filter(|roster| *roster != current) {
+            self.navigation_changed();
+            self.personal.sandbox_roster = Some(roster);
+            self.personal.sandbox.entry(roster).or_default();
+            self.refresh_personal();
+        }
     }
 
     pub(super) fn refresh_personal(&mut self) {
@@ -250,19 +326,19 @@ impl State {
     }
 
     fn queue_personal(&mut self, action: PersonalAction) {
-        let Some(character) = self.personal.selected else {
+        let Some(roster) = self.personal.selected() else {
             return;
         };
         let thread = self
             .personal
             .threads_mut()
-            .get_mut(&character)
+            .get_mut(&roster)
             .expect("selected personal thread");
         if thread.busy() {
             return;
         }
         let ticket = PersonalTicket {
-            character,
+            roster,
             id: Uuid::new_v4(),
         };
         let sending = matches!(action, PersonalAction::Reply(..));
@@ -281,7 +357,7 @@ impl State {
             let error = self.t(super::strings::core_unavailable());
             self.personal
                 .threads_mut()
-                .entry(character)
+                .entry(roster)
                 .or_default()
                 .failure = Some(error);
         }
@@ -311,7 +387,7 @@ impl State {
             &mut self
                 .personal
                 .sandbox
-                .get_mut(&self.personal.selected?)?
+                .get_mut(&self.personal.sandbox_roster?)?
                 .editor,
         )
     }

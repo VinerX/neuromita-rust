@@ -95,6 +95,7 @@ async fn fixture(config: TimelineConfig, queue_capacity: usize, with_preset: boo
         Arc::new(RequestRegistry::new(8)),
         HashMap::from([(CharacterId::Crazy, sender.clone())]),
         Arc::new(TimelineRequestIngress {
+            isolated_history: false,
             timeline: Arc::clone(&timeline),
         }),
         Arc::clone(&settings_owner),
@@ -692,6 +693,7 @@ async fn provider_dispatch_fence_persists_before_external_call_and_denies_duplic
     assert_eq!(id, handle.id());
     let admission = case.api.registry.get(id).unwrap().admission();
     let fence = TimelineRequestIngress {
+        isolated_history: false,
         timeline: Arc::clone(&case.timeline),
     };
     fence
@@ -720,6 +722,7 @@ async fn normal_root_request_never_requires_a_regenerate_dispatch_marker() {
         .unwrap();
     drop(owner);
     let fence = TimelineRequestIngress {
+        isolated_history: false,
         timeline: Arc::clone(&fixture.timeline),
     };
     fence
@@ -743,6 +746,7 @@ async fn unrelated_request_on_regenerate_child_does_not_consume_dispatch_permit(
         .unwrap();
     drop(owner);
     let fence = TimelineRequestIngress {
+        isolated_history: false,
         timeline: Arc::clone(&fixture.timeline),
     };
     fence
@@ -1284,6 +1288,7 @@ async fn terminal_provider_failure_sql_abort_remains_repairable_without_replay()
     let record = fixture.api.registry.get(handle.id()).unwrap();
     assert!(record.try_start().is_some());
     let gate = TimelineRequestIngress {
+        isolated_history: false,
         timeline: Arc::clone(&fixture.timeline),
     };
     gate.before_provider(
@@ -1850,6 +1855,7 @@ async fn orphaned_external_acceptance_survives_aba_reopen_and_archive_without_du
         .unwrap(),
     ));
     let ingress = TimelineRequestIngress {
+        isolated_history: false,
         timeline: Arc::clone(&reopened),
     };
     let after =
@@ -2103,6 +2109,7 @@ async fn same_branch_queue_admission_is_one_durable_receipt_and_one_dispatch() {
     );
     drop(owner);
     let gate = TimelineRequestIngress {
+        isolated_history: false,
         timeline: Arc::clone(&fixture.timeline),
     };
     gate.before_provider(
@@ -2315,6 +2322,7 @@ async fn same_branch_history_reset_rejects_provider_dispatch_but_not_cancellatio
         .reset_character_context(fixture.fence.selection, CharacterId::Crazy, EventId::new())
         .unwrap();
     let gate = TimelineRequestIngress {
+        isolated_history: false,
         timeline: Arc::clone(&fixture.timeline),
     };
     assert!(
@@ -2364,6 +2372,7 @@ async fn same_branch_external_acceptance_before_queue_start_retires_request_trut
     assert_eq!(fixture.queue.try_recv().unwrap(), handle.id());
     let record = fixture.api.registry.get(handle.id()).unwrap();
     TimelineRequestIngress {
+        isolated_history: false,
         timeline: Arc::clone(&fixture.timeline),
     }
     .before_provider(
@@ -2450,6 +2459,7 @@ async fn same_branch_request_handle_cancel_races_foreign_acceptance_with_effects
     assert_eq!(fixture.queue.try_recv().unwrap(), handle.id());
     let record = fixture.api.registry.get(handle.id()).unwrap();
     TimelineRequestIngress {
+        isolated_history: false,
         timeline: Arc::clone(&fixture.timeline),
     }
     .before_provider(
@@ -2577,6 +2587,7 @@ async fn same_branch_character_handle_acceptance_survives_post_commit_cancel() {
     let record = fixture.api.registry.get(handle.id()).unwrap();
     let message = record.try_start().unwrap();
     let gate = TimelineRequestIngress {
+        isolated_history: false,
         timeline: Arc::clone(&fixture.timeline),
     };
     gate.before_provider(
@@ -2752,6 +2763,7 @@ async fn b82_foreign_knowledge_change_rejects_dispatch(change: B82ForeignKnowled
     );
     let before = foreign.anchor();
     let gate = TimelineRequestIngress {
+        isolated_history: false,
         timeline: Arc::clone(&fixture.timeline),
     };
     assert!(

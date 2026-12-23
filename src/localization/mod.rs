@@ -8,8 +8,6 @@ pub use catalog::{FallbackPolicy, LanguageInfo, LocaleId, Localizer};
 pub use error::LocalizationError;
 pub use message::{Argument, LocalizedText, i18n};
 
-include!(concat!(env!("OUT_DIR"), "/localization-bundled.rs"));
-
 impl Localizer {
     pub fn bundled(fallback: FallbackPolicy) -> Result<Self, LocalizationError> {
         let sources = serde_json::from_str(include_str!(concat!(
@@ -17,9 +15,9 @@ impl Localizer {
             "/localization-messages.json"
         )))
         .map_err(|e| LocalizationError::Catalog(e.to_string()))?;
-        Self::from_bundles(
+        Self::from_compiled(
             sources,
-            BUNDLED_LEGACY.iter().chain(BUNDLED_OVERRIDES).copied(),
+            include_bytes!(concat!(env!("OUT_DIR"), "/localization-catalogs.json")),
             fallback,
         )
     }

@@ -736,18 +736,23 @@ async fn dialogue_timing_reaches_the_provider_only_from_the_visible_branch() {
         let system = payload["systemInstruction"].to_string();
         let body = payload["contents"].to_string();
         assert!(!payload.to_string().contains("PrivateMarker"));
+        assert!(!system.contains("[Current State]"));
         assert_eq!(
-            system.contains("Time since last message: 7 hours"),
+            body.contains("Time since last message: 7 hours"),
             enabled,
-            "{system}"
+            "{body}"
         );
         assert_eq!(
-            system.contains("Return behavior: this was a long absence"),
+            body.contains("Return behavior: this was a long absence"),
             enabled
         );
         assert_eq!(body.matches("[Gap: 4 hours]").count(), usize::from(enabled));
         assert!(!body.contains("[Gap: 7 hours]"));
-        assert!(!body.contains("Return behavior:"));
+        assert!(!system.contains("Return behavior:"));
+        assert_eq!(
+            body.matches("Return behavior:").count(),
+            usize::from(enabled)
+        );
         call.reply.send(Arc::from("Welcome back")).unwrap();
         let finished = timeout(Duration::from_secs(5), handle.wait())
             .await
@@ -826,10 +831,10 @@ async fn unity_turn_context_is_private_and_expires_at_the_provider_boundary() {
         let wire = payload.to_string();
         assert!(!wire.contains("SECRET"));
         assert_eq!(
-            system.matches("Time since last message:").count(),
+            body.matches("Time since last message:").count(),
             usize::from(turn > 0)
         );
-        assert!(!system.contains("Return behavior:"));
+        assert!(!body.contains("Return behavior:"));
         for marker in ["RulesMarker", "EffectMarker", "AfterMarker", "LoreMarker"] {
             assert_eq!(
                 system.matches(marker).count(),

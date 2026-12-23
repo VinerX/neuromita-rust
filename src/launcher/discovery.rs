@@ -6,7 +6,7 @@ use std::{
 
 use super::{LauncherConfig, LauncherError, classify_io, path_is_within};
 
-const KNOWN_EXECUTABLES: [&str; 2] = ["NeuroMita.exe", "NeuroMita-Unity.exe"];
+pub(super) const KNOWN_EXECUTABLES: [&str; 2] = ["NeuroMita.exe", "NeuroMita-Unity.exe"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallSelection {

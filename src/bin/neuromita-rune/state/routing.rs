@@ -174,6 +174,7 @@ impl Update {
             | Self::CharacterHistoryAction(..)
             | Self::CharacterHistory(..)
             | Self::Mcp(_)
+            | Self::Connections(..)
             | Self::BeatProgress(..)
             | Self::BeatFinished(..)
             | Self::NativeUpdateChecked(..)
@@ -199,6 +200,7 @@ impl Update {
             | Self::SpeechReview(_)
             | Self::SpeechReviewResolved(..)
             | Self::DraftEdited(..)
+            | Self::ReplyText(..)
             | Self::DiagnosticView(..)
             | Self::GroupActionError(..) => Route::MAIN,
             // Legacy-only observations never wake Rune.
@@ -216,7 +218,6 @@ impl Update {
             | Self::Confirmation(..)
             | Self::Diagnostics(..)
             | Self::ConversationError(..)
-            | Self::Connections(..)
             | Self::PresetCreated(..)
             | Self::PresetSaved(..)
             | Self::CharacterProfileError(..)

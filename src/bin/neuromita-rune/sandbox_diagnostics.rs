@@ -47,7 +47,7 @@ pub(super) struct DiagnosticsUi {
     section: Section,
     search: TextEdit,
     selected: usize,
-    collapsed: BTreeSet<Group>,
+    collapsed: BTreeSet<usize>,
     format: bool,
     highlight: bool,
     wide: bool,
@@ -137,7 +137,7 @@ impl DiagnosticsUi {
             self.changed();
         }
     }
-    fn select_block(&mut self, selected: usize, group: Option<Group>) {
+    fn select_block(&mut self, selected: usize, group: Option<usize>) {
         if let Some(group) = group {
             self.collapsed.remove(&group);
         }
@@ -155,7 +155,6 @@ enum Group {
 }
 
 impl Group {
-    const ALL: [Self; 4] = [Self::Prompt, Self::History, Self::Context, Self::Input];
     fn title(self, s: &State) -> String {
         match self {
             Self::Prompt => s.t(i18n("rune.diagnostics.prompt", "Промпт")),
@@ -183,6 +182,7 @@ impl Group {
 }
 
 struct MessageBlock {
+    run: usize,
     index: usize,
     role: String,
     title: String,
@@ -204,7 +204,7 @@ struct Block {
 enum BlockKind {
     Overview,
     Detail,
-    Group(Group),
+    Group(Group, usize),
     Message(usize),
 }
 
@@ -279,13 +279,13 @@ fn section_style(name: &str, role: &str) -> Option<(Group, &'static str, char, &
             (Group::Context, "participants", '\u{f500}', "#FBBF24")
         }
         "Character Environment" => (Group::Context, "runtime environment", '\u{f06c}', "#2DD4BF"),
-        "Current State" if role == "system" => {
+        "Current State" if matches!(role, "system" | "assistant") => {
             (Group::Context, "current time", '\u{f017}', "#22D3EE")
         }
-        "Current Dialogue Turn" if role == "system" => {
+        "Current Dialogue Turn" if matches!(role, "system" | "assistant") => {
             (Group::Context, "dialogue turn", '\u{f500}', "#FBBF24")
         }
-        "First Encounter" if role == "system" => {
+        "First Encounter" if matches!(role, "system" | "assistant") => {
             (Group::Context, "first encounter", '\u{f007}', "#FBBF24")
         }
         "WORKING STATE" => (Group::Context, "working state", '\u{f017}', "#22D3EE"),
@@ -492,6 +492,7 @@ fn messages(s: &State, view: &DiagnosticView) -> Vec<MessageBlock> {
                 .iter()
                 .find(|p| p.index == index && p.role == role);
             MessageBlock {
+                run: 0,
                 index,
                 role: role.into(),
                 title,
@@ -508,15 +509,22 @@ fn messages(s: &State, view: &DiagnosticView) -> Vec<MessageBlock> {
         })
         .collect()
 }
-fn group_tokens(messages: &[MessageBlock], group: Group) -> u64 {
+// A category may recur, especially for archived requests. Keep each run
+// independently selectable so neither grouping nor folding changes wire order.
+fn message_runs(messages: &mut [MessageBlock]) -> impl Iterator<Item = &mut [MessageBlock]> {
+    let mut start = 0;
     messages
-        .iter()
-        .filter(|m| m.group == group)
-        .filter_map(|m| m.tokens)
-        .sum()
+        .chunk_by_mut(|left, right| left.group == right.group)
+        .map(move |run| {
+            for message in run.iter_mut() {
+                message.run = start;
+            }
+            start += run.len();
+            run
+        })
 }
 fn tree(s: &State, view: &DiagnosticView, format: bool) -> RequestTree {
-    let messages = messages(s, view);
+    let mut messages = messages(s, view);
     let estimated = &view.usage.estimated;
     let mut blocks = vec![Block {
         title: format!(
@@ -556,16 +564,11 @@ fn tree(s: &State, view: &DiagnosticView, format: bool) -> RequestTree {
             kind: BlockKind::Detail,
         });
     }
-    for group in Group::ALL {
-        let members = messages
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| m.group == group)
-            .collect::<Vec<_>>();
-        if members.is_empty() {
-            continue;
-        }
-        let tokens = group_tokens(&messages, group);
+    for run in message_runs(&mut messages) {
+        let group = run[0].group;
+        let start = run[0].run;
+        let tokens = run.iter().filter_map(|m| m.tokens).sum();
+        let members = run.iter().enumerate().map(|(i, m)| (start + i, m));
         blocks.push(Block {
             title: format!(
                 "{} · ~{} · {}",
@@ -573,12 +576,12 @@ fn tree(s: &State, view: &DiagnosticView, format: bool) -> RequestTree {
                 number(tokens),
                 fraction(tokens, estimated.input_tokens)
             ),
-            text: members
+            text: run
                 .iter()
-                .map(|(_, m)| format!("{}. {} [{}]\n{}", m.index + 1, m.title, m.role, m.text))
+                .map(|m| format!("{}. {} [{}]\n{}", m.index + 1, m.title, m.role, m.text))
                 .collect::<Vec<_>>()
                 .join("\n\n"),
-            kind: BlockKind::Group(group),
+            kind: BlockKind::Group(group, start),
         });
         for (index, message) in members {
             blocks.push(Block {
@@ -926,14 +929,14 @@ fn overview(
     s: &State,
     v: &DiagnosticView,
     tree: &RequestTree,
-    group: Option<Group>,
+    group: Option<usize>,
     binding: DiagnosticBinding,
 ) -> El {
     let members = tree
         .messages
         .iter()
         .enumerate()
-        .filter(|(_, m)| group.is_none_or(|g| m.group == g));
+        .filter(|(_, m)| group.is_none_or(|g| m.run == g));
     col()
         .w_full()
         .gap(5.0)
@@ -943,7 +946,7 @@ fn overview(
                 s.t(i18n("rune.diagnostics.total-messages", "Всего сообщений")),
                 tree.messages
                     .iter()
-                    .filter(|m| group.is_none_or(|g| m.group == g))
+                    .filter(|m| group.is_none_or(|g| m.run == g))
                     .count()
             ),
             13.0,
@@ -966,7 +969,7 @@ fn overview(
                 .chars()
                 .take(185)
                 .collect::<String>();
-            let message_group = m.group;
+            let message_group = m.run;
             let title = format!("{}. {} ", m.index + 1, m.title);
             let tokens = m
                 .tokens
@@ -1012,7 +1015,7 @@ fn node(
     let (indent, icon, color, group) = match block.kind {
         BlockKind::Overview => (0.0, '\u{f0ca}', TEXT, None),
         BlockKind::Detail => (0.0, '\u{f013}', BLUE, None),
-        BlockKind::Group(group) => (10.0, group.icon(), group.color(), Some(group)),
+        BlockKind::Group(group, start) => (10.0, group.icon(), group.color(), Some(start)),
         BlockKind::Message(i) => {
             let m = &tree.messages[i];
             (26.0, m.icon, m.color, None)
@@ -1096,7 +1099,7 @@ fn navigation(s: &State, ui: &DiagnosticsUi, tree: &RequestTree, binding: Diagno
                 .unwrap_or(if next { 0 } else { count - 1 });
             let index = matches[position];
             let group = match tree.blocks[index].kind {
-                BlockKind::Message(i) => Some(tree.messages[i].group),
+                BlockKind::Message(i) => Some(tree.messages[i].run),
                 _ => None,
             };
             Some((index, group))
@@ -1208,10 +1211,10 @@ fn request_view(
     let list=col().key("diagnostic-block-list").w_full().h_full().min_w(0.0).min_h(0.0).padding(5.0).gap(1.0).radius(5.0).fill(c(VIEW_BG)).border(1.0,c(VIEW_BORDER)).scroll(ScrollSpec::default())
         .children((1..if v.provider_request.is_some(){3}else{2}).map(|index|node(s,ui,&tree,index,binding)))
         .child(node(s,ui,&tree,0,binding))
-        .children(tree.blocks.iter().enumerate().skip(if v.provider_request.is_some(){3}else{2}).filter(|(_,block)|!matches!(block.kind,BlockKind::Message(index) if ui.collapsed.contains(&tree.messages[index].group))).map(|(index,_)|node(s,ui,&tree,index,binding)));
+        .children(tree.blocks.iter().enumerate().skip(if v.provider_request.is_some(){3}else{2}).filter(|(_,block)|!matches!(block.kind,BlockKind::Message(index) if ui.collapsed.contains(&tree.messages[index].run))).map(|(index,_)|node(s,ui,&tree,index,binding)));
     let body = match block.kind {
         BlockKind::Overview => overview(s, v, &tree, None, binding),
-        BlockKind::Group(group) => overview(s, v, &tree, Some(group), binding),
+        BlockKind::Group(_, start) => overview(s, v, &tree, Some(start), binding),
         BlockKind::Message(index) => {
             let m = &tree.messages[index];
             col()
@@ -1537,6 +1540,45 @@ mod tests {
         assert!(DiagnosticsUi::at(&mut state, current).is_none());
         assert!(!state.sandbox_ui.diagnostics.observe(first, None));
         assert!(state.sandbox_ui.diagnostics.observe(second, None));
+    }
+
+    #[test]
+    fn archived_context_before_history_stays_in_place_and_folds_independently() {
+        let mut blocks = [
+            Group::Prompt,
+            Group::Context,
+            Group::History,
+            Group::History,
+            Group::Context,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, group)| MessageBlock {
+            index,
+            group,
+            run: 0,
+            role: String::new(),
+            title: String::new(),
+            section: "",
+            color: "",
+            icon: ' ',
+            tokens: None,
+            chars: 0,
+            text: String::new(),
+        })
+        .collect::<Vec<_>>();
+        let runs = message_runs(&mut blocks)
+            .map(|r| (r[0].run, r.len()))
+            .collect::<Vec<_>>();
+        assert_eq!(runs, [(0, 1), (1, 1), (2, 2), (4, 1)]);
+        assert_eq!(
+            blocks.iter().map(|b| b.index).collect::<Vec<_>>(),
+            [0, 1, 2, 3, 4]
+        );
+        assert_eq!(
+            classify("assistant", "[Current State]", false).0,
+            Group::Context
+        );
     }
 
     #[test]

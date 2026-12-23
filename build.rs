@@ -27,6 +27,7 @@ fn main() {
         embed_windows_icon(&root, &output);
     }
     println!("cargo:rerun-if-changed=localization");
+    println!("cargo:rerun-if-changed=src/localization");
     let source_roots: Vec<String> = serde_json::from_str(
         &std::fs::read_to_string(root.join("localization/sources.json")).unwrap(),
     )
@@ -37,12 +38,7 @@ fn main() {
     let messages = extract::extract_sources(&root).expect("extract localization declarations");
     let message_json = serde_json::to_string_pretty(&messages).unwrap();
     let mut catalogs = Vec::new();
-    let mut bundled = String::new();
-    for (constant, folder) in [
-        ("BUNDLED_LEGACY", "localization/python"),
-        ("BUNDLED_OVERRIDES", "localization/catalogs"),
-    ] {
-        bundled.push_str(&format!("const {constant}: &[(&str, &str)] = &[\n"));
+    for folder in ["localization/python", "localization/catalogs"] {
         let mut paths = std::fs::read_dir(root.join(folder))
             .unwrap()
             .map(|entry| entry.unwrap().path())
@@ -57,20 +53,14 @@ fn main() {
                 continue;
             }
             catalogs.push((name.to_owned(), std::fs::read_to_string(&path).unwrap()));
-            bundled.push_str(&format!(
-                "({:?}, include_str!({:?})),\n",
-                name,
-                path.to_str().unwrap()
-            ));
         }
-        bundled.push_str("];\n");
     }
-    if let Err(error) = build_check::validate(messages, &catalogs) {
+    let compiled = build_check::compile(messages, &catalogs).unwrap_or_else(|error| {
         eprintln!("bundled translations failed validation: {error}");
         std::process::exit(1);
-    }
+    });
     std::fs::write(output.join("localization-messages.json"), message_json).unwrap();
-    std::fs::write(output.join("localization-bundled.rs"), bundled).unwrap();
+    std::fs::write(output.join("localization-catalogs.json"), compiled).unwrap();
     bundle_files(
         &root.join("Prompts"),
         &output.join("bundled-prompts.rs"),

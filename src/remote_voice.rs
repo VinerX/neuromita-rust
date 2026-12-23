@@ -232,7 +232,7 @@ pub enum RemoteVoiceError {
     Storage(#[from] io::Error),
 }
 
-fn normalize_voice_id(value: &str) -> Result<String, RemoteVoiceError> {
+pub(crate) fn normalize_voice_id(value: &str) -> Result<String, RemoteVoiceError> {
     let id = if value.starts_with("https://") {
         let url = reqwest::Url::parse(value)
             .map_err(|_| RemoteVoiceError::VoiceUnavailable("invalid voice URL".into()))?;
@@ -407,6 +407,7 @@ impl RemoteVoicePresetPatch {
 
 #[derive(Clone)]
 pub enum RemoteVoiceCatalogAction {
+    Import(RemoteVoiceConfig),
     Add,
     Delete,
     Select(String),
@@ -518,6 +519,7 @@ impl RemoteVoiceAdmin {
         }
         let mut next = state.config.clone();
         match action {
+            RemoteVoiceCatalogAction::Import(config) => next = config,
             RemoteVoiceCatalogAction::Add => next.add()?,
             RemoteVoiceCatalogAction::Delete => next.delete_active()?,
             RemoteVoiceCatalogAction::Select(id) => next.select(&id)?,

@@ -784,6 +784,18 @@
     "source": "Локальный IPC принимает только явно разрешённые команды на 127.0.0.1.",
     "translation": "Local IPC accepts only explicitly allowed commands on 127.0.0.1."
   },
+  "settings.general.ipc-enabled": {
+    "source": "Разрешить локальное IPC",
+    "translation": "Enable local IPC"
+  },
+  "settings.general.ipc-disabled": {
+    "source": "Локальное IPC выключено",
+    "translation": "Local IPC is off"
+  },
+  "settings.general.ipc-unavailable": {
+    "source": "Локальный IPC не слушает",
+    "translation": "Local IPC is not listening"
+  },
   "settings.general.ipc-offline": {
     "source": "Нет подключения к ядру",
     "translation": "Disconnected from Core"
@@ -2286,6 +2298,17 @@
   "settings.language.subtitle": {"source": "Выбор языка интерфейса и подключение кастомных переводов.", "translation": "Select the interface language and add custom translations."},
   "settings.ai-engine.title": {"source": "Управление ИИ-движком", "translation": "AI engine management"},
   "settings.ai-engine.description": {"source": "Аппаратный профиль, модели, режим workers и обслуживание AI-окружений.", "translation": "Hardware profile, models, worker mode and AI environment maintenance."},
+  "rune.game-folder.invalid": {"source":"Не удалось найти подходящий файл игры. Выберите доступную папку с одной установкой NeuroMita.","translation":"Could not find a suitable game executable. Select an accessible folder containing one NeuroMita installation."},
+  "rune.game-folder.save-error": {"source":"Не удалось сохранить папку игры. Проверьте права на запись в профиль.","translation":"Could not save the game folder. Check that the profile is writable."},
+  "rune.game-folder.choose": {"source":"Выбрать папку игры","translation":"Choose game folder"},
+  "rune.game-folder.start-error": {"source":"Не удалось начать изменение папки игры. Повторите попытку.","translation":"Could not start changing the game folder. Try again."},
+  "rune.game-folder.dialog-error": {"source":"Не удалось открыть диалог выбора папки. Повторите попытку.","translation":"Could not open the folder picker. Try again."},
+  "rune.game-folder.reset-error": {"source":"Не удалось сбросить папку игры. Проверьте права на запись в профиль.","translation":"Could not reset the game folder. Check that the profile is writable."},
+  "rune.game-folder.read-error": {"source":"Не удалось прочитать сохранённую папку. Выберите её заново или сбросьте настройку.","translation":"Could not read the saved game folder. Choose it again or reset the setting."},
+  "rune.game-folder.auto": {"source":"Автоматически","translation":"Automatic"},
+  "rune.game-folder.title": {"source":"Папка игры","translation":"Game folder"},
+  "rune.game-folder.restart": {"source":"Изменения вступят в силу после перезапуска Rune. Путь из параметров запуска имеет приоритет.","translation":"Changes take effect after restarting Rune. Launch arguments take priority."},
+  "rune.game-folder.reset": {"source":"Сбросить в авто","translation":"Reset to automatic"},
   "settings.game.title": {"source": "Связь с игрой", "translation": "Game connection"},
   "settings.game.subtitle": {"source": "Параметры подключения и обмена данными с игрой.", "translation": "Connection and data exchange settings for the game."},
   "settings.models.title": {"source": "Модели и поведение", "translation": "Models and behavior"},
@@ -2685,7 +2708,7 @@
   "rune.help.ragtailchars": {"source":"Сколько символов недавнего разговора использовать для поиска. История не меняется.","translation":"Maximum characters of recent conversation to use for search. Does not change saved history."},
   "rune.help.embedding": {"source":"Эта модель превращает текст в числа для сравнения по смыслу. Она не пишет ответы Миты.","translation":"Converts text to vectors for comparing meaning. It does not write character replies."},
   "rune.help.reranker": {"source":"Повторно читает лучшие совпадения и уточняет их порядок перед отправкой Мите. Может замедлить ответ.","translation":"Reviews the best matches and refines their order before sending them to the character. Can add latency."},
-  "rune.help.retries": {"source":"Повторы после первого запроса. Значение 2 даёт три попытки. В разделе «Диалоги» можно задать общее число попыток для каждого пресета.","translation":"Retries after the first request. A value of 2 gives three attempts. Dialogues can override the total attempt count for each preset."},
+  "rune.help.retries": {"source":"Повторы после первого запроса. Значение 2 даёт три попытки. В разделе «Модели → Настройки генерации» можно задать общее число попыток для каждого пресета.","translation":"Retries after the first request. A value of 2 gives three attempts. Models → Generation settings can override the total attempt count for each preset."},
   "rune.help.policy-vectoronly": {"source":"Только совпадения по смыслу, в порядке векторного поиска.","translation":"Only semantic matches, in vector search order."},
   "rune.help.policy-union": {"source":"Берёт совпадения из всех списков. Достаточно одного метода поиска.","translation":"Combines all lists. A match from any one method qualifies."},
   "rune.help.policy-intersect": {"source":"Оставляет фрагменты, найденные несколькими способами. Полезно, если лишних результатов много.","translation":"Keeps matches found by several methods. Useful when too many irrelevant results appear."},
@@ -3139,13 +3162,17 @@
     "source": "Сохранённая трасса запроса недоступна.",
     "translation": "The saved request trace is unavailable."
   },
-  "rune.chat.saved_reply": {
-    "source": "Сохранённый ответ",
-    "translation": "Saved response"
+  "rune.chat.loading_answer": {
+    "source": "Загрузка ответа…",
+    "translation": "Loading answer…"
   },
-  "rune.chat.applied_changes": {
-    "source": "Принятые изменения",
-    "translation": "Applied changes"
+  "rune.chat.missing_answer": {
+    "source": "Полный ответ модели недоступен в архиве этого запроса.",
+    "translation": "The full model answer is unavailable in this request’s archive."
+  },
+  "rune.chat.original_answer": {
+    "source": "Исходный ответ",
+    "translation": "Original answer"
   },
   "rune.python.presets.folder": {
     "source": "Проверить API-пресеты Python",
@@ -3227,9 +3254,53 @@
     "source": "Совместимых параметров синтеза не найдено.",
     "translation": "No compatible speech synthesis settings found."
   },
+  "rune.python.folder-change": {
+    "source": "Сменить папку",
+    "translation": "Change folder"
+  },
+  "rune.python.preferences": {
+    "source": "Проверить общие настройки Python",
+    "translation": "Review Python preferences"
+  },
+  "rune.python.fish-review": {
+    "source": "Проверить Fish Audio",
+    "translation": "Review Fish Audio"
+  },
+  "rune.python.telegram-review": {
+    "source": "Проверить Telegram",
+    "translation": "Review Telegram"
+  },
+  "rune.python.fish-added": {
+    "source": "Новые",
+    "translation": "New"
+  },
+  "rune.python.fish-updated": {
+    "source": "Будут заменены",
+    "translation": "Will be updated"
+  },
+  "rune.python.fish-active": {
+    "source": "Выбрать активный пресет Python",
+    "translation": "Select the active Python preset"
+  },
+  "rune.python.fish-apply": {
+    "source": "Сохранить пресеты и ключи Fish Audio",
+    "translation": "Save Fish Audio presets and keys"
+  },
+  "rune.python.telegram-fill": {
+    "source": "Заполнить поля Telegram",
+    "translation": "Fill Telegram credential fields"
+  },
+  "rune.python.fish-saved": {
+    "source": "Каталог Fish Audio сохранён.",
+    "translation": "Fish Audio catalog saved."
+  },
+  "rune.python.telegram-prepared": {
+    "source": "Реквизиты заполнены. Для входа нажмите «Подключить» в настройках Telegram.",
+    "translation": "Credentials filled. Use Connect in Telegram settings to sign in."
+  },
   "rune.python.scope": {
-    "source": "Выберите папку приложения или Settings. Переносятся совместимые настройки из settings.json. Пресеты, ключи, сеансы Telegram, устройства и история остаются без изменений.",
-    "translation": "Choose the application folder or Settings. Only compatible settings.json preferences are imported. Presets, keys, Telegram sessions, devices and history stay unchanged."
+    "source": "Выберите папку приложения или Settings один раз для всех разделов импорта.",
+    "translation": "Choose the app or Settings folder once for all import sections."
   },
   "rune.python.apply": {
     "source": "Применить выбранный профиль",
@@ -3682,6 +3753,34 @@
   "rune.retrieval.open": {
     "source": "Открыть сообщение",
     "translation": "Open prompt message"
+  },
+  "rune.controls.models-generation": {
+    "source": "Настройки генерации",
+    "translation": "Generation settings"
+  },
+  "rune.controls.models-generation-help": {
+    "source": "Общие параметры повторных попыток для запросов к модели.",
+    "translation": "Global retry settings for model requests."
+  },
+  "rune.controls.models-history-context": {
+    "source": "История и контекст",
+    "translation": "History and context"
+  },
+  "rune.controls.models-history-context-help": {
+    "source": "Отметки о времени и паузах в контексте модели.",
+    "translation": "Elapsed time and pause markers in the model context."
+  },
+  "rune.controls.images-vision": {
+    "source": "Кадры и Vision",
+    "translation": "Frames and Vision"
+  },
+  "rune.controls.images-vision-help": {
+    "source": "Описания кадров и качество изображений из истории для модели.",
+    "translation": "Frame descriptions and history image quality for the model."
+  },
+  "rune.controls.game-roleplay": {
+    "source": "Ролевой режим",
+    "translation": "Roleplay mode"
   },
   "rune.controls.roleplay-off": {
     "source": "Выкл.",

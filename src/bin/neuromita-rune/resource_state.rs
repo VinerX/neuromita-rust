@@ -249,7 +249,10 @@ impl State {
         };
         let gallery_active = mounted.page() == Some(Page::Gallery);
         let logs_active = mounted.page() == Some(Page::Logs);
-        let file_changed = self.poll_schema_file()
+        let handle = self.resource_handle();
+        let gallery_changed = self.gallery_ui.tick(gallery_active, now, tx, handle);
+        let file_changed = gallery_changed
+            | self.poll_schema_file()
             | self.poll_folder(FolderKind::Gallery, tx)
             | self.poll_folder(FolderKind::BeatCache, tx)
             | (self.log_ui.poll_read() && logs_active)

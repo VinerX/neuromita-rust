@@ -1068,7 +1068,7 @@ fn generation(s: &State, wide: bool, layer: &mut Vec<El>) -> El {
             ),
         };
         let hint = if p.id == "max_retries" {
-            s.t(neuromita::localization::i18n("rune.help.retries", "Повторы после первого запроса. Значение 2 даёт три попытки. В разделе «Диалоги» можно задать общее число попыток для каждого пресета."))
+            s.t(neuromita::localization::i18n("rune.help.retries", "Повторы после первого запроса. Значение 2 даёт три попытки. В разделе «Модели → Настройки генерации» можно задать общее число попыток для каждого пресета."))
         } else {
             s.t(p.description.clone())
         };

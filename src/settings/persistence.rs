@@ -26,7 +26,7 @@ macro_rules! domains {
 domains! {
     Preferences => [interface, voice, onboarding, reminders, minigames, dialogue, memory, history_generation],
     Machine => [speech, native_workers, worker_inference, native_knowledge, tensorrt, beats, document_generation],
-    Access => [mcp, game_link, tools, capture],
+    Access => [mcp, local_control, game_link, tools, capture],
 }
 
 impl SettingsDomain {

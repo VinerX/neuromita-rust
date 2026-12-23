@@ -805,6 +805,12 @@ impl SettingsPresenter {
         self.owner.flush().await
     }
 
+    pub async fn set_local_control_enabled(&self, enabled: bool) -> Result<(), SettingsError> {
+        self.owner
+            .edit::<crate::settings::LocalControlSettings>(|settings| settings.enabled = enabled)?;
+        self.owner.flush().await
+    }
+
     pub fn set_mcp(&self, value: crate::settings::McpSettings) -> Result<(), SettingsError> {
         value.validate()?;
         self.owner

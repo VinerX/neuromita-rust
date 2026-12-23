@@ -1,5 +1,7 @@
 use super::*;
+use crate::desktop::sandbox_state::RosterIntent;
 use crate::desktop_common::contracts::{PersonalAction, PersonalReceipt, PersonalTicket};
+use neuromita::presentation::{ChatRoster, GroupConversation};
 use tokio::sync::mpsc::Receiver;
 
 fn fixture(hardcore: bool) -> (State, Receiver<Command>) {
@@ -28,13 +30,17 @@ fn read(rx: &mut Receiver<Command>, character: CharacterId) -> PersonalTicket {
     let Command::Personal(ticket, PersonalAction::Read) = rx.try_recv().unwrap() else {
         panic!("expected personal read")
     };
-    assert_eq!(ticket.character, character);
+    assert_eq!(ticket.roster, ChatRoster::single(character));
     ticket
 }
 
 fn receipt(ticket: PersonalTicket, admitted: bool) -> Update {
     let mut history = snapshot(1, 2, vec![], vec![message(2, MessageRole::Assistant)]);
-    history.character = ticket.character;
+    history.character = ticket.roster.members().next().unwrap();
+    history.group = ticket.roster.is_group().then_some(GroupConversation {
+        roster: ticket.roster,
+        turn: None,
+    });
     Update::Personal(PersonalReceipt {
         ticket,
         history: Ok(history),
@@ -74,10 +80,9 @@ fn personal_playback_expires_on_switch_even_after_return() {
         };
         assert!(!visible.is_cancelled());
         if change_character {
-            s.personal.picker = true;
-            s.personal_choose(epoch, CharacterId::Kind);
-            s.personal.picker = true;
-            s.personal_choose(s.navigation_epoch(), CharacterId::Crazy);
+            select(&mut s, epoch, CharacterId::Kind);
+            let epoch = s.navigation_epoch();
+            select(&mut s, epoch, CharacterId::Crazy);
         } else {
             s.choose_history(epoch, true);
             s.choose_history(s.navigation_epoch(), false);
@@ -98,8 +103,7 @@ fn personal_switch_in_flight_preserves_both_editors_and_unity_scope() {
     s.submit_current();
     let epoch = s.navigation_epoch();
     let reply = send(&mut s, &mut rx);
-    s.personal.picker = true;
-    s.personal_choose(epoch, CharacterId::Kind);
+    select(&mut s, epoch, CharacterId::Kind);
     let other = read(&mut rx, CharacterId::Kind);
     assert!(s.apply(receipt(other, false)));
     assert!(s.personal_editor(epoch).is_none());
@@ -125,8 +129,8 @@ fn personal_switch_in_flight_preserves_both_editors_and_unity_scope() {
     let reload = read(&mut rx, CharacterId::Kind);
     assert!(!s.apply(receipt(other, true)));
     assert!(s.apply(receipt(reload, false)));
-    s.personal.picker = true;
-    s.personal_choose(s.navigation_epoch(), CharacterId::Crazy);
+    let epoch = s.navigation_epoch();
+    select(&mut s, epoch, CharacterId::Crazy);
     assert!(s.personal.current().unwrap().1.editor.text.is_empty());
     assert_eq!(
         s.personal
@@ -194,7 +198,7 @@ fn personal_native_toggle_in_hardcore_has_no_game_actions() {
     question.content = "Мита, что будем делать вечером?".into();
     let mut answer = message(11, MessageRole::Assistant);
     answer.kind = EventKind::CharacterMessage;
-    answer.speaker = Some(ticket.character.to_string());
+    answer.speaker = Some(ticket.roster.members().next().unwrap().to_string());
     answer.content = "Давай испечём печенье и выберем фильм. Ты за комедию или детектив?".into();
     let history = snapshot(1, 11, vec![], vec![question, answer]);
     rt.update_if(|s, tx| {
@@ -263,11 +267,15 @@ fn personal_native_toggle_in_hardcore_has_no_game_actions() {
         matches!(rx.try_recv(),Ok(Command::Personal(_,PersonalAction::Reply(value, _))) if value=="За детектив! А печенье с шоколадом?")
     );
     click(&mut rt, "personal-character-trigger");
-    click(&mut rt, "personal-character-option-Kind");
+    assert!(rt.find("personal-group-toggle").is_some());
+    click(&mut rt, "personal-character-choice-item-Kind");
     let other = read(&mut rx, CharacterId::Kind);
     rt.update_if(|s, tx| s.apply_rendered(receipt(other, false), tx));
     frame(&mut rt);
-    assert_eq!(rt.state.personal.current().unwrap().0, CharacterId::Kind);
+    assert_eq!(
+        rt.state.personal.current().unwrap().0,
+        ChatRoster::single(CharacterId::Kind)
+    );
     assert_eq!(rt.state.selection.unwrap().character, CharacterId::Crazy);
     click(&mut rt, "history-hardcore");
     assert!(rt.state.game_history_read_only());
@@ -393,4 +401,84 @@ fn missing_hardcore_run_shows_localized_empty_view_without_composer() {
     assert!(rt.find("personal-composer").is_none());
     assert!(rt.find("chat-input").is_none());
     assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn launcher_roster_commits_from_current_picker_binding() {
+    let (mut s, mut rx) = fixture(false);
+    let origin = s.origin().unwrap();
+    let roster = ChatRoster::new([CharacterId::Crazy, CharacterId::Kind]).unwrap();
+
+    s.roster_intent(s.roster_binding(), RosterIntent::Toggle);
+    s.roster_intent(s.roster_binding(), RosterIntent::Group(false));
+    let stale = s.roster_binding();
+    s.roster_intent(stale, RosterIntent::Member(CharacterId::Kind, false));
+    s.roster_intent(stale, RosterIntent::Finish);
+    assert!(rx.try_recv().is_err());
+
+    s.roster_intent(s.roster_binding(), RosterIntent::Finish);
+    assert!(!s.roster_read().0);
+    let Command::SelectRoster(_, expected, selected) = rx.try_recv().unwrap() else {
+        panic!("expected selection through the launcher presenter");
+    };
+    assert_eq!(expected, origin);
+    assert_eq!(selected, roster);
+    assert!(rx.try_recv().is_err());
+    assert_eq!(s.origin(), Some(origin));
+}
+
+#[test]
+fn hardcore_group_picker_and_send_keep_launcher_scope() {
+    let (mut s, mut rx) = fixture(true);
+    let origin = s.origin();
+    s.roster_intent(s.roster_binding(), RosterIntent::Toggle);
+    s.roster_intent(s.roster_binding(), RosterIntent::Group(false));
+    assert!(s.roster_read().1.is_none());
+    s.sandbox_select_roster(ChatRoster::new([CharacterId::Crazy, CharacterId::Kind]).unwrap());
+    assert!(rx.try_recv().is_err());
+
+    s.choose_history(s.navigation_epoch(), false);
+    let solo = read(&mut rx, CharacterId::Crazy);
+    assert!(s.apply(receipt(solo, false)));
+    let epoch = s.navigation_epoch();
+    intent(&mut s, epoch, RosterIntent::Toggle);
+    intent(&mut s, epoch, RosterIntent::Group(false));
+    let stale = s.personal.roster_menu.publication();
+    intent(
+        &mut s,
+        epoch,
+        RosterIntent::Member(CharacterId::Kind, false),
+    );
+    s.personal_roster_intent(epoch, stale, RosterIntent::Finish);
+    assert!(rx.try_recv().is_err());
+    intent(&mut s, epoch, RosterIntent::Finish);
+    let Command::Personal(group, PersonalAction::Read) = rx.try_recv().unwrap() else {
+        panic!("expected isolated roster history");
+    };
+    let roster = ChatRoster::new([CharacterId::Crazy, CharacterId::Kind]).unwrap();
+    assert_eq!(group.roster, roster);
+    let Update::Personal(mut wrong_roster) = receipt(group, false) else {
+        unreachable!()
+    };
+    wrong_roster.history.as_mut().unwrap().group = None;
+    assert!(!s.apply(Update::Personal(wrong_roster)));
+    assert!(s.apply(receipt(group, false)));
+    assert!(s.personal_editor(epoch).is_none());
+    let reply = send(&mut s, &mut rx);
+    assert_eq!(reply.roster, roster);
+    s.choose_history(s.navigation_epoch(), true);
+    assert!(!s.apply(receipt(reply, true)));
+    assert!(s.game_history_read_only());
+    assert_eq!(s.origin(), origin);
+    assert_eq!(s.chat().composer().editor().text, "unity draft");
+    assert!(rx.try_recv().is_err());
+}
+
+fn intent(s: &mut State, epoch: u64, intent: RosterIntent) {
+    s.personal_roster_intent(epoch, s.personal.roster_menu.publication(), intent);
+}
+
+fn select(s: &mut State, epoch: u64, id: CharacterId) {
+    intent(s, epoch, RosterIntent::Toggle);
+    intent(s, epoch, RosterIntent::Select(id));
 }

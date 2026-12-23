@@ -391,7 +391,7 @@ pub(super) fn view(s: &State, v: &DiagnosticView, binding: DiagnosticBinding) ->
                 };
                 if let Some(ui) = DiagnosticsUi::at(s, binding) {
                     ui.select_section(Section::Prompt);
-                    ui.select_block(target, Some(tree.messages[source].group));
+                    ui.select_block(target, Some(tree.messages[source].run));
                     tx.scroll_into_view(format!("diagnostic-block-{target}"));
                 }
             })

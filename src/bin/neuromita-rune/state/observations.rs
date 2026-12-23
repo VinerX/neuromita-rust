@@ -444,7 +444,7 @@ impl State {
             Update::SpeechReview(_)
             | Update::SpeechReviewResolved(..)
             | Update::ChatSpeechReceipt(..) => self.page == Page::Sandbox,
-            Update::MessageImage(..) => self.page == Page::Sandbox,
+            Update::ReplyText(..) | Update::MessageImage(..) => self.page == Page::Sandbox,
             Update::GuidePersisted {
                 request_id: _,
                 change: super::GuideChange::Page(_) | super::GuideChange::Level(_),

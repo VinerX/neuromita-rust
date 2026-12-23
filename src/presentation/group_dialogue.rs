@@ -1,8 +1,5 @@
 //! One bounded, selection-fenced desktop group turn. Timeline remains the only message owner.
-use super::{
-    ChatPresenter, ChatScope, ChatSelectionPresenter, ConversationPresenter,
-    speech_chat::PlaybackScope,
-};
+use super::{ChatScope, ChatSelectionPresenter, ConversationPresenter, speech_chat::PlaybackScope};
 use crate::{
     character::CharacterId,
     identity::{EventId, RequestId},
@@ -87,7 +84,6 @@ impl GroupDialogue {
     pub fn start(
         &self,
         scope: ChatScope,
-        chat: ChatPresenter,
         conversation: ConversationPresenter,
         selection: Arc<ChatSelectionPresenter>,
         stop: CancellationToken,
@@ -109,7 +105,6 @@ impl GroupDialogue {
             input,
             fence,
             members,
-            chat,
             conversation,
             selection,
             stop,
@@ -122,7 +117,6 @@ impl GroupDialogue {
         &self,
         scope: ChatScope,
         attempt: GroupAttemptId,
-        chat: ChatPresenter,
         conversation: ConversationPresenter,
         selection: Arc<ChatSelectionPresenter>,
         stop: CancellationToken,
@@ -145,7 +139,6 @@ impl GroupDialogue {
             previous.input,
             fence,
             members,
-            chat,
             conversation,
             selection,
             stop,
@@ -161,7 +154,6 @@ impl GroupDialogue {
         input: EventId,
         fence: TimelineFence,
         members: Vec<CharacterId>,
-        chat: ChatPresenter,
         conversation: ConversationPresenter,
         selection: Arc<ChatSelectionPresenter>,
         stop: CancellationToken,
@@ -183,15 +175,7 @@ impl GroupDialogue {
         let owner = self.clone();
         tokio::spawn(async move {
             owner
-                .run(
-                    turn,
-                    members,
-                    chat,
-                    conversation,
-                    selection,
-                    cancel,
-                    playback,
-                )
+                .run(turn, members, conversation, selection, cancel, playback)
                 .await;
         });
     }
@@ -200,7 +184,6 @@ impl GroupDialogue {
         &self,
         mut turn: GroupTurn,
         members: Vec<CharacterId>,
-        chat: ChatPresenter,
         conversation: ConversationPresenter,
         selection: Arc<ChatSelectionPresenter>,
         cancel: CancellationToken,
@@ -223,12 +206,12 @@ impl GroupDialogue {
                     if cancel.is_cancelled() {
                         return Err("Group turn cancelled".into());
                     }
-                    let fence = conversation.current_fence()?;
-                    if fence.selection != turn.timeline {
-                        return Err("Timeline selection changed during group turn".into());
-                    }
-                    chat.reply_in_group(speaker, turn.input, turn.scope.roster, fence)
-                        .map_err(|e| e.to_string())
+                    conversation.reply_to_group_input(
+                        speaker,
+                        turn.input,
+                        turn.scope.roster,
+                        turn.timeline,
+                    )
                 })
                 .await;
             let handle = match admitted {

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-#[path = "../src/localization/catalog.rs"]
+#[path = "compile_catalog.rs"]
 mod catalog;
 #[path = "../src/localization/error.rs"]
 mod error;
@@ -15,16 +15,16 @@ use catalog::{FallbackPolicy, Localizer};
 use error::LocalizationError;
 use message::{Argument, LocalizedText};
 
-pub fn validate(
+pub fn compile(
     sources: BTreeMap<String, String>,
     bundles: &[(String, String)],
-) -> Result<(), LocalizationError> {
+) -> Result<Vec<u8>, LocalizationError> {
     Localizer::from_bundles(
         sources,
         bundles
             .iter()
             .map(|(locale, json)| (locale.as_str(), json.as_str())),
         FallbackPolicy::EnglishThenSource,
-    )
-    .map(|_| ())
+    )?
+    .encode_bundled()
 }

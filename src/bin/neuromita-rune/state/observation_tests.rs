@@ -1933,6 +1933,37 @@ fn rune_python_voice_review_waits_for_selection_and_dispatches_only_selected_fie
 }
 
 #[test]
+fn rune_provider_review_reuses_folder_without_dispatching_connect() {
+    use crate::desktop_common::contracts::ProfileAction;
+    use rune::rune_a11y::Action;
+    let (mut state, mut rx) = State::fixture_with_command_channel();
+    state.connection = Connection::Connected("fixture".into());
+    let mut rt = runtime(state);
+    tab(&mut rt, Tab::General);
+    rt.update(|s, _| s.set_settings_section_open("profile-transfer", true));
+    settle(&mut rt);
+    let path = std::env::temp_dir().join("unopened-provider-fixture");
+    assert!(rt.accessibility_action("profile-python-fish", Action::Click, None));
+    settle(&mut rt);
+    rt.resolve_file_dialog(Some(path.clone())).unwrap();
+    settle(&mut rt);
+    let Command::Profile(ticket, ProfileAction::FishFolder(selected)) = rx.try_recv().unwrap()
+    else {
+        panic!("expected Fish preview");
+    };
+    assert_eq!(selected, path);
+    publish(&mut rt, Update::Profile(ticket, Err("fixture".into())));
+    settle(&mut rt);
+    assert!(rt.accessibility_action("profile-python-telegram", Action::Click, None));
+    settle(&mut rt);
+    assert!(rt.file_dialog().is_none());
+    assert!(
+        matches!(rx.try_recv(), Ok(Command::Profile(_, ProfileAction::TelegramFolder(selected))) if selected == path)
+    );
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
 fn rune_python_folder_previews_visible_fields_and_dispatches_only_selection() {
     use crate::desktop_common::contracts::{ProfileAction, ProfileResult};
     use neuromita::settings::PythonFolderReview;

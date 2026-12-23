@@ -214,11 +214,16 @@ async fn run_headless(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     ))
     .await
     .map_err(std::io::Error::other)?;
-    println!(
-        "NeuroMita {} headless; Core {}",
-        neuromita::version::VERSION,
-        app.server().address()
-    );
+    let ipc = app.server().snapshot();
+    if let Some(address) = ipc.bound_address {
+        println!(
+            "NeuroMita {} headless; Core {address}",
+            neuromita::version::VERSION
+        );
+    } else {
+        println!("NeuroMita {} headless", neuromita::version::VERSION);
+        tracing::info!(enabled = ipc.enabled, error = ?ipc.last_error, "LocalControl listener unavailable");
+    }
     tokio::signal::ctrl_c().await?;
     app.shutdown().await?;
     Ok(())
@@ -463,7 +468,8 @@ async fn run(logging: &neuromita::diagnostics::DiagnosticBootstrap) -> Result<()
         config = config.with_ai_hub_install_root(directory);
     }
     let app = ApplicationLifecycle::start(config).await?;
-    tracing::info!(address = %app.server().address(), "server listening");
+    let ipc = app.server().snapshot();
+    tracing::info!(address = ?ipc.bound_address, enabled = ipc.enabled, error = ?ipc.last_error, "LocalControl listener state");
     let result = terminal::run(&app, options, app.finetune()).await;
     let stopped = app.shutdown().await;
     result?;

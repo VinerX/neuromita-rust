@@ -73,13 +73,8 @@ impl PromptPreparation {
             });
         };
         let variables = context.variables.clone();
-        let template = if matches!(intent, TurnIntent::React(_)) {
-            "react_template.txt"
-        } else {
-            "main_template.txt"
-        };
         let (rendered, post_dsl) = tokio::task::spawn_blocking(move || {
-            captured.render_turn(variables, template, roleplay)
+            captured.render_turn(variables, "main_template.txt", roleplay)
         })
         .await
         .map_err(|error| PromptPreparationError::FileTask(error.to_string()))??;
@@ -124,6 +119,65 @@ mod tests {
     };
     use std::{fs, sync::Mutex};
     use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn react_uses_selected_personality_with_or_without_legacy_template() {
+        let root = std::env::temp_dir().join(format!("neuro-react-{}", uuid::Uuid::new_v4()));
+        let set = root.join("Crazy/Imported");
+        fs::create_dir_all(&set).unwrap();
+        fs::write(
+            set.join("main_template.txt"),
+            "[<identity.txt>]\n[<@state.txt>]",
+        )
+        .unwrap();
+        fs::write(set.join("identity.txt"), "Imported personality").unwrap();
+        fs::write(set.join("state.txt"), "Current behavior").unwrap();
+
+        let timeline = Arc::new(Mutex::new(SessionTimeline::new()));
+        let stop = CancellationToken::new();
+        let (registry, tasks) = CharacterRegistry::spawn(Arc::clone(&timeline), stop.clone(), 8);
+        let character = registry.get(CharacterId::Crazy).unwrap();
+        let cause = crate::identity::EventId::new();
+        timeline
+            .lock()
+            .unwrap()
+            .observe(CharacterId::Crazy, cause, Arc::from("door opened"))
+            .unwrap();
+        for legacy_template in [false, true] {
+            if legacy_template {
+                fs::write(set.join("react_template.txt"), "Short reaction").unwrap();
+            }
+            let admission = {
+                let timeline = timeline.lock().unwrap();
+                timeline
+                    .admission(CharacterId::Crazy, timeline.selection())
+                    .unwrap()
+            };
+            let result = PromptPreparation::new()
+                .prepare(
+                    &character,
+                    RequestId::new(),
+                    "event".into(),
+                    TurnIntent::React(cause),
+                    ContextPosition::Latest,
+                    admission,
+                    Default::default(),
+                    PromptCatalog::new(&root)
+                        .capture(CharacterId::Crazy, Some("Imported"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let prompt = result.prompt.unwrap();
+            assert_eq!(prompt.stable.as_ref(), &[Arc::from("Imported personality")]);
+            assert_eq!(prompt.dynamic.as_ref(), &[Arc::from("Current behavior")]);
+        }
+        stop.cancel();
+        for task in tasks {
+            task.await.unwrap();
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[tokio::test]
     async fn initializes_through_character_owner_and_renders_from_refreshed_context() {
@@ -207,7 +261,7 @@ mod tests {
             crate::generation::LlmConversation::from_context_with_memory(&result.context, &None);
         let segments = conversation.system_segments(&result.context, result.prompt.as_ref());
         assert!(segments.iter().any(|segment| segment == "Player Guest"));
-        assert!(segments.iter().any(|segment| segment == "good"));
+        assert!(!segments.iter().any(|segment| segment == "good"));
         assert!(
             !segments
                 .iter()

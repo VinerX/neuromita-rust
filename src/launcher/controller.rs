@@ -50,6 +50,15 @@ impl LauncherController {
         config: LauncherConfig,
         publish: impl Fn(LauncherUpdate) + Send + 'static,
     ) -> std::io::Result<Self> {
+        Self::start_with_discovery(config, false, |_| {}, publish)
+    }
+
+    pub fn start_with_discovery(
+        config: LauncherConfig,
+        auto_detect: bool,
+        gallery_changed: impl Fn(Option<std::path::PathBuf>) + Send + 'static,
+        publish: impl Fn(LauncherUpdate) + Send + 'static,
+    ) -> std::io::Result<Self> {
         let (sender, receive) = mpsc::sync_channel(16);
         let stopped = Arc::new(AtomicBool::new(false));
         let worker_stop = stopped.clone();
@@ -58,6 +67,10 @@ impl LauncherController {
         let worker = thread::Builder::new()
             .name("launcher-owner".into())
             .spawn(move || {
+                let mut locations = auto_detect
+                    .then(|| super::registration::Registrations::local(config.clone()))
+                    .flatten();
+                let mut last_detection = None;
                 let mut session = LauncherApi::session(config);
                 let mut previous = None;
                 let mut previous_installation = None;
@@ -67,6 +80,25 @@ impl LauncherController {
                 let mut last_scan = Instant::now() - Duration::from_secs(2);
                 while !worker_stop.load(Ordering::Acquire) {
                     let command = receive.recv_timeout(Duration::from_millis(250));
+                    if let Some(locations) = &mut locations
+                        && last_detection
+                            .is_none_or(|t: Instant| t.elapsed() >= Duration::from_secs(2))
+                        && matches!(
+                            session.owned_state(),
+                            Ok(OwnedProcessState::Idle | OwnedProcessState::Finished { .. })
+                        )
+                        && matches!(command, Err(mpsc::RecvTimeoutError::Timeout))
+                    {
+                        last_detection = Some(Instant::now());
+                        if let Some((config, photos)) = locations.changed() {
+                            if session.service().config() != &config {
+                                session = LauncherApi::session(config);
+                                previous = None;
+                                last_scan = Instant::now() - Duration::from_secs(2);
+                            }
+                            gallery_changed(photos);
+                        }
+                    }
                     let force_scan = matches!(command, Ok(LauncherCommand::Toggle));
                     if force_scan {
                         publish(LauncherUpdate {

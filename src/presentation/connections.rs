@@ -4,6 +4,8 @@ use tokio::sync::watch;
 
 #[derive(Debug, Clone)]
 pub struct ServerSnapshot {
+    pub enabled: bool,
+    pub bound_address: Option<std::net::SocketAddr>,
     pub running: bool,
     pub connected_clients: usize,
     pub accepted_connections: u64,

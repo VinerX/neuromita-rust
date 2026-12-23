@@ -11,6 +11,8 @@ pub(in crate::desktop) struct ProfileUi {
     ticket: Option<Uuid>,
     result: Option<Result<ProfileResult, String>>,
     preview_id: Option<Uuid>,
+    folder: Option<std::path::PathBuf>,
+    credential_epoch: Option<u64>,
 }
 
 impl ProfileUi {
@@ -22,6 +24,36 @@ impl ProfileUi {
         self.preview_id = Some(ticket);
         self.result = Some(result);
         true
+    }
+}
+
+impl State {
+    pub(super) fn finish_profile(
+        &mut self,
+        ticket: Uuid,
+        result: Result<ProfileResult, String>,
+    ) -> bool {
+        if self.profile_ui.ticket != Some(ticket) {
+            return false;
+        }
+        let result = match result {
+            Ok(ProfileResult::TelegramDraft(credentials)) => {
+                if !self
+                    .profile_ui
+                    .credential_epoch
+                    .take()
+                    .is_some_and(|epoch| current(self, epoch))
+                {
+                    return self
+                        .profile_ui
+                        .finish(ticket, Err("Telegram import expired".into()));
+                }
+                self.telegram_ui.import_credentials(credentials);
+                Ok(ProfileResult::TelegramPrepared)
+            }
+            other => other,
+        };
+        self.profile_ui.finish(ticket, result)
     }
 }
 
@@ -127,8 +159,34 @@ pub(in crate::desktop) fn panel(s: &State) -> El {
                 .build(),
         );
     }
-    let title = s.t(i18n("rune.python.folder", "Выбрать папку Python"));
-    body = body.child(sk::hint(s.t(i18n("rune.python.scope", "Выберите папку приложения или Settings. Переносятся совместимые настройки из settings.json. Пресеты, ключи, сеансы Telegram, устройства и история остаются без изменений."))));
+    let title = if ui.folder.is_some() {
+        body = body.child(
+            sk::button_enabled(
+                "profile-folder-reset",
+                s.t(i18n("rune.python.folder-change", "Сменить папку")),
+                None,
+                false,
+                enabled,
+                |v| v.h(38.0),
+            )
+            .on_press(move |s: &mut State| {
+                if current(s, epoch) && s.profile_ui.ticket.is_none() {
+                    s.profile_ui = ProfileUi::default();
+                }
+            })
+            .build(),
+        );
+        s.t(i18n(
+            "rune.python.preferences",
+            "Проверить общие настройки Python",
+        ))
+    } else {
+        s.t(i18n("rune.python.folder", "Выбрать папку Python"))
+    };
+    body = body.child(sk::hint(s.t(i18n(
+        "rune.python.scope",
+        "Выберите папку приложения или Settings один раз для всех разделов импорта.",
+    ))));
     for (key, title, action) in [
         (
             "profile-python",
@@ -151,6 +209,16 @@ pub(in crate::desktop) fn panel(s: &State) -> El {
             )),
             ProfileAction::CatalogFolder,
         ),
+        (
+            "profile-python-fish",
+            s.t(i18n("rune.python.fish-review", "Проверить Fish Audio")),
+            ProfileAction::FishFolder,
+        ),
+        (
+            "profile-python-telegram",
+            s.t(i18n("rune.python.telegram-review", "Проверить Telegram")),
+            ProfileAction::TelegramFolder,
+        ),
     ] {
         body = body.child(
             sk::button_enabled(key, title.clone(), None, false, enabled, |v| v.h(38.0))
@@ -160,6 +228,10 @@ pub(in crate::desktop) fn panel(s: &State) -> El {
                     }
                     let ticket = Uuid::new_v4();
                     s.profile_ui.ticket = Some(ticket);
+                    if let Some(path) = s.profile_ui.folder.clone() {
+                        send(s, ticket, action(path));
+                        return;
+                    }
                     tx.open_folder(
                         FileDialogOptions {
                             title: title.clone(),
@@ -174,7 +246,10 @@ pub(in crate::desktop) fn panel(s: &State) -> El {
                                 return;
                             }
                             match result {
-                                Ok(Some(path)) => send(s, ticket, action(path)),
+                                Ok(Some(path)) => {
+                                    s.profile_ui.folder = Some(path.clone());
+                                    send(s, ticket, action(path));
+                                }
                                 Ok(None) => s.profile_ui.ticket = None,
                                 Err(error) => {
                                     s.profile_ui.finish(ticket, Err(error.to_string()));
@@ -553,6 +628,98 @@ pub(in crate::desktop) fn panel(s: &State) -> El {
                 .build(),
             );
         }
+        Some(Ok(result @ (ProfileResult::FishReview(..) | ProfileResult::TelegramReview(_)))) => {
+            let preview = ui.preview_id;
+            let (label, actionable) = match result {
+                ProfileResult::FishReview(review, active) => {
+                    body = body.child(sk::hint(format!(
+                        "{} {} · {} {}",
+                        s.t(i18n("rune.python.fish-added", "Новые")),
+                        review.added,
+                        s.t(i18n("rune.python.fish-updated", "Будут заменены")),
+                        review.updated
+                    )));
+                    if review.active_differs {
+                        body = body.child(sk::labeled_checkbox_for(
+                            "profile-fish-active",
+                            s.t(i18n(
+                                "rune.python.fish-active",
+                                "Выбрать активный пресет Python",
+                            )),
+                            *active,
+                            enabled,
+                            move |s: &mut State| {
+                                if current(s, epoch)
+                                    && s.profile_ui.preview_id == preview
+                                    && s.profile_ui.ticket.is_none()
+                                    && let Some(Ok(ProfileResult::FishReview(_, active))) =
+                                        &mut s.profile_ui.result
+                                {
+                                    *active = !*active;
+                                }
+                            },
+                        ));
+                    }
+                    (
+                        s.t(i18n(
+                            "rune.python.fish-apply",
+                            "Сохранить пресеты и ключи Fish Audio",
+                        )),
+                        review.added + review.updated > 0 || *active,
+                    )
+                }
+                _ => (
+                    s.t(i18n("rune.python.telegram-fill", "Заполнить поля Telegram")),
+                    true,
+                ),
+            };
+            body = body.child(
+                sk::button_enabled(
+                    "profile-provider-apply",
+                    label,
+                    None,
+                    true,
+                    enabled && actionable,
+                    |v| v.h(38.0),
+                )
+                .on_press(move |s: &mut State| {
+                    if !current(s, epoch)
+                        || s.profile_ui.preview_id != preview
+                        || s.profile_ui.ticket.is_some()
+                        || !actionable
+                    {
+                        return;
+                    }
+                    let action = match s.profile_ui.result.take() {
+                        Some(Ok(ProfileResult::FishReview(review, active))) => {
+                            ProfileAction::FishApply(review, active)
+                        }
+                        Some(Ok(ProfileResult::TelegramReview(review))) => {
+                            s.profile_ui.credential_epoch = Some(epoch);
+                            ProfileAction::TelegramPrepare(review)
+                        }
+                        _ => return,
+                    };
+                    let ticket = Uuid::new_v4();
+                    s.profile_ui.ticket = Some(ticket);
+                    send(s, ticket, action);
+                })
+                .build(),
+            );
+        }
+        Some(Ok(ProfileResult::FishApplied)) => {
+            body = body.child(sk::hint(s.t(i18n(
+                "rune.python.fish-saved",
+                "Каталог Fish Audio сохранён.",
+            ))))
+        }
+        Some(Ok(ProfileResult::TelegramPrepared)) => {
+            body = body.child(sk::hint(s.t(i18n(
+                "rune.python.telegram-prepared",
+                "Реквизиты заполнены. Для входа нажмите «Подключить» в настройках Telegram.",
+            ))))
+        }
+        Some(Ok(ProfileResult::TelegramDraft(_))) => unreachable!(),
         Some(Ok(ProfileResult::PythonReverted)) => {
             body = body.child(sk::hint(s.t(i18n(
                 "rune.python.reverted",

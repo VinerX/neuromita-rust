@@ -177,6 +177,7 @@ impl State {
     }
 
     pub(super) fn rebind_connection(&mut self) {
+        self.local_control = None;
         if matches!(self.connection, Connection::Connected(_)) {
             let error = self.t(strings::core_stopped());
             self.interrupt_connection(&error);
@@ -200,6 +201,7 @@ impl State {
     }
 
     pub(super) fn interrupt_connection(&mut self, error: &str) {
+        self.local_control = None;
         self.personal.disconnect();
         self.generation_error = None;
         self.navigation_changed();

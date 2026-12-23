@@ -15,6 +15,7 @@ mod engine_state;
 mod features;
 mod file_work;
 mod gallery_state;
+mod game_folder;
 mod game_generation;
 mod game_windows;
 mod guide_window;
@@ -53,7 +54,6 @@ mod wiki_state;
 use neuromita::{
     diagnostics::{Boundary, Outcome},
     localization::LocaleId,
-    onboarding::{self, StartupState},
 };
 use rune::{App, AppSpec, Cx, El, el, row};
 use state::{Page, State};
@@ -134,15 +134,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .map(|root| logging.attach(root))
         .transpose()?;
     neuromita::diagnostics::boundary(Boundary::GuiStart, Outcome::Started);
-    let onboarding = match &options.data {
-        Some(root) => onboarding::startup_state(root.path())?,
-        None => StartupState {
-            requires_consent: false,
-            requires_guide: false,
-            guide_level: Default::default(),
-            guide_page: 0,
-        },
-    };
+    let onboarding = options.onboarding;
     #[cfg(all(target_os = "windows", target_env = "msvc"))]
     rune::set_app_icon_resource(1);
     #[cfg(not(all(target_os = "windows", target_env = "msvc")))]

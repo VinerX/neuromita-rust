@@ -58,8 +58,8 @@ pub use chess::ChessAction;
 pub use connections::{ConnectionsPresenter, ServerSnapshot};
 pub use conversation::{
     CapturePreview, ConversationChange, ConversationChangePreview, ConversationError,
-    ConversationHistoryPage, ConversationPresenter, ConversationSnapshot, PersonalSandboxPresenter,
-    RegeneratePreview,
+    ConversationHistoryPage, ConversationPresenter, ConversationSnapshot, GroupConversation,
+    PersonalSandboxPresenter, RegeneratePreview,
 };
 pub(crate) use ipc::{PresenterAction, PresenterActionResult, PresenterProbe, PresenterSurface};
 pub(crate) use ipc_admin::{PresenterRead, PresenterWrite};

@@ -1214,6 +1214,18 @@ pub fn ref_settings_general_ipc_note() -> LocalizedText {
         "Локальный IPC принимает только явно разрешённые команды на 127.0.0.1.",
     )
 }
+pub fn settings_ipc_enabled() -> LocalizedText {
+    i18n("settings.general.ipc-enabled", "Разрешить локальное IPC")
+}
+pub fn settings_ipc_disabled() -> LocalizedText {
+    i18n("settings.general.ipc-disabled", "Локальное IPC выключено")
+}
+pub fn settings_ipc_unavailable() -> LocalizedText {
+    i18n(
+        "settings.general.ipc-unavailable",
+        "Локальный IPC не слушает",
+    )
+}
 pub fn settings_ipc_offline() -> LocalizedText {
     i18n("settings.general.ipc-offline", "Нет подключения к ядру")
 }

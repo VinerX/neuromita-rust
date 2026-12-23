@@ -185,16 +185,16 @@ impl Number {
             Self::DialogueRounds
             | Self::DialogueChainTurns
             | Self::DialogueContinuations
-            | Self::GameMasterRepeat
-            | Self::HistoryImageKeepRecent
+            | Self::GameMasterRepeat => StandardSurface::Dialogue,
+            Self::HistoryImageKeepRecent
             | Self::QualityStart
             | Self::QualityInitial
             | Self::QualityMinimum
-            | Self::QualityStep
-            | Self::HistoryGapMinutes
-            | Self::RetryAttempts
-            | Self::RetryDelay
-            | Self::RetryMaximum => StandardSurface::Dialogue,
+            | Self::QualityStep => StandardSurface::VisionHistory,
+            Self::HistoryGapMinutes => StandardSurface::HistoryTiming,
+            Self::RetryAttempts | Self::RetryDelay | Self::RetryMaximum => {
+                StandardSurface::GenerationRetries
+            }
             Self::ScreenQuality
             | Self::ScreenWidth
             | Self::ScreenHeight
@@ -431,13 +431,23 @@ impl Number {
         }
         super::numeric_policy::parse_decimal(t, 3, false, false)
     }
+    fn uses_dialogue_draft(self) -> bool {
+        matches!(
+            self.surface(),
+            StandardSurface::Dialogue
+                | StandardSurface::VisionHistory
+                | StandardSurface::HistoryTiming
+                | StandardSurface::GenerationRetries
+        )
+    }
+
     pub(super) fn has_dialogue_draft(self, text: &str, values: &AppSettings) -> bool {
-        self.surface() == StandardSurface::Dialogue && self.parse(text) != Some(self.value(values))
+        self.uses_dialogue_draft() && self.parse(text) != Some(self.value(values))
     }
 
     fn input_value(self, text: &str, observed: u32, step: i32) -> Option<u32> {
         let (min, max, increment) = self.bounds();
-        let base = if step == 0 || self.surface() == StandardSurface::Dialogue {
+        let base = if step == 0 || self.uses_dialogue_draft() {
             self.parse(text).filter(|n| (min..=max).contains(n))?
         } else {
             observed
@@ -748,6 +758,10 @@ pub(super) enum StandardSurface {
     Reminders,
     GameMod,
     Dialogue,
+    Roleplay,
+    GenerationRetries,
+    HistoryTiming,
+    VisionHistory,
     Minigames,
     Screen,
     Webcam,
@@ -768,6 +782,10 @@ impl StandardSurface {
             Self::Reminders => ("models-reminders", false),
             Self::GameMod => ("game-mod", true),
             Self::Dialogue => ("game-dialogues", false),
+            Self::Roleplay => ("game-roleplay", false),
+            Self::GenerationRetries => ("models-generation", false),
+            Self::HistoryTiming => ("models-history-context", false),
+            Self::VisionHistory => ("images-vision", false),
             Self::Minigames => ("game-minigames", true),
             Self::Screen => ("images-screen", true),
             Self::Webcam => ("images-camera", true),
@@ -782,10 +800,14 @@ impl StandardSurface {
         use neuromita::settings::SettingsArea;
         match self {
             Self::Chat | Self::Visibility | Self::Privacy => Tab::General,
-            Self::GameMod | Self::Dialogue | Self::Minigames => Tab::Section(SettingsArea::Games),
-            Self::Screen | Self::Webcam | Self::GameCamera | Self::ImageOptions => {
-                Tab::Section(SettingsArea::Images)
+            Self::GameMod | Self::Dialogue | Self::Roleplay | Self::Minigames => {
+                Tab::Section(SettingsArea::Games)
             }
+            Self::Screen
+            | Self::Webcam
+            | Self::GameCamera
+            | Self::ImageOptions
+            | Self::VisionHistory => Tab::Section(SettingsArea::Images),
             _ => Tab::Section(SettingsArea::Models),
         }
     }
@@ -1612,16 +1634,20 @@ impl State {
             ControlEdit::IgnoreRequests { .. }
             | ControlEdit::DesktopAllowed { .. }
             | ControlEdit::DesktopWatchAllowed { .. } => stamp.surface == StandardSurface::GameMod,
-            ControlEdit::FixedRetryDelay { .. }
-            | ControlEdit::CurrentGap { .. }
-            | ControlEdit::HistoryGaps { .. }
-            | ControlEdit::AutomaticDialogue { .. }
-            | ControlEdit::ImageQuality { .. }
+            ControlEdit::FixedRetryDelay { .. } => {
+                stamp.surface == StandardSurface::GenerationRetries
+            }
+            ControlEdit::CurrentGap { .. } | ControlEdit::HistoryGaps { .. } => {
+                stamp.surface == StandardSurface::HistoryTiming
+            }
+            ControlEdit::ImageQuality { .. }
             | ControlEdit::QualityPercentage { .. }
             | ControlEdit::ImageDescription { .. }
-            | ControlEdit::ImageDetail { .. }
-            | ControlEdit::GameMaster { .. }
-            | ControlEdit::Roleplay { .. } => stamp.surface == StandardSurface::Dialogue,
+            | ControlEdit::ImageDetail { .. } => stamp.surface == StandardSurface::VisionHistory,
+            ControlEdit::AutomaticDialogue { .. } | ControlEdit::GameMaster { .. } => {
+                stamp.surface == StandardSurface::Dialogue
+            }
+            ControlEdit::Roleplay { .. } => stamp.surface == StandardSurface::Roleplay,
             ControlEdit::GameLink { .. } | ControlEdit::Asr { .. } => false,
             ControlEdit::ScreenOnSend { .. } => stamp.surface == StandardSurface::ImageOptions,
             ControlEdit::Screen { .. } => stamp.surface == StandardSurface::Screen,
@@ -1759,6 +1785,9 @@ mod tests {
             (Number::DialogueChainTurns, 24, "200", 1, 200),
             (Number::DialogueContinuations, 3, "1", -1, 0),
             (Number::DialogueContinuations, 3, "0", -1, 0),
+            (Number::RetryAttempts, 0, "2", 1, 3),
+            (Number::HistoryGapMinutes, 60, "20", 1, 21),
+            (Number::QualityStep, 5, "10", 1, 11),
         ] {
             assert_eq!(field.input_value(text, observed, step), Some(expected));
         }
@@ -1767,6 +1796,9 @@ mod tests {
             (Number::DialogueChainTurns, "201"),
             (Number::DialogueContinuations, "13"),
             (Number::DialogueContinuations, ""),
+            (Number::RetryAttempts, ""),
+            (Number::HistoryGapMinutes, ""),
+            (Number::QualityStep, ""),
         ] {
             for step in [-1, 0, 1] {
                 assert_eq!(field.input_value(invalid, 3, step), None);

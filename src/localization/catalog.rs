@@ -76,14 +76,14 @@ pub struct LanguageInfo {
     pub name: String,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Catalog {
     name: Option<String>,
     legacy: BTreeMap<String, String>,
     entries: BTreeMap<String, Entry>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Entry {
     source: String,
@@ -99,7 +99,7 @@ enum CatalogValue {
 
 #[derive(Clone, Debug)]
 pub struct Localizer {
-    sources: BTreeMap<String, String>,
+    sources: Arc<BTreeMap<String, String>>,
     bundled: BTreeMap<LocaleId, Arc<Catalog>>,
     catalogs: BTreeMap<LocaleId, Arc<Catalog>>,
     fallback: FallbackPolicy,
@@ -107,33 +107,26 @@ pub struct Localizer {
 }
 
 impl Localizer {
-    pub(super) fn from_bundles<'a>(
+    // Only build.rs produces this merged snapshot. User overlays always go
+    // through merge_json and validate, including after a directory reload.
+    pub(super) fn from_compiled(
         sources: BTreeMap<String, String>,
-        bundles: impl IntoIterator<Item = (&'a str, &'a str)>,
+        bytes: &[u8],
         fallback: FallbackPolicy,
     ) -> Result<Self, LocalizationError> {
-        let mut localizer = Self::from_sources(sources, fallback)?;
-        let mut errors = Vec::new();
-        for (locale, json) in bundles {
-            if let Err(error) = LocaleId::new(locale).and_then(|id| localizer.merge_json(id, json))
-            {
-                errors.push(format!("{locale}: {error}"));
-            }
-        }
-        errors.extend(
-            localizer
-                .validation_errors()
-                .into_iter()
-                .map(|(locale, error)| format!("{locale}: {error}")),
-        );
-        if !errors.is_empty() {
-            return Err(LocalizationError::Catalog(format!(
-                "\n  {}",
-                errors.join("\n  ")
-            )));
-        }
-        localizer.bundled = localizer.catalogs.clone();
-        Ok(localizer)
+        let decoded: BTreeMap<LocaleId, Catalog> =
+            serde_json::from_slice(bytes).map_err(|e| LocalizationError::Catalog(e.to_string()))?;
+        let catalogs: BTreeMap<_, _> = decoded
+            .into_iter()
+            .map(|(key, value)| (key, Arc::new(value)))
+            .collect();
+        Ok(Self {
+            sources: Arc::new(sources),
+            bundled: catalogs.clone(),
+            catalogs,
+            fallback,
+            revision: 0,
+        })
     }
 
     pub fn from_sources(
@@ -150,7 +143,7 @@ impl Localizer {
         }
         let catalogs = BTreeMap::from([(LocaleId::russian(), Arc::new(Catalog::default()))]);
         Ok(Self {
-            sources,
+            sources: Arc::new(sources),
             bundled: catalogs.clone(),
             catalogs,
             fallback,
@@ -337,7 +330,7 @@ impl Localizer {
                     errors.push((locale, error));
                 }
             }
-            for (id, source) in &self.sources {
+            for (id, source) in self.sources.iter() {
                 let template = self.template(locale, id, source);
                 match placeholders(template) {
                     Ok(names) if placeholders(source).is_ok_and(|required| names == required) => {}

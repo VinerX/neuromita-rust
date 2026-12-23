@@ -332,6 +332,9 @@ impl State {
             && self.sandbox_ui.file_dialog.is_none()
             && self.chat().conversation().snapshot().is_some()
     }
+    pub(in crate::desktop) fn group_roster_editable(&self) -> bool {
+        self.roster_editable() && !self.all_mitas_history() && !self.game_history_read_only()
+    }
     pub(in crate::desktop) fn roster_intent(
         &mut self,
         binding: RosterBinding,
@@ -344,7 +347,7 @@ impl State {
         }
         let open = binding.publication.value();
         if open && matches!(intent, RosterIntent::Finish | RosterIntent::Toggle) {
-            if !self.roster_editable() || self.all_mitas_history() {
+            if !self.group_roster_editable() {
                 self.sandbox_ui.close_roster();
                 return;
             }
@@ -366,7 +369,7 @@ impl State {
         }
         match intent {
             RosterIntent::Toggle if !open => {
-                let roster = if self.all_mitas_history() {
+                let roster = if !self.group_roster_editable() {
                     self.selection.map(|selection| {
                         neuromita::presentation::ChatRoster::single(selection.character)
                     })
@@ -399,12 +402,12 @@ impl State {
                 self.sandbox_ui.close_roster();
                 self.sandbox_ui.set_all_mitas_history(true);
             }
-            RosterIntent::Member(id, expected) => {
+            RosterIntent::Member(id, expected) if self.group_roster_editable() => {
                 self.sandbox_ui
                     .roster_menu
                     .toggle_member(binding.publication, id, expected);
             }
-            RosterIntent::Group(expected) if !self.all_mitas_history() => {
+            RosterIntent::Group(expected) if self.group_roster_editable() => {
                 if let Some(roster) = self.chat_roster() {
                     self.sandbox_ui
                         .roster_menu

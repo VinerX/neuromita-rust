@@ -262,3 +262,80 @@ fn detail_mode_retires_selection_and_preserves_only_read_operations() {
     assert!(!h.selected(id));
     assert!(h.clear_intent().is_some());
 }
+
+#[test]
+fn archived_reply_is_delivered_only_to_the_same_open_message_and_history() {
+    use neuromita::settings::StructuredDisplayMode;
+    let (mut s, mut commands) = State::fixture_with_command_channel();
+    s.connection = Connection::Connected("fixture".into());
+    let mut settings = crate::desktop::settings_state::fixture();
+    Arc::get_mut(&mut settings)
+        .unwrap()
+        .values
+        .interface
+        .structured_display = StructuredDisplayMode::Json;
+    s.settings = Some(settings);
+    s.selection = Some(ChatSelection {
+        character: CharacterId::Crazy,
+        revision: 1,
+    });
+    s.navigate(Page::Sandbox);
+    let origin = s.origin().unwrap();
+    let mut reply = message(7, MessageRole::Assistant);
+    let event = reply.event_id;
+    let request = RequestId(uuid::Uuid::from_u128(42));
+    reply.diagnostic_request_id = Some(request);
+    reply.request_id = Some(RequestId(uuid::Uuid::from_u128(41)));
+    s.observe_conversation(origin, snapshot(1, 7, vec![], vec![reply.clone()]))
+        .unwrap();
+    s.sandbox_ui.messages.set_structured_default(false);
+    while commands.try_recv().is_ok() {}
+    let scope = MessageScope::new(&s, s.chat().conversation().snapshot().unwrap());
+    let toggle = |s: &mut State| {
+        let binding = s.message_expansion(event, false);
+        assert!(s.message_structured_toggle(scope, event, StructuredDisplayMode::Json, binding));
+    };
+    let mut ticket = || {
+        let Command::ReadReplyText(ticket, id, actual, false) = commands.try_recv().unwrap() else {
+            panic!("expected archive read")
+        };
+        assert_eq!((id, actual), (event, request));
+        ticket
+    };
+    toggle(&mut s);
+    let old = ticket();
+    // A visibility notification for the already opened default/explicit row is idempotent.
+    s.load_message_reply(
+        scope,
+        event,
+        Some(request),
+        s.message_expansion(event, false),
+    );
+    toggle(&mut s);
+    toggle(&mut s);
+    let current = ticket();
+    assert_ne!(old, current);
+    assert!(!s.apply(Update::ReplyText(old, event, Some("late".into()))));
+    assert!(s.apply(Update::ReplyText(current, event, Some("current".into()))));
+    assert_eq!(
+        s.message_reply(&reply)
+            .unwrap()
+            .result
+            .as_ref()
+            .unwrap()
+            .as_deref(),
+        Some("current")
+    );
+    toggle(&mut s);
+    toggle(&mut s);
+    let pending = ticket();
+    let mut other = snapshot(2, 7, vec![], vec![reply.clone()]);
+    other.selection.generation += 1;
+    s.observe_conversation(origin, other).unwrap();
+    assert!(!s.apply(Update::ReplyText(
+        pending,
+        event,
+        Some("previous history".into())
+    )));
+    assert!(s.message_reply(&reply).is_none());
+}

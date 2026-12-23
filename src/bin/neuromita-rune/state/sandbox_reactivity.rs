@@ -1780,6 +1780,8 @@ fn rune_reactivity_structured_memo_tracks_payload_expansion_and_scope() {
     rt.add_font(include_bytes!("../../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
     let mut reply = message(101, MessageRole::Assistant);
     reply.speaker = Some("Crazy".into());
+    reply.kind = EventKind::CharacterMessage;
+    reply.content = "first-segment".into();
     let id = reply.event_id;
     reply.fields.insert(
         "content".into(),
@@ -1865,10 +1867,11 @@ fn rune_reactivity_structured_memo_tracks_payload_expansion_and_scope() {
             .any(|e| !e.exiting && e.text.as_deref().is_some_and(|t| t.contains(value)))
     };
     assert!(contains(&rt, "first-segment"));
-    assert!(contains(&rt, "first-effect"));
+    assert!(!contains(&rt, "first-effect"));
     rt.update(|s, _| {
         s.chat.conversation_fixture().edit_snapshot(|v| {
             let mut m = (*v.messages[0]).clone();
+            m.content = "second-segment".into();
             m.fields.insert(
                 "content".into(),
                 serde_json::to_value(vec![ResponseSegment {
@@ -1894,7 +1897,8 @@ fn rune_reactivity_structured_memo_tracks_payload_expansion_and_scope() {
     rt.settle_all();
     frame(&mut rt);
     assert!(contains(&rt, "second-segment"));
-    assert!(contains(&rt, "second-effect"));
+    assert!(!contains(&rt, "first-segment"));
+    assert!(!contains(&rt, "second-effect"));
     assert!(!contains(&rt, "first-effect"));
     rt.update(|s, _| {
         Arc::make_mut(s.settings.as_mut().unwrap())
@@ -1905,7 +1909,7 @@ fn rune_reactivity_structured_memo_tracks_payload_expansion_and_scope() {
     frame(&mut rt);
     rt.settle_all();
     frame(&mut rt);
-    assert!(contains(&rt, "second-effect"));
+    assert!(!contains(&rt, "second-effect"));
     let old = crate::desktop::sandbox_messages::MessageScope::new(
         &rt.state,
         rt.state.chat.conversation().snapshot().unwrap(),
@@ -1988,7 +1992,7 @@ fn rune_reactivity_structured_memo_tracks_payload_expansion_and_scope() {
     assert!(rt.state.sandbox_ui.messages.menu.is_none());
     assert!(rt.find("sandbox-message-copy").is_none());
     println!(
-        "structured keyboard disclosure, payload/effects changes, JSON mode, navigation fence and filtered menu lifecycle verified"
+        "structured keyboard disclosure, updated text and hidden applied effects, JSON mode, navigation fence and filtered menu lifecycle verified"
     );
 }
 

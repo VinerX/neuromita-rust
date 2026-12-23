@@ -308,6 +308,48 @@ pub(super) fn chat_visibility(s: &State, v: &AppSettings, key: &str, timestamps:
         ))
 }
 
+fn local_control(s: &State) -> El {
+    let Some(status) = &s.local_control else {
+        return sk::hint(s.t(tr::settings_ipc_offline()));
+    };
+    let enabled = status.enabled;
+    let title = s.t(tr::settings_ipc_enabled());
+    let mut panel = col().gap(6.0).child(
+        row()
+            .items_center()
+            .gap(10.0)
+            .child(sk::ink(title.clone()).grow(1.0))
+            .child(sk::switch_control(
+                "settings-local-control-enabled",
+                title,
+                enabled,
+                !s.preview && !s.settings_locked(),
+                move |s| {
+                    s.dispatch(
+                        crate::desktop_common::contracts::Command::SetLocalControlEnabled(!enabled),
+                    );
+                },
+            )),
+    );
+    if let Some(address) = status.bound_address.filter(|_| status.running) {
+        panel = panel
+            .child(sk::ink(format!("LocalControl · {address}")))
+            .child(sk::hint(format!(
+                "neuromita agent --addr {address} inspect features"
+            )));
+    } else {
+        panel = panel.child(sk::hint(s.t(if enabled {
+            tr::settings_ipc_unavailable()
+        } else {
+            tr::settings_ipc_disabled()
+        })));
+    }
+    if let Some(error) = &status.last_error {
+        panel = panel.child(sk::hint(error.to_string()));
+    }
+    panel
+}
+
 fn general(s: &State, v: &AppSettings) -> El {
     let mut visibility = col().w_full().gap(6.0);
     for tab in Tab::all() {
@@ -386,15 +428,7 @@ fn general(s: &State, v: &AppSettings) -> El {
             Some(s.t(tr::ref_settings_general_ipc_note())),
             '\u{e55d}',
             false,
-            match &s.connection {
-                super::super::state::Connection::Connected(address) => col()
-                    .gap(6.0)
-                    .child(sk::ink(format!("LocalControl · {address}")))
-                    .child(sk::hint(format!(
-                        "neuromita agent --addr {address} inspect features"
-                    ))),
-                _ => sk::hint(s.t(tr::settings_ipc_offline())),
-            },
+            local_control(s),
         ))
         .child(sk::collapsible(
             s,

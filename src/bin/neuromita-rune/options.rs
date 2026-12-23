@@ -1,14 +1,16 @@
-use super::state::Page;
+use super::{game_folder, state::Page};
 use crate::desktop_common::launcher_config::load_config;
 use neuromita::{
     localization::{FallbackPolicy, LocaleId, Localizer},
+    onboarding::StartupState,
     portable::PortableDataRoot,
-    settings::{JsonSettingsRepository, SettingsRepository},
+    settings::{AppSettings, JsonSettingsRepository, SettingsRepository},
 };
 use std::{error::Error, path::PathBuf};
 
 pub struct Options {
     pub preview: bool,
+    pub onboarding: StartupState,
     pub data: Option<PortableDataRoot>,
     pub locale: LocaleId,
     pub catalog: Localizer,
@@ -16,6 +18,8 @@ pub struct Options {
     pub translations_error: Option<String>,
     pub initial_page: Page,
     pub launcher: Option<neuromita::launcher::LauncherConfig>,
+    #[allow(dead_code)] // Consumed by the separate game auto-detection integration.
+    pub auto_detect_game: bool,
     pub model: Option<String>,
     pub rune_args: Vec<String>,
     pub explicit_language: bool,
@@ -90,27 +94,46 @@ impl Options {
             catalog.reload_directory(directory)?;
         }
         let explicit_language = locale.is_some();
-        let (root, launcher) = if preview {
-            (None, None)
+        let (root, launcher, onboarding, auto_detect_game) = if preview {
+            (
+                None,
+                None,
+                StartupState {
+                    requires_consent: false,
+                    requires_guide: false,
+                    guide_level: Default::default(),
+                    guide_page: 0,
+                },
+                false,
+            )
         } else {
             let root = PortableDataRoot::resolve(data.as_deref())?;
             root.ensure_writable()?;
-            if locale.is_none() {
-                let file = root.path().join("settings.json");
-                if file.try_exists()? {
-                    locale = Some(
-                        JsonSettingsRepository::new(file)
-                            .load()?
-                            .settings
-                            .interface
-                            .language
-                            .locale(),
-                    );
-                }
-            }
+            let file = root.path().join("settings.json");
+            let settings = if file.try_exists()? {
+                let settings = JsonSettingsRepository::new(file).load()?.settings;
+                locale.get_or_insert_with(|| settings.interface.language.locale());
+                settings
+            } else {
+                AppSettings::initial_profile()
+            };
+            let (config, auto_detect_game) = if unity.is_some() || launcher.is_some() {
+                (load_config(unity.as_deref(), launcher.as_deref())?, false)
+            } else if let Some(config) =
+                game_folder::load_manual(&game_folder::profile_store(root.path()))?
+            {
+                (config, false)
+            } else {
+                (
+                    load_config(None, None)?,
+                    std::env::var_os("NEUROMITA_BASE_DIR").is_none(),
+                )
+            };
             (
                 Some(root),
-                Some(load_config(unity.as_deref(), launcher.as_deref())?),
+                Some(config),
+                StartupState::from_settings(&settings),
+                auto_detect_game,
             )
         };
         let use_default_translations = translations.is_none() && !preview;
@@ -144,12 +167,14 @@ impl Options {
         Ok(Self {
             preview,
             data: root,
+            onboarding,
             locale,
             catalog,
             translations_dir,
             translations_error,
             initial_page,
             launcher,
+            auto_detect_game,
             model,
             rune_args,
             explicit_language,

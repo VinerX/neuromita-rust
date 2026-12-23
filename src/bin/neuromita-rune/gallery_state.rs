@@ -57,6 +57,27 @@ fn scan(directory: &Path) -> Result<Vec<Photo>, String> {
     Ok(photos)
 }
 
+fn directory_stamp(path: &Path) -> Result<Option<SystemTime>, String> {
+    match std::fs::metadata(path).and_then(|metadata| metadata.modified()) {
+        Ok(time) => Ok(Some(time)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn photo_directory(
+    config: &neuromita::launcher::LauncherConfig,
+    source: Option<PathBuf>,
+) -> PathBuf {
+    let root = source.unwrap_or_else(|| {
+        neuromita::launcher::LauncherApi::install(config)
+            .ok()
+            .and_then(|install| install.executable.parent().map(Path::to_owned))
+            .unwrap_or_else(|| config.install_root.clone())
+    });
+    root.join("Gallery")
+}
+
 fn thumbnail_side(scale: f32) -> u32 {
     super::image_policy::physical_side(THUMB_PT, scale, MAX_THUMB_SIDE)
 }
@@ -75,7 +96,16 @@ pub(super) struct GalleryUi {
     ready_count: usize,
     waker: Waker,
     cache: ImageCache,
-    work: Option<(uuid::Uuid, FileWork<Vec<Photo>>)>,
+    work: Option<(uuid::Uuid, FileWork<GalleryScan>)>,
+    automatic: bool,
+    stamp: Option<Option<SystemTime>>,
+    probe: Option<FileWork<Option<SystemTime>>>,
+    next_probe: Option<f64>,
+}
+
+struct GalleryScan {
+    stamp: Option<SystemTime>,
+    photos: Vec<Photo>,
 }
 
 impl Default for GalleryUi {
@@ -92,16 +122,35 @@ impl Default for GalleryUi {
             cache: ImageCache::new(waker.clone()),
             waker,
             work: None,
+            automatic: false,
+            stamp: None,
+            probe: None,
+            next_probe: None,
         }
     }
 }
 
 impl GalleryUi {
+    pub fn bind_launcher(
+        &mut self,
+        config: &neuromita::launcher::LauncherConfig,
+        handle: AppHandle<State>,
+    ) {
+        let source = std::env::var_os("NEUROMITA_PHOTO_ROOT").filter(|root| !root.is_empty());
+        self.bind(
+            photo_directory(config, source.map(PathBuf::from)),
+            Some(handle),
+        );
+    }
+
     pub fn bind(&mut self, directory: PathBuf, wake: Option<AppHandle<State>>) {
         if !self.model.bind(directory) {
             return;
         }
         self.work = None;
+        self.stamp = None;
+        self.probe = None;
+        self.next_probe = None;
         self.folder = Default::default();
         self.clear_images();
         self.waker = Arc::new(move || {
@@ -234,7 +283,14 @@ impl GalleryUi {
         let Some(path) = self.model.begin_scan(ticket) else {
             return false;
         };
-        match FileWork::spawn("neuromita-gallery-scan", wake, move || scan(&path)) {
+        self.automatic = false;
+        self.probe = None;
+        match FileWork::spawn("neuromita-gallery-scan", wake, move || {
+            Ok(GalleryScan {
+                stamp: directory_stamp(&path)?,
+                photos: scan(&path)?,
+            })
+        }) {
             Ok(work) => self.work = Some((ticket, work)),
             Err(error) => {
                 self.model.complete_scan(ticket, Err(error));
@@ -244,17 +300,80 @@ impl GalleryUi {
         true
     }
 
+    pub fn tick(
+        &mut self,
+        active: bool,
+        now: f64,
+        tx: &mut rune::Tx,
+        handle: Option<AppHandle<State>>,
+    ) -> bool {
+        if !active || self.model.selected().is_some() || handle.is_none() || !now.is_finite() {
+            self.next_probe = None;
+            self.probe = None;
+            return false;
+        }
+        let Some(path) = self.model.directory() else {
+            return false;
+        };
+        const INTERVAL: f64 = 2.0;
+        let deadline = self.next_probe.get_or_insert(now + INTERVAL);
+        let due = now >= *deadline;
+        if due {
+            *deadline = now + INTERVAL;
+        }
+        tx.wake_after(std::time::Duration::from_secs_f64(
+            (*deadline - now).max(0.0),
+        ));
+        if let Some(result) = self.probe.as_ref().and_then(FileWork::poll) {
+            self.probe = None;
+            if result.ok() != self.stamp {
+                let started = self.refresh(handle);
+                self.automatic = started;
+                return started;
+            }
+        }
+        if due && self.work.is_none() && self.probe.is_none() {
+            let path = path.to_owned();
+            self.probe = FileWork::spawn("neuromita-gallery-stat", handle, move || {
+                directory_stamp(&path)
+            })
+            .ok();
+        }
+        false
+    }
+
     pub fn poll(&mut self, active: bool) -> bool {
+        let defer = self.automatic && active && self.model.selected().is_some();
         let result = self
             .work
             .as_ref()
+            .filter(|_| !defer)
             .and_then(|(ticket, work)| work.poll().map(|result| (*ticket, result)));
         let mut changed = false;
         if let Some((ticket, result)) = result {
             self.work = None;
-            changed = self.model.complete_scan(ticket, result);
+            self.stamp = result.as_ref().ok().map(|scan| scan.stamp);
+            let reuse = self.automatic
+                && result.as_ref().is_ok_and(|scan| {
+                    self.model.photos().as_ref().is_ok_and(|old| {
+                        let versions: std::collections::HashMap<_, _> =
+                            old.iter().map(|photo| (&photo.path, photo)).collect();
+                        scan.photos.iter().all(|photo| {
+                            versions
+                                .get(&photo.path)
+                                .is_none_or(|previous| *previous == photo)
+                        })
+                    })
+                });
+            changed = self
+                .model
+                .complete_scan(ticket, result.map(|scan| scan.photos));
             if changed {
-                self.project_scan(active);
+                if reuse && active {
+                    self.rebuild_thumbs();
+                } else {
+                    self.project_scan(active);
+                }
             }
         }
         let ready = self.ready_images();
@@ -604,6 +723,76 @@ mod tests {
                 action: rune::PathAction::Open
             }]
         );
+    }
+
+    #[test]
+    fn visible_grid_detects_creation_after_an_empty_scan() {
+        let root = TempDir::new();
+        let directory = root.0.join("Gallery");
+        let host = rune::App::new(rune::AppSpec::new(
+            "Gallery test",
+            (800.0, 600.0),
+            State::fixture,
+            super::super::view,
+        ));
+        let mut gallery = GalleryUi::default();
+        gallery.bind(directory.clone(), None);
+        gallery.refresh(None);
+        drain_scan(&mut gallery, true);
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(directory.join("selfie.png"), b"fixture").unwrap();
+        let mut tx = rune::Tx::default();
+        gallery.tick(false, 0.0, &mut tx, Some(host.handle()));
+        assert!(gallery.next_probe.is_none() && gallery.probe.is_none());
+        gallery.tick(true, 0.0, &mut tx, Some(host.handle()));
+        assert!(gallery.probe.is_none());
+        gallery.tick(true, 2.0, &mut tx, Some(host.handle()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while gallery.count() == 0 {
+            gallery.tick(true, 2.1, &mut tx, Some(host.handle()));
+            gallery.poll(true);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let epoch = gallery.model().epoch();
+        gallery.tick(true, 4.1, &mut tx, Some(host.handle()));
+        while gallery.probe.is_some() {
+            gallery.tick(true, 4.2, &mut tx, Some(host.handle()));
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(!gallery.loading());
+        assert_eq!(gallery.model().epoch(), epoch);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nested_player_uses_gallery_beside_executable() {
+        let root = TempDir::new();
+        let player = root.0.join("player");
+        std::fs::create_dir(&player).unwrap();
+        std::fs::write(player.join("NeuroMita.exe"), b"MZfixture").unwrap();
+        let config = neuromita::launcher::LauncherConfig::new(root.0.clone());
+        assert_eq!(
+            photo_directory(&config, None),
+            player.canonicalize().unwrap().join("Gallery")
+        );
+    }
+
+    #[test]
+    fn editor_photo_root_is_independent_of_launcher_and_vision() {
+        let root = TempDir::new();
+        let config = neuromita::launcher::LauncherConfig::new(root.0.join("install"));
+        let editor = root.0.join("editor");
+        let gallery = photo_directory(&config, Some(editor.clone()));
+        assert_eq!(gallery, editor.join("Gallery"));
+        assert_eq!(directory_stamp(&gallery).unwrap(), None);
+        std::fs::create_dir_all(&gallery).unwrap();
+        assert!(directory_stamp(&gallery).unwrap().is_some());
+        std::fs::create_dir(editor.join("Vision")).unwrap();
+        std::fs::write(editor.join("Vision/frame.png"), b"frame").unwrap();
+        std::fs::write(gallery.join("selfie.png"), b"photo").unwrap();
+        assert_eq!(scan(&gallery).unwrap().len(), 1);
     }
 
     #[test]

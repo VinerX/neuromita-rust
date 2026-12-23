@@ -39,6 +39,7 @@ async fn b83_foreign_knowledge_change_rejects_post_dispatch_acceptance(
         .await
         .unwrap();
     let gate = TimelineRequestIngress {
+        isolated_history: false,
         timeline: Arc::clone(&fixture.timeline),
     };
     gate.before_provider(
@@ -285,6 +286,7 @@ async fn b83_run_real_message_handler_provider(change: Option<B82ForeignKnowledg
         games: Arc::new(crate::games::GamePolicy::default()),
         assets: None,
         dispatch_fence: Arc::new(TimelineRequestIngress {
+            isolated_history: false,
             timeline: Arc::clone(&fixture.timeline),
         }),
     };

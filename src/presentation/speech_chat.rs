@@ -363,7 +363,6 @@ impl SpeechChatPresenter {
         self.conversation.require_configured_preset()?;
         self.group.start(
             scope,
-            self.chat.clone(),
             self.conversation.clone(),
             self.selection.clone(),
             self.stop.clone(),
@@ -400,7 +399,6 @@ impl SpeechChatPresenter {
                 self.group.retry(
                     self.selection.scope(),
                     attempt,
-                    self.chat.clone(),
                     self.conversation.clone(),
                     self.selection.clone(),
                     self.stop.clone(),
@@ -534,13 +532,13 @@ impl SpeechChatPresenter {
 
     pub fn play_personal_reply(
         &self,
-        character: crate::character::CharacterId,
+        roster: ChatRoster,
         visible: CancellationToken,
         handle: &RequestHandle,
     ) {
         let snapshot = handle.snapshot();
         if snapshot.metadata.source == RequestSource::Presenter
-            && snapshot.metadata.character_id == character
+            && roster.contains(snapshot.metadata.character_id)
             && !visible.is_cancelled()
         {
             self.queue_playback(PlaybackScope::Personal(visible), handle);

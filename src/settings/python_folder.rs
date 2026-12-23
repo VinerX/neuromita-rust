@@ -76,7 +76,11 @@ fn read(root: &Path) -> Result<Vec<u8>, SettingsError> {
 pub(crate) fn read_file(root: &Path, name: &'static str) -> Result<Vec<u8>, SettingsError> {
     if !matches!(
         name,
-        "settings.json" | "api_presets.json" | "api_templates.json" | "voice_model_settings.json"
+        "remote_voice.json"
+            | "settings.json"
+            | "api_presets.json"
+            | "api_templates.json"
+            | "voice_model_settings.json"
     ) {
         return Err(invalid("Unsupported Python profile file"));
     }
@@ -149,7 +153,11 @@ impl PythonFolderReview {
 
     pub fn inspect(root: PathBuf, current: &SettingsSnapshot) -> Result<Self, SettingsError> {
         let bytes = read(&root)?;
-        Self::prepare(root, current, bytes).map(|(review, _)| review)
+        let (mut review, _) = Self::prepare(root, current, bytes)?;
+        if let Some(i) = review.imported.iter().position(|name| name == "AUDIO_BOT") {
+            review.selected[i] = false;
+        }
+        Ok(review)
     }
 
     fn prepare(
@@ -168,8 +176,7 @@ impl PythonFolderReview {
             .map_err(|_| invalid("Invalid or incompatible Python settings"))?;
         let mut next = current.values.clone();
         plan.transfer.apply_preferences(&mut next);
-        // Consent and worker startup are local decisions. Telegram timing is safe
-        // to carry without changing the configured bot, session or connection.
+        // Consent and worker startup are local decisions.
         next.onboarding.eula_accepted = current.values.onboarding.eula_accepted;
         let tts = &plan.transfer.stored().settings.speech.tts;
         next.speech.tts.telegram_wait_seconds = tts.telegram_wait_seconds;
@@ -189,6 +196,17 @@ impl PythonFolderReview {
         // Never echo arbitrary source fields, credential values or file contents.
         let mut raw: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|_| invalid("Invalid Python settings"))?;
+        if let Some(peer) = raw.get("AUDIO_BOT").and_then(|v| v.as_str()).map(str::trim)
+            && peer.strip_prefix('@').is_some_and(|name| {
+                !name.is_empty()
+                    && name.len() <= 255
+                    && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            })
+        {
+            next.speech.tts.telegram_service = peer.to_owned();
+            skipped.retain(|name| name != "AUDIO_BOT");
+            imported.push("AUDIO_BOT".into());
+        }
         if raw.get("VOICEOVER_LOCAL_CHAT").is_some() {
             raw["VOICEOVER_LOCAL_CHAT"] = next.voice.in_launcher.into();
         }
@@ -218,6 +236,10 @@ impl PythonFolderReview {
         let changed = imported
             .iter()
             .map(|key| {
+                if key == "AUDIO_BOT" {
+                    return Ok(next.speech.tts.telegram_service
+                        != current.values.speech.tts.telegram_service);
+                }
                 let item = serde_json::json!({(key.as_str()):raw[key].clone()});
                 PythonSettingsMigration
                     .preview(item.to_string().as_bytes(), &baseline)
@@ -310,6 +332,11 @@ impl SettingsOwner {
         self.change(Some(undo.revision), |settings| {
             settings.worker_inference = undo.previous.worker_inference.clone();
             super::profile::UserPreferences::read(&undo.previous).apply(settings);
+            settings
+                .speech
+                .tts
+                .telegram_service
+                .clone_from(&undo.previous.speech.tts.telegram_service);
             settings.speech.tts.telegram_wait_seconds =
                 undo.previous.speech.tts.telegram_wait_seconds;
             settings.speech.tts.telegram_interval_seconds =
@@ -471,7 +498,7 @@ mod tests {
            "RAG_QUERY_TAIL_MESSAGES":"3","RAG_QUERY_TAIL_ROLE_FILTER":"assistant_only",
            "ASR_INPUT_MODE":"ptt","RAG_CONTINUITY_MAX_RECORDS":12,"RAG_CONTINUITY_DECAY":"0.81",
            "RAG_CONTINUITY_TURNS":9,"TG_AUTOCONNECT":true,"EULA_ACCEPTED":true,
-           "NM_TELEGRAM_API_HASH":"private-example","MIC_ACTIVE":true}"#;
+           "AUDIO_BOT":"@fixture_voice_bot","NM_TELEGRAM_API_HASH":"private-example","MIC_ACTIVE":true}"#;
         fs::write(&file, bytes).unwrap();
         let repo = Arc::new(MemorySettingsRepository::new());
         let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
@@ -496,7 +523,7 @@ mod tests {
                 .iter()
                 .any(|k| k == "RAG_CONTINUITY_MAX_RECORDS")
         );
-        assert_eq!(review.imported().len(), 24);
+        assert_eq!(review.imported().len(), 25);
         assert!(
             review
                 .details()
@@ -506,6 +533,14 @@ mod tests {
         assert!(!review.details().join(" ").contains("private-example"));
         let stale_target = PythonFolderReview::inspect(root.clone(), &initial).unwrap();
         let mut review = review;
+        let peer = review
+            .imported()
+            .iter()
+            .position(|k| k == "AUDIO_BOT")
+            .unwrap();
+        assert!(!review.selected(peer));
+        assert!(!review.details().join(" ").contains("@fixture_voice_bot"));
+        review.select(peer, true);
         let index = review
             .imported()
             .iter()
@@ -548,6 +583,7 @@ mod tests {
             delay_ms: 400,
             max_delay_ms: 120_000,
         };
+        expected.speech.tts.telegram_service = "@fixture_voice_bot".into();
         expected.speech.tts.telegram_interval_seconds = 5;
         expected.speech.tts.telegram_wait_seconds = 15;
 

@@ -586,6 +586,9 @@ async fn shown(presenter: &ChatPresenter, id: RequestId, terminal: bool) {
     .unwrap();
 }
 
+const REPLY_TASK: &str =
+    "Текущая задача — ответить на исходное сообщение с учётом известного контекста.";
+
 fn user_texts(body: &Value) -> Vec<&str> {
     body["contents"]
         .as_array()
@@ -669,13 +672,7 @@ async fn conversation_retry_reuses_input_event_and_rejects_duplicate_or_stale_at
         ))
     ));
     let call = server.next().await;
-    assert_eq!(
-        user_texts(&call.body),
-        [
-            "Retry me",
-            "Текущая задача — ответить на исходное сообщение с учётом известного контекста.",
-        ]
-    );
+    assert_eq!(user_texts(&call.body), ["Retry me", REPLY_TASK,]);
     call.respond.send(Reply::Text("Recovered reply")).unwrap();
     assert!(matches!(
         finished(&retry).await.state,
@@ -1044,7 +1041,7 @@ async fn presenter_to_provider_observation_cancellation_and_commit() {
         first_call.path,
         "POST /v1beta/models/test-model:generateContent?key=test-key HTTP/1.1"
     );
-    assert_eq!(user_texts(&first_call.body), ["first"]);
+    assert_eq!(user_texts(&first_call.body), ["first", REPLY_TASK]);
     assert_eq!(first_call.body["generationConfig"]["candidateCount"], 1);
     assert_eq!(
         first_call.body["generationConfig"]["responseMimeType"],
@@ -1102,7 +1099,10 @@ async fn presenter_to_provider_observation_cancellation_and_commit() {
     ))
     .unwrap();
     let external_call = server.next().await;
-    assert_eq!(user_texts(&external_call.body), ["external client"]);
+    assert_eq!(
+        user_texts(&external_call.body),
+        ["external client", REPLY_TASK]
+    );
     shown(presenter, external.id(), false).await;
     external_call
         .respond
@@ -1148,7 +1148,18 @@ async fn presenter_to_provider_observation_cancellation_and_commit() {
     assert!(cancelled_user[2].contains("на которое готовится текущий ответ"));
     assert_eq!(cancelled_user[3], "queue overflow");
     assert!(cancelled_user[4].contains("Текущая задача"));
-    assert_eq!(cancelled_call.body["contents"][5]["role"], "user");
+    let contents = cancelled_call.body["contents"].as_array().unwrap();
+    assert_eq!(contents.last().unwrap()["role"], "user");
+    assert!(
+        contents[5..contents.len() - 1]
+            .iter()
+            .all(|message| message["role"] == "model")
+    );
+    assert!(contents[5..contents.len() - 1].iter().any(|message| {
+        message["parts"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("[Current State]"))
+    }));
     assert_eq!(cancelled_call.body["contents"][4]["role"], "model");
     assert_eq!(
         cancelled_call.body["contents"][4]["parts"][0]["text"],
@@ -1764,12 +1775,15 @@ async fn model_memory_settings_capture_policy_through_live_generation() {
     assert_eq!(schemas.len(), 1);
     assert!(schemas[0]["properties"]["memory_add"].is_object());
     let system = incoming.body["systemInstruction"]["parts"].to_string();
-    assert_eq!(system.matches("[First Encounter]").count(), 1);
-    assert!(!system.contains("Time since last message:"));
-    assert_eq!(system.matches("[Current State]").count(), 1);
-    assert!(system.contains("Responding character: Crazy"));
-    assert!(system.contains("Latest speaker: Player"));
-    assert!(system.contains("Message recipient: Crazy"));
+    assert!(!system.contains("[Current State]") && !system.contains("[First Encounter]"));
+    let active = incoming.body["contents"].to_string();
+    assert!(active.find("Remember tea").unwrap() < active.find("[Current State]").unwrap());
+    assert_eq!(active.matches("[First Encounter]").count(), 1);
+    assert!(!active.contains("Time since last message:"));
+    assert_eq!(active.matches("[Current State]").count(), 1);
+    assert!(active.contains("Responding character: Crazy"));
+    assert!(active.contains("Latest speaker: Player"));
+    assert!(active.contains("Message recipient: Crazy"));
     incoming.respond.send(Reply::Structured(
         r#"{"segments":[{"text":"saved"}],"memory_add":["normal|The player prefers jasmine tea"]}"#,
     )).unwrap();
@@ -1805,7 +1819,8 @@ async fn model_memory_settings_capture_policy_through_live_generation() {
             )
         })
         .collect();
-    assert_eq!(conversation.len(), 5);
+    assert!(!system.contains("[Current State]"));
+    assert!(!system.contains("Принятых ответов:"));
     assert_eq!(
         &conversation[..3],
         &[
@@ -1814,16 +1829,25 @@ async fn model_memory_settings_capture_policy_through_live_generation() {
             ("user", "Again")
         ]
     );
-    let [("model", memory), ("user", instruction)] = &conversation[3..] else {
+    let [
+        ("model", dialogue),
+        ("model", time),
+        ("model", memory),
+        ("user", instruction),
+    ] = &conversation[3..]
+    else {
         panic!("expected memory and a final reply instruction after the dialogue");
     };
     assert!(memory.starts_with("[LONG-TERM MEMORY]"));
     assert!(memory.contains("The player prefers jasmine tea"));
     assert!(!instruction.trim().is_empty());
-    assert_eq!(system.matches("Time since last message:").count(), 1);
-    assert!(!system.contains("Return behavior:"));
-    assert_eq!(system.matches("[Current Dialogue Turn]").count(), 1);
-    assert_eq!(system.matches("[Current State]").count(), 1);
+    assert!(dialogue.starts_with("[Current Dialogue Turn]"));
+    assert!(time.starts_with("[Current State]"));
+    let active = pending_provider_call.body["contents"].to_string();
+    assert_eq!(active.matches("Time since last message:").count(), 1);
+    assert!(!active.contains("Return behavior:"));
+    assert_eq!(active.matches("[Current Dialogue Turn]").count(), 1);
+    assert_eq!(active.matches("[Current State]").count(), 1);
     SettingsApi::edit::<MemorySettings>(|value| value.model_add_dedup_enabled = false).unwrap();
     pending_provider_call.respond.send(Reply::Structured(
         r#"{"segments":[{"text":"updated"}],"memory_add":["high|The player really prefers jasmine tea"]}"#,
@@ -2352,7 +2376,7 @@ async fn independent_player_message_is_visible_without_scheduling_generation() {
     let call = server.next().await;
     assert_eq!(
         user_texts(&call.body),
-        ["Message without an LLM request", "New question"]
+        ["Message without an LLM request", "New question", REPLY_TASK]
     );
     assert!(
         !call
@@ -2462,7 +2486,7 @@ async fn character_reset_cancels_only_its_running_generation_and_keeps_input_fac
     ))
     .unwrap();
     let next_call = server.next().await;
-    assert_eq!(user_texts(&next_call.body), ["After reset"]);
+    assert_eq!(user_texts(&next_call.body), ["After reset", REPLY_TASK]);
     next_call.respond.send(Reply::Text("New answer")).unwrap();
     assert!(matches!(
         finished(&next).await.state,
@@ -2906,7 +2930,10 @@ async fn historical_reply_cannot_restore_knowledge_across_a_character_reset() {
     ))
     .unwrap();
     let call = server.next().await;
-    assert_eq!(user_texts(&call.body), ["Your own earlier view"]);
+    assert_eq!(
+        user_texts(&call.body),
+        ["Your own earlier view", REPLY_TASK]
+    );
     assert!(
         !call
             .body

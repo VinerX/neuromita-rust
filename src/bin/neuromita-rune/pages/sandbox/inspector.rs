@@ -7,6 +7,7 @@ use crate::desktop::{
     theme::*,
 };
 use neuromita::localization::i18n;
+use neuromita::presentation::ChatRoster;
 use neuromita::{
     ai_runtime::runtime_status::RuntimePhase,
     audio::controller::SpeechSessionPhase,
@@ -228,7 +229,15 @@ pub(super) fn roster_name(s: &State) -> String {
     if s.all_mitas_history() {
         return s.t(i18n("rune.inspector.all", "Все Миты"));
     }
-    if let Some(roster) = s.chat_roster().filter(|r| r.is_group()) {
+    roster_caption(
+        s,
+        s.chat_roster()
+            .or_else(|| s.selection.map(|v| ChatRoster::single(v.character))),
+    )
+}
+
+fn roster_caption(s: &State, roster: Option<ChatRoster>) -> String {
+    if let Some(roster) = roster.filter(|r| r.is_group()) {
         let count = roster.len();
         if s.locale.as_str() == "ru" {
             format!("{count} {}", if count <= 4 { "Миты" } else { "Мит" })
@@ -236,17 +245,24 @@ pub(super) fn roster_name(s: &State) -> String {
             format!("{count} Mitas")
         }
     } else {
-        s.selection
-            .map(|v| s.t(character_definition(v.character).name))
+        roster
+            .and_then(|r| r.members().next())
+            .map(|id| s.t(character_definition(id).name))
             .unwrap_or_else(|| "—".into())
     }
 }
 
 pub(super) fn roster_avatars(s: &State, size: f32) -> El {
-    let members: Vec<_> = s
-        .chat_roster()
-        .map(|r| r.members().collect())
-        .unwrap_or_else(|| s.selection.map(|v| v.character).into_iter().collect());
+    member_avatars(
+        s,
+        s.chat_roster()
+            .or_else(|| s.selection.map(|v| ChatRoster::single(v.character))),
+        size,
+    )
+}
+
+fn member_avatars(s: &State, roster: Option<ChatRoster>, size: f32) -> El {
+    let members: Vec<_> = roster.into_iter().flat_map(ChatRoster::members).collect();
     let shown = members.len().min(3);
     let shift = size * 0.62;
     let mut group = el().size(
@@ -281,14 +297,55 @@ fn square_check(checked: bool) -> El {
 }
 
 pub(super) fn character_choice(s: &State, layer: &mut Vec<El>) -> El {
-    let selected = s.selection.map(|v| v.character);
-    let enabled = s.roster_editable();
-    let (open, editing) = s.roster_read();
+    let personal = s.personal.active && !s.personal.viewing_hardcore();
+    let prefix = if personal { "personal" } else { "sandbox" };
+    let trigger_key = format!("{prefix}-character-trigger");
+    let (roster, enabled, open, editing, can_group) = if personal {
+        let menu = &s.personal.roster_menu;
+        (
+            s.personal.current().map(|(roster, _)| roster),
+            s.personal_connected(),
+            menu.open(),
+            menu.draft(),
+            true,
+        )
+    } else {
+        let (open, editing) = s.roster_read();
+        let roster = if s.game_history_read_only() {
+            s.selection.map(|v| ChatRoster::single(v.character))
+        } else {
+            s.chat_roster()
+                .or_else(|| s.selection.map(|v| ChatRoster::single(v.character)))
+        };
+        (
+            roster,
+            s.roster_editable(),
+            open,
+            editing,
+            s.group_roster_editable(),
+        )
+    };
+    let selected = roster.and_then(|r| r.members().next());
+    let editing = editing.filter(|_| can_group);
+    let all_history = !personal && s.all_mitas_history();
     let binding = s.roster_binding();
-    let caption = roster_name(s);
+    let personal_binding = s.personal.roster_menu.publication();
+    let epoch = s.navigation_epoch();
+    let dispatch = move |s: &mut State, intent| {
+        if personal {
+            s.personal_roster_intent(epoch, personal_binding, intent);
+        } else {
+            s.roster_intent(binding, intent);
+        }
+    };
+    let caption = if all_history {
+        s.t(i18n("rune.inspector.all", "Все Миты"))
+    } else {
+        roster_caption(s, roster)
+    };
     let trigger = rune_kit::headless::Button::new(
         row()
-            .key("sandbox-character-trigger")
+            .key(trigger_key.clone())
             .w_full()
             .min_w(0.0)
             .h(32.0)
@@ -299,10 +356,10 @@ pub(super) fn character_choice(s: &State, layer: &mut Vec<El>) -> El {
             .fill(c(SETTINGS_FIELD))
             .border(1.0, c(SETTINGS_FIELD_BORDER))
             .hover_fill(c(SETTINGS_BUTTON_HOVER))
-            .child(if s.all_mitas_history() {
+            .child(if all_history {
                 sk::glyph('\u{f500}', 18.0, MUTED)
             } else {
-                roster_avatars(s, 22.0)
+                member_avatars(s, roster, 22.0)
             })
             .child(
                 label(&caption, 12.0, 550.0, TEXT)
@@ -316,7 +373,7 @@ pub(super) fn character_choice(s: &State, layer: &mut Vec<El>) -> El {
     .expanded(open)
     .disabled(!enabled)
     .has_popup(rune::HasPopup::Dialog)
-    .on_press(move |s: &mut State| s.roster_intent(binding, RosterIntent::Toggle))
+    .on_press(move |s: &mut State| dispatch(s, RosterIntent::Toggle))
     .build();
     if !open {
         return trigger;
@@ -324,7 +381,7 @@ pub(super) fn character_choice(s: &State, layer: &mut Vec<El>) -> El {
     let group = editing.is_some();
     let visual = |id: CharacterId, checked: bool, title: String| {
         row()
-            .key(format!("sandbox-character-{}", id.as_str()))
+            .key(format!("{prefix}-character-{}", id.as_str()))
             .w_full()
             .h(34.0)
             .gap(8.0)
@@ -335,7 +392,7 @@ pub(super) fn character_choice(s: &State, layer: &mut Vec<El>) -> El {
             .fill(c(if checked { ACCENT_SOFT } else { TRANSPARENT }))
             .hover_fill(c(SETTINGS_BUTTON_HOVER))
             .child(
-                el().key(format!("sandbox-character-accent-{}", id.as_str()))
+                el().key(format!("{prefix}-character-accent-{}", id.as_str()))
                     .size(3.0, 22.0)
                     .radius(1.5)
                     .fill(c(if !group && checked {
@@ -357,7 +414,7 @@ pub(super) fn character_choice(s: &State, layer: &mut Vec<El>) -> El {
                 .truncate(),
             )
             .children(group.then(|| {
-                square_check(checked).key(format!("sandbox-character-check-{}", id.as_str()))
+                square_check(checked).key(format!("{prefix}-character-check-{}", id.as_str()))
             }))
     };
     let list = if let Some(members) = editing {
@@ -370,18 +427,16 @@ pub(super) fn character_choice(s: &State, layer: &mut Vec<El>) -> El {
                 rune_kit::headless::Checkbox::new(checked, visual(id, checked, title.clone()))
                     .label(title)
                     .disabled(!enabled || (checked && members.len() == 1))
-                    .on_toggle(move |s: &mut State| {
-                        s.roster_intent(binding, RosterIntent::Member(id, checked))
-                    })
+                    .on_toggle(move |s: &mut State| dispatch(s, RosterIntent::Member(id, checked)))
                     .build()
             }))
     } else {
         use rune_kit::headless::{Listbox, ListboxItem};
-        Listbox::new("sandbox-character-choice")
+        Listbox::new(format!("{prefix}-character-choice"))
             .label(local(s, "Персонаж", "Character"))
             .container(col().w_full().gap(2.0))
             .items(CharacterId::ALL.into_iter().map(|id| {
-                let checked = !s.all_mitas_history() && selected == Some(id);
+                let checked = !all_history && selected == Some(id);
                 let title = s.t(character_definition(id).name);
                 ListboxItem::new(id.as_str(), title.clone())
                     .selected(checked)
@@ -390,7 +445,7 @@ pub(super) fn character_choice(s: &State, layer: &mut Vec<El>) -> El {
             }))
             .on_choose(move |s: &mut State, _, key| {
                 if let Some(id) = CharacterId::parse(key) {
-                    s.roster_intent(binding, RosterIntent::Select(id));
+                    dispatch(s, RosterIntent::Select(id));
                 }
             })
             .build()
@@ -399,7 +454,7 @@ pub(super) fn character_choice(s: &State, layer: &mut Vec<El>) -> El {
     let toggle = rune_kit::headless::Checkbox::new(
         group,
         row()
-            .key("sandbox-group-toggle")
+            .key(format!("{prefix}-group-toggle"))
             .w_full()
             .h(36.0)
             .gap(8.0)
@@ -416,11 +471,11 @@ pub(super) fn character_choice(s: &State, layer: &mut Vec<El>) -> El {
     )
     .label(group_title)
     .disabled(!enabled)
-    .on_toggle(move |s: &mut State| s.roster_intent(binding, RosterIntent::Group(group)))
+    .on_toggle(move |s: &mut State| dispatch(s, RosterIntent::Group(group)))
     .build();
     layer.push(
         col()
-            .key("sandbox-character-menu")
+            .key(format!("{prefix}-character-menu"))
             .role("dialog")
             .label(local(s, "Участники диалога", "Dialogue participants"))
             .w(240.0)
@@ -439,29 +494,22 @@ pub(super) fn character_choice(s: &State, layer: &mut Vec<El>) -> El {
                     .scroll(ScrollSpec::default())
                     .child(list),
             )
-            .child(divider())
-            .child(
+            .children((!personal).then(divider))
+            .children((!personal).then(|| {
                 sk::button(
                     "sandbox-all-mitas",
                     s.t(i18n("rune.inspector.all", "Все Миты")),
                     Some('\u{f500}'),
-                    s.all_mitas_history(),
+                    all_history,
                     |visual| visual.w_full(),
                 )
-                .on_press(move |s: &mut State| s.roster_intent(binding, RosterIntent::AllHistory))
-                .build(),
-            )
-            .children((!s.all_mitas_history()).then_some(toggle))
-            .focus_return("sandbox-character-trigger")
-            .modal(true, move |s: &mut State| {
-                s.roster_intent(binding, RosterIntent::Finish)
-            })
-            .anchored_fit(
-                "sandbox-character-trigger",
-                Side::Bottom,
-                Align::Center,
-                5.0,
-            ),
+                .on_press(move |s: &mut State| dispatch(s, RosterIntent::AllHistory))
+                .build()
+            }))
+            .children(can_group.then_some(toggle))
+            .focus_return(trigger_key.clone())
+            .modal(true, move |s: &mut State| dispatch(s, RosterIntent::Finish))
+            .anchored_fit(trigger_key, Side::Bottom, Align::Center, 5.0),
     );
     trigger
 }
@@ -487,12 +535,17 @@ fn prompt_name(s: &State) -> String {
 }
 
 pub(super) fn model_name(s: &State) -> String {
-    if s.group_mode() {
+    snapshot_model_name(s, s.chat().conversation().snapshot())
+}
+
+pub(super) fn snapshot_model_name(
+    s: &State,
+    snapshot: Option<&neuromita::presentation::ConversationSnapshot>,
+) -> String {
+    if snapshot.is_some_and(|snapshot| snapshot.group.is_some() && !snapshot.read_only) {
         return local(s, "По настройкам персонажей", "Per-character settings");
     }
-    s.chat()
-        .conversation()
-        .snapshot()
+    snapshot
         .map(|snapshot| match &snapshot.model {
             Ok(model) => match &snapshot.preset_name {
                 Some(name) => format!("{name} · {model}"),

@@ -4,6 +4,7 @@
   "src/bin/neuromita-rune/character_inspector.rs",
   "src/bin/neuromita-rune/character_memory.rs",
   "src/bin/neuromita-rune/characters_state.rs",
+  "src/bin/neuromita-rune/game_folder.rs",
   "src/bin/neuromita-rune/game_generation.rs",
   "src/bin/neuromita-rune/game_windows/chess.rs",
   "src/bin/neuromita-rune/pages/characters.rs",

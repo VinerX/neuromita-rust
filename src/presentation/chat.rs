@@ -61,6 +61,13 @@ pub struct ChatPresenter {
 }
 
 impl ChatPresenter {
+    pub fn archived_reply_text(&self, id: RequestId, compact: bool) -> Option<String> {
+        self.api
+            .registry
+            .reply_archive()
+            .formatted_answer(id, compact)
+    }
+
     pub fn trace(&self, id: RequestId) -> Option<Arc<crate::request::RequestTrace>> {
         self.api.registry.trace(id)
     }
@@ -114,20 +121,41 @@ impl ChatPresenter {
     ) -> Result<RequestHandle, PresenterError> {
         Ok(self.api.reply_with_message(character, message, fence)?)
     }
-    pub(crate) fn reply_in_group(
+    pub(super) fn reply_with_group_message(
+        &self,
+        character: CharacterId,
+        message: crate::timeline::conversation::ConversationMessage,
+        roster: super::ChatRoster,
+        fence: TimelineFence,
+    ) -> Result<RequestHandle, PresenterError> {
+        if !roster.is_group() {
+            return self.reply_with_message(character, message, fence);
+        }
+        let request = Self::group_reply(character, message.id, roster);
+        Ok(self.api.reply_with_input(request, message, fence)?)
+    }
+
+    pub(super) fn reply_in_group(
         &self,
         character: CharacterId,
         event: EventId,
         roster: super::ChatRoster,
         fence: TimelineFence,
     ) -> Result<RequestHandle, PresenterError> {
-        Ok(self.api.send(
-            ReplyRequest::new(character, event, RequestSource::Presenter)
-                .with_audience(roster.audience(
-                    crate::timeline::conversation::ConversationSpeaker::Character(character),
-                ))
-                .with_admission_fence(fence),
-        )?)
+        Ok(self
+            .api
+            .send(Self::group_reply(character, event, roster).with_admission_fence(fence))?)
+    }
+
+    fn group_reply(
+        character: CharacterId,
+        event: EventId,
+        roster: super::ChatRoster,
+    ) -> ReplyRequest {
+        ReplyRequest::new(character, event, RequestSource::Presenter).with_audience(
+            roster
+                .audience(crate::timeline::conversation::ConversationSpeaker::Character(character)),
+        )
     }
     pub fn react(
         &self,

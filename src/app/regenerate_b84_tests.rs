@@ -33,6 +33,7 @@ fn restart_api(
         Arc::new(RequestRegistry::new(8)),
         HashMap::from([(CharacterId::Crazy, sender)]),
         Arc::new(TimelineRequestIngress {
+            isolated_history: false,
             timeline: Arc::clone(&timeline),
         }),
         settings,
@@ -82,6 +83,7 @@ async fn b84_crash_gap_orphan_requires_explicit_abandonment_and_survives_archive
     };
     let request = RequestId::new();
     let ingress = TimelineRequestIngress {
+        isolated_history: false,
         timeline: Arc::clone(&fixture.timeline),
     };
     let admission = ingress
@@ -206,6 +208,7 @@ fn ingress_dispatch_denied(
     admission: crate::timeline::selection::TimelineAdmission,
 ) -> bool {
     TimelineRequestIngress {
+        isolated_history: false,
         timeline: Arc::clone(timeline),
     }
     .before_provider(request, admission, Some(RegenerateProtocol::SameBranch))
@@ -256,6 +259,7 @@ async fn b84_orphaned_external_acceptance_cannot_be_relabelled_abandoned() {
     .await;
     let request = RequestId::new();
     let ingress = TimelineRequestIngress {
+        isolated_history: false,
         timeline: Arc::clone(&fixture.timeline),
     };
     let admission = ingress
@@ -366,6 +370,7 @@ async fn b84_two_sqlite_owners_abandon_same_orphan_without_double_terminal() {
     .await;
     let request = RequestId::new();
     TimelineRequestIngress {
+        isolated_history: false,
         timeline: Arc::clone(&fixture.timeline),
     }
     .admit_same_branch_regenerate(fixture.source, fixture.fence, request, orphan_settings())

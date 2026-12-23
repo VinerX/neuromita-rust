@@ -1033,7 +1033,9 @@ mod tests {
         assert!(before[0].text.contains("calculator("));
         assert_eq!(&*before[1].text, "Mita");
         assert_eq!(&*before[2].text, "stable");
-        assert_eq!(&*before[3].text, "dynamic");
+        assert!(before[3].text.contains("Archived moonstone"));
+        assert_eq!(&*before[6].text, "dynamic");
+        assert_eq!(before[6].role, PromptRole::Assistant);
         assert_eq!(before.last(), input.tool_history.last());
         assert!(before.iter().any(|m| m.text.as_ref() == "selected memory"));
         for dialect in [
@@ -1071,7 +1073,18 @@ mod tests {
         .unwrap();
         let encoded = serde_json::to_value(encode(context.clone(), &template)).unwrap();
         let contents = encoded["contents"].as_array().unwrap();
-        assert_eq!(contents.len(), 3);
+        assert_eq!(contents.len(), 6);
+        for (index, label) in [(3, "[Current Dialogue Turn]"), (4, "[Current State]")] {
+            assert_eq!(contents[index]["role"], "model");
+            assert!(
+                contents[index]["parts"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(label)
+            );
+            assert!(!encoded["systemInstruction"].to_string().contains(label));
+        }
+        assert_eq!(contents[5]["role"], "user");
         assert!(
             contents[0]["parts"][0]["text"]
                 .as_str()
@@ -1101,17 +1114,17 @@ mod tests {
         );
         let wire = serde_json::to_value(encoded).unwrap();
         let contents = wire["contents"].as_array().unwrap();
-        assert_eq!(contents.len(), 6);
-        assert_eq!(contents[3]["role"], "model");
+        assert_eq!(contents.len(), 8);
+        assert_eq!(contents[5]["role"], "model");
         assert!(
-            contents[3]["parts"][0]["text"]
+            contents[5]["parts"][0]["text"]
                 .as_str()
                 .unwrap()
                 .contains("Private working state")
         );
-        assert_eq!(contents[4]["role"], "model");
-        assert_eq!(contents[4]["parts"][0]["text"], "Selected memory evidence");
-        assert_eq!(contents[5]["role"], "user");
+        assert_eq!(contents[6]["role"], "model");
+        assert_eq!(contents[6]["parts"][0]["text"], "Selected memory evidence");
+        assert_eq!(contents[7]["role"], "user");
         assert_eq!(wire.to_string().matches("old question").count(), 1);
         assert!(
             !wire["systemInstruction"]
@@ -1138,7 +1151,7 @@ mod tests {
         let scoped = encode_observed(&input, &template).unwrap();
         let scoped_json = serde_json::to_value(scoped.body).unwrap();
         let contents = scoped_json["contents"].as_array().unwrap();
-        assert_eq!(contents.len(), 2);
+        assert_eq!(contents.len(), 5);
         assert!(
             contents[0]["parts"][0]["text"]
                 .as_str()
@@ -1248,14 +1261,21 @@ mod tests {
         .unwrap();
         let encoded = serde_json::to_value(encode(context, &template)).unwrap();
         let user = encoded["contents"].as_array().unwrap();
-        assert_eq!(user.len(), 3);
+        assert_eq!(user.len(), 4);
+        assert_eq!(user[2]["role"], "model");
+        assert!(
+            user[2]["parts"][0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("[Current State]")
+        );
         let world = user[0]["parts"][0]["text"].as_str().unwrap();
         assert!(world.contains("Событие, вызвавшее текущую реакцию"));
         assert!(world.contains("UnityEvent"));
         assert!(world.contains("door opened"));
         assert_eq!(user[0]["role"], "user");
         assert_eq!(user[1]["parts"][0]["text"], "Why did the door open?");
-        let last = user[2]["parts"][0]["text"].as_str().unwrap();
+        let last = user[3]["parts"][0]["text"].as_str().unwrap();
         assert!(last.contains("отмеченное событие"));
         assert!(last.contains("Comment on the event"));
         assert_eq!(encoded.to_string().matches("door opened").count(), 1);

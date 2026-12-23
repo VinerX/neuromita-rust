@@ -206,6 +206,10 @@ pub enum ChatSubmission {
 }
 
 pub enum ProfileAction {
+    FishFolder(std::path::PathBuf),
+    FishApply(neuromita::settings::python_providers::FishReview, bool),
+    TelegramFolder(std::path::PathBuf),
+    TelegramPrepare(neuromita::settings::python_providers::TelegramReview),
     CatalogFolder(std::path::PathBuf),
     CatalogApply(Box<neuromita::generation::PythonCatalogReview>),
     CatalogUndo(Box<neuromita::generation::PythonCatalogUndo>),
@@ -219,6 +223,11 @@ pub enum ProfileAction {
 }
 
 pub enum ProfileResult {
+    FishReview(neuromita::settings::python_providers::FishReview, bool),
+    FishApplied,
+    TelegramReview(neuromita::settings::python_providers::TelegramReview),
+    TelegramDraft(neuromita::settings::python_providers::TelegramCredentials),
+    TelegramPrepared,
     CatalogReview(Box<neuromita::generation::PythonCatalogReview>),
     CatalogApplied(Box<neuromita::generation::PythonCatalogUndo>),
     CatalogReverted,
@@ -247,7 +256,7 @@ pub enum GlobalReceipt {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PersonalTicket {
     pub id: uuid::Uuid,
-    pub character: CharacterId,
+    pub roster: neuromita::presentation::ChatRoster,
 }
 
 #[cfg(feature = "rune-ui")]
@@ -282,6 +291,7 @@ pub enum Command {
     ),
     CancelPresetCheck(u64),
     SaveMcp(neuromita::settings::McpSettings),
+    SetLocalControlEnabled(bool),
     #[cfg(feature = "rune-ui")]
     SettingsEdit(uuid::Uuid, SettingsMutation),
     BeatCache(uuid::Uuid, bool),
@@ -360,6 +370,8 @@ pub enum Command {
     ),
     #[cfg(feature = "rune-ui")]
     DecideChangeAt(uuid::Uuid, ChatOrigin, bool),
+    #[cfg(feature = "rune-ui")]
+    ReadReplyText(uuid::Uuid, neuromita::timeline::EventId, RequestId, bool),
     #[cfg(feature = "rune-ui")]
     ReadMessageImage(
         ChatOrigin,
@@ -889,6 +901,8 @@ pub enum Update {
     CaptureReceipt(uuid::Uuid, ChatOrigin, Result<(), String>),
     #[cfg(feature = "rune-ui")]
     RosterReceipt(uuid::Uuid, ChatOrigin, Result<ChatSelection, String>),
+    #[cfg(feature = "rune-ui")]
+    ReplyText(uuid::Uuid, neuromita::timeline::EventId, Option<String>),
     #[cfg(feature = "rune-ui")]
     MessageImage(ChatOrigin, uuid::Uuid, Result<Vec<u8>, String>),
     Error(String),

@@ -375,16 +375,6 @@ impl ChatApiState {
         }
         let (preset_id, preset, prompt) =
             self.capture_model(request.character_id(), request.intent())?;
-        // Resource I/O happens before the admission mutex is acquired.
-        if matches!(request.intent(), TurnIntent::React(_))
-            && let Some(snapshot) = &prompt
-            && !snapshot.has_template("react_template.txt")
-        {
-            return Err(SubmitError::PromptUnavailable(format!(
-                "{}/react_template.txt",
-                snapshot.name()
-            )));
-        }
         let accepting = self.accepting.lock().expect("admission mutex poisoned");
         if !*accepting {
             return Err(SubmitError::Stopped);

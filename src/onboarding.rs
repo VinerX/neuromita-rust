@@ -124,23 +124,29 @@ pub struct StartupState {
 
 pub fn startup_state(data_dir: &Path) -> Result<StartupState, io::Error> {
     let path = data_dir.join("settings.json");
-    let onboarding = if path.try_exists()? {
+    let settings = if path.try_exists()? {
         JsonSettingsRepository::new(path)
             .load()
             .map_err(io::Error::other)?
             .settings
-            .onboarding
     } else {
-        AppSettings::initial_profile().onboarding
+        AppSettings::initial_profile()
     };
-    Ok(StartupState {
-        requires_consent: !onboarding.eula_accepted,
-        requires_guide: onboarding.eula_accepted && !onboarding.guide_completed,
-        guide_level: onboarding.guide_level,
-        guide_page: onboarding
-            .guide_page
-            .min(guide::count(onboarding.guide_level).saturating_sub(1) as u8),
-    })
+    Ok(StartupState::from_settings(&settings))
+}
+
+impl StartupState {
+    pub fn from_settings(settings: &AppSettings) -> Self {
+        let onboarding = &settings.onboarding;
+        Self {
+            requires_consent: !onboarding.eula_accepted,
+            requires_guide: onboarding.eula_accepted && !onboarding.guide_completed,
+            guide_level: onboarding.guide_level,
+            guide_page: onboarding
+                .guide_page
+                .min(guide::count(onboarding.guide_level).saturating_sub(1) as u8),
+        }
+    }
 }
 
 pub fn guide_reopen_position(data_dir: &Path) -> Result<(guide::GuideLevel, u8), io::Error> {

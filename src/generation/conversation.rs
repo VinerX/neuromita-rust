@@ -33,7 +33,6 @@ pub(crate) struct LlmMessage {
 }
 
 pub(crate) struct LlmConversation {
-    pub last_message_ms: Option<u64>,
     pub source_observer: CharacterId,
     pub source_anchor: ContextAnchor,
     pub target: Option<EventId>,
@@ -405,15 +404,9 @@ impl LlmConversation {
     ) -> Vec<String> {
         let mut segments = match prepared {
             Some(prepared) => {
-                let mut segments =
-                    Vec::with_capacity(prepared.stable.len() + prepared.dynamic.len() + 3);
+                let mut segments = Vec::with_capacity(prepared.stable.len() + 1);
                 segments.push(context.description.to_string());
                 segments.extend(prepared.stable.iter().map(|s| s.to_string()));
-                segments.extend(prepared.dynamic.iter().map(|s| s.to_string()));
-                segments.push(format!(
-                    "Принятых ответов: {}.",
-                    context.state.accepted_replies
-                ));
                 segments
             }
             None => vec![self.system_instruction.clone()],
@@ -436,6 +429,15 @@ impl LlmConversation {
             crate::game_context::unity_prompt::exact_sections(runtime, true)
         {
             segments.extend(instructions);
+        }
+        if context
+            .runtime_context
+            .as_ref()
+            .is_some_and(|r| r.hardcore_scope.is_some())
+            && context.character_id != CharacterId::GameMaster
+            && !context.character_id.runtime_profile().visual_novel
+        {
+            segments.push("Normally speak to the player in segments[].text, including when giving a task. Reserve an empty string for a deliberate silent reaction with a visible action or emotion. Keep the HUD objective in hint and word the spoken line naturally. Use intents for decisions, including inventory.respond_to_mita_offer for an active item offer. Wait for the game to confirm any transfer.".to_owned());
         }
         if let Some(guidance) =
             crate::game_context::GameExecutor::for_context(context).action_guidance()
@@ -575,7 +577,15 @@ impl LlmConversation {
         context: &CharacterContext,
         prepared_knowledge: &Option<String>,
     ) -> Self {
-        Self::from_context_with_window(context, None, prepared_knowledge, None, Default::default())
+        Self::from_context_with_window(
+            context,
+            None,
+            prepared_knowledge,
+            None,
+            Default::default(),
+            super::turn_context::local_now(),
+            None,
+        )
     }
 
     pub(crate) fn from_context_with_window(
@@ -584,6 +594,8 @@ impl LlmConversation {
         prepared_knowledge: &Option<String>,
         window: Option<&HistoryWindow>,
         timing: crate::settings::DialogueTiming,
+        now: chrono::DateTime<chrono_tz::Tz>,
+        prompt: Option<&PreparedPrompt>,
     ) -> Self {
         let focus = match context.focus.intent {
             TurnIntent::Reply(id) | TurnIntent::React(id) => Some((id, context.focus.intent)),
@@ -607,6 +619,22 @@ impl LlmConversation {
             current_observation,
             timing,
             &mut clock,
+        );
+        // Gemini lifts every System message into the prefix. Keep per-turn data
+        // with working memory after the immutable history, before the final task.
+        let dynamic = prompt
+            .into_iter()
+            .flat_map(|p| p.dynamic.iter())
+            .map(|s| s.to_string());
+        messages.extend(
+            dynamic
+                .chain(super::turn_context::sections(context, now, clock.last_ms))
+                .filter(|text| !text.trim().is_empty())
+                .map(|text| LlmMessage {
+                    role: LlmRole::Assistant,
+                    text,
+                    source: None,
+                }),
         );
         if profile.knowledge_enabled && !context.working_state.is_empty() {
             let state = &context.working_state;
@@ -755,7 +783,6 @@ impl LlmConversation {
             });
         }
         Self {
-            last_message_ms: clock.last_ms,
             source_observer: context.character_id,
             target: focus.map(|(id, _)| id),
             current_observation,
@@ -763,10 +790,7 @@ impl LlmConversation {
                 branch_id: context.view.branch.0,
                 through: context.view.through,
             },
-            system_instruction: format!(
-                "{}\n{}\nПринятых ответов: {}.",
-                context.description, context.prompt, context.state.accepted_replies
-            ),
+            system_instruction: format!("{}\n{}", context.description, context.prompt),
             messages,
         }
     }

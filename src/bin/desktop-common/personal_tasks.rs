@@ -1,7 +1,6 @@
 use super::contracts::{PersonalAction, PersonalReceipt, PersonalTicket, Update};
-use neuromita::{
-    presentation::{ConversationPresenter, PersonalSandboxPresenter, SpeechChatPresenter},
-    request::{RequestOutcome, RequestState},
+use neuromita::presentation::{
+    ConversationPresenter, PersonalSandboxPresenter, SpeechChatPresenter,
 };
 use std::collections::HashMap;
 use tokio::task::{Id, JoinSet};
@@ -23,12 +22,16 @@ impl PersonalTasks {
     ) {
         let handle = self.jobs.spawn(async move {
             if matches!(action, PersonalAction::ReadHardcore) {
-                let history =
-                    tokio::task::spawn_blocking(move || game.saved_hardcore(ticket.character))
-                        .await
-                        .map_err(|error| error.to_string())
-                        .and_then(|result| result)
-                        .map(Box::new);
+                let history = tokio::task::spawn_blocking(move || {
+                    if ticket.roster.is_group() {
+                        return Err("Saved Hardcore history requires one character".into());
+                    }
+                    game.saved_hardcore(ticket.roster.members().next().expect("nonempty roster"))
+                })
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|result| result)
+                .map(Box::new);
                 PersonalReceipt {
                     ticket,
                     admitted: false,
@@ -72,33 +75,18 @@ async fn run(
     let mut admitted = false;
     let mut failure = None;
     if let PersonalAction::Reply(text, visible) = action {
-        match api.reply(ticket.character, text) {
-            Err(error) => failure = Some(error.to_string()),
-            Ok(request) => {
+        match api.start_reply(ticket.roster, text, move |request| {
+            speech.play_personal_reply(ticket.roster, visible.clone(), request);
+        }) {
+            Err(error) => failure = Some(error),
+            Ok(turn) => {
                 admitted = true;
-                speech.play_personal_reply(ticket.character, visible, &request);
-                failure = match request.wait().await {
-                    Err(error) => Some(error.to_string()),
-                    Ok(snapshot) if snapshot.durable_resolution.is_some() => None,
-                    Ok(snapshot) => match &snapshot.state {
-                        RequestState::Finished(
-                            RequestOutcome::Success(_)
-                            | RequestOutcome::VoiceGenerationFailed { .. },
-                        ) => None,
-                        RequestState::Finished(RequestOutcome::TextGenerationFailed(error)) => {
-                            Some(error.to_string())
-                        }
-                        RequestState::Finished(RequestOutcome::InternalError(error)) => {
-                            Some(error.to_string())
-                        }
-                        _ => Some("Request cancelled".into()),
-                    },
-                };
+                failure = turn.await.err();
             }
         }
     }
     let history = api
-        .snapshot(ticket.character)
+        .snapshot(ticket.roster)
         .await
         .map(Box::new)
         .map_err(|error| error.to_string());

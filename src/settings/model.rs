@@ -998,9 +998,23 @@ impl BeatSettings {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalControlSettings {
+    pub enabled: bool,
+}
+
+impl Default for LocalControlSettings {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppSettings {
+    #[serde(default)]
+    pub local_control: LocalControlSettings,
     #[serde(default)]
     pub beats: BeatSettings,
     #[serde(default)]
@@ -1043,6 +1057,7 @@ impl AppSettings {
             minigames: MinigameSettings::default(),
             dialogue: DialogueSettings::default(),
             mcp: super::McpSettings::default(),
+            local_control: LocalControlSettings::default(),
             onboarding: OnboardingSettings::default(),
             voice: VoiceSettings {
                 volume: Volume::new(80).expect("valid default volume"),
@@ -1183,6 +1198,7 @@ sections! {
     RemindersSettings => reminders,
     ToolSettings => tools,
     super::McpSettings => mcp,
+    LocalControlSettings => local_control,
     GameLinkSettings => game_link,
     MinigameSettings => minigames,
     DialogueSettings => dialogue,
