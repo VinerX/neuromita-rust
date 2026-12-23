@@ -1758,6 +1758,23 @@ async fn model_memory_settings_capture_policy_through_live_generation() {
     let pending_provider_call = server.next().await;
     let system = pending_provider_call.body["systemInstruction"]["parts"].to_string();
     assert!(!system.contains("[First Encounter]"));
+    let conversation: Vec<_> = pending_provider_call.body["contents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| (item["role"].as_str().unwrap(), item["parts"][0]["text"].as_str().unwrap()))
+        .collect();
+    assert_eq!(conversation.len(), 5);
+    assert_eq!(
+        &conversation[..3],
+        &[("user", "Remember tea"), ("model", "saved"), ("user", "Again")]
+    );
+    let [("model", memory), ("user", instruction)] = &conversation[3..] else {
+        panic!("expected memory and a final reply instruction after the dialogue");
+    };
+    assert!(memory.starts_with("[LONG-TERM MEMORY]"));
+    assert!(memory.contains("The player prefers jasmine tea"));
+    assert!(!instruction.trim().is_empty());
     assert_eq!(system.matches("Time since last message:").count(), 1);
     assert!(!system.contains("Return behavior:"));
     assert_eq!(system.matches("[Current Dialogue Turn]").count(), 1);
