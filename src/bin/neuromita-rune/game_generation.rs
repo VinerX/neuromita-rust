@@ -7,6 +7,8 @@ fn message(character: String, issue: GenerationIssue) -> neuromita::localization
     use neuromita::localization::i18n;
 
     let advice = match issue {
+        Restored => return i18n("rune.generation.restored", "{character} — предыдущий ответ не удалось создать. Игра подтвердила запрос. Повторить?")
+            .arg("character", character),
         Http(401 | 403) => i18n("rune.generation.access", "Проверьте ключ API и доступ к модели."),
         Http(429) => i18n("rune.generation.quota", "Проверьте квоту и повторите позже."),
         Http(500..=599) => i18n("rune.generation.service", "Сервис недоступен. Повторите позже или смените модель."),

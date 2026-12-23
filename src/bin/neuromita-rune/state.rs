@@ -699,7 +699,18 @@ impl State {
                 self.refresh_personal();
             }
             Update::UnityRetry(next) => {
+                use crate::desktop_common::contracts::{GameGeneration, GenerationIssue};
                 if self.unity_retry == next { return false; }
+                if let Some(binding) = next && let Some(character) = binding.restored_character {
+                    self.generation_error = Some(GameGeneration {
+                        character,
+                        request: neuromita::request::RequestId(binding.failed),
+                        session: binding.origin,
+                        issue: Some(GenerationIssue::Restored),
+                    });
+                } else if self.generation_error.is_some_and(|event| event.issue == Some(GenerationIssue::Restored)) {
+                    self.generation_error = None;
+                }
                 self.unity_retry = next;
             }
             Update::UnityRetryRejected(event) => {

@@ -6,9 +6,22 @@ pub(super) struct Failure {
     pub(super) uid: Uuid,
     pub(super) at: crate::timeline::ContextAnchor,
     pub(super) route: TaskRoute,
+    pub(super) restored_character: Option<CharacterId>,
+}
+
+fn now_ms() -> Option<u64> {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_millis().try_into().ok()
 }
 
 impl Failure {
+    pub(super) fn checkpoint(&self, turn: TimelineTurn) -> Value {
+        json!({
+            "origin": self.route.retry.as_ref().map(|(origin, _)| origin),
+            "owner": turn.owner, "generation": turn.selection.generation,
+            "head": self.at.through, "time_ms": now_ms(),
+        })
+    }
+
     pub(super) fn current(&self, state: &State, api: &GameLinkServices) -> bool {
         let Some(entry) = state.uids.get(&self.uid).and_then(|id| state.requests.get(id)) else {
             return false;
@@ -57,6 +70,71 @@ impl Hub {
         Ok(())
     }
 
+    fn restore_failed_turn(
+        state: &mut State, api: &GameLinkServices, config: &GameLinkConfig,
+        proof: &RetryConfirmation, recipient: Uuid,
+    ) -> Option<()> {
+        let mut wire = proof.original_task.clone()?;
+        if wire["action"] != "create_task" || wire["req_id"] != proof.req_id
+            || state.requests.len() >= config.max_requests_per_session
+        {
+            return None;
+        }
+        let receipt = cartridge_runtime::Receipt::capture(&mut wire).ok()?;
+        let task = Task::deserialize(&wire).ok()?;
+        let id = task.req_id;
+        if task.kind != "answer" || !task.is_player_reply() || task.exact_scope().ok()?.is_some()
+            || task.character == CharacterId::GameMaster || task.character.runtime_profile().visual_novel
+            || [id, proof.failed].iter().any(|key| state.requests.contains_key(key) || state.uids.contains_key(key))
+        {
+            return None;
+        }
+        // Never reconstruct a camera or TV observation from stale frames or file paths.
+        if ["image_source", "image_manifest_path", "tv_observation", "desktop_mode"]
+            .iter().any(|key| task.context.get(*key).is_some_and(|v| !v.is_null()))
+            || task.context.get("image_base64_list").is_some_and(|v| !v.is_null() && v != &json!([]))
+        {
+            return None;
+        }
+        let fingerprint = player_fingerprint(&wire).ok()?;
+        let access = Access::capture(api, task.character, None).ok()?;
+        let (mut frame, at) = {
+            let timeline = api.timeline.lock().ok()?;
+            let frame = timeline.stored_unity_failure(id, access.turn, &fingerprint).ok()?;
+            let at = timeline.unity_retry_anchor(task.character, RequestId(id)).ok()?;
+            (frame, at)
+        };
+        let checkpoint = frame.as_object_mut()?.remove("_retry_checkpoint")?;
+        if frame["status"] != "FAILED_ON_GENERATION" || frame["uid"] != json!(proof.failed)
+            || frame["body"]["data"]["req_id"] != proof.req_id
+            || checkpoint["origin"] != json!(proof.origin)
+            || checkpoint["owner"] != json!(access.turn.owner)
+            || checkpoint["generation"] != access.turn.selection.generation
+            || checkpoint["head"] != at.through
+        {
+            return None;
+        }
+        let age = std::time::Duration::from_millis(now_ms()?.checked_sub(checkpoint["time_ms"].as_u64()?)?);
+        if age >= config.disconnected_session_ttl { return None; }
+        let completed = Instant::now().checked_sub(age)?;
+        let context = task.game_context(None).ok()?;
+        if context.scene.is_none() { return None; }
+        let reply = ReplyRequest::new(task.character, EventId(id), RequestSource::Game(recipient))
+            .with_audience(task.response_audience(Some(&task.sender)))
+            .with_game_context(context);
+        let mut route = TaskRoute::new(&proof.req_id, task.character.as_str(), &task.kind);
+        route.data = frame["body"]["data"].clone();
+        route.retry = Some((proof.origin, reply));
+        let uid = proof.failed;
+        state.requests.insert(id, Entry {
+            receipt, uid, recipient, access: Authority::Actor(access), latest: frame,
+            completed: Some(completed), revoked: false,
+        });
+        state.uids.insert(uid, id);
+        state.retry = Some(Failure { at, route, uid, restored_character: Some(task.character) });
+        Some(())
+    }
+
     // A reconnect may re-enable a manual retry, never create a new turn or replay an action.
     pub(in crate::game_link::unity) fn resume_retry(
         &self, connection: Uuid, api: &GameLinkServices, config: &GameLinkConfig, proof: RetryConfirmation,
@@ -64,6 +142,12 @@ impl Hub {
         let mut state = self.state();
         let Some(peer) = state.owner(connection) else { return };
         let recipient = peer.session;
+        if state.retry.is_none() {
+            if Self::restore_failed_turn(&mut state, api, config, &proof, recipient).is_some() {
+                self.confirm_retry(&state, api, recipient, proof.failed);
+            }
+            return;
+        }
         let Some(failure) = &state.retry else { return };
         if failure.uid != proof.failed || failure.route.data["req_id"] != proof.req_id
             || failure.route.retry.as_ref().is_none_or(|(origin, _)| *origin != proof.origin)
@@ -87,7 +171,9 @@ impl Hub {
     pub(super) fn confirm_retry(&self, state: &State, api: &GameLinkServices, recipient: Uuid, uid: Uuid) {
         let Some(failure) = state.retry.as_ref().filter(|failure| failure.uid == uid) else { return };
         let Some((origin, _)) = &failure.route.retry else { return };
-        let next = failure.current(state, api).then_some(UnityRetry { origin: *origin, recipient, failed: uid });
+        let next = failure.current(state, api).then_some(UnityRetry {
+            origin: *origin, recipient, failed: uid, restored_character: failure.restored_character,
+        });
         self.retry_available.send_if_modified(|old| {
             if *old == next { return false; }
             *old = next;

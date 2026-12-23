@@ -80,6 +80,8 @@ pub struct UnityRetry {
     pub origin: Uuid,
     pub recipient: Uuid,
     pub failed: Uuid,
+    /// Only a recovered failure needs a new notice in a freshly started Rune.
+    pub restored_character: Option<crate::character::CharacterId>,
 }
 
 #[derive(Clone)]

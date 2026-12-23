@@ -630,9 +630,6 @@ impl Hub {
                 Some("Task is unavailable"),
             )
         };
-        if durable && let Err(error) = finish_player_task(&api.timeline, RequestId(id), &frame) {
-            tracing::warn!(%id, %error, "Unity delivery receipt could not be persisted");
-        }
         if state.cartridge_attempt.as_ref().is_some_and(|(key, _)| *key == id) {
             if frame["status"] == "FAILED_ON_GENERATION" {
                 frame["body"]["data"]["cartridge_retry_available"] = json!(true);
@@ -647,10 +644,19 @@ impl Hub {
             && let Ok(timeline) = api.timeline.lock()
             && let Ok(at) = timeline.unity_retry_anchor(access.turn.character, RequestId(id))
         {
-            Some(retry::Failure { at, route, uid })
+            Some(retry::Failure { at, route, uid, restored_character: None })
         } else {
             None
         };
+        if durable {
+            let mut stored = frame.clone();
+            if let Some(failure) = &retry && let Authority::Actor(access) = &entry.access {
+                stored["_retry_checkpoint"] = failure.checkpoint(access.turn);
+            }
+            if let Err(error) = finish_player_task(&api.timeline, RequestId(id), &stored) {
+                tracing::warn!(%id, %error, "Unity delivery receipt could not be persisted");
+            }
+        }
         entry.completed = Some(Instant::now());
         entry.latest = frame;
         let session = entry.recipient;

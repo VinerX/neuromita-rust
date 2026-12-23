@@ -69,6 +69,7 @@ enum Command {
 
 #[derive(Deserialize)]
 struct RetryConfirmation {
+    original_task: Option<Value>,
     origin: Uuid,
     failed: Uuid,
     req_id: String,
@@ -354,16 +355,25 @@ fn finish_player_task(
         .finish_unity_player_task(id, frame)
 }
 
+fn player_fingerprint(wire: &Value) -> Result<String, String> {
+    let fingerprint = ring::digest::digest(&ring::digest::SHA256,
+        &serde_json::to_vec(wire).map_err(|error| error.to_string())?);
+    let fingerprint = fingerprint.as_ref().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    Ok(fingerprint)
+}
+
 fn recover_player_task(
     api: &GameLinkServices, task: &Task, wire: &Value, route: &TaskRoute,
 ) -> Result<PlayerRecovery, String> {
     let id = RequestId(task.req_id);
-    let fingerprint = ring::digest::digest(&ring::digest::SHA256,
-        &serde_json::to_vec(wire).map_err(|error| error.to_string())?);
-    let fingerprint = fingerprint.as_ref().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    let fingerprint = player_fingerprint(wire)?;
     let active = api.chat.active_request(id).map_err(|error| error.to_string())?;
     let timeline = api.timeline.lock().map_err(|_| "timeline poisoned")?;
     if let Some(frame) = timeline.unity_player_task(id, task.character, &fingerprint).map_err(|error| error.to_string())? {
+        let mut frame = frame;
+        if let Some(fields) = frame.as_object_mut() {
+            fields.remove("_retry_checkpoint");
+        }
         return Ok(PlayerRecovery::Terminal(frame));
     }
     if let Some(handle) = active {

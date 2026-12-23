@@ -354,7 +354,7 @@ async fn sandbox_retry_moves_only_after_the_new_client_confirms_the_exact_turn()
     assert_eq!(replay["status"], "FAILED_ON_GENERATION");
     let recipient = Uuid::parse_str(replay["body"]["data"]["client_id"].as_str().unwrap()).unwrap();
     assert_ne!(recipient, origin);
-    assert_eq!(*retry.borrow(), Some(neuromita::game_link::UnityRetry { origin, recipient, failed }));
+    assert_eq!(*retry.borrow(), Some(neuromita::game_link::UnityRetry { origin, recipient, failed, restored_character: None }));
     assert!(game.calls.try_recv().is_err());
     assert!(link.retry_unity_reply(origin, failed).is_err());
     let attempt = link.retry_unity_reply(recipient, failed).unwrap();
@@ -428,6 +428,101 @@ async fn sandbox_retry_hello_confirms_all_identifiers_without_replaying_the_turn
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sandbox_retry_after_restart_needs_exact_live_packet_and_explicit_click() {
+    let _lock = TEST_LOCK.lock().await;
+    let db = Database::new();
+    let mut game = db.start_with_catalog(true).await;
+    let request = json!({
+        "action":"create_task","req_id":"player:restore","type":"answer",
+        "character":"Kind","sender":"Player","participants":["Kind"],
+        "data":{"message":"Can you hear me?"},
+        "context":{"worldMita":"KindHouse","worldPlayer":"KindHouse",
+            "world_state":"RESTORE_WORLD_MARKER",
+            "skills_catalog":[{"id":"door","title":"Door","description":"Open door","body":"RESTORE_DOOR_MARKER"}]}
+    });
+    let (origin, failed) = fail_generation(&mut game, &request).await;
+    game.stop().await;
+    let proof = json!({"req_id":request["req_id"],"origin":origin,"failed":failed,"original_task":request});
+    let mut game = db.start_with_catalog(true).await;
+    let link = game.app.game_link().unwrap().clone();
+    let updates = link.observe_unity_retry();
+    for field in ["/origin", "/failed", "/original_task/context/worldMita",
+        "/original_task/context/skills_catalog/0/body", "/original_task/data/message"] {
+        let mut stale = proof.clone();
+        *stale.pointer_mut(field).unwrap() = json!(uid());
+        game = game.redial_with(Some(stale)).await;
+        game.ready().await;
+        assert!(updates.borrow().is_none(), "{field}");
+        assert!(game.calls.try_recv().is_err());
+    }
+    game = game.redial_with(Some(proof.clone())).await;
+    game.ready().await;
+    let binding = updates.borrow().expect("restore failed turn");
+    assert_eq!(binding.restored_character, Some(neuromita::character::CharacterId::Kind));
+    assert_eq!((binding.origin, binding.failed), (origin, failed));
+    assert!(game.calls.try_recv().is_err());
+    let attempt = link.retry_unity_reply(binding.recipient, failed).unwrap();
+    assert!(link.retry_unity_reply(binding.recipient, failed).is_err());
+    let call = tokio::time::timeout(std::time::Duration::from_secs(10), game.calls.recv()).await.unwrap().unwrap();
+    let restored = call.context.runtime_context.as_ref().unwrap();
+    assert_eq!(restored.executor, neuromita::game_context::GameExecutor::Unity);
+    assert_eq!(restored.scene.as_deref(), Some("KindHouse"));
+    assert_eq!(restored.skills, serde_json::from_value::<neuromita::game_context::GameSkills>(
+        request["context"]["skills_catalog"].clone()).unwrap());
+    assert!(restored.current_observation.is_none());
+    let payload = super::local_gemini_payload(call.context).await.to_string();
+    assert!(payload.contains("RESTORE_WORLD_MARKER"));
+    call.reply.send("Yes.".into()).unwrap();
+    let reply = receive_unity(&mut game.read, "task_update", true).await;
+    assert_eq!(reply["status"], "SUCCESS");
+    assert_eq!(reply["uid"], json!(attempt));
+    game.stop().await;
+    let mut game = db.start_with_catalog(true).await.redial_with(Some(proof)).await;
+    game.ready().await;
+    assert!(game.app.game_link().unwrap().observe_unity_retry().borrow().is_none());
+    assert!(game.calls.try_recv().is_err());
+    game.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sandbox_retry_restart_rejects_expired_or_superseded_failure_without_leaking_checkpoint() {
+    let _lock = TEST_LOCK.lock().await;
+    for expired in [true, false] {
+        let db = Database::new();
+        let mut game = db.start().await;
+        let request = json!({
+            "action":"create_task","req_id":"player:old","type":"answer",
+            "character":"Kind","sender":"Player","participants":["Kind"],
+            "data":{"message":"Are you there?"},"context":{"worldMita":"KindHouse"}
+        });
+        let (origin, failed) = fail_generation(&mut game, &request).await;
+        if !expired {
+            let mut next = request.clone();
+            next["req_id"] = json!(uid());
+            next["data"]["message"] = json!("Another turn");
+            game.accepted(&next).await;
+        }
+        game.stop().await;
+        if expired {
+            assert_eq!(db.sql().execute(
+                "UPDATE timeline_unity_player_tasks SET terminal_json=json_set(terminal_json,'$._retry_checkpoint.time_ms',0)",
+                [],
+            ).unwrap(), 1);
+        }
+        let proof = json!({"req_id":request["req_id"],"origin":origin,"failed":failed,"original_task":request});
+        let mut game = db.start().await.redial_with(Some(proof)).await;
+        game.ready().await;
+        assert!(game.app.game_link().unwrap().observe_unity_retry().borrow().is_none());
+        game.send(request).await;
+        let replay = receive_unity(&mut game.read, "task_update", true).await;
+        assert_eq!(replay["uid"], json!(failed));
+        assert!(replay.get("_retry_checkpoint").is_none());
+        assert!(game.calls.try_recv().is_err());
+        game.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sandbox_retry_rejects_reconnect_and_switch_to_hardcore() {
     let _lock = TEST_LOCK.lock().await;
     for reconnect in [true, false] {
@@ -495,7 +590,7 @@ async fn sandbox_explicit_retry_is_single_use_and_recovers_accepted_attempt() {
     let link = game.app.game_link().unwrap().clone();
     let availability = link.observe_unity_retry();
     assert_eq!(*availability.borrow(), Some(neuromita::game_link::UnityRetry {
-        origin: session, recipient: session, failed: failed_id,
+        origin: session, recipient: session, failed: failed_id, restored_character: None,
     }));
     assert!(link.retry_unity_reply(Uuid::new_v4(), failed_id).is_err());
     let attempt = link.retry_unity_reply(session, failed_id).unwrap();

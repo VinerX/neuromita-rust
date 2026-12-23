@@ -600,6 +600,29 @@ impl SqliteTimelineRepository {
         }
     }
 
+    pub(in crate::timeline) fn stored_unity_failure(
+        &self, request: Uuid, turn: crate::timeline::TimelineTurn, fingerprint: &str,
+    ) -> Result<Value, TimelineError> {
+        self.read_snapshot(|connection| {
+            guard_sandbox_write(connection)?;
+            let branch = turn.selection.branch_id;
+            if current_selection(connection)? != turn.selection
+                || IndexedWorld::new(connection, branch)?.latest_reset(turn.character)? != turn.context_epoch
+            {
+                return Err(TimelineError::ConcurrentWrite);
+            }
+            let rows = connection.query(
+                "SELECT terminal_json FROM timeline_unity_player_tasks
+                 WHERE request_id=? AND branch_id=? AND character_id=? AND epoch=?
+                   AND fingerprint=? AND terminal_json<>''",
+                &[&request.to_string(), &branch.0.to_string(), &turn.character.to_string(),
+                    &turn.context_epoch.to_string(), fingerprint],
+            )?;
+            let [row] = rows.as_slice() else { return Err(TimelineError::NotFound) };
+            decode(&row[0])
+        })
+    }
+
     pub(in crate::timeline) fn only_actor_memory_since(
         &self, branch: BranchId, character: CharacterId, after: u64,
     ) -> Result<bool, TimelineError> {

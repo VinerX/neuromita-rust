@@ -1319,7 +1319,7 @@ async fn unity_silero_retry_play_mode() {
         s.in_launcher = false;
     }).unwrap();
     prepare_silero(&app).await;
-    paired_player_retry(app, &mut calls, "UNITY_SILERO_RETRY_PORT", false, |_| {
+    paired_player_retry(app, &mut calls, "UNITY_SILERO_RETRY_PORT", false, None, |_| {
         let mut answer = neuromita::generation::StructuredResponse::spoken("Сейчас проверю.");
         let mut last = neuromita::turn::ResponseSegment::spoken("Пять.");
         last.hint = Some("Проверь результат".into());
@@ -1332,18 +1332,25 @@ async fn unity_silero_retry_play_mode() {
 #[cfg(feature = "sqlite-system")]
 #[ignore = "pair with RustRetriedGift in isolated Unity Play Mode"]
 async fn unity_gift_retry_play_mode() {
-    check_gift_retry(false).await;
+    check_gift_retry(false, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[cfg(feature = "sqlite-system")]
 #[ignore = "pair with RustReconnectedGift in isolated Unity Play Mode"]
 async fn unity_gift_reconnect_play_mode() {
-    check_gift_retry(true).await;
+    check_gift_retry(true, false).await;
 }
 
 #[cfg(feature = "sqlite-system")]
-async fn check_gift_retry(reconnect: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "pair with RustRestartedGift in isolated Unity Play Mode"]
+async fn unity_gift_restart_play_mode() {
+    check_gift_retry(true, true).await;
+}
+
+#[cfg(feature = "sqlite-system")]
+async fn check_gift_retry(reconnect: bool, restart: bool) {
     let _lock = TEST_LOCK.lock().await;
     let (sent, mut calls) = mpsc::unbounded_channel();
     let mut cfg = config(sent);
@@ -1351,7 +1358,7 @@ async fn check_gift_retry(reconnect: bool) {
     cfg.timeline = TimelineConfig::Persistent { database: root.path() };
     cfg.game_link = Some(neuromita::game_link::GameLinkConfig::new("127.0.0.1:0".parse().unwrap()));
     let app = ApplicationLifecycle::start(cfg).await.unwrap();
-    let attempt = paired_player_retry(app, &mut calls, "UNITY_GIFT_RETRY_PORT", reconnect, |token| {
+    let attempt = paired_player_retry(app, &mut calls, "UNITY_GIFT_RETRY_PORT", reconnect, restart.then(|| root.path()), |token| {
         let mut answer = neuromita::generation::StructuredResponse::spoken("Спасибо!");
         answer.segments[0].intents.push(serde_json::from_value(json!({
             "type":"inventory.respond_to_mita_offer",
@@ -1377,6 +1384,7 @@ async fn paired_player_retry(
     calls: &mut mpsc::UnboundedReceiver<LlmCall>,
     port_label: &str,
     reconnect: bool,
+    restart: Option<std::path::PathBuf>,
     respond: impl FnOnce(Option<&str>) -> neuromita::generation::StructuredResponse,
 ) -> Uuid {
     fn offer(call: &LlmCall) -> Option<&str> {
@@ -1388,6 +1396,35 @@ async fn paired_player_retry(
     let first = timeout(Duration::from_secs(180), calls.recv()).await.unwrap().unwrap();
     let token = offer(&first).map(str::to_owned);
     drop(first);
+    let app = if let Some(database) = restart {
+        let address = link.address();
+        let mut connections = link.observe_connections();
+        timeout(Duration::from_secs(20), async {
+            while link.connected_sessions() != 0 {
+                tokio::select! {
+                    change = connections.changed() => change.unwrap(),
+                    call = calls.recv() => drop(call.unwrap()),
+                }
+            }
+        }).await.unwrap();
+        app.shutdown().await.unwrap();
+        let (sent, incoming) = mpsc::unbounded_channel();
+        *calls = incoming;
+        let mut cfg = config(sent);
+        cfg.timeline = TimelineConfig::Persistent { database };
+        cfg.game_link = Some(neuromita::game_link::GameLinkConfig::new(address));
+        let next = ApplicationLifecycle::start(cfg).await.unwrap();
+        retry = next.game_link().unwrap().observe_unity_retry();
+        assert!(retry.borrow().is_none());
+        let root = std::path::PathBuf::from(std::env::var_os("NEUROMITA_EDITOR_SAVE_ROOT").unwrap());
+        let gift = token.as_deref().unwrap();
+        assert!(gift.len() == 32 && gift.bytes().all(|b| b.is_ascii_hexdigit()));
+        std::fs::File::create_new(root.join(format!("gift-restart-{gift}"))).unwrap();
+        next
+    } else {
+        app
+    };
+    let link = app.game_link().unwrap();
     let (session, failed) = timeout(Duration::from_secs(15), async {
         loop {
             tokio::select! {

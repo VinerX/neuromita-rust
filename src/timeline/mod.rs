@@ -364,6 +364,20 @@ impl SessionTimeline {
         Ok(None)
     }
 
+    /// Read-only reconnect proof. Unknown requests must never reserve a player task.
+    pub(crate) fn stored_unity_failure(
+        &self, request: uuid::Uuid, turn: TimelineTurn, fingerprint: &str,
+    ) -> Result<serde_json::Value, domain::TimelineError> {
+        self.assert_sandbox_write()?;
+        self.assert_turn(turn)?;
+        #[cfg(feature = "sqlite-system")]
+        if let Some(repository) = &self.selection_repository {
+            return repository.stored_unity_failure(request, turn, fingerprint);
+        }
+        let _ = (request, fingerprint);
+        Err(domain::TimelineError::NotFound)
+    }
+
     /// First contact can populate the actor's memories between input admission
     /// and provider failure. No later dialogue or world event may be skipped.
     pub(crate) fn unity_retry_anchor(

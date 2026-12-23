@@ -25,6 +25,36 @@ fn contains(rt: &Runtime<State>, text: &str) -> bool {
 }
 
 #[test]
+fn game_generation_restored_without_previous_process_event_is_clickable_once() {
+    use uuid::Uuid;
+    let (mut state, mut rx) = State::fixture_with_command_channel();
+    state.connection = Connection::Connected("fixture".into());
+    let mut rt = runtime(state);
+    let binding = neuromita::game_link::UnityRetry {
+        origin: Uuid::new_v4(), recipient: Uuid::new_v4(), failed: Uuid::new_v4(),
+        restored_character: Some(neuromita::character::CharacterId::Kind),
+    };
+    publish(&mut rt, Update::UnityRetry(Some(binding)));
+    settle(&mut rt);
+    assert!(contains(&rt, "Добрая Мита") && contains(&rt, "Игра подтвердила запрос"));
+    assert!(rx.try_recv().is_err());
+    publish(&mut rt, Update::UnityRetry(None));
+    settle(&mut rt);
+    assert!(rt.find("game-generation-retry").is_none());
+    assert!(rt.state.generation_error.is_none());
+    publish(&mut rt, Update::UnityRetry(Some(binding)));
+    settle(&mut rt);
+    let (x, y) = rt.find("game-generation-retry").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle(&mut rt);
+    assert!(matches!(rx.try_recv().unwrap(), Command::RetryUnityReply(sent)
+        if sent.session == binding.recipient && sent.request.0 == binding.failed));
+    assert!(rx.try_recv().is_err());
+    assert!(rt.find("game-generation-retry").is_none());
+}
+
+#[test]
 fn game_generation_retry_requires_exact_session_and_attempt() {
     use crate::desktop_common::contracts::{GameGeneration, GenerationIssue};
     use neuromita::request::RequestId;
@@ -40,14 +70,14 @@ fn game_generation_retry_requires_exact_session_and_attempt() {
     publish(&mut rt, Update::GameGeneration(error));
     for wrong in [None, Some((Uuid::new_v4(), error.request.0)), Some((error.session, Uuid::new_v4()))] {
         publish(&mut rt, Update::UnityRetry(wrong.map(|(origin, failed)| neuromita::game_link::UnityRetry {
-            origin, recipient: error.session, failed,
+            origin, recipient: error.session, failed, restored_character: None,
         })));
         settle(&mut rt);
         assert!(rt.find("game-generation-retry").is_none());
     }
     let recipient = Uuid::new_v4();
     publish(&mut rt, Update::UnityRetry(Some(neuromita::game_link::UnityRetry {
-        origin: error.session, recipient, failed: error.request.0,
+        origin: error.session, recipient, failed: error.request.0, restored_character: None,
     })));
     settle(&mut rt);
     assert!(contains(&rt, "Добрая Мита") && contains(&rt, "Повторить ответ"));
