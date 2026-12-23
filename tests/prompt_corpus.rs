@@ -414,13 +414,9 @@ fn old_world_include_is_upgraded_in_memory_without_changing_user_files() {
     let catalog = PromptCatalog::open_portable(&dir).unwrap();
     let world = catalog.root().join("Common/world_knowledge.script");
     let child = catalog.root().join("Common/InitialMemories/cartridges_and_exploits.script");
-    let original = std::fs::read_to_string(&world).unwrap().replace("
-", "
-")
-        .replace("	RUN ./InitialMemories/cartridges_and_exploits.script
-", "");
+    let original = include_str!("fixtures/world_knowledge_f7d54b486.script");
     assert!(!original.contains("cartridges_and_exploits"));
-    std::fs::write(&world, &original).unwrap();
+    std::fs::write(&world, original).unwrap();
     std::fs::remove_file(&child).unwrap();
     let has_fact = || {
         let vars = BTreeMap::from([
