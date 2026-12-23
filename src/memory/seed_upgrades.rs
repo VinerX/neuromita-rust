@@ -1,13 +1,42 @@
-//! Upgrade a complete stock RAG catalog only during prompt initialization.
+//! Reconcile complete stock catalogs only at prompt initialization.
 use super::*;
 use std::sync::OnceLock;
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Entry {
     priority: MemoryPriority,
     content: String,
     entities: Vec<String>,
     replacement: Option<String>,
+    #[serde(default)]
+    target_priority: MemoryPriority,
+    target_entities: Option<Vec<String>>,
+}
+
+impl Entry {
+    fn target_entities(&self) -> &[String] {
+        self.target_entities.as_deref().unwrap_or(&self.entities)
+    }
+
+    fn matches_source(&self, record: &MemoryRecord) -> bool {
+        !record.protected
+            && record.state == MemoryState::Active
+            && record.priority == self.priority
+            && record.entities == self.entities
+            && record.expires_at_unix_ms.is_none()
+            && record.lore_date.is_none()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Lore {
+    world: Vec<Entry>,
+    mitas: Vec<Entry>,
+    home: Vec<Entry>,
+    canonical: Vec<Entry>,
+    crazy: Vec<Entry>,
 }
 
 fn rooms() -> &'static [Entry] {
@@ -18,98 +47,119 @@ fn rooms() -> &'static [Entry] {
     })
 }
 
+fn catalogs() -> [(bool, &'static [Entry]); 6] {
+    static TABLE: OnceLock<Lore> = OnceLock::new();
+    let lore = TABLE.get_or_init(|| {
+        serde_json::from_str(include_str!("world_lore_525c0b8cc.json"))
+            .expect("bundled world migration manifest")
+    });
+    [
+        (true, rooms()),
+        (true, &lore.world),
+        (true, &lore.mitas),
+        (true, &lore.crazy),
+        (false, &lore.home),
+        (false, &lore.canonical),
+    ]
+}
+
 impl CharacterMemories {
     pub(crate) fn resolve_prompt(
         &self,
         commands: &[MemoryCommand],
         start: Option<u64>,
     ) -> Result<Vec<MemoryChange>, &'static str> {
-        let catalog = rooms();
-        if self.records.len() < catalog.len() || commands.len() < catalog.len() - 1 {
+        if self.records.is_empty() {
             return self.resolve_at_world_start(commands, start);
         }
         let targets: BTreeMap<_, _> = commands
             .iter()
             .filter_map(|command| match command {
                 MemoryCommand::SeedFromPrompt {
-                    priority: MemoryPriority::Normal,
+                    priority,
                     content,
                     entities,
-                    rag_only: true,
+                    rag_only,
                     days_before_start: None,
-                } => Some((content.as_str(), entities)),
+                } => Some((
+                    (*rag_only, content.as_str()),
+                    (*priority, entities.as_slice()),
+                )),
                 _ => None,
             })
             .collect();
-        if !catalog.iter().all(|row| {
-            row.replacement
-                .as_deref()
-                .is_none_or(|text| targets.get(text).copied() == Some(&row.entities))
-        }) {
-            return self.resolve_at_world_start(commands, start);
-        }
 
-        // Old archives lack a seed-origin field. Never infer one from a single matching phrase.
         let mut records = BTreeMap::new();
-        for record in self
-            .records
-            .values()
-            .filter(|r| r.kind == MemoryKind::RagOnly)
-        {
+        for record in self.records.values() {
+            let rag = match record.kind {
+                MemoryKind::Fact => false,
+                MemoryKind::RagOnly => true,
+                MemoryKind::Island(_) => continue,
+            };
             records
-                .entry(record.content.as_str())
+                .entry((rag, record.content.as_str()))
                 .or_insert_with(Vec::new)
                 .push(record);
         }
-        let legacy = catalog.iter().all(|row| {
-            records.contains_key(row.content.as_str())
-                || row
-                    .replacement
-                    .as_deref()
-                    .is_some_and(|text| records.contains_key(text))
-        });
-        if !legacy {
+        let mut changes = Vec::new();
+        let mut skip = BTreeSet::new();
+        for (rag, catalog) in catalogs() {
+            // Archives lack provenance. Require both the old group and its complete
+            // replacement, including the destination metadata, before changing a row.
+            if !catalog.iter().all(|row| {
+                let target = row.replacement.as_deref();
+                target.is_none_or(|text| {
+                    targets.get(&(rag, text)).copied()
+                        == Some((row.target_priority, row.target_entities()))
+                }) && (records.contains_key(&(rag, row.content.as_str()))
+                    || target.is_some_and(|text| records.contains_key(&(rag, text))))
+            }) {
+                continue;
+            }
+            for row in catalog {
+                let target = row.replacement.as_deref();
+                if let Some(text) = target {
+                    skip.insert((rag, text));
+                }
+                let Some([old]) = records.get(&(rag, row.content.as_str())).map(Vec::as_slice)
+                else {
+                    continue;
+                };
+                if !row.matches_source(old) {
+                    continue;
+                }
+                let mut record = (*old).clone();
+                match target {
+                    Some(text) if text == row.content || !records.contains_key(&(rag, text)) => {
+                        record.content = text.to_owned();
+                        record.priority = row.target_priority;
+                        record.entities = row.target_entities().to_vec();
+                    }
+                    _ => record.state = MemoryState::Forgotten,
+                }
+                if record != **old {
+                    changes.push(MemoryChange::Upsert(record));
+                }
+            }
+        }
+        if skip.is_empty() && changes.is_empty() {
             return self.resolve_at_world_start(commands, start);
         }
         let mut upgraded = self.clone();
-        let mut changes = Vec::new();
-        let mut skip = BTreeSet::new();
-        for row in catalog {
-            let target = row.replacement.as_deref();
-            if let Some(text) = target.filter(|text| records.contains_key(*text)) {
-                skip.insert(text);
-            }
-            let Some([old]) = records.get(row.content.as_str()).map(Vec::as_slice) else {
-                continue;
-            };
-            if old.protected
-                || old.state != MemoryState::Active
-                || old.priority != row.priority
-                || old.entities != row.entities
-                || old.expires_at_unix_ms.is_some()
-                || old.lore_date.is_some()
-            {
-                skip.extend(target);
-                continue;
-            }
-            let mut record = (*old).clone();
-            match target {
-                Some(text) if text == row.content || !records.contains_key(text) => {
-                    record.content = text.to_owned();
-                    record.priority = MemoryPriority::Normal;
-                    skip.insert(text);
-                }
-                // The old entry is superseded or absent from the current catalog.
-                _ => record.state = MemoryState::Forgotten,
-            }
-            let change = MemoryChange::Upsert(record);
-            upgraded.apply_committed(&change)?;
-            changes.push(change);
+        for change in &changes {
+            upgraded.apply_committed(change)?;
         }
         upgraded.ensure_unique()?;
-        let remaining: Vec<_> = commands.iter().filter(|cmd| !matches!(cmd,
-            MemoryCommand::SeedFromPrompt { content, rag_only: true, .. } if skip.contains(content.as_str())
-        )).cloned().collect();
+        let remaining: Vec<_> = commands
+            .iter()
+            .filter(|cmd| {
+                !matches!(cmd,
+                    MemoryCommand::SeedFromPrompt { content, rag_only, days_before_start: None, .. }
+                        if skip.contains(&(*rag_only, content.as_str()))
+                )
+            })
+            .cloned()
+            .collect();
         changes.extend(upgraded.resolve_at_world_start(&remaining, start)?);
         if changes.len() > MAX_MEMORY_EDIT_CHANGES {
             return Err("upgraded prompt exceeds memory change limit");
@@ -150,6 +200,59 @@ mod tests {
             })
             .collect();
         (book, commands)
+    }
+
+    #[test]
+    fn stock_lore_catalogs_reconcile_together_without_losing_metadata_or_user_history() {
+        let mut book = CharacterMemories::default();
+        let mut commands = Vec::new();
+        let mut targets = BTreeMap::new();
+        for (rag, rows) in catalogs() {
+            for row in rows {
+                let mut record = MemoryRecord::fact(MemoryId::new(), row.priority, &row.content);
+                if rag {
+                    record.kind = MemoryKind::RagOnly;
+                }
+                record.entities = row.entities.clone();
+                targets.insert(record.id, row);
+                book.apply_committed(&MemoryChange::Upsert(record)).unwrap();
+                if let Some(text) = &row.replacement {
+                    commands.push(MemoryCommand::SeedFromPrompt {
+                        priority: row.target_priority,
+                        content: text.clone(),
+                        entities: row.target_entities().to_vec(),
+                        rag_only: rag,
+                        days_before_start: None,
+                    });
+                }
+            }
+        }
+        let personal = MemoryRecord::fact(
+            MemoryId::new(),
+            MemoryPriority::High,
+            "Personal kitchen note",
+        );
+        book.apply_committed(&MemoryChange::Upsert(personal.clone()))
+            .unwrap();
+        let changes = book.resolve_prompt(&commands, None).unwrap();
+        assert_eq!(changes.len(), 45 + 4 + 3 + 18 + 2 + 15 + 3 + 2);
+        for change in changes {
+            book.apply_committed(&change).unwrap();
+        }
+        assert_eq!(book.records.len(), targets.len() + 1);
+        assert_eq!(book.records[&personal.id], personal);
+        for (id, row) in targets {
+            let current = &book.records[&id];
+            if let Some(text) = &row.replacement {
+                assert_eq!(&current.content, text);
+                assert_eq!(current.priority, row.target_priority);
+                assert_eq!(current.entities, row.target_entities());
+                assert_eq!(current.state, MemoryState::Active);
+            } else {
+                assert_eq!(current.state, MemoryState::Forgotten);
+            }
+        }
+        assert!(book.resolve_prompt(&commands, None).unwrap().is_empty());
     }
 
     #[test]
