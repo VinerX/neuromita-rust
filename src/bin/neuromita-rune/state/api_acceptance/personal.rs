@@ -51,9 +51,12 @@ fn personal_runtime_reply_while_viewing_unity_and_restart() {
                 .as_ref()
                 .is_some_and(|v| !v.values.voice.in_launcher)
     });
+    let mut game_client = super::unity_director::hardcore_outage::Client::connect(&rt);
+    game_client.start();
+    wait_for(&mut rt, &rx, |s| s.personal.viewing_hardcore());
     let game = rt.state.chat.conversation().snapshot().unwrap().at;
     let loaded = |s: &State| s.personal.current().is_some_and(|(_, t)| !t.busy());
-    tap(&mut rt, "history-personal");
+    tap(&mut rt, "history-sandbox");
     wait_for(&mut rt, &rx, loaded);
     let key = format!("personal-input-{}", who.as_str());
     tap(&mut rt, &key);
@@ -63,7 +66,7 @@ fn personal_runtime_reply_while_viewing_unity_and_restart() {
     rt.frame(0.016);
     tap(&mut rt, "personal-send");
     assert!(rt.state.personal.current().unwrap().1.sending());
-    tap(&mut rt, "history-unity");
+    tap(&mut rt, "history-hardcore");
     assert!(!rt.state.personal.active);
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut socket = loop {
@@ -128,6 +131,7 @@ fn personal_runtime_reply_while_viewing_unity_and_restart() {
         assert!(unity.messages.is_empty());
     };
     verify(&rt.state);
+    drop(game_client);
     drop(rt);
     let (mut rt, rx) = open(&profile);
     rt.update(|s, _| s.navigate(Page::Sandbox));
@@ -135,7 +139,21 @@ fn personal_runtime_reply_while_viewing_unity_and_restart() {
         s.selection.is_some() && s.chat.conversation().snapshot().is_some()
     });
     assert!(!rt.state.personal.active);
-    tap(&mut rt, "history-personal");
-    wait_for(&mut rt, &rx, loaded);
-    verify(&rt.state);
+    if rt.state.personal.viewing_hardcore() {
+        tap(&mut rt, "history-sandbox");
+        wait_for(&mut rt, &rx, loaded);
+        verify(&rt.state);
+    } else {
+        wait_for(&mut rt, &rx, |s| {
+            s.chat.conversation().snapshot().is_some_and(|v| {
+                v.messages
+                    .iter()
+                    .any(|m| m.content.contains("Личный ответ"))
+                    && v.messages
+                        .iter()
+                        .any(|m| m.content == "private fixture request")
+            })
+        });
+        assert!(rt.find("chat-input").is_some());
+    }
 }

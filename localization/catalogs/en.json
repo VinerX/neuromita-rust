@@ -1,11 +1,12 @@
 {
   "rune.personal.view": {"source":"История","translation":"History"},
-  "rune.personal.unity": {"source":"Игра Unity","translation":"Unity game"},
-  "rune.personal.title": {"source":"Личная песочница","translation":"Personal sandbox"},
+  "rune.history.no-hardcore": {"source":"Сохранённых прохождений Hardcore пока нет.","translation":"No saved Hardcore runs yet."},
+  "rune.history.saved": {"source":"Сохранённая история Hardcore. Только чтение.","translation":"Saved Hardcore history. Read only."},
+
   "rune.personal.game": {"source":"Режим игры","translation":"Game mode"},
   "rune.personal.empty": {"source":"Здесь пока нет сообщений.","translation":"No messages yet."},
-  "rune.personal.note": {"source":"История сохраняется отдельно. Сообщения не попадают в Unity.","translation":"History is saved separately. Messages stay out of Unity."},
-  "rune.personal.message": {"source":"Личное сообщение","translation":"Private message"},
+  "rune.personal.note": {"source":"Сообщения сохраняются в песочнице и не влияют на Hardcore.","translation":"Messages are saved in Sandbox and do not affect Hardcore."},
+  "rune.personal.message": {"source":"Сообщение в песочнице","translation":"Sandbox message"},
   "rune.personal.wait": {"source":"Ожидание ответа…","translation":"Waiting for a reply…"},
   "rune.personal.loading": {"source":"Загрузка истории…","translation":"Loading history…"},
   "rune.personal.interrupted": {"source":"Связь прервалась. Перед повторной отправкой проверьте историю.","translation":"Connection lost. Check history before sending again."},

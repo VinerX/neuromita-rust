@@ -6,10 +6,10 @@ fn id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
-struct Client(BufReader<TcpStream>);
+pub(in super::super) struct Client(BufReader<TcpStream>);
 
 impl Client {
-    fn connect(rt: &Runtime<State>) -> Self {
+    pub(in super::super) fn connect(rt: &Runtime<State>) -> Self {
         let addr = rt.state.runtime.as_ref().unwrap().test_link.get().unwrap();
         let socket = TcpStream::connect(addr).unwrap();
         socket
@@ -48,7 +48,7 @@ impl Client {
         result["body"].clone()
     }
 
-    fn start(&mut self) -> Value {
+    pub(in super::super) fn start(&mut self) -> Value {
         let root = self.command("hardcore_readiness", json!({}));
         let snapshot = || json!({"snapshot_id":id(),"version":1,"sha256":uuid::Uuid::new_v4().simple().to_string().repeat(2),"scene":"KindHouse"});
         let op = id();

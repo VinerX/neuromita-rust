@@ -45,7 +45,7 @@ fn header_bar(s: &State, layer: &mut Vec<El>) -> El {
     row().key("sandbox-header").w_full().max_w(CHAT_WIDTH).h(44.0).gap(10.0).items_center()
         .child(row().grow(1.0).min_w(0.0).items_center().gap(8.0)
             .child(sk::glyph('\u{f0c3}',19.0,SETTINGS_HERO_ICON))
-            .child(label(s.t(i18n("rune.personal.unity", "Игра Unity")),22.0,750.0,TEXT).truncate()))
+            .child(label(s.active_chat_mode(),22.0,750.0,TEXT).truncate()))
         .children(s.game_history_read_only().then(|| label(s.t(i18n("rune.conversation.view-as", "Просмотр")), 12.0, 500.0, MUTED)))
         .child(inspector::character_choice(s,layer).w(176.0))
         .child(row().grow(1.0).min_w(0.0).gap(12.0).items_center().justify_end()

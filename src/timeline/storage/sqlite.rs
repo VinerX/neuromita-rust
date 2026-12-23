@@ -22,6 +22,8 @@ use crate::timeline::{
 mod backup;
 mod maintenance;
 mod native;
+mod views;
+use views::RepositoryView;
 mod unity_sessions;
 #[cfg(test)]
 mod hardcore_instances_tests;
@@ -204,6 +206,7 @@ fn encode<T: serde::Serialize>(value: &T) -> Result<String, TimelineError> {
 /// SQLite sources are bundled through rusqlite when the sqlite-system feature is enabled.
 #[derive(Clone)]
 pub struct SqliteTimelineRepository {
+    view: RepositoryView,
     path: PathBuf,
     commit_updates: Option<tokio::sync::watch::Sender<()>>,
 }
@@ -254,6 +257,7 @@ impl SqliteTimelineRepository {
         let repo = Self {
             path: path.to_path_buf(),
             commit_updates: None,
+            view: RepositoryView::Main,
         };
         let conn = repo.connection()?;
         conn.exec("PRAGMA journal_mode = WAL")?;
@@ -267,6 +271,7 @@ impl SqliteTimelineRepository {
             }
             conn.exec(SCHEMA)?;
             conn.exec(unity_sessions::SCHEMA)?;
+            conn.exec(views::SCHEMA)?;
             unity_sessions::instances::initialize(&conn)?;
             let versions = conn.query("SELECT version FROM timeline_schema", &[])?;
             match versions.as_slice() {
@@ -507,8 +512,7 @@ impl SqliteTimelineRepository {
         let connection = Connection::open_existing(&self.path)?;
         connection.exec("BEGIN IMMEDIATE")?;
         let validation = (|| {
-            unity_sessions::guard_gameplay(&connection)?;
-            if read_selection(&connection)? != Some(turn.selection) {
+            if self.write_selection(&connection, WriteScope::Gameplay)? != Some(turn.selection) {
                 return Err(TimelineError::ConcurrentWrite);
             }
             let store = load(&connection)?;
@@ -584,7 +588,10 @@ impl SqliteTimelineRepository {
     }
 
     fn connection(&self) -> Result<Connection, TimelineError> {
-        Connection::open(&self.path)
+        match self.view {
+            RepositoryView::Main => Connection::open(&self.path),
+            _ => Connection::open_read_only(&self.path),
+        }
     }
 
     fn read_snapshot<T>(
@@ -625,7 +632,7 @@ impl SqliteTimelineRepository {
     ) -> Result<Option<T>, TimelineError> {
         self.read_snapshot(|connection| {
             let branch = BranchId(at.branch_id);
-            let selection = read_selection(connection)?.ok_or(TimelineError::NotFound)?;
+            let selection = self.view_selection(connection)?.ok_or(TimelineError::NotFound)?;
             if require_current_epoch && selection.branch_id != branch {
                 return Err(TimelineError::ConcurrentWrite);
             }
@@ -693,7 +700,7 @@ impl SqliteTimelineRepository {
         previous: Option<(TimelineSelection, u64)>,
     ) -> Result<Option<PersistentTimelineObservation>, TimelineError> {
         self.read_snapshot(|connection| {
-            let selection = read_selection(connection)?.ok_or(TimelineError::NotFound)?;
+            let selection = self.view_selection(connection)?.ok_or(TimelineError::NotFound)?;
             let revision = revision(connection)?;
             if previous == Some((selection, revision)) {
                 return Ok(None);
@@ -719,6 +726,7 @@ impl SqliteTimelineRepository {
         &mut self,
         apply: impl FnOnce(&Connection, &mut TimelineStore) -> Result<T, TimelineError>,
     ) -> Result<T, TimelineError> {
+        self.require_main()?;
         let connection = self.connection()?;
         connection.exec("BEGIN IMMEDIATE")?;
         let result = (|| {
@@ -1508,17 +1516,16 @@ impl SqliteTimelineRepository {
         drafts: Vec<EventDraft>,
         guard: Option<(AppendGuard, WriteScope)>,
     ) -> Result<Vec<TimelineFact>, TimelineError> {
-        let connection = self.connection()?;
+        if self.view != RepositoryView::Main && guard.is_none() {
+            return Err(TimelineError::Conflict);
+        }
+        let connection = Connection::open_existing(&self.path)?;
         connection.exec("BEGIN IMMEDIATE")?;
         let result = (|| {
             let current_revision = revision(&connection)?;
             let info = branch_info(&connection, branch)?;
             if let Some((guard, scope)) = guard {
-                match scope {
-                    WriteScope::Gameplay => unity_sessions::guard_gameplay(&connection)?,
-                    WriteScope::Sandbox => unity_sessions::guard_sandbox_write(&connection)?,
-                }
-                let current = read_selection(&connection)?;
+                let current = self.write_selection(&connection, scope)?;
                 if current
                     != Some(TimelineSelection {
                         branch_id: branch,
@@ -1965,6 +1972,7 @@ fn select_branch_in_transaction(
         .map_or(Some(1), |value| value.generation.checked_add(1))
         .filter(|value| *value <= i64::MAX as u64)
         .ok_or(TimelineError::Invalid("selection generation overflow"))?;
+    views::remember_sandbox(connection, branch)?;
     connection.write(
         "INSERT INTO timeline_active_selection(slot,branch_id,generation) VALUES('core', ?, ?) ON CONFLICT(slot) DO UPDATE SET branch_id=excluded.branch_id,generation=excluded.generation",
         &[&branch.0.to_string(), &generation.to_string()],
@@ -1977,7 +1985,7 @@ fn select_branch_in_transaction(
 
 impl TimelineSelectionRepository for SqliteTimelineRepository {
     fn selection(&self) -> Result<Option<TimelineSelection>, TimelineError> {
-        read_selection(&self.connection()?)
+        self.read_snapshot(|db| self.view_selection(db))
     }
 
     fn select_branch(
@@ -1985,6 +1993,7 @@ impl TimelineSelectionRepository for SqliteTimelineRepository {
         branch: BranchId,
         expected: Option<TimelineSelection>,
     ) -> Result<TimelineSelection, TimelineError> {
+        self.require_main()?;
         let connection = self.connection()?;
         connection.exec("BEGIN IMMEDIATE")?;
         let result = select_branch_in_transaction(&connection, branch, expected);

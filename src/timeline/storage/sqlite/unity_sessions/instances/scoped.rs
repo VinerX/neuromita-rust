@@ -21,14 +21,16 @@ impl SqliteTimelineRepository {
         session: SessionId,
         selection: TimelineSelection,
     ) -> Result<Option<ScopedStore>, TimelineError> {
+        if scope.is_some() {
+            self.require_main()?;
+        }
         self.read_snapshot(|db| {
-            if current_selection(db)? != selection
+            if self.write_selection(db, super::super::super::WriteScope::Gameplay)? != Some(selection)
                 || super::super::branch_info(db, selection.branch_id)?.session_id != session
             {
                 return Err(TimelineError::ConcurrentWrite);
             }
             let Some(scope) = scope else {
-                super::super::guard_gameplay(db)?;
                 if super::super::hardcore_run(db, session)?.is_some() {
                     return Err(invalid("Hardcore permits only exact in-game dialogue"));
                 }

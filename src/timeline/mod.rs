@@ -678,24 +678,67 @@ impl SessionTimeline {
                 if store.branch(selection.branch_id)?.session_id != session {
                     return Err(domain::TimelineError::Conflict);
                 }
-                let context_updates = Self::context_channels(&store, selection.branch_id)?;
-                let timeline = Self {
-                    session,
-                    branch: selection.branch_id,
-                    store: Box::new(store),
-                    commit_updates,
-                    workspace: SessionWorkspace::from_selection(selection),
-                    selection_updates: watch::channel(selection).0,
-                    context_updates,
-                    memory_updates: Self::memory_channels(),
-                    context_summaries: RefCell::new(ContextSummaryCache::default()),
-                    selection_repository: Some(selection_repository),
-                };
-                timeline.require_primary_owners()?;
-                Ok(timeline)
+                Self::from_repository(store, selection, commit_updates)
             }
         }
     }
+
+    #[cfg(feature = "sqlite-system")]
+    fn from_repository(
+        store: storage::SqliteTimelineRepository,
+        selection: TimelineSelection,
+        commit_updates: watch::Sender<()>,
+    ) -> Result<Self, domain::TimelineError> {
+        let session = store.branch(selection.branch_id)?.session_id;
+        let context_updates = Self::context_channels(&store, selection.branch_id)?;
+        let timeline = Self {
+            session,
+            branch: selection.branch_id,
+            selection_repository: Some(store.clone()),
+            store: Box::new(store),
+            commit_updates,
+            workspace: SessionWorkspace::from_selection(selection),
+            selection_updates: watch::channel(selection).0,
+            context_updates,
+            memory_updates: Self::memory_channels(),
+            context_summaries: RefCell::new(ContextSummaryCache::default()),
+        };
+        timeline.require_primary_owners()?;
+        Ok(timeline)
+    }
+
+    #[cfg(feature = "sqlite-system")]
+    fn independent_view(
+        &self,
+        mut store: storage::SqliteTimelineRepository,
+    ) -> Result<Self, domain::TimelineError> {
+        let selection = store.selection()?.ok_or(domain::TimelineError::NotFound)?;
+        let updates = watch::channel(()).0;
+        store.attach_commit_observer(updates.clone());
+        Self::from_repository(store, selection, updates)
+    }
+
+    /// Refresh after a global selection change. Only writable while Unity owns hardcore.
+    pub(crate) fn sandbox_view(&self) -> Result<Self, domain::TimelineError> {
+        #[cfg(feature = "sqlite-system")]
+        if let Some(repository) = &self.selection_repository {
+            return self.independent_view(repository.sandbox_repository()?);
+        }
+        Ok(Self::new())
+    }
+
+    /// Read-only primary history pinned to the newest run, including an ended run.
+    pub(crate) fn hardcore_view(&self) -> Result<Option<Self>, domain::TimelineError> {
+        #[cfg(feature = "sqlite-system")]
+        if let Some(repository) = &self.selection_repository {
+            return repository.hardcore_repository()?
+                .map(|store| self.independent_view(store))
+                .transpose();
+        }
+        Ok(None)
+    }
+
+
 
     pub(crate) fn capture_turn(
         &self,
@@ -2214,6 +2257,21 @@ impl SessionTimeline {
 
     /// Apply expired, unprotected memories in one guarded Timeline transaction.
     /// The scheduler/caller supplies time and selection; no read-side mutation occurs.
+    pub(crate) fn prepare_memory_maintenance(&mut self) -> Result<bool, domain::TimelineError> {
+        #[cfg(feature = "sqlite-system")]
+        if let Some(repo) = &self.selection_repository && repo.is_sandbox_view() {
+            // The main registry already maintains the active sandbox.
+            if let Err(error) = repo.unity_sandbox_write() {
+                return match error {
+                    domain::TimelineError::ConcurrentWrite | domain::TimelineError::Invalid(_) => Ok(false),
+                    other => Err(other),
+                };
+            }
+            self.refresh_persistent_timeline(None)?;
+        }
+        Ok(true)
+    }
+
     pub(crate) fn expire_character_memories(
         &mut self,
         expected: TimelineSelection,

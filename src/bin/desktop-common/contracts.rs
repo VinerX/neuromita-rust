@@ -213,6 +213,7 @@ pub struct PersonalTicket {
 #[cfg(feature = "rune-ui")]
 pub enum PersonalAction {
     Read,
+    ReadHardcore,
     Reply(String, tokio_util::sync::CancellationToken),
 }
 

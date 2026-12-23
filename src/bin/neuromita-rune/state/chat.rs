@@ -218,6 +218,8 @@ impl State {
             let fence = TimelineFence { at: next.at, selection: next.selection };
             ui.messages.observe(next, self.chat.conversation().history(), observation.reset, fence);
         }
+        let hardcore = self.chat.conversation().snapshot().expect("admitted snapshot").hardcore;
+        self.follow_history_mode(hardcore);
         Some(observation)
     }
 

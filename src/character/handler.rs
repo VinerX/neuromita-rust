@@ -515,6 +515,9 @@ impl CharacterRegistry {
         timeline: &mut SessionTimeline,
         now: u64,
     ) -> Result<usize, crate::timeline::domain::TimelineError> {
+        if !timeline.prepare_memory_maintenance()? {
+            return Ok(0);
+        }
         let selected = timeline.selection();
         let mut total = 0;
         for character in CharacterId::ALL {

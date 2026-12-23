@@ -269,7 +269,7 @@ fn save_operation(connection: &Connection, operation: &Operation) -> Result<(), 
     )
 }
 
-fn ensure_ready(connection: &Connection) -> Result<(), TimelineError> {
+pub(super) fn ensure_ready(connection: &Connection) -> Result<(), TimelineError> {
     let rows = connection.query(
         "SELECT 1 FROM timeline_unity_transitions WHERE pending=1",
         &[],
@@ -731,7 +731,7 @@ impl SqliteTimelineRepository {
 
     pub(in crate::timeline) fn hardcore_selected(&self, expected: TimelineSelection) -> Result<bool, TimelineError> {
         self.read_snapshot(|connection| {
-            if current_selection(connection)? != expected {
+            if self.view_selection(connection)? != Some(expected) {
                 return Err(TimelineError::ConcurrentWrite);
             }
             let active = branch_info(connection, expected.branch_id)?;
@@ -740,11 +740,11 @@ impl SqliteTimelineRepository {
     }
 
     pub(in crate::timeline) fn unity_sandbox_write(&self) -> Result<(), TimelineError> {
-        self.read_snapshot(guard_sandbox_write)
+        self.read_snapshot(|db| self.write_selection(db, super::WriteScope::Sandbox).map(|_| ()))
     }
 
     pub(in crate::timeline) fn unity_gameplay_ready(&self) -> Result<(), TimelineError> {
-        self.read_snapshot(guard_gameplay)
+        self.read_snapshot(|db| self.write_selection(db, super::WriteScope::Gameplay).map(|_| ()))
     }
 
     pub(in crate::timeline) fn unity_admit_game_scope(
@@ -821,6 +821,7 @@ impl SqliteTimelineRepository {
     ) -> Result<T, TimelineError> {
         let connection = self.connection()?;
         connection.exec("BEGIN IMMEDIATE")?;
+        self.require_main()?;
         let result = work(&connection).and_then(|(value, changed)| {
             if changed {
                 advance_revision(&connection, revision(&connection)?)?;

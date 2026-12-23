@@ -1,6 +1,6 @@
 use super::contracts::{PersonalAction, PersonalReceipt, PersonalTicket, Update};
 use neuromita::{
-    presentation::{PersonalSandboxPresenter, SpeechChatPresenter},
+    presentation::{ConversationPresenter, PersonalSandboxPresenter, SpeechChatPresenter},
     request::{RequestOutcome, RequestState},
 };
 use std::collections::HashMap;
@@ -15,12 +15,21 @@ pub(super) struct PersonalTasks {
 impl PersonalTasks {
     pub(super) fn start(
         &mut self,
+        game: ConversationPresenter,
         api: PersonalSandboxPresenter,
         speech: SpeechChatPresenter,
         ticket: PersonalTicket,
         action: PersonalAction,
     ) {
-        let handle = self.jobs.spawn(run(api, speech, ticket, action));
+        let handle = self.jobs.spawn(async move {
+            if matches!(action, PersonalAction::ReadHardcore) {
+                let history = tokio::task::spawn_blocking(move || game.saved_hardcore(ticket.character))
+                    .await.map_err(|error| error.to_string()).and_then(|result| result).map(Box::new);
+                PersonalReceipt { ticket, admitted: false, failure: None, history }
+            } else {
+                run(api, speech, ticket, action).await
+            }
+        });
         self.tickets.insert(handle.id(), ticket);
     }
 

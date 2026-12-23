@@ -62,8 +62,8 @@ fn send(state: &mut State, rx: &mut Receiver<Command>) -> PersonalTicket {
 #[test]
 fn personal_playback_expires_on_switch_even_after_return() {
     for change_character in [false, true] {
-        let (mut s, mut rx) = fixture(false);
-        s.choose_history(s.navigation_epoch(), true);
+        let (mut s, mut rx) = fixture(true);
+        s.choose_history(s.navigation_epoch(), false);
         let initial = read(&mut rx, CharacterId::Crazy);
         assert!(s.apply(receipt(initial, false)));
         let epoch = s.navigation_epoch();
@@ -79,8 +79,8 @@ fn personal_playback_expires_on_switch_even_after_return() {
             s.personal.picker = true;
             s.personal_choose(s.navigation_epoch(), CharacterId::Crazy);
         } else {
-            s.choose_history(epoch, false);
-            s.choose_history(s.navigation_epoch(), true);
+            s.choose_history(epoch, true);
+            s.choose_history(s.navigation_epoch(), false);
         }
         assert!(visible.is_cancelled());
     }
@@ -88,10 +88,10 @@ fn personal_playback_expires_on_switch_even_after_return() {
 
 #[test]
 fn personal_switch_in_flight_preserves_both_editors_and_unity_scope() {
-    let (mut s, mut rx) = fixture(false);
+    let (mut s, mut rx) = fixture(true);
     let origin = s.origin();
     let unity = s.chat_surface_stamp();
-    s.choose_history(s.navigation_epoch(), true);
+    s.choose_history(s.navigation_epoch(), false);
     let first = read(&mut rx, CharacterId::Crazy);
     assert!(s.apply(receipt(first, false)));
     assert!(s.chat_editor_at(unity).is_none());
@@ -106,7 +106,7 @@ fn personal_switch_in_flight_preserves_both_editors_and_unity_scope() {
     s.personal_editor(s.navigation_epoch())
         .unwrap()
         .replace_text("second");
-    s.choose_history(s.navigation_epoch(), false);
+    s.choose_history(s.navigation_epoch(), true);
     assert!(!s.apply(receipt(reply, true)));
     assert_eq!(s.origin(), origin);
     assert_eq!(s.chat().composer().editor().text, "unity draft");
@@ -120,7 +120,7 @@ fn personal_switch_in_flight_preserves_both_editors_and_unity_scope() {
     assert!(!s.chat_surface_current(unity));
     s.personal_submit(epoch);
     assert!(rx.try_recv().is_err());
-    s.choose_history(s.navigation_epoch(), true);
+    s.choose_history(s.navigation_epoch(), false);
     assert_eq!(s.personal.current().unwrap().1.editor.text, "second");
     let reload = read(&mut rx, CharacterId::Kind);
     assert!(!s.apply(receipt(other, true)));
@@ -147,7 +147,7 @@ fn personal_switch_in_flight_preserves_both_editors_and_unity_scope() {
 #[test]
 fn personal_reconnect_reads_only_and_rejects_late_completion() {
     let (mut s, mut rx) = fixture(true);
-    s.choose_history(s.navigation_epoch(), true);
+    s.choose_history(s.navigation_epoch(), false);
     s.apply(receipt(read(&mut rx, CharacterId::Crazy), false));
     let ticket = send(&mut s, &mut rx);
     s.apply(Update::Stopped);
@@ -188,7 +188,7 @@ fn personal_native_toggle_in_hardcore_has_no_game_actions() {
         frame(rt);
     };
     assert!(rt.find("chat-input").is_none());
-    click(&mut rt, "history-personal");
+    click(&mut rt, "history-sandbox");
     let ticket = read(&mut rx, CharacterId::Crazy);
     let mut question = message(10, MessageRole::User);
     question.content = "Мита, что будем делать вечером?".into();
@@ -211,24 +211,43 @@ fn personal_native_toggle_in_hardcore_has_no_game_actions() {
     frame(&mut rt);
     assert!(text(&rt, "history-live-mode").unwrap().contains("Hardcore"));
     let origin = rt.state.origin().unwrap();
-    let mut game = request_tick(
+    let game = request_tick(
         rt.state.chat().conversation().snapshot().unwrap(),
         2,
         vec![],
     );
+    assert!(rt.state.personal.active);
+    rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(origin, game), tx));
+    frame(&mut rt);
+    assert!(rt.state.personal.active);
+    let mut game = request_tick(
+        rt.state.chat().conversation().snapshot().unwrap(),
+        3,
+        vec![],
+    );
+    game.read_only = false;
     game.hardcore = false;
     rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(origin, game), tx));
     frame(&mut rt);
     assert!(!text(&rt, "history-live-mode").unwrap().contains("Hardcore"));
     let mut game = request_tick(
         rt.state.chat().conversation().snapshot().unwrap(),
-        3,
+        4,
         vec![],
     );
+    assert!(!rt.state.personal.active);
+    assert!(rt.find("chat-input").is_some());
+    game.read_only = true;
     game.hardcore = true;
     rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(origin, game), tx));
     frame(&mut rt);
     assert!(text(&rt, "history-live-mode").unwrap().contains("Hardcore"));
+    assert!(!rt.state.personal.active);
+    assert!(rt.find("personal-composer").is_none());
+    click(&mut rt, "history-sandbox");
+    let ticket = read(&mut rx, CharacterId::Crazy);
+    rt.update_if(|s, tx| s.apply_rendered(receipt(ticket, false), tx));
+    frame(&mut rt);
     assert!(rt.find("personal-composer").is_some());
     assert!(rt.find("sandbox-character-trigger").is_none());
     assert!(rt.find("sandbox-toggle-capture").is_none());
@@ -250,7 +269,7 @@ fn personal_native_toggle_in_hardcore_has_no_game_actions() {
     frame(&mut rt);
     assert_eq!(rt.state.personal.current().unwrap().0, CharacterId::Kind);
     assert_eq!(rt.state.selection.unwrap().character, CharacterId::Crazy);
-    click(&mut rt, "history-unity");
+    click(&mut rt, "history-hardcore");
     assert!(rt.state.game_history_read_only());
     assert!(rt.find("chat-input").is_none());
     assert!(rx.try_recv().is_err());
@@ -259,7 +278,7 @@ fn personal_native_toggle_in_hardcore_has_no_game_actions() {
 #[test]
 fn personal_rejection_preserves_draft_and_read_failure_never_enables_send() {
     let (mut s, mut rx) = fixture(true);
-    s.choose_history(s.navigation_epoch(), true);
+    s.choose_history(s.navigation_epoch(), false);
     let load = read(&mut rx, CharacterId::Crazy);
     s.apply(receipt(load, false));
     let ticket = send(&mut s, &mut rx);
@@ -287,5 +306,91 @@ fn personal_rejection_preserves_draft_and_read_failure_never_enables_send() {
     let ticket = read(&mut rx, CharacterId::Crazy);
     s.apply(receipt(ticket, false));
     assert!(s.personal.current().unwrap().1.failure.is_none());
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn saved_hardcore_is_read_only_until_live_mode_changes() {
+    let (mut s, mut rx) = fixture(false);
+    s.choose_history(s.navigation_epoch(), true);
+    let Command::Personal(ticket, PersonalAction::ReadHardcore) = rx.try_recv().unwrap() else {
+        panic!("expected saved Hardcore read");
+    };
+    let mut history = snapshot(1, 2, vec![], vec![message(2, MessageRole::Assistant)]);
+    history.hardcore = true;
+    history.read_only = true;
+    assert!(s.apply(Update::Personal(PersonalReceipt {
+        ticket,
+        history: Ok(history),
+        failure: None,
+        admitted: false
+    })));
+    let epoch = s.navigation_epoch();
+    assert!(
+        s.personal
+            .current()
+            .unwrap()
+            .1
+            .history
+            .as_ref()
+            .unwrap()
+            .hardcore
+    );
+    assert!(s.personal_editor(epoch).is_none());
+    s.personal_submit(epoch);
+    assert!(rx.try_recv().is_err());
+    let origin = s.origin().unwrap();
+    let refresh = request_tick(s.chat().conversation().snapshot().unwrap(), 2, vec![]);
+    s.apply(Update::Snapshot(origin, refresh));
+    assert!(s.personal_current(epoch));
+    s.personal_reload(epoch);
+    let Command::Personal(late, PersonalAction::ReadHardcore) = rx.try_recv().unwrap() else {
+        panic!()
+    };
+    let mut game = request_tick(s.chat().conversation().snapshot().unwrap(), 3, vec![]);
+    game.hardcore = true;
+    game.read_only = true;
+    s.apply(Update::Snapshot(origin, game));
+    assert!(!s.personal.active);
+    assert!(s.personal.viewing_hardcore());
+    s.choose_history(epoch, false);
+    assert!(!s.personal.active);
+    s.choose_history(s.navigation_epoch(), false);
+    let sandbox = read(&mut rx, CharacterId::Crazy);
+    assert!(!s.apply(receipt(late, false)));
+    assert!(s.apply(receipt(sandbox, false)));
+    assert!(s.personal_editable(s.navigation_epoch()));
+}
+
+#[test]
+fn missing_hardcore_run_shows_localized_empty_view_without_composer() {
+    let (mut state, mut rx) = fixture(false);
+    state.choose_history(state.navigation_epoch(), true);
+    let Command::Personal(ticket, PersonalAction::ReadHardcore) = rx.try_recv().unwrap() else {
+        panic!()
+    };
+    state.apply(Update::Personal(PersonalReceipt {
+        ticket,
+        admitted: false,
+        failure: None,
+        history: Err("no_hardcore_history".into()),
+    }));
+    let mut rt = Runtime::new(
+        state,
+        crate::desktop::view,
+        (1120.0, 680.0),
+        Env::new(true, 1.0),
+    );
+    rt.add_font(
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/fonts/fontawesome6-solid-6.7.2.ttf"
+        ))
+        .as_slice(),
+    );
+    frame(&mut rt);
+    assert!(rt.find("history-no-hardcore").is_some());
+    assert!(rt.find("personal-composer").is_none());
+    assert!(rt.find("chat-input").is_none());
     assert!(rx.try_recv().is_err());
 }

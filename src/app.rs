@@ -776,6 +776,8 @@ impl RequestIngress for TimelineRequestIngress {
     }
 }
 
+// Reserved for explicitly isolated chats. Ordinary Rune sessions share the game's sandbox.
+#[allow(dead_code)]
 fn personal_store(database: &std::path::Path) -> TimelineConfig {
     let mut path = database.as_os_str().to_owned();
     path.push(".personal.sqlite3");
@@ -953,21 +955,11 @@ impl ApplicationLifecycle {
             }),
             None => None,
         };
-        let personal_config = match &timeline {
-            TimelineConfig::Transient => TimelineConfig::Transient,
-            TimelineConfig::Persistent { database } => personal_store(database),
-            #[cfg(feature = "sqlite-system")]
-            TimelineConfig::Sqlite { database, .. } => personal_store(database),
-        };
         let timeline = Arc::new(Mutex::new(SessionTimeline::from_config(timeline)?));
-        let personal_timeline = Arc::new(Mutex::new(SessionTimeline::from_config(personal_config)?));
+        let personal_timeline;
         {
             let owner = timeline.lock().expect("new timeline lock");
-            let personal = personal_timeline.lock().expect("new personal timeline lock");
-            personal.assert_sandbox_write()?;
-            if personal.selection().branch_id == owner.selection().branch_id {
-                return Err(TimelineError::Conflict.into());
-            }
+            personal_timeline = Arc::new(Mutex::new(owner.sandbox_view()?));
             crate::game_link::recover_committed_deliveries(&owner)?;
         }
         let native_knowledge = settings_owner

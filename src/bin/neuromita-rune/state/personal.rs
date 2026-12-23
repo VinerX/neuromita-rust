@@ -7,8 +7,10 @@ use uuid::Uuid;
 #[derive(Default)]
 pub(in crate::desktop) struct PersonalUi {
     pub active: bool,
+    live_hardcore: Option<bool>,
     selected: Option<CharacterId>,
-    threads: HashMap<CharacterId, Thread>,
+    sandbox: HashMap<CharacterId, Thread>,
+    saved: HashMap<CharacterId, Thread>,
     pub picker: bool,
     playback: tokio_util::sync::CancellationToken,
 }
@@ -45,6 +47,22 @@ impl Thread {
 }
 
 impl PersonalUi {
+    fn threads_mut(&mut self) -> &mut HashMap<CharacterId, Thread> {
+        if self.live_hardcore == Some(false) {
+            &mut self.saved
+        } else {
+            &mut self.sandbox
+        }
+    }
+
+    pub fn viewing_hardcore(&self) -> bool {
+        self.live_hardcore.unwrap_or(false) != self.active
+    }
+
+    pub fn mode_known(&self) -> bool {
+        self.live_hardcore.is_some()
+    }
+
     pub(super) fn leave_view(&mut self) {
         self.picker = false;
         self.playback.cancel();
@@ -53,7 +71,7 @@ impl PersonalUi {
 
     pub(super) fn disconnect(&mut self) {
         self.leave_view();
-        for thread in self.threads.values_mut() {
+        for thread in self.sandbox.values_mut().chain(self.saved.values_mut()) {
             thread.interrupted |= thread.sending();
             thread.pending = None;
             thread.history = None;
@@ -63,17 +81,31 @@ impl PersonalUi {
 
     pub fn current(&self) -> Option<(CharacterId, &Thread)> {
         let id = self.selected?;
-        Some((id, self.threads.get(&id)?))
+        let threads = if self.live_hardcore == Some(false) {
+            &self.saved
+        } else {
+            &self.sandbox
+        };
+        Some((id, threads.get(&id)?))
     }
 
-    pub(super) fn receive(&mut self, receipt: PersonalReceipt) -> bool {
+    pub(super) fn receive(&mut self, receipt: PersonalReceipt, wrong_mode: String) -> bool {
         let PersonalReceipt {
             ticket,
             admitted,
             failure,
             history,
         } = receipt;
-        let Some(thread) = self.threads.get_mut(&ticket.character) else {
+        let saved_hardcore = self
+            .saved
+            .get(&ticket.character)
+            .is_some_and(|t| t.pending.is_some_and(|(id, _)| id == ticket.id));
+        let threads = if saved_hardcore {
+            &mut self.saved
+        } else {
+            &mut self.sandbox
+        };
+        let Some(thread) = threads.get_mut(&ticket.character) else {
             return false;
         };
         let Some((id, sending)) = thread.pending else {
@@ -94,6 +126,13 @@ impl PersonalUi {
             thread.failure = failure;
         }
         match history {
+            Ok(snapshot)
+                if snapshot.hardcore != saved_hardcore
+                    || (saved_hardcore && !snapshot.read_only) =>
+            {
+                thread.history = None;
+                thread.failure = Some(wrong_mode);
+            }
             Ok(snapshot) => {
                 use neuromita::timeline::domain::MessageRole;
                 thread.non_system = snapshot
@@ -109,7 +148,9 @@ impl PersonalUi {
                 thread.history = None;
             }
         }
-        self.active && self.selected == Some(ticket.character)
+        self.active
+            && saved_hardcore == self.viewing_hardcore()
+            && self.selected == Some(ticket.character)
     }
 }
 
@@ -118,7 +159,38 @@ impl State {
         !self.preview && matches!(self.connection, Connection::Connected(_))
     }
 
-    pub(in crate::desktop) fn choose_history(&mut self, epoch: u64, personal: bool) {
+    pub(super) fn follow_history_mode(&mut self, hardcore: bool) {
+        if self
+            .personal
+            .live_hardcore
+            .replace(hardcore)
+            .is_none_or(|old| old == hardcore)
+        {
+            return;
+        }
+        self.personal.saved.clear();
+        for thread in self.personal.sandbox.values_mut() {
+            thread.history = None;
+            thread.non_system = Default::default();
+            thread.failure = None;
+            if !thread.sending() {
+                thread.pending = None;
+            }
+        }
+        if self.personal.active {
+            self.personal.active = false;
+            if self.mount().page() == Some(Page::Sandbox) {
+                self.navigation_changed();
+                self.sandbox_ui.enter_media(self.capture_ui.view());
+            }
+        }
+    }
+
+    pub(in crate::desktop) fn choose_history(&mut self, epoch: u64, hardcore: bool) {
+        let Some(live) = self.personal.live_hardcore else {
+            return;
+        };
+        let personal = live != hardcore;
         if self.mount().page() != Some(Page::Sandbox)
             || epoch != self.navigation_epoch()
             || self.personal.active == personal
@@ -136,7 +208,7 @@ impl State {
             self.sandbox_ui.dismiss_menus();
             self.sandbox_ui.messages.clear_dialogs();
             self.personal.selected = Some(id);
-            self.personal.threads.entry(id).or_default();
+            self.personal.threads_mut().entry(id).or_default();
         }
         self.navigation_changed();
         self.personal.active = personal;
@@ -160,7 +232,7 @@ impl State {
         }
         self.navigation_changed();
         self.personal.selected = Some(id);
-        self.personal.threads.entry(id).or_default();
+        self.personal.threads_mut().entry(id).or_default();
         self.refresh_personal();
     }
 
@@ -169,7 +241,11 @@ impl State {
             && self.personal_connected()
             && self.mount().page() == Some(Page::Sandbox)
         {
-            self.queue_personal(PersonalAction::Read);
+            self.queue_personal(if self.personal.viewing_hardcore() {
+                PersonalAction::ReadHardcore
+            } else {
+                PersonalAction::Read
+            });
         }
     }
 
@@ -179,7 +255,7 @@ impl State {
         };
         let thread = self
             .personal
-            .threads
+            .threads_mut()
             .get_mut(&character)
             .expect("selected personal thread");
         if thread.busy() {
@@ -203,12 +279,17 @@ impl State {
             }
         } else {
             let error = self.t(super::strings::core_unavailable());
-            self.personal.threads.entry(character).or_default().failure = Some(error);
+            self.personal
+                .threads_mut()
+                .entry(character)
+                .or_default()
+                .failure = Some(error);
         }
     }
 
     pub(in crate::desktop) fn personal_editable(&self, epoch: u64) -> bool {
         self.personal_current(epoch)
+            && !self.personal.viewing_hardcore()
             && self.personal_connected()
             && self.personal.current().is_some_and(|(_, thread)| {
                 !thread.busy()
@@ -229,7 +310,7 @@ impl State {
         Some(
             &mut self
                 .personal
-                .threads
+                .sandbox
                 .get_mut(&self.personal.selected?)?
                 .editor,
         )

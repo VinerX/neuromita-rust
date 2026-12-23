@@ -3,11 +3,12 @@ use std::sync::Arc;
 
 pub(super) fn switcher(s: &State) -> El {
     let epoch = s.navigation_epoch();
-    let personal = s.personal.active;
+    let hardcore = s.personal.viewing_hardcore();
     let choice = |key: &str, title: String, target: bool| {
-        let enabled = !target || s.personal.current().is_some() || s.selection.is_some();
-        sk::button_enabled(key, title, None, personal == target, enabled, |el| {
-            el.h(32.0).checked(personal == target)
+        let enabled =
+            s.personal.mode_known() && (s.personal.current().is_some() || s.selection.is_some());
+        sk::button_enabled(key, title, None, hardcore == target, enabled, |el| {
+            el.h(32.0).checked(hardcore == target)
         })
         .on_press(move |s: &mut State| s.choose_history(epoch, target))
         .build()
@@ -24,15 +25,11 @@ pub(super) fn switcher(s: &State) -> El {
             600.0,
             MUTED,
         ))
+        .child(choice("history-hardcore", "Hardcore".to_owned(), true))
         .child(choice(
-            "history-unity",
-            s.t(i18n("rune.personal.unity", "Игра Unity")),
+            "history-sandbox",
+            s.t(strings::nav_sandbox()),
             false,
-        ))
-        .child(choice(
-            "history-personal",
-            s.t(i18n("rune.personal.title", "Личная песочница")),
-            true,
         ))
         .child(spacer())
         .child(
@@ -137,12 +134,11 @@ fn history(
 pub(super) fn page(s: &State, layer: &mut Vec<El>) -> El {
     let epoch = s.navigation_epoch();
     let (id, thread) = s.personal.current().expect("active personal thread");
-    let editable = s.personal_editable(epoch);
+    let hardcore = s.personal.viewing_hardcore();
     let setup = thread
         .history
         .as_ref()
         .is_some_and(|h| h.preset_setup_required);
-    let can_send = editable && !setup && !thread.editor.text.trim().is_empty();
     let header = row()
         .key("personal-header")
         .w_full()
@@ -152,10 +148,17 @@ pub(super) fn page(s: &State, layer: &mut Vec<El>) -> El {
         .child(col().w(180.0).child(picker(s, id, layer)))
         .child(
             label(
-                s.t(i18n(
-                    "rune.personal.note",
-                    "История сохраняется отдельно. Сообщения не попадают в Unity.",
-                )),
+                if hardcore {
+                    s.t(i18n(
+                        "rune.history.saved",
+                        "Сохранённая история Hardcore. Только чтение.",
+                    ))
+                } else {
+                    s.t(i18n(
+                        "rune.personal.note",
+                        "Сообщения сохраняются в песочнице и не влияют на Hardcore.",
+                    ))
+                },
                 12.0,
                 500.0,
                 MUTED,
@@ -176,8 +179,75 @@ pub(super) fn page(s: &State, layer: &mut Vec<El>) -> El {
             .on_press(move |s: &mut State| s.personal_reload(epoch))
             .build(),
         );
-    let title = s.t(i18n("rune.personal.message", "Личное сообщение"));
-    let input = text_input(&thread.editor, TextStyle::new(14.0, 450.0))
+    col()
+        .key("personal-chat")
+        .w_full()
+        .max_w(CHAT_WIDTH)
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(8.0)
+        .child(header)
+        .child(
+            thread
+                .history
+                .as_ref()
+                .map_or_else(spacer, |h| history(s, h.clone(), thread.non_system.clone())),
+        )
+        .children(thread.failure.as_deref().map(|error| {
+            match error {
+                "no_hardcore_history" => sk::hint(s.t(i18n(
+                    "rune.history.no-hardcore",
+                    "Сохранённых прохождений Hardcore пока нет.",
+                )))
+                .key("history-no-hardcore"),
+                _ => label(error, 12.0, 500.0, DANGER).truncate().help(error),
+            }
+        }))
+        .children((!hardcore && thread.interrupted).then(|| {
+            sk::hint(s.t(i18n(
+                "rune.personal.interrupted",
+                "Связь прервалась. Перед повторной отправкой проверьте историю.",
+            )))
+        }))
+        .children(
+            (thread.history.is_none() && !thread.busy() && thread.failure.is_none())
+                .then(|| sk::hint(s.t(strings::core_unavailable()))),
+        )
+        .children((!hardcore && setup).then(|| {
+            sk::hint(s.t(i18n(
+                "rune.personal.setup",
+                "Для отправки выберите пресет в настройках API.",
+            )))
+        }))
+        .children(
+            (hardcore && thread.busy())
+                .then(|| sk::hint(s.t(i18n("rune.personal.loading", "Загрузка истории…")))),
+        )
+        .children((!hardcore).then(|| {
+            composer(
+                s,
+                id,
+                &thread.editor,
+                setup,
+                thread.busy(),
+                thread.sending(),
+            )
+        }))
+}
+
+fn composer(
+    s: &State,
+    id: CharacterId,
+    editor: &rune::TextEdit,
+    setup: bool,
+    busy: bool,
+    sending: bool,
+) -> El {
+    let epoch = s.navigation_epoch();
+    let editable = s.personal_editable(epoch);
+    let can_send = editable && !setup && !editor.text.trim().is_empty();
+    let title = s.t(i18n("rune.personal.message", "Сообщение в песочнице"));
+    let input = text_input(editor, TextStyle::new(14.0, 450.0))
         .key(format!("personal-input-{}", id.as_str()))
         .label(&title)
         .placeholder(title, c(MUTED))
@@ -206,7 +276,7 @@ pub(super) fn page(s: &State, layer: &mut Vec<El>) -> El {
                 false
             }
         });
-    let composer = col()
+    col()
         .key("personal-composer")
         .w_full()
         .gap(3.0)
@@ -220,8 +290,8 @@ pub(super) fn page(s: &State, layer: &mut Vec<El>) -> El {
                 .w_full()
                 .gap(8.0)
                 .items_center()
-                .children(thread.busy().then(|| {
-                    sk::hint(if thread.sending() {
+                .children(busy.then(|| {
+                    sk::hint(if sending {
                         s.t(i18n("rune.personal.wait", "Ожидание ответа…"))
                     } else {
                         s.t(i18n("rune.personal.loading", "Загрузка истории…"))
@@ -241,42 +311,5 @@ pub(super) fn page(s: &State, layer: &mut Vec<El>) -> El {
                     .on_press(move |s: &mut State| s.personal_submit(epoch))
                     .build(),
                 ),
-        );
-    col()
-        .key("personal-chat")
-        .w_full()
-        .max_w(CHAT_WIDTH)
-        .grow(1.0)
-        .min_h(0.0)
-        .gap(8.0)
-        .child(header)
-        .child(
-            thread
-                .history
-                .as_ref()
-                .map_or_else(spacer, |h| history(s, h.clone(), thread.non_system.clone())),
         )
-        .children(
-            thread
-                .failure
-                .as_ref()
-                .map(|error| label(error, 12.0, 500.0, DANGER).truncate().help(error)),
-        )
-        .children(thread.interrupted.then(|| {
-            sk::hint(s.t(i18n(
-                "rune.personal.interrupted",
-                "Связь прервалась. Перед повторной отправкой проверьте историю.",
-            )))
-        }))
-        .children(
-            (thread.history.is_none() && !thread.busy() && thread.failure.is_none())
-                .then(|| sk::hint(s.t(strings::core_unavailable()))),
-        )
-        .children(setup.then(|| {
-            sk::hint(s.t(i18n(
-                "rune.personal.setup",
-                "Для отправки выберите пресет в настройках API.",
-            )))
-        }))
-        .child(composer)
 }

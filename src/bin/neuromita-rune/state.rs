@@ -683,7 +683,10 @@ impl State {
 
     fn apply_update(&mut self, update: Update, route: Route) -> bool {
         match update {
-            Update::Personal(receipt) => return self.personal.receive(receipt) && self.mount().page() == Some(Page::Sandbox),
+            Update::Personal(receipt) => {
+                let wrong_mode = self.t(neuromita::localization::i18n("rune.history.unavailable", "История выбранного режима недоступна."));
+                return self.personal.receive(receipt, wrong_mode) && self.mount().page() == Some(Page::Sandbox);
+            }
             Update::Connecting => {
                 if matches!(self.connection, Connection::Connecting) { return false; }
                 self.rebind_connection();

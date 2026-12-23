@@ -424,6 +424,9 @@ impl PersonalSandboxPresenter {
     }
 
     pub async fn snapshot(&self, character: CharacterId) -> Result<ConversationSnapshot, ConversationError> {
+        #[cfg(feature = "sqlite-system")]
+        self.0.timeline.lock().map_err(|_| ConversationError::TimelineUnavailable)?
+            .refresh_persistent_timeline(None)?;
         self.0.snapshot(character).await
     }
 
@@ -1363,6 +1366,30 @@ impl ConversationPresenter {
         if timeline.selection() != fence.selection { return Err(ConversationError::StalePreview); }
         let read_only = timeline.assert_sandbox_write().is_err();
         Ok((read_only, read_only && timeline.hardcore_selected()?))
+    }
+
+    /// Project the saved game without activating it.
+    pub fn saved_hardcore(&self, character: CharacterId) -> Result<ConversationSnapshot, String> {
+        let saved = self.timeline.lock().map_err(|_| "Timeline unavailable")?
+            .hardcore_view().map_err(|error| error.to_string())?
+            .ok_or("no_hardcore_history")?;
+        let at = saved.anchor();
+        let selection = saved.selection();
+        let state = saved.inspect_context_at(character, at)?.state;
+        let history = LauncherHistoryCache::default().read(&saved, at)
+            .map_err(|error| error.to_string())?;
+        let (settings, preset, preset_name, model) = self.snapshot_metadata(character)
+            .map_err(|error| error.to_string())?;
+        Ok(ConversationSnapshot {
+            group: None, read_only: true, hardcore: true, character, at, selection, state,
+            messages: Arc::clone(&history.messages),
+            actionable_messages: Default::default(),
+            participants: Arc::clone(&history.participants),
+            accepted_replies: Arc::clone(&history.accepted_replies),
+            latest_usage: self.latest_visible_usage(history.messages.iter().map(Arc::as_ref)),
+            requests: self.chat.snapshot(), settings, preset, preset_name,
+            preset_setup_required: false, model,
+        })
     }
 
     /// Returns a fixed-prefix character view and independent request observations.

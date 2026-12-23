@@ -236,5 +236,5 @@ fn run_retry_loopback(reconnect: bool) {
     panic!("Unity retry timeout, calls={calls} clicked={clicked}");
 }
 
-mod hardcore_outage;
+pub(super) mod hardcore_outage;
 mod hardcore_personal;

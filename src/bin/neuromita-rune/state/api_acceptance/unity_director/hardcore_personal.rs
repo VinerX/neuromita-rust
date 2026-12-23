@@ -49,7 +49,7 @@ fn run(responder: neuromita::character::CharacterId) {
     assert!(!rt.state.personal.active);
     let at = rt.state.chat.conversation().snapshot().unwrap().at;
     let loaded = |s: &State| s.personal.current().is_some_and(|(_, t)| !t.busy());
-    tap(&mut rt, "history-personal");
+    tap(&mut rt, "history-sandbox");
     wait_for(&mut rt, &rx, loaded);
     let input = format!("personal-input-{}", who.as_str());
     tap(&mut rt, &input);
@@ -66,7 +66,7 @@ fn run(responder: neuromita::character::CharacterId) {
         let (socket, prompt) = receive(&listener, until);
         if prompt.contains("PersonalOnlyMarker") {
             assert!(!prompt.contains("UnityFirstMarker") && !prompt.contains("UnityFirstReply"));
-            tap(&mut rt, "history-unity");
+            tap(&mut rt, "history-hardcore");
             assert!(rt.state.game_history_read_only() && !rt.state.personal.active);
             respond(socket, "PersonalOnlyReply");
         } else {
@@ -119,7 +119,7 @@ fn run(responder: neuromita::character::CharacterId) {
     }
     let mut screenshots = Screenshots::new();
     screenshots.capture(&mut rt, "hardcore-after-personal");
-    tap(&mut rt, "history-personal");
+    tap(&mut rt, "history-sandbox");
     wait_for(&mut rt, &rx, loaded);
     let (_, thread) = rt.state.personal.current().unwrap();
     assert_eq!(thread.failure, None);
@@ -136,7 +136,7 @@ fn run(responder: neuromita::character::CharacterId) {
             .any(|m| m.content.contains("PersonalOnlyReply"))
     );
     screenshots.capture(&mut rt, "personal-after-hardcore");
-    tap(&mut rt, "history-unity");
+    tap(&mut rt, "history-hardcore");
     assert!(rt.state.game_history_read_only());
     assert_eq!(
         listener.accept().unwrap_err().kind(),
