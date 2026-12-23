@@ -3190,9 +3190,17 @@
     "source": "USE_VOICEOVER управляет голосом в игре. Для чата показано итоговое значение с учётом общего выключателя Python. Для воспроизведения отдельно включите и настройте синтез речи в Rust.",
     "translation": "USE_VOICEOVER controls in-game speech. Chat shows the effective value after the Python master switch. Playback also requires speech synthesis to be enabled and configured in Rust."
   },
+  "rune.controls.limit-without-retrieval": {
+    "source": "Ограничивать историю и при выключенном RAG",
+    "translation": "Limit conversation history even when RAG is off"
+  },
+  "rune.python.review.history-limit": {
+    "source": "Лимит активных сообщений действует и при выключенном RAG. Старые сообщения остаются в истории.",
+    "translation": "The active message limit applies even when RAG is off. Older messages remain in history."
+  },
   "rune.python.review.rag": {
-    "source": "RAG сохраняет текущий режим поиска Rust. Допустимо 1–8 результатов, 64–1200 символов на результат и 0–3 предыдущие реплики для поиска.",
-    "translation": "RAG keeps the current Rust search mode. Supported limits are 1–8 results, 64–1200 characters per result and 0–3 previous messages for the search query."
+    "source": "RAG сохраняет текущий режим поиска Rust. Допустимо 1–75 результатов, 64–1200 символов на результат и 0–3 предыдущие реплики для поиска.",
+    "translation": "RAG keeps the current Rust search mode. Supported limits are 1–75 results, 64–1200 characters per result and 0–3 previous messages for the search query."
   },
   "rune.python.review.unsupported": {
     "source": "Оставлены без изменений",

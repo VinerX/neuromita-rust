@@ -287,11 +287,14 @@ pub(in crate::desktop) fn panel(s: &State) -> El {
                     if keys().any(|k| k == "USE_VOICEOVER" || k == "VOICEOVER_LOCAL_CHAT") {
                         body = body.child(sk::hint(s.t(i18n("rune.python.review.voice", "USE_VOICEOVER управляет голосом в игре. Для чата показано итоговое значение с учётом общего выключателя Python. Для воспроизведения отдельно включите и настройте синтез речи в Rust."))));
                     }
+                    if review.imported().iter().any(|k| k == "MODEL_MESSAGE_LIMIT") {
+                        body = body.child(sk::hint(s.t(i18n("rune.python.review.history-limit", "Лимит активных сообщений действует и при выключенном RAG. Старые сообщения остаются в истории."))));
+                    }
                     if keys().any(|k| k.starts_with("RAG_")) {
-                        body = body.child(sk::hint(s.t(i18n("rune.python.review.rag", "RAG сохраняет текущий режим поиска Rust. Допустимо 1–8 результатов, 64–1200 символов на результат и 0–3 предыдущие реплики для поиска."))));
+                        body = body.child(sk::hint(s.t(i18n("rune.python.review.rag", "RAG сохраняет текущий режим поиска Rust. Допустимо 1–75 результатов, 64–1200 символов на результат и 0–3 предыдущие реплики для поиска."))));
                     }
                     let unchanged = review.skipped().iter().map(String::as_str).filter(|k| matches!(*k,
-                        "RAG_MAX_RESULTS" | "RAG_CLIP_MAX_CHARS" | "RAG_QUERY_TAIL_MESSAGES" |
+                        "MODEL_MESSAGE_LIMIT" | "RAG_MAX_RESULTS" | "RAG_CLIP_MAX_CHARS" | "RAG_QUERY_TAIL_MESSAGES" |
                         "RAG_QUERY_TAIL_ROLE_FILTER" | "RAG_QUERY_TAIL_MAX_CHARS" | "RAG_QUERY_EMBED_MODE" |
                         "RAG_ENABLED" | "RAG_SEARCH_HISTORY" | "RAG_SEARCH_MEMORY" | "RAG_SEARCH_GRAPH" |
                         "RAG_VECTOR_SEARCH_ENABLED" | "VOICEOVER_METHOD" | "LOCAL_VOICE_LOAD_LAST"

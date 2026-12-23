@@ -110,7 +110,7 @@ impl Number {
                 };
                 ((*range.start()).into(), (*range.end()).into(), 1)
             },
-            Self::Results => (1, 8, 1), Self::Content => (64, 1200, 16), Self::Window => (1, 64, 1),
+            Self::Results => (1, neuromita::settings::HistoryGenerationSettings::MAX_RESULTS.into(), 1), Self::Content => (64, 1200, 16), Self::Window => (1, 64, 1),
             Self::ScreenQuality | Self::WebcamQuality | Self::GameCameraQuality => (1, 100, 5),
             Self::ScreenWidth | Self::ScreenHeight | Self::WebcamWidth | Self::WebcamHeight => (2, 4096, 16),
             Self::GameCameraFrames => (1, neuromita::settings::GameCameraSettings::MAX_FRAMES.into(), 1),
@@ -450,6 +450,7 @@ pub(super) enum ModelsEdit {
         next: neuromita::generation_contract::SkillLoadingMode,
     },
     MemoryDedup { observed: bool },
+    LimitWithoutRetrieval { observed: bool },
     TopicEnabled { observed: bool },
     QueryTailEnabled { observed: bool },
     QueryTailRole { observed: HistoryQueryRole, next: HistoryQueryRole },
@@ -461,7 +462,7 @@ impl ModelsEdit {
             Self::Tools { field: ToolToggle::LoadSkill, .. } | Self::SkillMode { .. } => StandardSurface::Skills,
             Self::Tools { .. } => StandardSurface::Request,
             Self::MemoryDedup { .. } => StandardSurface::Memory,
-            Self::TopicEnabled { .. } | Self::QueryTailEnabled { .. } | Self::QueryTailRole { .. } => StandardSurface::Rag,
+            Self::LimitWithoutRetrieval { .. } | Self::TopicEnabled { .. } | Self::QueryTailEnabled { .. } | Self::QueryTailRole { .. } => StandardSurface::Rag,
             Self::Reminders(_) => StandardSurface::Reminders,
         }
     }
@@ -477,6 +478,13 @@ impl ModelsEdit {
                 let mut next = values.memory;
                 next.model_add_dedup_enabled = !observed;
                 Some(Section::Memory(next))
+            }
+            Self::LimitWithoutRetrieval { observed }
+                if values.history_generation.limit_without_retrieval == observed =>
+            {
+                let mut history = values.history_generation;
+                history.limit_without_retrieval = !observed;
+                Some(Section::History(history))
             }
             Self::TopicEnabled { observed }
                 if KnowledgeFeature::joint_search(values.history_generation.mode, values.native_knowledge.0.is_some())
@@ -551,7 +559,8 @@ impl State {
                     let camera = v.capture.effective_game_camera();
                     camera.enabled && (camera.on_demand || camera.continuous)
                 },
-                Number::Results|Number::Content|Number::Window=>v.history_generation.mode!=HistoryGenerationMode::Off,
+                Number::Window => v.history_generation.mode != HistoryGenerationMode::Off || v.history_generation.limit_without_retrieval,
+                Number::Results|Number::Content=>v.history_generation.mode!=HistoryGenerationMode::Off,
                 Number::RagTopicTurns | Number::RagTopicRecords | Number::RagTopicDecay => {
                     KnowledgeFeature::joint_search(v.history_generation.mode, v.native_knowledge.0.is_some())
                         && v.history_generation.continuity.enabled

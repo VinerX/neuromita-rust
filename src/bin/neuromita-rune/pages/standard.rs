@@ -441,6 +441,12 @@ pub fn models(s:&State,v:&AppSettings,layer:&mut Vec<El>)->El{
         .child(number(s,Number::Results,local(s,"Макс. результатов RAG","Maximum RAG results")))
         .child(number(s,Number::Content,local(s,"Символов на результат","Characters per result")))
         .child(number(s,Number::Window,local(s,"Активные сообщения","Active messages")))
+        .child(models_toggle(
+            s, "limit-without-retrieval",
+            s.t(i18n("rune.controls.limit-without-retrieval", "Ограничивать историю и при выключенном RAG")),
+            history.limit_without_retrieval, true,
+            ModelsEdit::LimitWithoutRetrieval { observed: history.limit_without_retrieval },
+        ))
         .child(history_query_tail(s, v))
         .child(history_continuity(s, v))
         .child(knowledge_model(s, v, neuromita::ai_runtime::AiService::Embedding, layer))

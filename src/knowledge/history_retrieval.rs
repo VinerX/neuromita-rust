@@ -31,6 +31,12 @@ pub struct HistorySearchConfig {
     pub max_content_chars: usize,
 }
 
+impl HistorySearchConfig {
+    pub(crate) fn lexical_candidates(self) -> Self {
+        Self { limit: self.limit.max(32), ..self }
+    }
+}
+
 impl Default for HistorySearchConfig {
     fn default() -> Self {
         Self {
@@ -96,7 +102,7 @@ pub(crate) fn validate(
     if view.character() != character {
         return Err(HistorySearchError::WrongCharacter);
     }
-    if !(1..=32).contains(&config.limit) || !(1..=4000).contains(&config.max_content_chars) {
+    if !crate::settings::HistoryGenerationSettings::valid_limit(config.limit) || !(1..=4000).contains(&config.max_content_chars) {
         return Err(HistorySearchError::Configuration("invalid result budget"));
     }
     if query.trim().is_empty() || query.chars().count() > 2048 {

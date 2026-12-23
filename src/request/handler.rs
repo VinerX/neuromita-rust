@@ -457,10 +457,7 @@ impl MessageHandler {
                             reservation = joint.reservation;
                             selected = joint.text;
                         } else {
-                            let config = HistorySearchConfig {
-                                limit: if joint_lexical { 32 } else { bounds.limit },
-                                ..bounds
-                            };
+                            let config = if joint_lexical { bounds.lexical_candidates() } else { bounds };
                             let history_result = match history_policy.mode {
                                 HistoryGenerationMode::Off => unreachable!(),
                                 HistoryGenerationMode::Keyword => {
@@ -548,6 +545,11 @@ impl MessageHandler {
                     }
                     (history_window, selected)
                 };
+                let history_window = history_window.or_else(|| {
+                    (profile.knowledge_enabled && history_policy.mode == HistoryGenerationMode::Off
+                        && history_policy.limit_without_retrieval)
+                        .then(|| HistoryWindow::capture(&context.view, focus, history_policy.active_messages.into()))
+                });
                 if exact.is_none() && profile.knowledge_enabled && history_window.is_some() {
                     let latest = character.memories().await.map_err(|error| {
                         GenerationError::Retrieval(format!("history selection check failed: {error}"))

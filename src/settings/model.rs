@@ -395,8 +395,11 @@ pub struct HistoryGenerationSettings {
     pub mode: HistoryGenerationMode,
     pub max_results: u8,
     pub max_content_chars: u16,
-    /// Recent conversational messages retained verbatim when History RAG is enabled.
+    /// Recent conversational messages retained verbatim in a bounded window.
     pub active_messages: u8,
+    /// Legacy Rust profiles sent full history when retrieval was disabled.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub limit_without_retrieval: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub query_tail: Option<HistoryQueryTail>,
     #[serde(skip_serializing_if = "HistoryContinuity::is_default")]
@@ -442,6 +445,7 @@ impl Default for HistoryGenerationSettings {
             max_results: 4,
             max_content_chars: 600,
             active_messages: 8,
+            limit_without_retrieval: false,
             query_tail: None,
             continuity: HistoryContinuity::default(),
         }
@@ -449,16 +453,22 @@ impl Default for HistoryGenerationSettings {
 }
 
 impl HistoryGenerationSettings {
-    pub const RESULT_RANGE: std::ops::RangeInclusive<u8> = 1..=8;
+    pub const ACTIVE_RANGE: std::ops::RangeInclusive<u8> = 1..=64;
+    pub const MAX_RESULTS: u8 = 75;
+    pub const RESULT_RANGE: std::ops::RangeInclusive<u8> = 1..=Self::MAX_RESULTS;
+
+    pub(crate) fn valid_limit(limit: usize) -> bool {
+        (1..=usize::from(Self::MAX_RESULTS)).contains(&limit)
+    }
     pub const CONTENT_RANGE: std::ops::RangeInclusive<u16> = 64..=1200;
 
     pub fn validate(self) -> Result<(), SettingsError> {
         if !Self::RESULT_RANGE.contains(&self.max_results)
             || !Self::CONTENT_RANGE.contains(&self.max_content_chars)
-            || !(1..=64).contains(&self.active_messages)
+            || !Self::ACTIVE_RANGE.contains(&self.active_messages)
         {
             return Err(SettingsError::Validation(
-                "history generation requires 1..=8 results, 64..=1200 characters and 1..=64 active messages".into(),
+                format!("history generation requires 1..={} results, 64..=1200 characters and 1..=64 active messages", Self::MAX_RESULTS),
             ));
         }
         self.continuity.validate()?;

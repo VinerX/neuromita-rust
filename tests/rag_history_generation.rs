@@ -346,6 +346,50 @@ async fn vector_generation_requires_backend_and_does_not_silently_fall_back() {
     app.shutdown().await.unwrap();
 }
 
+#[tokio::test]
+async fn python_profile_limits_reach_the_provider_across_lexical_routes() {
+    let _lock = ONE_APP.lock().await;
+    let (tx, mut calls) = mpsc::unbounded_channel();
+    let app = ApplicationLifecycle::start(config(tx)).await.unwrap();
+    for index in 0..85 {
+        ChatApi::publish_message(
+            CharacterId::Crazy,
+            UserInput::new(format!("jasmine garden {index}")).unwrap(),
+        ).unwrap();
+    }
+    let previous = SettingsApi::snapshot::<HistoryGenerationSettings>().unwrap();
+    SettingsApi::replace(previous.revision, HistoryGenerationSettings {
+        active_messages: 35, limit_without_retrieval: true, ..previous.value
+    }).unwrap();
+    let handle = ChatApi::initiate(InitiateRequest::new(
+        CharacterId::Crazy, "jasmine", RequestSource::Presenter,
+    )).unwrap();
+    let call = next_call(&mut calls).await;
+    assert_eq!(call.input.history_window.as_ref().unwrap().archived_count(), 50);
+    assert!(!call.input.prepared_knowledge.as_deref().unwrap_or("").contains("event="));
+    call.reply.send("Confirmed".into()).unwrap();
+    handle.wait().await.unwrap();
+    for mode in [HistoryGenerationMode::Keyword, HistoryGenerationMode::Fts] {
+        for limit in [8, 20, 50, 75] {
+            let previous = SettingsApi::snapshot::<HistoryGenerationSettings>().unwrap();
+            SettingsApi::replace(previous.revision, HistoryGenerationSettings {
+                mode, active_messages: 1, max_results: limit, ..previous.value
+            }).unwrap();
+            let handle = ChatApi::initiate(InitiateRequest::new(
+                CharacterId::Crazy, "jasmine", RequestSource::Presenter,
+            )).unwrap();
+            let call = next_call(&mut calls).await;
+            let evidence = call.input.prepared_knowledge.as_deref().unwrap_or("");
+            let count = evidence.lines().filter(|line| line.starts_with("event=")).count();
+            call.reply.send("Confirmed".into()).unwrap();
+            let finished = timeout(Duration::from_secs(5), handle.wait()).await.unwrap().unwrap();
+            assert!(matches!(finished.state, RequestState::Finished(RequestOutcome::Success(_))));
+            assert_eq!(count, usize::from(limit), "{mode:?}");
+        }
+    }
+    app.shutdown().await.unwrap();
+}
+
 #[test]
 fn generation_history_defaults_off_and_rejects_invalid_budgets() {
     let settings = HistoryGenerationSettings::default();

@@ -75,8 +75,7 @@ fn render_history_evidence_with_window(
         return Err(HistoryEvidenceError::StaleSelection);
     }
     if result.hits.len() > max_results
-        || max_results == 0
-        || max_results > 8
+        || !crate::settings::HistoryGenerationSettings::valid_limit(max_results)
         || !(1..=1200).contains(&max_content_chars)
         || (result.hits.is_empty() && result.status == HistorySearchStatus::Selected)
         || (!result.hits.is_empty() && result.status != HistorySearchStatus::Selected)

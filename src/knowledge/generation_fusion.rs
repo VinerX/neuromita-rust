@@ -186,10 +186,7 @@ fn private_lexical(
         trace.outcome = Selection::Capacity;
         return Ok(Vec::new());
     }
-    let candidates = HistorySearchConfig {
-        limit: 32,
-        ..bounds
-    };
+    let candidates = bounds.lexical_candidates();
     let (history, method) = match mode {
         HistoryGenerationMode::Keyword => (
             history_retrieval::search_archived_history(character, view, window, query, candidates)?,
@@ -230,7 +227,7 @@ fn lexical_candidates(
     if !matches!(
         history_method,
         RetrievalMethod::Keyword | RetrievalMethod::Fts
-    ) || !(1..=8).contains(&config.limit)
+    ) || !crate::settings::HistoryGenerationSettings::valid_limit(config.limit)
         || !(64..=1200).contains(&config.max_content_chars)
     {
         return Err(GenerationFusionError::InvalidEvidence);
@@ -349,7 +346,7 @@ pub(crate) async fn select_semantic_generation(
         return Err(GenerationFusionError::StaleSelection);
     }
     history_retrieval::validate(character, view, query, config)?;
-    if config.limit > 8 || config.max_content_chars > 1200 {
+    if !crate::settings::HistoryGenerationSettings::valid_limit(config.limit) || config.max_content_chars > 1200 {
         return Err(GenerationFusionError::InvalidEvidence);
     }
     let facts = active_retrieval_facts(memories).collect::<Vec<_>>();
@@ -547,7 +544,7 @@ fn render_generation_selection(
     if view.character() != character || !window.matches(view) {
         return Err(GenerationFusionError::StaleSelection);
     }
-    if selected.len() > config.limit || config.limit > 8 || config.max_content_chars > 1200 {
+    if selected.len() > config.limit || !crate::settings::HistoryGenerationSettings::valid_limit(config.limit) || config.max_content_chars > 1200 {
         return Err(GenerationFusionError::InvalidEvidence);
     }
     let mut links = RelationSelection::new(relations, query);

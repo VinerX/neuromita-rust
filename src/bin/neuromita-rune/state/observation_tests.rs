@@ -1019,7 +1019,7 @@ fn rune_python_folder_previews_visible_fields_and_dispatches_only_selection() {
     let folder = root.join("Settings");
     std::fs::create_dir_all(&folder).unwrap();
     let file = folder.join("settings.json");
-    std::fs::write(&file, br#"{"CHAT_FONT_SIZE":33,"SILERO_TIME":"27","API_KEY":"secret-marker","RAG_MAX_RESULTS":10,"VOICEOVER_LOCAL_CHAT":true,"USE_VOICEOVER":false,"RAG_FAKE_PRIVATE_MARKER":true}"#).unwrap();
+    std::fs::write(&file, br#"{"CHAT_FONT_SIZE":33,"SILERO_TIME":"27","API_KEY":"secret-marker","RAG_MAX_RESULTS":76,"VOICEOVER_LOCAL_CHAT":true,"USE_VOICEOVER":false,"RAG_FAKE_PRIVATE_MARKER":true}"#).unwrap();
     rt.resolve_file_dialog(Some(root.clone())).unwrap();
     settle(&mut rt);
     let Command::Profile(ticket, ProfileAction::PythonFolder(path)) = rx.try_recv().unwrap()

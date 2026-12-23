@@ -118,6 +118,21 @@ fn python_search_limits_and_voice_switches_preserve_provider_and_retrieval_mode(
             }
         }
     }
+    for n in [20, 35, 50, 64] {
+        let bytes = source(json!({"MODEL_MESSAGE_LIMIT": n.to_string()}));
+        let preview = PythonSettingsMigration.preview(&bytes, &current).unwrap();
+        assert_eq!(preview.imported_keys, ["MODEL_MESSAGE_LIMIT"]);
+        let history = preview.transfer.stored().settings.history_generation;
+        assert_eq!(history.active_messages, n);
+        assert!(history.limit_without_retrieval);
+        assert_eq!(history.mode, current.settings.history_generation.mode);
+    }
+    for n in [8, 10, 20, 35, 50, 75] {
+        let bytes = source(json!({"RAG_MAX_RESULTS": n.to_string()}));
+        let preview = PythonSettingsMigration.preview(&bytes, &current).unwrap();
+        assert_eq!(preview.imported_keys, ["RAG_MAX_RESULTS"]);
+        assert_eq!(preview.transfer.stored().settings.history_generation.max_results, n);
+    }
     let concat = source(json!({
         "RAG_QUERY_EMBED_MODE": "concat", "RAG_QUERY_TAIL_MESSAGES": 3,
         "RAG_QUERY_TAIL_ROLE_FILTER": "assistant_only", "RAG_QUERY_TAIL_MAX_CHARS": 18
@@ -127,7 +142,7 @@ fn python_search_limits_and_voice_switches_preserve_provider_and_retrieval_mode(
     assert_eq!(preview.transfer.stored().settings.history_generation.query_tail,
         Some(HistoryQueryTail { messages: 3, ..Default::default() }));
     let bytes = source(json!({
-        "RAG_MAX_RESULTS": 10, "RAG_CLIP_MAX_CHARS": 65536,
+        "RAG_MAX_RESULTS": 76, "RAG_CLIP_MAX_CHARS": 65536,
         "RAG_QUERY_TAIL_MESSAGES": 256, "RAG_QUERY_TAIL_MAX_CHARS": 0,
         "RAG_QUERY_TAIL_ROLE_FILTER": "unsupported", "CHAT_FONT_SIZE": 33
     }));

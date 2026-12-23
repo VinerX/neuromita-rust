@@ -195,7 +195,7 @@ impl PythonSettingsMigration {
                         tts.telegram_interval_seconds = seconds as u16;
                     }
                 }
-                "RAG_MAX_RESULTS" | "RAG_CLIP_MAX_CHARS" | "RAG_QUERY_TAIL_MESSAGES"
+                "MODEL_MESSAGE_LIMIT" | "RAG_MAX_RESULTS" | "RAG_CLIP_MAX_CHARS" | "RAG_QUERY_TAIL_MESSAGES"
                 | "RAG_QUERY_TAIL_MAX_CHARS" | "RAG_QUERY_TAIL_ROLE_FILTER" => {
                     let inactive = matches!(key.as_str(), "RAG_QUERY_TAIL_ROLE_FILTER" | "RAG_QUERY_TAIL_MAX_CHARS")
                         && object.get("RAG_QUERY_EMBED_MODE").is_some_and(|mode|
@@ -508,6 +508,13 @@ fn apply_python_retrieval(
     let count = || python_u64(value, key, "expected whole count").ok();
     let mut tail = settings.query_tail.unwrap_or_default();
     match key {
+        "MODEL_MESSAGE_LIMIT" => {
+            let Some(n) = count().and_then(|n| u8::try_from(n).ok())
+                .filter(|n| History::ACTIVE_RANGE.contains(n)) else { return false };
+            settings.active_messages = n;
+            settings.limit_without_retrieval = true;
+            return true;
+        }
         "RAG_MAX_RESULTS" => {
             let Some(n) = count().and_then(|n| u8::try_from(n).ok())
                 .filter(|n| History::RESULT_RANGE.contains(n)) else { return false };
