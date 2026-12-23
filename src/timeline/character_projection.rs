@@ -215,7 +215,7 @@ pub(crate) fn character_memories_at(
                 .ok_or(TimelineError::Invalid("missing memory change"))?,
         )
         .map_err(|_| TimelineError::Invalid("invalid committed memory change"))?;
-        book.apply_committed(&change)
+        book.apply_committed_at(&change, Some(fact.draft.occurred_at_unix_ms))
             .map_err(TimelineError::Invalid)?;
     }
     Ok(book)

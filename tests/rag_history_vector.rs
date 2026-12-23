@@ -232,6 +232,7 @@ async fn vector_history_retrieves_paraphrase_and_reuses_shared_model_scoped_cach
         entities: Vec::new(),
         protected: false,
         lore_date: None,
+        origin: None,
         expires_at_unix_ms: None,
     };
     let memory_result = retriever

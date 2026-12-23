@@ -382,6 +382,7 @@ mod tests {
             state: crate::memory::MemoryState::Active,
             protected: false,
             lore_date: None,
+            origin: None,
             expires_at_unix_ms: None,
         }
     }
@@ -564,6 +565,7 @@ mod lifecycle_visibility_tests {
             state,
             protected: false,
             lore_date: None,
+            origin: None,
             expires_at_unix_ms: None,
         };
         let input = [

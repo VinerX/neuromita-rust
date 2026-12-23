@@ -44,6 +44,7 @@ fn memory(id: u128, text: &str) -> MemoryRecord {
         entities: vec![],
         protected: false,
         lore_date: None,
+        origin: None,
         expires_at_unix_ms: None,
     }
 }

@@ -1,5 +1,7 @@
 //! Pure memory aggregate and validated changes. Persistence and character mailboxes are separate owners.
 mod lexical_dedup;
+mod origin;
+pub use origin::MemoryOrigin;
 mod seed_upgrades;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -116,6 +118,8 @@ pub struct MemoryRecord {
     pub protected: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lore_date: Option<LoreDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<MemoryOrigin>,
     /// Explicit expiration cutoff, applied only by a committed maintenance operation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_unix_ms: Option<u64>,
@@ -151,6 +155,7 @@ impl MemoryRecord {
             state: MemoryState::Active,
             protected: false,
             lore_date: None,
+            origin: None,
             expires_at_unix_ms: None,
         }
     }
@@ -165,6 +170,7 @@ impl MemoryRecord {
     pub fn is_valid(&self) -> bool {
         let content = self.content.trim();
         !content.is_empty()
+            && self.origin.is_none_or(|origin| origin.row_id > 0)
             && self.lore_date.is_none_or(|date| self.kind == MemoryKind::RagOnly
                 && date.world_start_unix_ms > 0
                 && (1..=LoreDate::MAX_DAYS).contains(&date.days_before_start))
@@ -393,7 +399,7 @@ pub struct CharacterMemories {
     retrieved: BTreeSet<MemoryId>,
     records: BTreeMap<MemoryId, MemoryRecord>,
     revision_counter: u64,
-    creation_order: BTreeMap<MemoryId, u64>,
+    creation_order: BTreeMap<MemoryId, origin::CreationOrder>,
     revisions: BTreeMap<MemoryId, u64>,
     relations: BTreeSet<MemoryRelation>,
     extracted: BTreeMap<MemoryId, ExtractedRelations>,
@@ -564,6 +570,14 @@ impl CharacterMemories {
     }
 
     pub fn apply_committed(&mut self, change: &MemoryChange) -> Result<(), &'static str> {
+        self.apply_committed_at(change, None)
+    }
+
+    pub(crate) fn apply_committed_at(
+        &mut self,
+        change: &MemoryChange,
+        occurred_at: Option<u64>,
+    ) -> Result<(), &'static str> {
         match change {
             MemoryChange::ReplaceExtractedRelations(batch) => {
                 let source = self
@@ -612,6 +626,9 @@ impl CharacterMemories {
                     return Err("invalid memory record");
                 }
                 if let Some(existing) = self.records.get(&record.id) {
+                    if existing.origin != record.origin {
+                        return Err("memory source metadata cannot change");
+                    }
                     if existing.kind != record.kind {
                         return Err("memory kind cannot change for an existing id");
                     }
@@ -647,7 +664,9 @@ impl CharacterMemories {
                         .revision_counter
                         .checked_add(1)
                         .ok_or("memory revision overflow")?;
-                    self.creation_order.entry(record.id).or_insert(self.revision_counter);
+                    self.creation_order.entry(record.id).or_insert_with(|| {
+                        origin::CreationOrder::new(record.origin, occurred_at, self.revision_counter)
+                    });
                     self.revisions.insert(record.id, self.revision_counter);
                     self.extracted.remove(&record.id);
                 }
@@ -736,7 +755,9 @@ impl CharacterMemories {
         let mut candidates = active
             .filter(|record| !record.protected && record.priority != MemoryPriority::Critical)
             .map(|record| {
-                let useful = policy.use_retrieval && self.retrieved.contains(&record.id);
+                let useful = policy.use_retrieval
+                    && (self.retrieved.contains(&record.id)
+                        || record.origin.is_some_and(|origin| origin.access_count > 0));
                 (record.priority, useful, self.creation_order[&record.id], record.id)
             })
             .collect::<Vec<_>>();
@@ -1185,6 +1206,7 @@ mod tests {
             state: crate::memory::MemoryState::Active,
             protected: false,
             lore_date: None,
+            origin: None,
             expires_at_unix_ms: None,
         }))
         .unwrap();
@@ -1212,6 +1234,7 @@ mod tests {
                 state: crate::memory::MemoryState::Active,
                 protected: false,
                 lore_date: None,
+                origin: None,
                 expires_at_unix_ms: None,
             })
         );
@@ -1252,6 +1275,7 @@ mod tests {
                 state: crate::memory::MemoryState::Active,
                 protected: false,
                 lore_date: None,
+                origin: None,
                 expires_at_unix_ms: None,
             }))
             .unwrap();
@@ -1289,6 +1313,7 @@ mod tests {
                 state: crate::memory::MemoryState::Active,
                 protected: false,
                 lore_date: None,
+                origin: None,
                 expires_at_unix_ms: None,
             }))
             .unwrap();

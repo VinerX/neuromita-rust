@@ -249,6 +249,7 @@ async fn reranker_reorders_authoritative_memory_selection_after_vector_fusion() 
             state: MemoryState::Active,
             protected: false,
             lore_date: None,
+            origin: None,
             expires_at_unix_ms: None,
         })
         .collect::<Vec<_>>();
