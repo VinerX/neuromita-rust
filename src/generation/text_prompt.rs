@@ -65,8 +65,8 @@ impl GenerationInput {
         let mut tools = ToolAvailability::for_context(&self.tool_settings, &self.context);
         tools.image_description = self.image_target.is_some();
         let caption = tools.image_description.then(|| format!(
-            "In the final JSON response include image_description for the current image or ordered series of frames. Describe visible facts and changes briefly in the dialogue language (at most {} characters). Keep it separate from speech. Omit it on intermediate tool calls.",
-            super::provider::MAX_CAPTION_CHARS
+            "In the final JSON response include image_description for the current image or ordered series of frames. Describe visible facts and changes in the dialogue language (at most {} characters). {} Keep it separate from speech. Omit it on intermediate tool calls.",
+            super::provider::MAX_CAPTION_CHARS, self.image_description_detail.instruction()
         ));
         let system = tools::advertisement(tools)
             .into_iter()

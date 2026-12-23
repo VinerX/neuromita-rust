@@ -226,6 +226,31 @@ impl PythonSettingsMigration {
                         policy.max_delay_ms = ms;
                     }
                 }
+                "IMAGE_INLINE_DESCRIPTION" => {
+                    proposed.settings.dialogue.image_inline_description = python_bool(key, value)?;
+                }
+                "HISTORY_IMAGE_DESCRIPTION_KEEP_RECENT" => {
+                    let Some(count) = python_u64(value, key, "expected recent image count").ok()
+                        .and_then(|n| u8::try_from(n).ok())
+                        .filter(|n| super::DialogueSettings::HISTORY_IMAGE_KEEP_RECENT.contains(n)) else {
+                        skipped_keys.push(key.clone());
+                        continue;
+                    };
+                    proposed.settings.dialogue.history_image_keep_recent = count;
+                }
+                "IMAGE_DESCRIPTION_DETAIL" => {
+                    use super::ImageDescriptionDetail::*;
+                    proposed.settings.dialogue.image_description_detail = match value.as_str()
+                        .unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+                        "brief" => Brief,
+                        "normal" => Normal,
+                        "detailed" => Detailed,
+                        _ => {
+                            skipped_keys.push(key.clone());
+                            continue;
+                        }
+                    };
+                }
                 "CURRENT_STATE_GAP_ENABLED" => {
                     proposed.settings.dialogue.timing.current_gap = python_bool(key, value)?;
                 }

@@ -462,6 +462,7 @@ mod tests {
         let file = dir.join("settings.json");
         let bytes = br#"{"CHAT_FONT_SIZE":33,"TG_MIN_REQUEST_INTERVAL":"5","SILERO_TIME":"15",
            "USE_VOICEOVER":false,"VOICEOVER_LOCAL_CHAT":true,
+           "IMAGE_DESCRIPTION_DETAIL":"brief","IMAGE_INLINE_DESCRIPTION":true,"HISTORY_IMAGE_DESCRIPTION_KEEP_RECENT":2,
            "MODEL_MESSAGE_ATTEMPTS_COUNT":4,"MODEL_MESSAGE_ATTEMPTS_TIME":"0.4","LLM_MAX_RETRY_DELAY_SECONDS":20,
            "RAG_MAX_RESULTS":"7","RAG_CLIP_MAX_CHARS":750,
            "RAG_QUERY_TAIL_MESSAGES":"3","RAG_QUERY_TAIL_ROLE_FILTER":"assistant_only",
@@ -492,7 +493,7 @@ mod tests {
                 .iter()
                 .any(|k| k == "RAG_CONTINUITY_MAX_RECORDS")
         );
-        assert_eq!(review.imported().len(), 15);
+        assert_eq!(review.imported().len(), 18);
         assert!(
             review
                 .details()
@@ -522,6 +523,9 @@ mod tests {
         let undo = owner.apply_python_folder(review).await.unwrap();
         let mut expected = initial.values.clone();
         expected.interface.font_size = 33;
+        expected.dialogue.image_inline_description = true;
+        expected.dialogue.history_image_keep_recent = 2;
+        expected.dialogue.image_description_detail = crate::settings::ImageDescriptionDetail::Brief;
         expected.dialogue.retries = crate::settings::DialogueRetries {
             attempts: 4, fixed_delay: true, delay_ms: 400, max_delay_ms: 120_000,
         };

@@ -643,6 +643,21 @@ impl DialogueRetries {
     fn is_default(&self) -> bool { *self == Self::default() }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageDescriptionDetail {
+    Brief,
+    #[default]
+    Normal,
+    Detailed,
+}
+
+impl ImageDescriptionDetail {
+    fn is_default(&self) -> bool {
+        *self == Self::Normal
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DialogueSettings {
@@ -650,6 +665,8 @@ pub struct DialogueSettings {
     pub retries: DialogueRetries,
     #[serde(skip_serializing_if = "DialogueTiming::is_default")]
     pub timing: DialogueTiming,
+    #[serde(skip_serializing_if = "ImageDescriptionDetail::is_default")]
+    pub image_description_detail: ImageDescriptionDetail,
     pub image_inline_description: bool,
     pub history_image_keep_recent: u8,
     pub roleplay_mode: super::RoleplayMode,
@@ -666,6 +683,7 @@ impl Default for DialogueSettings {
         Self {
             retries: DialogueRetries::default(),
             timing: DialogueTiming::default(),
+            image_description_detail: ImageDescriptionDetail::default(),
             image_inline_description: false,
             history_image_keep_recent: crate::generation_contract::DEFAULT_RECENT_IMAGES,
             roleplay_mode: super::RoleplayMode::Off,

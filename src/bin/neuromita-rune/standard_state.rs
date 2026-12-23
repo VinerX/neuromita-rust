@@ -867,7 +867,7 @@ impl State {
             ControlEdit::IgnoreRequests { .. }
             | ControlEdit::DesktopAllowed { .. }
             | ControlEdit::DesktopWatchAllowed { .. } => stamp.surface == StandardSurface::GameMod,
-            ControlEdit::FixedRetryDelay { .. } | ControlEdit::CurrentGap { .. } | ControlEdit::HistoryGaps { .. } | ControlEdit::AutomaticDialogue { .. } | ControlEdit::ImageDescription { .. } | ControlEdit::GameMaster { .. } | ControlEdit::Roleplay { .. } => stamp.surface == StandardSurface::Dialogue,
+            ControlEdit::FixedRetryDelay { .. } | ControlEdit::CurrentGap { .. } | ControlEdit::HistoryGaps { .. } | ControlEdit::AutomaticDialogue { .. } | ControlEdit::ImageDescription { .. } | ControlEdit::ImageDetail { .. } | ControlEdit::GameMaster { .. } | ControlEdit::Roleplay { .. } => stamp.surface == StandardSurface::Dialogue,
             ControlEdit::GameLink { .. } | ControlEdit::Asr { .. } => false,
             ControlEdit::ScreenOnSend { .. } => stamp.surface == StandardSurface::ImageOptions,
             ControlEdit::Screen { .. } => stamp.surface == StandardSurface::Screen,

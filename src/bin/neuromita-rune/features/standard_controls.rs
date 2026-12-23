@@ -20,6 +20,7 @@ pub enum ControlEdit {
     CurrentGap { observed: bool },
     HistoryGaps { observed: bool },
     ImageDescription { observed: bool },
+    ImageDetail { observed: neuromita::settings::ImageDescriptionDetail, desired: neuromita::settings::ImageDescriptionDetail },
     GameMaster { observed: bool },
     Roleplay { observed: neuromita::settings::RoleplayMode, desired: neuromita::settings::RoleplayMode },
     IgnoreRequests { observed: bool },
@@ -74,6 +75,12 @@ impl ControlEdit {
                 } else { &mut next.timing.history_markers };
                 if *field != observed { return None; }
                 *field = !observed;
+                StandardSettingsEdit::Dialogue(next)
+            }
+            Self::ImageDetail { observed, desired } => {
+                let mut next = current.dialogue;
+                if next.image_description_detail != observed || observed == desired { return None; }
+                next.image_description_detail = desired;
                 StandardSettingsEdit::Dialogue(next)
             }
             Self::ImageDescription { observed } => {

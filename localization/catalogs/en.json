@@ -3635,9 +3635,25 @@
     "source": "Описания кадров в истории",
     "translation": "Image descriptions in history"
   },
+  "rune.controls.image-detail-title": {
+    "source": "Детализация описаний кадров",
+    "translation": "Image description detail"
+  },
+  "rune.controls.image-detail-brief": {
+    "source": "Кратко",
+    "translation": "Brief"
+  },
+  "rune.controls.image-detail-normal": {
+    "source": "Обычно",
+    "translation": "Normal"
+  },
+  "rune.controls.image-detail-detailed": {
+    "source": "Подробно",
+    "translation": "Detailed"
+  },
   "rune.controls.image-description-help": {
-    "source": "Просить модель описать одиночный кадр. Мита сохранит описание для будущих разговоров. Оригинал останется в истории.",
-    "translation": "Ask the model to describe a single image. Mita will save the description for future conversations. The original stays in history."
+    "source": "Просить основную модель описать кадр или серию кадров для будущих разговоров. Оригиналы останутся в истории.",
+    "translation": "Ask the main model to describe an image or frame sequence for future conversations. Originals stay in history."
   },
   "rune.controls.history-image-keep-recent": {
     "source": "Последних сообщений с кадрами без замены описанием",

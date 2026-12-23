@@ -4587,6 +4587,10 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         click(&mut rt, "image-description");
         wait_for(&mut rt, &rx, |s| s.standard_editable() && s.settings.as_ref().is_some_and(|v|
             v.values.dialogue.image_inline_description && v.persisted_revision == Some(v.revision)));
+        click(&mut rt, "image-detail-detailed");
+        wait_for(&mut rt, &rx, |s| s.standard_editable() && s.settings.as_ref().is_some_and(|v|
+            v.values.dialogue.image_description_detail == neuromita::settings::ImageDescriptionDetail::Detailed
+                && v.persisted_revision == Some(v.revision)));
         click(&mut rt, "history-image-keep-recent-down");
         wait_for(&mut rt, &rx, |s| s.standard_editable() && s.settings.as_ref().is_some_and(|v|
             v.values.dialogue.history_image_keep_recent == 0 && v.persisted_revision == Some(v.revision)));
@@ -4597,7 +4601,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         click(&mut rt, "dialogue-continuations-down");
         let expected = DialogueSettings {
             retries: neuromita::settings::DialogueRetries { attempts: 1, fixed_delay: true, delay_ms: 199, max_delay_ms: 120_001 },
-            timing: neuromita::settings::DialogueTiming { current_gap: false, history_markers: false, minimum_minutes: 61 }, history_image_keep_recent: 0, image_inline_description: true, roleplay_mode: RoleplayMode::Full, game_master_enabled: true, game_master_repeat: 3, automatic: false, minimum_rounds: 2, maximum_chain_turns: 25, maximum_continuations: 2 };
+            timing: neuromita::settings::DialogueTiming { current_gap: false, history_markers: false, minimum_minutes: 61 }, history_image_keep_recent: 0, image_description_detail: neuromita::settings::ImageDescriptionDetail::Detailed, image_inline_description: true, roleplay_mode: RoleplayMode::Full, game_master_enabled: true, game_master_repeat: 3, automatic: false, minimum_rounds: 2, maximum_chain_turns: 25, maximum_continuations: 2 };
         wait_for(&mut rt, &rx, |s| s.standard_editable() && s.settings.as_ref().is_some_and(|v| v.values.dialogue == expected && v.persisted_revision == Some(v.revision)));
         screenshots.capture_at(&mut rt, "dialogue-settings", Some("dialogue-automatic"));
         drop(rt); drop(rx);

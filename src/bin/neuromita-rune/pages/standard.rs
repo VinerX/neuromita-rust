@@ -109,9 +109,10 @@ pub fn game(s:&State,v:&AppSettings)->El{
                 ControlEdit::HistoryGaps { observed: v.dialogue.timing.history_markers }))
             .child(dialogue_limit(s, v, Number::HistoryGapMinutes, s.t(i18n("rune.controls.history-gap-minutes", "Минимальная пауза в минутах"))))
             .child(control_toggle(s, "image-description", s.t(i18n("rune.controls.image-description", "Описания кадров в истории")),
-                Some(s.t(i18n("rune.controls.image-description-help", "Просить модель описать одиночный кадр. Мита сохранит описание для будущих разговоров. Оригинал останется в истории."))),
+                Some(s.t(i18n("rune.controls.image-description-help", "Просить основную модель описать кадр или серию кадров для будущих разговоров. Оригиналы останутся в истории."))),
                 v.dialogue.image_inline_description, true, StandardSurface::Dialogue,
                 ControlEdit::ImageDescription { observed: v.dialogue.image_inline_description }))
+            .child(image_detail(s, v.dialogue.image_description_detail))
             .child(dialogue_limit(s, v, Number::HistoryImageKeepRecent,
                 s.t(i18n("rune.controls.history-image-keep-recent", "Последних сообщений с кадрами без замены описанием"))))
             .child(control_toggle(s, "game-master", s.t(i18n("rune.controls.game-master", "Режиссёр диалога")), Some(s.t(i18n("rune.controls.game-master-help", "После нескольких ответов Мит игра запрашивает у модели подсказку для персонажей."))), v.dialogue.game_master_enabled, true, StandardSurface::Dialogue, ControlEdit::GameMaster { observed: v.dialogue.game_master_enabled }))
@@ -139,6 +140,28 @@ fn tools(s:&State,v:&AppSettings)->El{
         body=body.child(models_toggle(s,key,local(s,ru,en),observed,field.available(p),ModelsEdit::Tools{field,observed}));
     }
     body.child(number(s,Number::ToolDepth,local(s,"Макс. глубина цепочки тулов","Maximum tool chain depth"))).child(sk::value_row(local(s,"Напоминания","Reminders"),local(s,if v.reminders.enabled{"Включено"}else{"Выключено"},if v.reminders.enabled{"Enabled"}else{"Disabled"}))).child(note(s,"Поиск и чтение требуют настроенного HTTPS endpoint и списка разрешённых хостов.","Search and reading require a configured HTTPS endpoint and explicit host allowlist."))
+}
+
+fn image_detail(s: &State, observed: neuromita::settings::ImageDescriptionDetail) -> El {
+    use neuromita::settings::ImageDescriptionDetail::*;
+    let stamp = s.standard_stamp(StandardSurface::Dialogue);
+    let options = [
+        (Brief, "image-detail-brief", s.t(i18n("rune.controls.image-detail-brief", "Кратко"))),
+        (Normal, "image-detail-normal", s.t(i18n("rune.controls.image-detail-normal", "Обычно"))),
+        (Detailed, "image-detail-detailed", s.t(i18n("rune.controls.image-detail-detailed", "Подробно"))),
+    ];
+    col()
+        .gap(6.0)
+        .child(sk::ink(s.t(i18n("rune.controls.image-detail-title", "Детализация описаний кадров"))))
+        .child(row().w_full().gap(6.0).children(options.into_iter().map(
+            |(desired, key, title)| {
+                sk::button_enabled(key, title, None, observed == desired, s.standard_editable(), std::convert::identity)
+                    .on_press(move |s: &mut State| {
+                        s.standard_control_at(stamp, ControlEdit::ImageDetail { observed, desired })
+                    })
+                    .build()
+            },
+        )))
 }
 
 fn roleplay(s: &State, observed: neuromita::settings::RoleplayMode) -> El {
