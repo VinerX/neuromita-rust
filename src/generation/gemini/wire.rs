@@ -116,6 +116,7 @@ fn fixture_input(context: CharacterContext) -> GenerationInput {
         turn_time: crate::generation::turn_context::local_now(),
         context,
         prompt: None,
+        active_memory: None,
         prepared_knowledge: None,
         history_window: None,
         tool_history: Vec::new(),

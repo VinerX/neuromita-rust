@@ -248,7 +248,7 @@ impl KnowledgeRetrieval {
         history_fusion: bool,
         topic: Option<&mut continuity::Topic>,
         turn: crate::timeline::selection::TimelineTurn,
-    ) -> Result<Option<String>, generation_fusion::GenerationFusionError> {
+    ) -> Result<generation_fusion::RenderedSelection, generation_fusion::GenerationFusionError> {
         let KnowledgeMode::Semantic { retriever, fusion } = &self.mode else {
             return Err(generation_fusion::GenerationFusionError::InvalidEvidence);
         };

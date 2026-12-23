@@ -98,9 +98,9 @@ pub(crate) fn select_lexical_generation(
     history: &HistorySearchResult,
     history_method: RetrievalMethod,
     topic: Option<&mut super::continuity::Topic>,
-) -> Result<Option<String>, GenerationFusionError> {
+) -> Result<RenderedSelection, GenerationFusionError> {
     let combined = lexical_candidates(retrieval, history, history_method)?;
-    render_generation_selection(retrieval, combined, topic, None, None).map(|result| result.text)
+    render_generation_selection(retrieval, combined, topic, None, None)
 }
 
 #[path = "private_vectors.rs"]
@@ -109,6 +109,7 @@ mod private_vectors;
 use super::history_selection::{HistorySelection, Selection};
 
 pub(crate) struct RenderedSelection {
+    pub active_memory: Option<String>,
     pub text: Option<String>,
     pub uses_archive: bool,
 }
@@ -133,6 +134,7 @@ pub(crate) async fn select_private_generation(
     {
         if !empty_archive { trace.outcome = Selection::EmptyQuery; }
         return Ok(RenderedSelection {
+            active_memory: super::memory_context::active_memory(&context.memories, &[], None),
             text: render_memory_islands(&context.memory_islands),
             uses_archive: false,
         });
@@ -330,7 +332,7 @@ pub(crate) async fn select_semantic_generation(
     history_fusion: bool,
     topic: Option<&mut super::continuity::Topic>,
     turn: crate::timeline::selection::TimelineTurn,
-) -> Result<Option<String>, GenerationFusionError> {
+) -> Result<RenderedSelection, GenerationFusionError> {
     let GenerationRetrieval {
         character,
         memories,
@@ -378,7 +380,7 @@ pub(crate) async fn select_semantic_generation(
         .rerank_fused(query, &mut combined, Some(turn))
         .await?;
     combined.truncate(config.limit);
-    render_generation_selection(retrieval, combined, topic, Some((space, cost)), None).map(|result| result.text)
+    render_generation_selection(retrieval, combined, topic, Some((space, cost)), None)
 }
 
 struct VectorCandidates<'a> {
@@ -593,6 +595,7 @@ fn render_generation_selection(
         config.max_content_chars,
     )?;
     if let Some(trace) = trace { trace.finish(&rendered_ids); }
+    let active_memory = super::memory_context::active_memory(memories, &rendered_ids, memory_text.as_deref());
     let sections = [
         render_memory_islands(islands),
         memory_text,
@@ -603,6 +606,7 @@ fn render_generation_selection(
     .flatten()
     .collect::<Vec<_>>();
     Ok(RenderedSelection {
+        active_memory,
         text: (!sections.is_empty()).then(|| sections.join("\n")),
         uses_archive: !history.hits.is_empty(),
     })

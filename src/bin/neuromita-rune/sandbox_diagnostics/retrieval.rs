@@ -27,7 +27,8 @@ fn fragments<'a>(role: &str, text: &'a str) -> Vec<Fragment<'a>> {
         };
         if !matches!(
             name,
-            "LONG-TERM MEMORY"
+            "ACTIVE MEMORY"
+                | "LONG-TERM MEMORY"
                 | "MEMORY ISLANDS"
                 | "ENTITY RELATIONS"
                 | "RETRIEVED DOCUMENT EVIDENCE"

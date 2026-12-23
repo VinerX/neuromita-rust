@@ -301,6 +301,7 @@ impl MessageHandler {
                     TurnIntent::Initiate => None,
                 };
                 let history_policy = settings.values.history_generation;
+                let mut active_memory = None;
                 let (history_window, selected) = if !profile.knowledge_enabled {
                     let window = profile.history_message_limit.map(|limit| HistoryWindow::capture(&context.view, focus, limit));
                     (window, None)
@@ -357,6 +358,7 @@ impl MessageHandler {
                         }
                         record.history_selection(trace);
                         let selected = result.map_err(|_| GenerationError::Retrieval("private history retrieval failed".into()))?;
+                        active_memory = selected.active_memory;
                         (selected.uses_archive.then_some(window), selected.text)
                     } else {
                         let query = LlmConversation::memory_query(&context);
@@ -426,7 +428,7 @@ impl MessageHandler {
                             bounds,
                         };
                         if joint_semantic {
-                            selected = knowledge.select_joint_semantic_generation(
+                            let joint = knowledge.select_joint_semantic_generation(
                                 retrieval,
                                 history_policy.mode == HistoryGenerationMode::Fusion,
                                 topic.as_mut(),
@@ -434,6 +436,8 @@ impl MessageHandler {
                             ).await.map_err(|error| GenerationError::Retrieval(
                                 format!("combined semantic generation evidence rejected: {error}")
                             ))?;
+                            active_memory = joint.active_memory;
+                            selected = joint.text;
                         } else {
                             let config = HistorySearchConfig {
                                 limit: if joint_lexical { 32 } else { bounds.limit },
@@ -471,7 +475,7 @@ impl MessageHandler {
                                 } else {
                                     RetrievalMethod::Keyword
                                 };
-                                selected = select_lexical_generation(
+                                let joint = select_lexical_generation(
                                     retrieval,
                                     &history_result,
                                     method,
@@ -479,6 +483,8 @@ impl MessageHandler {
                                 ).map_err(|error| GenerationError::Retrieval(format!(
                                     "combined generation evidence rejected: {error}"
                                 )))?;
+                                active_memory = joint.active_memory;
+                                selected = joint.text;
                             } else if let Some(evidence) = render_archived_history_evidence(
                                 context.character_id, &context.view, window, &history_result,
                                 usize::from(history_policy.max_results),
@@ -533,6 +539,7 @@ impl MessageHandler {
                     tools.max_depth = 0;
                 }
                 let request = GenerationRequest::new(context, preset, selected)
+                    .with_active_memory(active_memory)
                     .with_timing(settings.values.dialogue.timing)
                     .with_image_history(
                         exact.is_none() && settings.values.dialogue.image_inline_description,

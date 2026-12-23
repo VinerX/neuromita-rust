@@ -181,7 +181,7 @@ fn marker(text: &str) -> Option<&str> {
 fn section_style(name: &str, role: &str) -> Option<(Group, &'static str, char, &'static str)> {
     let style = match name {
         "LIVE GAME SNAPSHOT" | "Unity Runtime Capabilities" | "Unity Runtime Events" => (Group::Context, "Unity runtime", '\u{f11b}', "#8B5CF6"),
-        "Scene State" | "Character World Context" | "NeuroMita World State" | "MiSide World State" => (Group::Context, "world state", '\u{f015}', "#4ADE80"),
+        "Scene State" | "Character World Context" | "Shared Unity World Info" | "NeuroMita World State" | "MiSide World State" => (Group::Context, "world state", '\u{f015}', "#4ADE80"),
         "GROUP CONVERSATION" | "Multi-Character Environment" => (Group::Context, "participants", '\u{f500}', "#FBBF24"),
         "Character Environment" => (Group::Context, "runtime environment", '\u{f06c}', "#2DD4BF"),
         "Current State" if role == "system" => (Group::Context, "current time", '\u{f017}', "#22D3EE"),
@@ -192,7 +192,7 @@ fn section_style(name: &str, role: &str) -> Option<(Group, &'static str, char, &
         "System State" => (Group::Context, "system state", '\u{f1e6}', "#38BDF8"),
         "Active Cognitive Effects" | "Recent Effect Aftermath" | "Cognitive Effect Changes" => (Group::Context, "cognitive effects", '\u{f06e}', "#F472B6"),
         "PENDING REMINDERS" => (Group::Context, "reminders", '\u{f0f3}', AMBER),
-        "LONG-TERM MEMORY" | "MEMORY ISLANDS" | "Relevant Memories" => (Group::Context, "memories", '\u{f5dc}', GREEN),
+        "ACTIVE MEMORY" | "LONG-TERM MEMORY" | "MEMORY ISLANDS" | "Relevant Memories" => (Group::Context, "memories", '\u{f5dc}', GREEN),
         "ENTITY RELATIONS" => (Group::Context, "entity relations", '\u{f542}', PURPLE),
         "RETRIEVED DOCUMENT EVIDENCE" | "RETRIEVED TIMELINE EVIDENCE" => (Group::Context, "retrieved evidence", '\u{f002}', "#2DD4BF"),
         "Unity Scene Mechanics" => (Group::Prompt, "scene mechanics", '\u{f12e}', "#C084FC"),
@@ -641,7 +641,9 @@ mod tests {
     fn diagnostic_groups_follow_prompt_semantics() {
         assert_eq!(classify("system","[SKILLS]\nRules",false).0,Group::Prompt);
         assert_eq!(classify("user","[LIVE GAME SNAPSHOT]\nWorld",false).0,Group::Context);
+        assert_eq!(classify("user", "[Shared Unity World Info]\nPlayer room id: 7", false).0, Group::Context);
         assert_eq!(classify("assistant","[LONG-TERM MEMORY]\nFacts",false).0,Group::Context);
+        assert_eq!(classify("assistant","[ACTIVE MEMORY]\nFacts",false).0,Group::Context);
         assert_eq!(classify("system","[Behavior State]\nRested",false).0,Group::Context);
         for header in ["[Current State]", "[Current Dialogue Turn]", "[First Encounter]", "[Recent Effect Aftermath]"] {
             assert_eq!(classify("system", header, false).0, Group::Context);

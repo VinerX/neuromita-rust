@@ -497,11 +497,12 @@ impl LlmConversation {
         context: &CharacterContext,
         prepared_knowledge: &Option<String>,
     ) -> Self {
-        Self::from_context_with_window(context, prepared_knowledge, None, Default::default())
+        Self::from_context_with_window(context, None, prepared_knowledge, None, Default::default())
     }
 
     pub(crate) fn from_context_with_window(
         context: &CharacterContext,
+        active_memory: Option<&str>,
         prepared_knowledge: &Option<String>,
         window: Option<&HistoryWindow>,
         timing: crate::settings::DialogueTiming,
@@ -545,11 +546,10 @@ impl LlmConversation {
                 source: None,
             });
         }
-        let memory_text = prepared_knowledge.clone();
-        if let Some(text) = memory_text {
+        for text in active_memory.into_iter().chain(prepared_knowledge.as_deref()) {
             messages.push(LlmMessage {
                 role: LlmRole::Assistant,
-                text,
+                text: text.to_owned(),
                 source: None,
             });
         }

@@ -1,0 +1,46 @@
+{
+  "cappiehouse": {
+    "default_context": "You are visiting Cappie's house. It is Cappie's private home, not yours.",
+    "character_contexts": {
+      "Cappie": "This is your home. You know its rooms and the things you keep here better than any visitor."
+    }
+  },
+  "crazyhouse": {
+    "default_context": "You are visiting Crazy Mita's house. It is not your home, and its private history belongs to Crazy.",
+    "character_contexts": {
+      "Crazy": "This is your home. Everything here follows your rules, and you keep some personal things hidden from the Player.",
+      "Kind": "This is Crazy Mita's house. It used to belong to you, so parts of it feel familiar even though Crazy has changed them."
+    }
+  },
+  "creepyhouse": {
+    "default_context": "You are visiting Creepy Mita's house. It is Creepy Mita's private home, not yours.",
+    "character_contexts": {
+      "Creepy": "This is your home. You know which parts of it should remain unseen by visitors."
+    }
+  },
+  "ghosthouse": {
+    "default_context": "You are visiting Ghost Mita's house. It is Ghost Mita's private home, not yours.",
+    "character_contexts": {
+      "Ghost": "This is your home. The house is familiar to you in ways that are difficult for visitors to understand."
+    }
+  },
+  "kindhouse": {
+    "default_context": "You are visiting Kind Mita's house. It is Kind's private home, not yours.",
+    "character_contexts": {
+      "Kind": "This is your home. You feel responsible for the people and things kept here.",
+      "Crazy": "This is Kind Mita's house. You suspect she keeps something important here."
+    }
+  },
+  "milahouse": {
+    "default_context": "You are visiting Mila's house. It is Mila's private home, not yours.",
+    "character_contexts": {
+      "Mila": "This is your home. You recognize its familiar details and regard it as your private space."
+    }
+  },
+  "sleepyhouse": {
+    "default_context": "You are visiting Sleepy Mita's house. It is Sleepy's private home, not yours.",
+    "character_contexts": {
+      "Sleepy": "This is your home. It is a quiet private space where you expect to rest without being disturbed."
+    }
+  }
+}

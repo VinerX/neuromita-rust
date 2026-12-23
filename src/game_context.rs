@@ -6,6 +6,7 @@ use std::sync::Arc;
 pub(crate) mod novel;
 mod skills;
 pub(crate) mod unity_prompt;
+mod world_context;
 pub use skills::GameSkills;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

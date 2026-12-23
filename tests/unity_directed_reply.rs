@@ -770,7 +770,7 @@ async fn unity_turn_context_is_private_and_expires_at_the_provider_boundary() {
             assert!(!body.contains(marker));
         }
         assert!(!wire.contains("ObjectMarker"));
-        for marker in ["KitchenMarker", "HitMarker", "ChangeMarker"] {
+        for marker in ["KitchenMarker", "HitMarker", "ChangeMarker", "Player room id: -1"] {
             assert!(!system.contains(marker));
             assert_eq!(
                 body.matches(marker).count(),

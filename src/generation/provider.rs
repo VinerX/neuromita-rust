@@ -50,6 +50,7 @@ pub struct GenerationRequest {
     /// Request-local nonlocal SET changes, owned by accepted response only.
     pub prompt_variables: BTreeMap<String, Value>,
     pub preset: GenerationPreset,
+    pub(crate) active_memory: Option<String>,
     pub prepared_knowledge: Option<String>,
     pub history_window: Option<HistoryWindow>,
     pub tools: ToolSettings,
@@ -73,6 +74,7 @@ impl GenerationRequest {
             prompt_variables: BTreeMap::new(),
             preset,
             prepared_knowledge,
+            active_memory: None,
             history_window: None,
             tools: ToolSettings::default(),
             assets: None,
@@ -97,6 +99,11 @@ impl GenerationRequest {
     pub fn with_image_history(mut self, enabled: bool, keep_recent: u8) -> Self {
         self.history_image_keep_recent = keep_recent;
         self.image_descriptions = enabled;
+        self
+    }
+
+    pub(crate) fn with_active_memory(mut self, active_memory: Option<String>) -> Self {
+        self.active_memory = active_memory;
         self
     }
 
@@ -143,6 +150,7 @@ pub struct GenerationInput {
     pub(crate) turn_time: chrono::DateTime<chrono_tz::Tz>,
     pub context: CharacterContext,
     pub prompt: Option<PreparedPrompt>,
+    pub(crate) active_memory: Option<String>,
     pub prepared_knowledge: Option<String>,
     pub history_window: Option<HistoryWindow>,
     pub tool_history: Vec<PromptMessage>,
@@ -357,6 +365,7 @@ impl ResponseGenerator {
             history_image_keep_recent: request.history_image_keep_recent,
             context: request.context,
             prompt: request.prompt,
+            active_memory: request.active_memory,
             prepared_knowledge: request.prepared_knowledge,
             history_window: request.history_window,
             tool_history: Vec::new(),

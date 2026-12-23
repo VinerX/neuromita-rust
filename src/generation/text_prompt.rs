@@ -38,6 +38,7 @@ impl GenerationInput {
     fn conversation(&self) -> LlmConversation {
         let mut conversation = LlmConversation::from_context_with_window(
             &self.context,
+            self.active_memory.as_deref(),
             &self.prepared_knowledge,
             self.history_window.as_ref(),
             self.timing,
