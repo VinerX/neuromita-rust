@@ -127,7 +127,10 @@ pub(crate) async fn select_private_generation(
 
     let empty_archive = window.archived_count() == 0;
     if empty_archive { trace.outcome = Selection::EmptyArchive; }
-    if tokens(query).is_empty() || (empty_archive && active_retrieval_facts(&context.memories).next().is_none()) {
+    if tokens(query).is_empty() || (empty_archive
+        && context.memory_relations.is_empty()
+        && active_retrieval_facts(&context.memories).next().is_none())
+    {
         if !empty_archive { trace.outcome = Selection::EmptyQuery; }
         return Ok(RenderedSelection {
             text: render_memory_islands(&context.memory_islands),

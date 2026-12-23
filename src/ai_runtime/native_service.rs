@@ -3074,12 +3074,28 @@ impl AiHubNativeService {
         &self,
         selection: NativeKnowledgeSelection,
     ) -> Result<KnowledgeRetrieval, EmbeddingError> {
+        // Both services own separate transition gates. Await both results even on
+        // failure so a successful sibling always participates in rollback.
+        let (embedding, reranker) = tokio::join!(
+            self.start_semantic(&selection.embedding, AiService::Embedding),
+            async {
+                match selection.reranker {
+                    Some(selected) => self.start_semantic(&selected.model, AiService::Reranker)
+                        .await.map(|worker| Some((selected, worker))),
+                    None => Ok(None),
+                }
+            },
+        );
         let mut workers = HashMap::new();
+        if let Ok((_, _, _, worker)) = &embedding {
+            workers.insert(AiService::Embedding, worker.clone());
+        }
+        if let Ok(Some((_, (_, _, _, worker)))) = &reranker {
+            workers.insert(AiService::Reranker, worker.clone());
+        }
         let result = async {
-            let (model, backend, content, embedding) = self
-                .start_semantic(&selection.embedding, AiService::Embedding)
-                .await?;
-            workers.insert(AiService::Embedding, embedding.clone());
+            let (model, backend, content, embedding) = embedding?;
+            let reranker = reranker?;
             let adapter = IndexedEmbeddingProvider::open(
                 embedding,
                 &selection.embedding.model_id,
@@ -3093,12 +3109,8 @@ impl AiHubNativeService {
                 Arc::new(adapter),
             )?);
             let mut retriever = SemanticMemoryRetriever::new(provider, selection.cache_entries)?;
-            if let Some(selected) = selection.reranker {
+            if let Some((selected, (model, _, _, worker))) = reranker {
                 let policy = selected.policy();
-                let (model, _, _, worker) = self
-                    .start_semantic(&selected.model, AiService::Reranker)
-                    .await?;
-                workers.insert(AiService::Reranker, worker.clone());
                 let adapter = IndexedRerankProvider {
                     worker,
                     model_id: selected.model.model_id,

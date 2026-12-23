@@ -8,6 +8,38 @@ mod personal_sandbox;
 #[path = "private_history.rs"]
 mod private_history;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_objective_stays_out_of_speech_and_silent_reactions_skip_voice() {
+    use neuromita::settings::{SettingsApi, VoiceSettings};
+    let _lock = TEST_LOCK.lock().await;
+    let db = Database::new();
+    let mut game = db.start_with_catalog(true).await;
+    SettingsApi::edit::<VoiceSettings>(|s| s.in_game = true).unwrap();
+    let (a, b) = game.pair().await;
+    for (actor, text) in [(&a, "No thanks"), (&b, "")] {
+        let request = player(actor, 0, "Give me a task");
+        let (task, call) = game.begin(&request).await;
+        let mut response = neuromita::generation::StructuredResponse::spoken(text);
+        response.segments[0].hint = Some("Find the notes".into());
+        response.segments[0].emotions = vec!["angry".into()];
+        call.reply.structured(response);
+        let reply = receive_unity(&mut game.read, "task_update", true).await;
+        assert_eq!(reply["uid"], task);
+        assert_eq!(reply["status"], "SUCCESS", "{reply}");
+        let result = &reply["body"]["result"];
+        assert_eq!(result["response"], text);
+        assert_eq!(result["segments"][0]["hint"], "Find the notes");
+        if text.is_empty() {
+            assert!(result.get("voiceover_path").is_none());
+        } else {
+            let path = result["voiceover_path"].as_str().unwrap();
+            assert!(std::fs::read(path).unwrap().starts_with(b"RIFF"));
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+    game.stop().await;
+}
+
 fn player(binding: &Value, epoch: u64, message: &str) -> Value {
     let mut request = turn(binding, epoch);
     request["data"]["message"] = json!(message);

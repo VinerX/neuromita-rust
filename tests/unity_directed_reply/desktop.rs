@@ -129,7 +129,10 @@ fn answer(character: &str, req: &str, text: &str) -> Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn parallel_game_and_desktop_route_history_answers_and_initiative() {
     let _lock = TEST_LOCK.lock().await;
-    let (cfg, mut calls) = setup();
+    let (mut cfg, mut calls) = setup();
+    // The desktop provider deliberately waits for two game requests and the
+    // overlapping desktop rejection. Keep each individual socket deadline.
+    cfg.presets = neuromita::generation::PresetCatalog::single(super::preset(WAIT * 4));
     let app = ApplicationLifecycle::start(cfg).await.unwrap();
     let link = app.game_link().unwrap();
     let addr = link.address();

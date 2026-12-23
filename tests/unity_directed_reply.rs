@@ -38,7 +38,34 @@ mod desktop;
 #[path = "unity_directed_reply/hardcore.rs"]
 mod hardcore;
 
-static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+struct CoreTestLock(tokio::sync::Mutex<()>);
+
+impl CoreTestLock {
+    async fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        let guard = self.0.lock().await;
+        // A panic drops the test guard before asynchronous Core shutdown completes.
+        timeout(Duration::from_secs(10), ApplicationLifecycle::wait_stopped())
+            .await
+            .expect("previous test did not release Core");
+        guard
+    }
+}
+
+static TEST_LOCK: CoreTestLock = CoreTestLock(tokio::sync::Mutex::const_new(()));
+
+#[tokio::test]
+async fn interrupted_fixture_releases_core_before_next_test() {
+    let (sent, _calls) = mpsc::unbounded_channel();
+    {
+        let _lock = TEST_LOCK.lock().await;
+        let app = ApplicationLifecycle::start(config(sent.clone())).await.unwrap();
+        drop(app);
+    }
+    let _lock = TEST_LOCK.lock().await;
+    let next = ApplicationLifecycle::start(config(sent)).await.unwrap();
+    next.shutdown().await.unwrap();
+}
+
 use tokio::{
     sync::{mpsc, oneshot},
     time::timeout,
@@ -90,12 +117,12 @@ impl GenerationProvider for ControlledProvider {
     }
 }
 
-fn preset() -> GenerationPreset {
+fn preset(deadline: Duration) -> GenerationPreset {
     GenerationPreset::new(ProviderTemplate::Gemini(
         GeminiTemplate::google(
             "test-model",
             "test-key",
-            GenerationSettings::new(0.0, 128, Duration::from_secs(5)).unwrap(),
+            GenerationSettings::new(0.0, 128, deadline).unwrap(),
         )
         .unwrap(),
     ))
@@ -107,7 +134,7 @@ fn config(sender: mpsc::UnboundedSender<LlmCall>) -> ApplicationConfig {
 
 fn config_with_provider(provider: Arc<dyn GenerationProvider>) -> ApplicationConfig {
     ApplicationConfig::minimal(
-        preset(),
+        preset(Duration::from_secs(5)),
         ResponseGenerator::new([provider]).unwrap(),
         RuntimeLimits {
             request_queue: NonZeroUsize::new(4).unwrap(),
