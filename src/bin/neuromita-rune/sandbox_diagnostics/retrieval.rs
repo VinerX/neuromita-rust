@@ -104,8 +104,10 @@ fn selection_text(s: &State, trace: &neuromita::knowledge::history_selection::Hi
             Decision::TextBudget => s.t(i18n("rune.retrieval.budget", "Не поместилось в блок памяти")),
         };
         let title = format!("{source}  ·  {decision}   ·   {}", row.id);
-        let mut text = format!("#{} ({:.5}) → #{} ({:.5})",
-            row.initial_rank, row.initial_score, index + 1, row.final_score);
+        let mut text = format!("#{} ({:.5})", row.initial_rank, row.initial_score);
+        if trace.reranked > 0 {
+            let _ = write!(text, " → #{} ({:.5})", index + 1, row.final_score);
+        }
         if let Some(rank) = row.vector { let _ = write!(text, "  ·  {} #{rank}", s.t(i18n("rune.retrieval.vector", "Векторы"))); }
         if let Some(rank) = row.keyword { let _ = write!(text, "  ·  {} #{rank}", s.t(i18n("rune.retrieval.lexical", "Ключевые слова"))); }
         if let Some(rank) = row.fts { let _ = write!(text, "  ·  FTS #{rank}"); }
@@ -151,7 +153,12 @@ pub(super) fn view(s: &State, v: &DiagnosticView, binding: DiagnosticBinding) ->
                 .child(label(ranks, 12.0, 400.0, BLUE).wrap()));
         }
         if !selection.candidates.is_empty() {
-            body = body.child(sk::hint(s.t(i18n("rune.retrieval.rank", "Позиция и оценка до и после повторного ранжирования. Ниже — фрагменты сохранённого запроса."))).wrap());
+            let explanation = if selection.reranked == 0 {
+                i18n("rune.retrieval.no-rescore", "Повторного ранжирования не было. Показаны позиции и оценки поиска.")
+            } else {
+                i18n("rune.retrieval.rank", "Позиция и оценка до и после повторного ранжирования. Ниже — фрагменты сохранённого запроса.")
+            };
+            body = body.child(sk::hint(s.t(explanation)).wrap());
         }
     } else {
         body = body.child(sk::hint(selection_notice(s, v.context.as_ref().and_then(|ctx| ctx.history_route))).wrap());
@@ -265,6 +272,15 @@ mod tests {
         assert!(title.contains(&id.to_string()));
         assert!(text.contains("#2 (0.12500) → #1 (0.70000)"));
         assert!(text.contains("FTS #2") && text.contains("#4"));
+
+        let mut single = trace;
+        single.reranked = 0;
+        single.timing.rerank_us = None;
+        single.candidates[0].initial_rank = 1;
+        single.candidates[0].final_score = single.candidates[0].initial_score;
+        let (_, rows) = selection_text(&State::fixture(), &single);
+        assert!(rows[0].1.starts_with("#1 (0.12500)"));
+        assert!(!rows[0].1.contains('→'));
     }
 
     #[test]

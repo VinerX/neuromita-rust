@@ -2883,8 +2883,8 @@
     "translation": "Hide message?"
   },
   "rune.conversation.last-context": {
-    "source": "Контекст последнего запроса",
-    "translation": "Last request context"
+    "source": "Последний ответ в игровой ленте. Для другой реплики нажмите на неё правой кнопкой и выберите «RAG и память».",
+    "translation": "Latest reply in the game chat. For another reply, right-click it and choose RAG and memory."
   },
   "rune.conversation.last-tokens": {
     "source": "Токены последней реплики. ~ — расчётная оценка.",
@@ -3461,6 +3461,10 @@
   "rune.retrieval.trigrams": {
     "source": "Символьные триграммы",
     "translation": "Character trigrams"
+  },
+  "rune.retrieval.no-rescore": {
+    "source": "Повторного ранжирования не было. Показаны позиции и оценки поиска.",
+    "translation": "No reranking was performed. Search ranks and scores are shown."
   },
   "rune.retrieval.rank": {
     "source": "Позиция и оценка до и после повторного ранжирования. Ниже — фрагменты сохранённого запроса.",

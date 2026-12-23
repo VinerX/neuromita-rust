@@ -52,7 +52,7 @@ fn header_bar(s: &State, layer: &mut Vec<El>) -> El {
             .child(col().key("sandbox-active-model").grow(1.0).min_w(0.0).gap(2.0).items_end()
                 .child(label(&model,12.0,550.0,MUTED).w_full().truncate().help(model).align(rune::Align::End))
                 .children(token_usage(s)))
-            .child(icon_button("sandbox-request-context", s.t(i18n("rune.conversation.last-context", "Контекст последнего запроса")), '\u{f121}', 36.0, s.sandbox_connected(), false)
+            .child(icon_button("sandbox-request-context", s.t(i18n("rune.conversation.last-context", "Последний ответ в игровой ленте. Для другой реплики нажмите на неё правой кнопкой и выберите «RAG и память».")), '\u{f121}', 36.0, s.sandbox_connected(), false)
                 .on_press(move |s: &mut State| if s.chat_surface_current(stamp) { s.sandbox_diagnostics(); }).build())
             .child(inspector::trigger(s)))
 }
