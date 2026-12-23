@@ -190,6 +190,7 @@ fn preview_overlays_only_confirmed_python_fields_and_lists_omissions() {
     let preview = PythonSettingsMigration.preview(&input, &current).unwrap();
     assert_eq!(preview.imported_keys.len(), 6);
     assert_eq!(preview.transfer.stored().settings.capture.jpeg_quality,25);
+    assert_eq!(preview.transfer.stored().settings.dialogue.image_quality.initial, 25);
     assert!(
         preview
             .skipped_keys

@@ -3651,6 +3651,38 @@
     "source": "Подробно",
     "translation": "Detailed"
   },
+  "rune.controls.image-quality-enabled": {
+    "source": "Сжимать кадры в истории",
+    "translation": "Compress images in history"
+  },
+  "rune.controls.image-quality-help": {
+    "source": "Меняет только копии для модели. Шаг считается по сообщениям от начала окна истории. При нулевом качестве кадр пропускается.",
+    "translation": "Only copies sent to the model change. Count steps from the start of the history window, one per message. Zero quality skips the image."
+  },
+  "rune.controls.image-quality-percentage": {
+    "source": "Считать начало в процентах окна истории",
+    "translation": "Count the start as a percentage of the history window"
+  },
+  "rune.controls.image-quality-start": {
+    "source": "Пропустить сообщений в начале",
+    "translation": "Skip messages at the start"
+  },
+  "rune.controls.image-quality-percent": {
+    "source": "Пропустить в начале, %",
+    "translation": "Skip at the start, %"
+  },
+  "rune.controls.image-quality-initial": {
+    "source": "Начальное качество JPEG",
+    "translation": "Initial JPEG quality"
+  },
+  "rune.controls.image-quality-minimum": {
+    "source": "Минимальное качество",
+    "translation": "Minimum quality"
+  },
+  "rune.controls.image-quality-step": {
+    "source": "Снижение за сообщение",
+    "translation": "Reduction per message"
+  },
   "rune.controls.image-description-help": {
     "source": "Просить основную модель описать кадр или серию кадров для будущих разговоров. Оригиналы останутся в истории.",
     "translation": "Ask the main model to describe an image or frame sequence for future conversations. Originals stay in history."

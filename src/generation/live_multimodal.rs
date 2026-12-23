@@ -125,7 +125,7 @@ impl LiveMedia {
         dialect: LiveDialect,
         keep_recent: u8,
     ) -> Result<Option<Self>, GenerationError> {
-        Self::prepare_routed(conversation, view, assets, dialect, keep_recent, false)
+        Self::prepare_routed(conversation, view, assets, dialect, keep_recent, false, Default::default())
     }
 
     pub(super) fn prepare_routed(
@@ -135,6 +135,7 @@ impl LiveMedia {
         dialect: LiveDialect,
         keep_recent: u8,
         external_captions: bool,
+        quality: crate::settings::HistoryImageQuality,
     ) -> Result<Option<Self>, GenerationError> {
         if conversation.source_observer != view.observer()
             || conversation.source_anchor.branch_id != view.branch.0
@@ -155,8 +156,19 @@ impl LiveMedia {
             .map(|message| (message.event_id, message))
             .collect::<HashMap<_, _>>();
         let mut affected = Vec::new();
+        let historical = |id| Some(id) != conversation.target && Some(id) != conversation.current_observation;
+        let history_len = conversation.messages.iter().filter_map(|m| m.source)
+            .filter(|id| historical(*id)).count();
+        let mut history_index = 0;
+        let mut qualities = HashMap::new();
         for projected in &conversation.messages {
             let Some(id) = projected.source else { continue };
+            if historical(id) {
+                if let Some(q) = quality.at(history_index, history_len) {
+                    qualities.insert(id, q);
+                }
+                history_index += 1;
+            }
             let original = known.get(&id).ok_or_else(|| {
                 GenerationError::Response(
                     "Timeline event is not visible in the generation snapshot".into(),
@@ -236,6 +248,11 @@ impl LiveMedia {
                 } else {
                     None
                 };
+                if required {
+                    qualities.remove(&id);
+                } else if qualities.get(&id) == Some(&0) {
+                    valid_sizes = false;
+                }
                 affected.push(MediaCandidate {
                     id, prefix: prefix.to_owned(), projected, required, image_count,
                     bytes, valid_sizes, player_image, described,
@@ -262,19 +279,21 @@ impl LiveMedia {
             })?;
             match dialect {
                 LiveDialect::Gemini => {
-                    super::multimodal::gemini_selected_contents(view, assets, &selected)
+                    super::multimodal::gemini_selected_contents(view, assets, &selected, &qualities)
                 }
                 LiveDialect::OpenAiChat => super::multimodal::openai_selected_contents(
                     view,
                     assets,
                     super::multimodal::OpenAiImageDialect::ChatCompletions,
                     &selected,
+                    &qualities,
                 ),
                 LiveDialect::OpenAiResponses => super::multimodal::openai_selected_contents(
                     view,
                     assets,
                     super::multimodal::OpenAiImageDialect::Responses,
                     &selected,
+                    &qualities,
                 ),
             }
             .map_err(|error| {
@@ -538,6 +557,60 @@ mod tests {
             )
         }))
         .collect()
+    }
+
+    #[test]
+    fn image_history_quality_only_transcodes_selected_historical_copies() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let root = std::env::temp_dir().join(format!("nm-quality-{}", Uuid::new_v4()));
+        let assets = TimelineAssetStore::new(root.join("assets"), 1024 * 1024).unwrap();
+        let image = image::RgbImage::from_fn(96, 96, |x, y| {
+            image::Rgb([(x*y) as u8, (x*x+y*y) as u8, (x*y*y) as u8])
+        });
+        let mut png = Cursor::new(Vec::new());
+        image.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let bytes = png.into_inner();
+        let asset = assets.import("image/png", Cursor::new(&bytes)).unwrap();
+        let mut repo = TimelineStore::new();
+        let branch = BranchId::new();
+        repo.create_session(SessionId::new(), branch).unwrap();
+        let frame = || {
+            let mut draft = EventDraft::new(EventKind::PlayerMessage);
+            draft.observers.insert(CharacterId::Crazy);
+            draft.actor = Some("player".into());
+            draft.payload.insert("message".into(), json!({
+                "content":[{"type":"text","text":"drawing"},{"type":"image","asset":asset}]
+            }));
+            draft
+        };
+        let (old, current) = (frame(), frame());
+        let (a, b) = (old.id, current.id);
+        repo.append(branch, 0, "frames", json!({}), vec![old, current]).unwrap();
+        let view = TimelineMessageQueries::capture(&repo, branch, CharacterId::Crazy, None).unwrap();
+        let c = conversation(&view);
+        let quality = crate::settings::HistoryImageQuality {
+            enabled: true, initial: 20, minimum: 0, start: 0, ..Default::default()
+        };
+        for dialect in [LiveDialect::Gemini, LiveDialect::OpenAiChat, LiveDialect::OpenAiResponses] {
+            let media = LiveMedia::prepare_routed(&c, &view, Some(&assets), dialect, 1, false, quality)
+                .unwrap().unwrap();
+            let original = LiveMedia::prepare(&c, &view, Some(&assets), dialect).unwrap().unwrap();
+            assert_eq!(media.entries[&b].parts, original.entries[&b].parts);
+            let part = &media.entries[&a].parts[1];
+            let encoded = if let Some(data) = part.get("inlineData") {
+                assert_eq!(data["mimeType"], "image/jpeg");
+                data["data"].as_str().unwrap()
+            } else {
+                let url = &part["image_url"];
+                url.as_str().or_else(|| url["url"].as_str()).unwrap()
+                    .strip_prefix("data:image/jpeg;base64,").unwrap()
+            };
+            let jpeg = STANDARD.decode(encoded).unwrap();
+            assert!(jpeg.len() < bytes.len());
+            assert_eq!(image::load_from_memory(&jpeg).unwrap().into_rgb8().dimensions(), (96, 96));
+            assert_eq!(assets.read_visible(&view, a, &asset).unwrap(), bytes);
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1302,11 +1375,11 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        let routed = LiveMedia::prepare_routed(&c, &view, Some(&store), LiveDialect::Gemini, 1, true)
+        let routed = LiveMedia::prepare_routed(&c, &view, Some(&store), LiveDialect::Gemini, 1, true, Default::default())
             .unwrap().expect("separate image routing must preserve audio");
         assert!(routed.entries.values().any(|entry| entry.parts.iter()
             .any(|part| part["inlineData"]["mimeType"] == "audio/ogg")));
-        assert!(LiveMedia::prepare_routed(&c, &view, Some(&store), LiveDialect::OpenAiChat, 1, true).is_err());
+        assert!(LiveMedia::prepare_routed(&c, &view, Some(&store), LiveDialect::OpenAiChat, 1, true, Default::default()).is_err());
         fs::remove_dir_all(path).ok();
         fs::remove_dir_all(root).ok();
     }

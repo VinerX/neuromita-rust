@@ -113,6 +113,7 @@ pub fn game(s:&State,v:&AppSettings)->El{
                 v.dialogue.image_inline_description, true, StandardSurface::Dialogue,
                 ControlEdit::ImageDescription { observed: v.dialogue.image_inline_description }))
             .child(image_detail(s, v.dialogue.image_description_detail))
+            .child(image_quality(s, v))
             .child(dialogue_limit(s, v, Number::HistoryImageKeepRecent,
                 s.t(i18n("rune.controls.history-image-keep-recent", "Последних сообщений с кадрами без замены описанием"))))
             .child(control_toggle(s, "game-master", s.t(i18n("rune.controls.game-master", "Режиссёр диалога")), Some(s.t(i18n("rune.controls.game-master-help", "После нескольких ответов Мит игра запрашивает у модели подсказку для персонажей."))), v.dialogue.game_master_enabled, true, StandardSurface::Dialogue, ControlEdit::GameMaster { observed: v.dialogue.game_master_enabled }))
@@ -140,6 +141,30 @@ fn tools(s:&State,v:&AppSettings)->El{
         body=body.child(models_toggle(s,key,local(s,ru,en),observed,field.available(p),ModelsEdit::Tools{field,observed}));
     }
     body.child(number(s,Number::ToolDepth,local(s,"Макс. глубина цепочки тулов","Maximum tool chain depth"))).child(sk::value_row(local(s,"Напоминания","Reminders"),local(s,if v.reminders.enabled{"Включено"}else{"Выключено"},if v.reminders.enabled{"Enabled"}else{"Disabled"}))).child(note(s,"Поиск и чтение требуют настроенного HTTPS endpoint и списка разрешённых хостов.","Search and reading require a configured HTTPS endpoint and explicit host allowlist."))
+}
+
+fn image_quality(s: &State, v: &AppSettings) -> El {
+    let q = v.dialogue.image_quality;
+    let controls = col().w_full().gap(6.0).child(control_toggle(
+        s, "image-quality-enabled", s.t(i18n("rune.controls.image-quality-enabled", "Сжимать кадры в истории")),
+        Some(s.t(i18n("rune.controls.image-quality-help", "Меняет только копии для модели. Шаг считается по сообщениям от начала окна истории. При нулевом качестве кадр пропускается."))),
+        q.enabled, true, StandardSurface::Dialogue, ControlEdit::ImageQuality { observed: q.enabled },
+    ));
+    if !q.enabled {
+        return controls;
+    }
+    let start = if q.percentage {
+        s.t(i18n("rune.controls.image-quality-percent", "Пропустить в начале, %"))
+    } else {
+        s.t(i18n("rune.controls.image-quality-start", "Пропустить сообщений в начале"))
+    };
+    controls
+        .child(control_toggle(s, "image-quality-percentage", s.t(i18n("rune.controls.image-quality-percentage", "Считать начало в процентах окна истории")),
+            None, q.percentage, true, StandardSurface::Dialogue, ControlEdit::QualityPercentage { observed: q.percentage }))
+        .child(dialogue_limit(s, v, Number::QualityStart, start))
+        .child(dialogue_limit(s, v, Number::QualityInitial, s.t(i18n("rune.controls.image-quality-initial", "Начальное качество JPEG"))))
+        .child(dialogue_limit(s, v, Number::QualityMinimum, s.t(i18n("rune.controls.image-quality-minimum", "Минимальное качество"))))
+        .child(dialogue_limit(s, v, Number::QualityStep, s.t(i18n("rune.controls.image-quality-step", "Снижение за сообщение"))))
 }
 
 fn image_detail(s: &State, observed: neuromita::settings::ImageDescriptionDetail) -> El {

@@ -551,6 +551,7 @@ impl MessageHandler {
                         exact.is_none() && settings.values.dialogue.image_inline_description,
                         settings.values.dialogue.history_image_keep_recent,
                     )
+                    .with_image_quality(settings.values.dialogue.image_quality)
                     .with_image_description_detail(settings.values.dialogue.image_description_detail)
                     .with_history_window(history_window)
                     .with_model_memory_policy(settings.values.memory.model_add_policy())

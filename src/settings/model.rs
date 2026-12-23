@@ -643,6 +643,46 @@ impl DialogueRetries {
     fn is_default(&self) -> bool { *self == Self::default() }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HistoryImageQuality {
+    pub enabled: bool,
+    pub percentage: bool,
+    pub start: u32,
+    pub initial: u8,
+    pub minimum: u8,
+    pub step: u8,
+}
+
+impl Default for HistoryImageQuality {
+    fn default() -> Self {
+        Self { enabled: false, percentage: false, start: 25, initial: 75, minimum: 30, step: 5 }
+    }
+}
+
+impl HistoryImageQuality {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn valid(self) -> bool {
+        self.initial <= 100 && self.minimum <= 100 && (1..=100).contains(&self.step)
+    }
+
+    pub(crate) fn at(self, index: usize, length: usize) -> Option<u8> {
+        if !self.enabled || index >= length {
+            return None;
+        }
+        let start = if self.percentage {
+            length.saturating_mul(self.start.min(100) as usize) / 100
+        } else {
+            self.start as usize
+        };
+        let delta = index.checked_sub(start)?.saturating_mul(self.step as usize);
+        Some(self.initial.saturating_sub(delta.min(255) as u8).max(self.minimum))
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ImageDescriptionDetail {
@@ -667,6 +707,8 @@ pub struct DialogueSettings {
     pub timing: DialogueTiming,
     #[serde(skip_serializing_if = "ImageDescriptionDetail::is_default")]
     pub image_description_detail: ImageDescriptionDetail,
+    #[serde(skip_serializing_if = "HistoryImageQuality::is_default")]
+    pub image_quality: HistoryImageQuality,
     pub image_inline_description: bool,
     pub history_image_keep_recent: u8,
     pub roleplay_mode: super::RoleplayMode,
@@ -684,6 +726,7 @@ impl Default for DialogueSettings {
             retries: DialogueRetries::default(),
             timing: DialogueTiming::default(),
             image_description_detail: ImageDescriptionDetail::default(),
+            image_quality: HistoryImageQuality::default(),
             image_inline_description: false,
             history_image_keep_recent: crate::generation_contract::DEFAULT_RECENT_IMAGES,
             roleplay_mode: super::RoleplayMode::Off,
@@ -706,6 +749,7 @@ impl DialogueSettings {
 
     pub fn validate(&self) -> Result<(), SettingsError> {
         if self.retries.attempts > 5
+            || !self.image_quality.valid()
             || !Self::HISTORY_IMAGE_KEEP_RECENT.contains(&self.history_image_keep_recent)
             || !Self::GAME_MASTER_REPEAT.contains(&self.game_master_repeat)
             || !Self::ROUNDS.contains(&self.minimum_rounds)
@@ -944,6 +988,25 @@ pub struct SectionSnapshot<T> {
 #[cfg(test)]
 mod structured_display_tests {
     use super::*;
+
+    #[test]
+    fn image_history_quality_matches_python_window() {
+        let mut policy = HistoryImageQuality::default();
+        assert_eq!(policy.at(27, 40), None);
+        policy.enabled = true;
+        assert_eq!(policy.at(24, 40), None);
+        assert_eq!(policy.at(25, 40), Some(75));
+        assert_eq!(policy.at(27, 40), Some(65));
+        assert_eq!(policy.at(39, 40), Some(30));
+        policy.percentage = true;
+        assert_eq!(policy.at(1, 11), None);
+        assert_eq!(policy.at(2, 11), Some(75));
+        policy.minimum = 0;
+        assert_eq!(policy.at(39, 40), Some(0));
+        assert_eq!(policy.at(40, 40), None);
+        policy.step = 0;
+        assert!(!policy.valid());
+    }
 
     #[test]
     fn image_history_is_opt_in_and_respects_the_media_budget() {

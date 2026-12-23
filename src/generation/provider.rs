@@ -58,6 +58,7 @@ pub struct GenerationRequest {
     pub image_descriptions: bool,
     pub timing: crate::settings::DialogueTiming,
     pub image_description_detail: crate::settings::ImageDescriptionDetail,
+    pub image_quality: crate::settings::HistoryImageQuality,
     pub history_image_keep_recent: u8,
     pub model_memory_policy: ModelMemoryAddPolicy,
     pub assets: Option<Arc<crate::timeline::storage::assets::TimelineAssetStore>>,
@@ -83,6 +84,7 @@ impl GenerationRequest {
             assets: None,
             image_descriptions: false,
             timing: Default::default(),
+            image_quality: Default::default(),
             image_description_detail: Default::default(),
             history_image_keep_recent: crate::generation_contract::DEFAULT_RECENT_IMAGES,
             model_memory_policy: ModelMemoryAddPolicy::Ordinary,
@@ -107,6 +109,11 @@ impl GenerationRequest {
 
     pub fn with_image_description_detail(mut self, detail: crate::settings::ImageDescriptionDetail) -> Self {
         self.image_description_detail = detail;
+        self
+    }
+
+    pub fn with_image_quality(mut self, quality: crate::settings::HistoryImageQuality) -> Self {
+        self.image_quality = quality;
         self
     }
 
@@ -171,6 +178,7 @@ pub struct GenerationInput {
     pub tool_history: Vec<PromptMessage>,
     pub(crate) timing: crate::settings::DialogueTiming,
     pub(crate) image_description_detail: crate::settings::ImageDescriptionDetail,
+    pub(crate) image_quality: crate::settings::HistoryImageQuality,
     pub(crate) history_image_keep_recent: u8,
     pub(crate) vision_text: Option<HashMap<crate::identity::EventId, String>>,
     pub(crate) image_target: Option<crate::timeline::domain::ImageDescriptionTarget>,
@@ -378,6 +386,7 @@ impl ResponseGenerator {
             image_target: image_target.filter(|_| vision_text.is_none()),
             vision_text,
             timing: request.timing,
+            image_quality: request.image_quality,
             image_description_detail: request.image_description_detail,
             history_image_keep_recent: request.history_image_keep_recent,
             context: request.context,

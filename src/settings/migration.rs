@@ -238,6 +238,27 @@ impl PythonSettingsMigration {
                     };
                     proposed.settings.dialogue.history_image_keep_recent = count;
                 }
+                "IMAGE_QUALITY_REDUCTION_ENABLED" => {
+                    proposed.settings.dialogue.image_quality.enabled = python_bool(key, value)?;
+                }
+                "IMAGE_QUALITY_REDUCTION_USE_PERCENTAGE" => {
+                    proposed.settings.dialogue.image_quality.percentage = python_bool(key, value)?;
+                }
+                "IMAGE_QUALITY_REDUCTION_START_INDEX" | "IMAGE_QUALITY_REDUCTION_MIN_QUALITY"
+                | "IMAGE_QUALITY_REDUCTION_DECREASE_RATE" => {
+                    let quality = &mut proposed.settings.dialogue.image_quality;
+                    let count = python_u64(value, key, "expected whole number").ok()
+                        .and_then(|n| u32::try_from(n).ok());
+                    match (key.as_str(), count) {
+                        ("IMAGE_QUALITY_REDUCTION_START_INDEX", Some(n)) => quality.start = n,
+                        ("IMAGE_QUALITY_REDUCTION_MIN_QUALITY", Some(n @ 0..=100)) => quality.minimum = n as u8,
+                        ("IMAGE_QUALITY_REDUCTION_DECREASE_RATE", Some(n @ 1..=100)) => quality.step = n as u8,
+                        _ => {
+                            skipped_keys.push(key.clone());
+                            continue;
+                        }
+                    }
+                }
                 "IMAGE_DESCRIPTION_DETAIL" => {
                     use super::ImageDescriptionDetail::*;
                     proposed.settings.dialogue.image_description_detail = match value.as_str()
@@ -360,7 +381,10 @@ impl PythonSettingsMigration {
                 "SCREEN_CAPTURE_QUALITY" | "CAMERA_CAPTURE_QUALITY" => {
                     let quality=python_u64(value,key,"expected JPEG quality from 1 to 100")?;
                     let quality=u8::try_from(quality).ok().filter(|v|(1..=100).contains(v)).ok_or_else(||invalid_python(key,"expected JPEG quality from 1 to 100"))?;
-                    if key=="SCREEN_CAPTURE_QUALITY" {proposed.settings.capture.jpeg_quality=quality;}
+                    if key == "SCREEN_CAPTURE_QUALITY" {
+                        proposed.settings.capture.jpeg_quality = quality;
+                        proposed.settings.dialogue.image_quality.initial = quality;
+                    }
                     else {proposed.settings.capture.camera.jpeg_quality=quality;}
                 }
                 "SCREEN_CAPTURE_WIDTH" | "SCREEN_CAPTURE_HEIGHT" | "CAMERA_CAPTURE_WIDTH" | "CAMERA_CAPTURE_HEIGHT" => {

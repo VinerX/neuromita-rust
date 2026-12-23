@@ -97,6 +97,17 @@ impl MediaBudget {
         event: EventId,
         reference: &crate::timeline::domain::TimelineAssetRef,
     ) -> Result<String, MultimodalError> {
+        self.read_image(store, view, event, reference, None).map(|(_, data)| data)
+    }
+
+    fn read_image<'a>(
+        &mut self,
+        store: &TimelineAssetStore,
+        view: &MitaView,
+        event: EventId,
+        reference: &'a crate::timeline::domain::TimelineAssetRef,
+        quality: Option<u8>,
+    ) -> Result<(&'a str, String), MultimodalError> {
         if reference.size == 0 {
             return Err(MultimodalError::EmptyMedia);
         }
@@ -109,8 +120,26 @@ impl MediaBudget {
             .filter(|size| *size <= MAX_TOTAL_BYTES)
             .ok_or(MultimodalError::TooLarge)?;
         let bytes = store.read_visible(view, event, reference)?;
-        Ok(STANDARD.encode(bytes))
+        if let Some(jpeg) = quality.and_then(|q| history_jpeg(&bytes, q)) {
+            return Ok(("image/jpeg", STANDARD.encode(jpeg)));
+        }
+        Ok((&reference.media_type, STANDARD.encode(bytes)))
     }
+}
+
+// Work on a bounded copy only. Re-encoding must never increase the media budget.
+fn history_jpeg(bytes: &[u8], quality: u8) -> Option<Vec<u8>> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    let rgb = reader.decode().ok()?.into_rgb8();
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, quality)
+        .encode_image(&rgb).ok()?;
+    (jpeg.len() < bytes.len()).then_some(jpeg)
 }
 
 fn provider_role(role: MessageRole, assistant: &str) -> &'static str {
@@ -132,7 +161,7 @@ pub fn gemini_contents(
     view: &MitaView,
     assets: &TimelineAssetStore,
 ) -> Result<Vec<Value>, MultimodalError> {
-    Ok(gemini_content_pairs(view, assets, None)?
+    Ok(gemini_content_pairs(view, assets, None, &HashMap::new())?
         .into_iter()
         .map(|(_, content)| content)
         .collect())
@@ -142,9 +171,10 @@ pub(crate) fn gemini_selected_contents(
     view: &MitaView,
     assets: &TimelineAssetStore,
     selected: &HashSet<EventId>,
+    qualities: &HashMap<EventId, u8>,
 ) -> Result<HashMap<EventId, Value>, MultimodalError> {
     selected_map(
-        gemini_content_pairs(view, assets, Some(selected))?,
+        gemini_content_pairs(view, assets, Some(selected), qualities)?,
         selected,
     )
 }
@@ -153,6 +183,7 @@ fn gemini_content_pairs(
     view: &MitaView,
     assets: &TimelineAssetStore,
     selected: Option<&HashSet<EventId>>,
+    qualities: &HashMap<EventId, u8>,
 ) -> Result<Vec<(EventId, Value)>, MultimodalError> {
     let mut budget = MediaBudget(0);
     visible_multimodal_messages_selected(view, selected)?
@@ -169,8 +200,9 @@ fn gemini_content_pairs(
                         ) {
                             return Err(MultimodalError::Unsupported);
                         }
-                        let data = budget.read(assets, view, message.event_id, &asset)?;
-                        json!({"inlineData": {"mimeType":asset.media_type, "data":data}})
+                        let (mime, data) = budget.read_image(assets, view, message.event_id, &asset,
+                            qualities.get(&message.event_id).copied())?;
+                        json!({"inlineData": {"mimeType":mime, "data":data}})
                     }
                     TimelineMessagePart::Audio { asset } => {
                         if !matches!(
@@ -201,7 +233,7 @@ pub fn openai_contents(
     assets: &TimelineAssetStore,
     dialect: OpenAiImageDialect,
 ) -> Result<Vec<Value>, MultimodalError> {
-    Ok(openai_content_pairs(view, assets, dialect, None)?
+    Ok(openai_content_pairs(view, assets, dialect, None, &HashMap::new())?
         .into_iter()
         .map(|(_, content)| content)
         .collect())
@@ -212,9 +244,10 @@ pub(crate) fn openai_selected_contents(
     assets: &TimelineAssetStore,
     dialect: OpenAiImageDialect,
     selected: &HashSet<EventId>,
+    qualities: &HashMap<EventId, u8>,
 ) -> Result<HashMap<EventId, Value>, MultimodalError> {
     selected_map(
-        openai_content_pairs(view, assets, dialect, Some(selected))?,
+        openai_content_pairs(view, assets, dialect, Some(selected), qualities)?,
         selected,
     )
 }
@@ -240,6 +273,7 @@ fn openai_content_pairs(
     assets: &TimelineAssetStore,
     dialect: OpenAiImageDialect,
     selected: Option<&HashSet<EventId>>,
+    qualities: &HashMap<EventId, u8>,
 ) -> Result<Vec<(EventId, Value)>, MultimodalError> {
     let mut budget = MediaBudget(0);
     visible_multimodal_messages_selected(view, selected)?
@@ -256,8 +290,9 @@ fn openai_content_pairs(
                         if message.role == MessageRole::Assistant || !matches!(asset.media_type.as_str(), "image/jpeg" | "image/png" | "image/webp" | "image/gif") {
                             return Err(MultimodalError::Unsupported);
                         }
-                        let data = budget.read(assets, view, message.event_id, &asset)?;
-                        let url = format!("data:{};base64,{data}", asset.media_type);
+                        let (mime, data) = budget.read_image(assets, view, message.event_id, &asset,
+                            qualities.get(&message.event_id).copied())?;
+                        let url = format!("data:{mime};base64,{data}");
                         match dialect {
                             OpenAiImageDialect::Responses => json!({"type":"input_image", "image_url":url}),
                             OpenAiImageDialect::ChatCompletions => json!({"type":"image_url", "image_url":{"url":url}}),

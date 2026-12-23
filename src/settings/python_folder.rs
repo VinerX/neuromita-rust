@@ -462,6 +462,9 @@ mod tests {
         let file = dir.join("settings.json");
         let bytes = br#"{"CHAT_FONT_SIZE":33,"TG_MIN_REQUEST_INTERVAL":"5","SILERO_TIME":"15",
            "USE_VOICEOVER":false,"VOICEOVER_LOCAL_CHAT":true,
+           "IMAGE_QUALITY_REDUCTION_ENABLED":true,"IMAGE_QUALITY_REDUCTION_USE_PERCENTAGE":true,
+           "IMAGE_QUALITY_REDUCTION_MIN_QUALITY":0,"IMAGE_QUALITY_REDUCTION_START_INDEX":"10",
+           "IMAGE_QUALITY_REDUCTION_DECREASE_RATE":15,"SCREEN_CAPTURE_QUALITY":"90",
            "IMAGE_DESCRIPTION_DETAIL":"brief","IMAGE_INLINE_DESCRIPTION":true,"HISTORY_IMAGE_DESCRIPTION_KEEP_RECENT":2,
            "MODEL_MESSAGE_ATTEMPTS_COUNT":4,"MODEL_MESSAGE_ATTEMPTS_TIME":"0.4","LLM_MAX_RETRY_DELAY_SECONDS":20,
            "RAG_MAX_RESULTS":"7","RAG_CLIP_MAX_CHARS":750,
@@ -493,7 +496,7 @@ mod tests {
                 .iter()
                 .any(|k| k == "RAG_CONTINUITY_MAX_RECORDS")
         );
-        assert_eq!(review.imported().len(), 18);
+        assert_eq!(review.imported().len(), 24);
         assert!(
             review
                 .details()
@@ -523,6 +526,10 @@ mod tests {
         let undo = owner.apply_python_folder(review).await.unwrap();
         let mut expected = initial.values.clone();
         expected.interface.font_size = 33;
+        expected.capture.jpeg_quality = 90;
+        expected.dialogue.image_quality = crate::settings::HistoryImageQuality {
+            enabled: true, percentage: true, start: 10, minimum: 0, step: 15, initial: 90,
+        };
         expected.dialogue.image_inline_description = true;
         expected.dialogue.history_image_keep_recent = 2;
         expected.dialogue.image_description_detail = crate::settings::ImageDescriptionDetail::Brief;

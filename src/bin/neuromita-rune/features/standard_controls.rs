@@ -19,6 +19,8 @@ pub enum ControlEdit {
     FixedRetryDelay { observed: bool },
     CurrentGap { observed: bool },
     HistoryGaps { observed: bool },
+    ImageQuality { observed: bool },
+    QualityPercentage { observed: bool },
     ImageDescription { observed: bool },
     ImageDetail { observed: neuromita::settings::ImageDescriptionDetail, desired: neuromita::settings::ImageDescriptionDetail },
     GameMaster { observed: bool },
@@ -81,6 +83,18 @@ impl ControlEdit {
                 let mut next = current.dialogue;
                 if next.image_description_detail != observed || observed == desired { return None; }
                 next.image_description_detail = desired;
+                StandardSettingsEdit::Dialogue(next)
+            }
+            Self::ImageQuality { observed } => {
+                let mut next = current.dialogue;
+                if next.image_quality.enabled != observed { return None; }
+                next.image_quality.enabled = !observed;
+                StandardSettingsEdit::Dialogue(next)
+            }
+            Self::QualityPercentage { observed } => {
+                let mut next = current.dialogue;
+                if !next.image_quality.enabled || next.image_quality.percentage != observed { return None; }
+                next.image_quality.percentage = !observed;
                 StandardSettingsEdit::Dialogue(next)
             }
             Self::ImageDescription { observed } => {

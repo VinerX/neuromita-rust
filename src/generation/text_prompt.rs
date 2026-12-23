@@ -31,6 +31,7 @@ impl GenerationInput {
             dialect,
             self.history_image_keep_recent,
             self.vision_text.is_some(),
+            self.image_quality,
         )?;
         Ok((self.assemble_text(conversation), media))
     }

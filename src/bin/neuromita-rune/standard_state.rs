@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 #[derive(Clone,Copy,Debug,Eq,PartialEq,Ord,PartialOrd)]
 pub(super) enum Number {
     ChatFont, BubbleWidth, ToolDepth, Dedup, Results, Content, Window,
-    DialogueRounds, DialogueChainTurns, DialogueContinuations, GameMasterRepeat, HistoryImageKeepRecent, HistoryGapMinutes, RetryAttempts, RetryDelay, RetryMaximum,
+    DialogueRounds, DialogueChainTurns, DialogueContinuations, GameMasterRepeat, HistoryImageKeepRecent, QualityStart, QualityInitial, QualityMinimum, QualityStep, HistoryGapMinutes, RetryAttempts, RetryDelay, RetryMaximum,
     ScreenQuality, ScreenWidth, ScreenHeight,
     WebcamQuality, WebcamWidth, WebcamHeight,
     GameCameraFrames, GameCameraInterval, GameCameraBuffer, GameCameraQuality,
@@ -27,10 +27,10 @@ enum NumericChange {
 }
 
 impl Number {
-    const ALL: [Self; 36] = [
+    const ALL: [Self; 40] = [
         Self::ChatFont, Self::BubbleWidth, Self::ToolDepth, Self::Dedup,
         Self::Results, Self::Content, Self::Window,
-        Self::DialogueRounds, Self::DialogueChainTurns, Self::DialogueContinuations, Self::GameMasterRepeat, Self::HistoryImageKeepRecent, Self::HistoryGapMinutes, Self::RetryAttempts, Self::RetryDelay, Self::RetryMaximum,
+        Self::DialogueRounds, Self::DialogueChainTurns, Self::DialogueContinuations, Self::GameMasterRepeat, Self::HistoryImageKeepRecent, Self::QualityStart, Self::QualityInitial, Self::QualityMinimum, Self::QualityStep, Self::HistoryGapMinutes, Self::RetryAttempts, Self::RetryDelay, Self::RetryMaximum,
         Self::ScreenQuality, Self::ScreenWidth, Self::ScreenHeight,
         Self::WebcamQuality, Self::WebcamWidth, Self::WebcamHeight,
         Self::GameCameraFrames, Self::GameCameraInterval, Self::GameCameraBuffer, Self::GameCameraQuality,
@@ -44,6 +44,10 @@ impl Number {
             Self::Results => "rag-results", Self::Content => "rag-chars", Self::Window => "rag-window",
             Self::DialogueRounds => "dialogue-rounds", Self::DialogueChainTurns => "dialogue-chain-turns",
             Self::GameMasterRepeat => "game-master-repeat",
+            Self::QualityStart => "image-quality-start",
+            Self::QualityInitial => "image-quality-initial",
+            Self::QualityMinimum => "image-quality-minimum",
+            Self::QualityStep => "image-quality-step",
             Self::HistoryGapMinutes => "history-gap-minutes",
             Self::RetryAttempts => "retry-attempts",
             Self::RetryDelay => "retry-delay",
@@ -74,7 +78,7 @@ impl Number {
             Self::Results | Self::Content | Self::Window | Self::RagTopicTurns | Self::RagTopicRecords | Self::RagTopicDecay | Self::RagTailMessages | Self::RagTailChars
                 | Self::RagCache | Self::RagRrfK
                 | Self::RagMinMethods | Self::RagRerankWeight | Self::RagRerankLimit => StandardSurface::Rag,
-            Self::DialogueRounds | Self::DialogueChainTurns | Self::DialogueContinuations | Self::GameMasterRepeat | Self::HistoryImageKeepRecent | Self::HistoryGapMinutes | Self::RetryAttempts | Self::RetryDelay | Self::RetryMaximum => StandardSurface::Dialogue,
+            Self::DialogueRounds | Self::DialogueChainTurns | Self::DialogueContinuations | Self::GameMasterRepeat | Self::HistoryImageKeepRecent | Self::QualityStart | Self::QualityInitial | Self::QualityMinimum | Self::QualityStep | Self::HistoryGapMinutes | Self::RetryAttempts | Self::RetryDelay | Self::RetryMaximum => StandardSurface::Dialogue,
             Self::ScreenQuality | Self::ScreenWidth | Self::ScreenHeight
                 | Self::WebcamQuality | Self::WebcamWidth | Self::WebcamHeight
                 | Self::GameCameraFrames | Self::GameCameraInterval | Self::GameCameraBuffer
@@ -84,7 +88,9 @@ impl Number {
     pub(super) fn bounds(self) -> (u32, u32, u32) {
         match self {
             Self::RetryAttempts => (0, 5, 1),
-            Self::HistoryGapMinutes | Self::RetryDelay | Self::RetryMaximum => (0, u32::MAX, 1),
+            Self::QualityInitial | Self::QualityMinimum => (0, 100, 1),
+            Self::QualityStep => (1, 100, 1),
+            Self::QualityStart | Self::HistoryGapMinutes | Self::RetryDelay | Self::RetryMaximum => (0, u32::MAX, 1),
             Self::ChatFont => (6, 96, 1), Self::BubbleWidth => (0, 8192, 50),
             Self::ToolDepth => (1, 5, 1), Self::Dedup => (500, 1000, 10),
             Self::DialogueRounds | Self::DialogueChainTurns | Self::DialogueContinuations | Self::GameMasterRepeat | Self::HistoryImageKeepRecent => {
@@ -128,6 +134,10 @@ impl Number {
             Self::DialogueRounds => v.dialogue.minimum_rounds.into(),
             Self::DialogueChainTurns => v.dialogue.maximum_chain_turns.into(),
             Self::GameMasterRepeat => v.dialogue.game_master_repeat.into(),
+            Self::QualityStart => v.dialogue.image_quality.start,
+            Self::QualityInitial => v.dialogue.image_quality.initial.into(),
+            Self::QualityMinimum => v.dialogue.image_quality.minimum.into(),
+            Self::QualityStep => v.dialogue.image_quality.step.into(),
             Self::HistoryGapMinutes => v.dialogue.timing.minimum_minutes,
             Self::RetryAttempts => u32::from(v.dialogue.retries.attempts),
             Self::RetryDelay => v.dialogue.retries.delay_ms,
@@ -222,12 +232,16 @@ impl Number {
         Self::ChatFont=>Section::InterfaceFontSize(n as u16),
         Self::BubbleWidth=>{let mut p=v.interface.chat_presentation;p.max_bubble_width=n as u16;Section::ChatPresentation(p)},
         Self::ToolDepth=>{let mut p=v.tools.clone();p.max_depth=n as u8;Section::Tools(p)},
-        Self::DialogueRounds | Self::DialogueChainTurns | Self::DialogueContinuations | Self::GameMasterRepeat | Self::HistoryImageKeepRecent | Self::HistoryGapMinutes | Self::RetryAttempts | Self::RetryDelay | Self::RetryMaximum => {
+        Self::DialogueRounds | Self::DialogueChainTurns | Self::DialogueContinuations | Self::GameMasterRepeat | Self::HistoryImageKeepRecent | Self::QualityStart | Self::QualityInitial | Self::QualityMinimum | Self::QualityStep | Self::HistoryGapMinutes | Self::RetryAttempts | Self::RetryDelay | Self::RetryMaximum => {
             let mut next = v.dialogue;
             match self {
                 Self::DialogueRounds => next.minimum_rounds = n as u8,
                 Self::DialogueChainTurns => next.maximum_chain_turns = n as u8,
                 Self::GameMasterRepeat => next.game_master_repeat = n as u8,
+                Self::QualityStart => next.image_quality.start = n,
+                Self::QualityInitial => next.image_quality.initial = n as u8,
+                Self::QualityMinimum => next.image_quality.minimum = n as u8,
+                Self::QualityStep => next.image_quality.step = n as u8,
                 Self::HistoryGapMinutes => next.timing.minimum_minutes = n,
                 Self::RetryAttempts => next.retries.attempts = n as u8,
                 Self::RetryDelay => next.retries.delay_ms = n,
@@ -517,6 +531,7 @@ impl State {
             let v=&snapshot.values;
             match f {
                 Number::ToolDepth=>v.tools.enabled,
+                Number::QualityStart | Number::QualityInitial | Number::QualityMinimum | Number::QualityStep => v.dialogue.image_quality.enabled,
                 Number::GameMasterRepeat => v.dialogue.game_master_enabled,
                 Number::DialogueRounds | Number::DialogueChainTurns => v.dialogue.automatic,
                 Number::Dedup=>v.memory.model_add_dedup_enabled,
@@ -867,7 +882,7 @@ impl State {
             ControlEdit::IgnoreRequests { .. }
             | ControlEdit::DesktopAllowed { .. }
             | ControlEdit::DesktopWatchAllowed { .. } => stamp.surface == StandardSurface::GameMod,
-            ControlEdit::FixedRetryDelay { .. } | ControlEdit::CurrentGap { .. } | ControlEdit::HistoryGaps { .. } | ControlEdit::AutomaticDialogue { .. } | ControlEdit::ImageDescription { .. } | ControlEdit::ImageDetail { .. } | ControlEdit::GameMaster { .. } | ControlEdit::Roleplay { .. } => stamp.surface == StandardSurface::Dialogue,
+            ControlEdit::FixedRetryDelay { .. } | ControlEdit::CurrentGap { .. } | ControlEdit::HistoryGaps { .. } | ControlEdit::AutomaticDialogue { .. } | ControlEdit::ImageQuality { .. } | ControlEdit::QualityPercentage { .. } | ControlEdit::ImageDescription { .. } | ControlEdit::ImageDetail { .. } | ControlEdit::GameMaster { .. } | ControlEdit::Roleplay { .. } => stamp.surface == StandardSurface::Dialogue,
             ControlEdit::GameLink { .. } | ControlEdit::Asr { .. } => false,
             ControlEdit::ScreenOnSend { .. } => stamp.surface == StandardSurface::ImageOptions,
             ControlEdit::Screen { .. } => stamp.surface == StandardSurface::Screen,
