@@ -484,6 +484,7 @@ pub fn view(s: &State) -> El {
         .child(personal::switcher(s));
     if s.personal.active {
         let page = page.child(personal::page(s, &mut layer));
+        super::super::sandbox_diagnostics::overlay(s, &mut layer);
         return rune_kit::root(super::super::shell(s, page), layer);
     }
     let empty = is_empty_conversation(s);

@@ -1129,7 +1129,7 @@ impl ApplicationLifecycle {
         let registry = Arc::new(RequestRegistry::with_archive(
             limits.discovery_buffer.get(),
             crate::request::DiagnosticsLimits::default(),
-            request_diagnostics_root,
+            request_diagnostics_root.clone(),
         ));
         let workers_stop = CancellationToken::new();
         let owners_stop = CancellationToken::new();
@@ -1285,7 +1285,7 @@ impl ApplicationLifecycle {
         let personal_registry = Arc::new(RequestRegistry::with_archive(
             limits.discovery_buffer.get(),
             crate::request::DiagnosticsLimits::default(),
-            None,
+            request_diagnostics_root,
         ));
         let personal_api = start_chat(
             &personal_timeline,

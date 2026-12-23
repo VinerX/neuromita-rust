@@ -513,6 +513,7 @@ impl State {
         self.navigation_epoch
     }
     pub(super) fn navigation_changed(&mut self) {
+        self.sandbox_ui.diagnostics = Default::default();
         self.personal.leave_view();
         self.ptt.retire();
         self.settings_ui.tab_scroll.retire();

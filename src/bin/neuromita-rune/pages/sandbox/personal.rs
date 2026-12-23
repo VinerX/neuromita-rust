@@ -88,23 +88,18 @@ fn picker(s: &State, id: CharacterId, layer: &mut Vec<El>) -> El {
 fn history(
     s: &State,
     snapshot: Arc<neuromita::presentation::ConversationSnapshot>,
-    non_system: Arc<[usize]>,
+    rows: Arc<crate::desktop::features::chat::HistoryRows>,
     roster: ChatRoster,
 ) -> El {
     let show = show_system(s);
-    let count = if show {
-        snapshot.messages.len()
-    } else {
-        non_system.len()
-    };
-    let index = move |i: usize| if show { i } else { non_system[i] };
+    use crate::desktop::features::chat::HistoryRowKind;
+    let count = rows.len(show);
     if count == 0 {
         return col().w_full().grow(1.0).center().child(sk::hint(
             s.t(i18n("rune.personal.empty", "Здесь пока нет сообщений.")),
         ));
     }
-    let key_index = index.clone();
-    let keys = snapshot.clone();
+    let keys = rows.clone();
     let version = (snapshot.at.branch_id, snapshot.at.through, show);
     col()
         .key(roster_key("personal-scroll", roster))
@@ -124,9 +119,17 @@ fn history(
                 .virtual_rows(
                     count,
                     72.0,
-                    move |_: &State, i| keys.messages[key_index(i)].event_id.0.to_string().into(),
+                    move |_: &State, i| keys.row(show, i).key.to_owned().into(),
                     move |s: &State, i| {
-                        messages::personal(s, &snapshot, &snapshot.messages[index(i)])
+                        let row = rows.row(show, i);
+                        match row.kind {
+                            HistoryRowKind::Message => messages::personal(s, &snapshot, &snapshot.messages[row.message]),
+                            HistoryRowKind::Participants => {
+                                let set = &snapshot.participants[&row.event];
+                                let active = rows.last_marker == Some(row.event) && roster.audience(neuromita::timeline::conversation::ConversationSpeaker::Player).participants == *set;
+                                participants::marker(s, row.key.to_owned(), set, active)
+                            }
+                        }
                     },
                 )
                 .virtual_rows_version(version),
@@ -161,16 +164,56 @@ pub(super) fn page(s: &State, layer: &mut Vec<El>) -> El {
         },
         picker,
         thread.history.as_deref(),
-        icon_button(
-            "personal-refresh",
-            s.t(strings::refresh()),
-            '\u{f021}',
-            32.0,
-            s.personal_connected() && !thread.busy(),
-            false,
-        )
-        .on_press(move |s: &mut State| s.personal_reload(epoch))
-        .build(),
+        row()
+            .gap(6.0)
+            .items_center()
+            .child(
+                icon_button(
+                    "personal-request-context",
+                    s.t(i18n(
+                        "rune.diagnostics.title",
+                        "Просмотр контекста запроса и ответа",
+                    )),
+                    '\u{f121}',
+                    32.0,
+                    s.personal_connected()
+                        && s.origin().is_some()
+                        && s.personal_diagnostic_request().is_some(),
+                    false,
+                )
+                .on_press(move |s: &mut State| s.personal_diagnostics(epoch))
+                .build(),
+            )
+            .child(
+                icon_button(
+                    "personal-model-settings",
+                    s.t(strings::settings_tab_models()),
+                    '\u{f013}',
+                    32.0,
+                    s.settings.is_some(),
+                    false,
+                )
+                .on_press(move |s: &mut State| {
+                    if s.personal_current(epoch) {
+                        s.navigate_settings(crate::desktop::settings_state::Tab::Section(
+                            neuromita::settings::SettingsArea::Models,
+                        ));
+                    }
+                })
+                .build(),
+            )
+            .child(
+                icon_button(
+                    "personal-refresh",
+                    s.t(strings::refresh()),
+                    '\u{f021}',
+                    32.0,
+                    s.personal_connected() && !thread.busy(),
+                    false,
+                )
+                .on_press(move |s: &mut State| s.personal_reload(epoch))
+                .build(),
+            ),
     );
     col()
         .key("personal-chat")
@@ -192,7 +235,7 @@ pub(super) fn page(s: &State, layer: &mut Vec<El>) -> El {
             ))
         }))
         .child(thread.history.as_ref().map_or_else(spacer, |h| {
-            history(s, h.clone(), thread.non_system.clone(), roster)
+            history(s, h.clone(), thread.rows.clone(), roster)
         }))
         .children(thread.failure.as_deref().map(|error| {
             match error {

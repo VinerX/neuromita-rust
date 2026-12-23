@@ -56,9 +56,24 @@ pub(super) struct DiagnosticsUi {
 
 #[derive(Clone, Copy)]
 struct DiagnosticBinding {
-    surface: ChatSurfaceStamp,
+    surface: DiagnosticSurface,
     session: Uuid,
     revision: u64,
+}
+
+#[derive(Clone, Copy)]
+enum DiagnosticSurface {
+    Live(ChatSurfaceStamp),
+    History(u64),
+}
+
+impl DiagnosticSurface {
+    fn current(self, s: &State) -> bool {
+        match self {
+            Self::Live(stamp) => s.chat_surface_current(stamp),
+            Self::History(epoch) => s.personal_current(epoch),
+        }
+    }
 }
 
 impl DiagnosticsUi {
@@ -103,7 +118,11 @@ impl DiagnosticsUi {
         self.session
             .filter(|_| self.open)
             .map(|session| DiagnosticBinding {
-                surface: s.chat_surface_stamp(),
+                surface: if s.personal.active {
+                    DiagnosticSurface::History(s.navigation_epoch())
+                } else {
+                    DiagnosticSurface::Live(s.chat_surface_stamp())
+                },
                 session,
                 revision: self.revision,
             })
@@ -112,15 +131,13 @@ impl DiagnosticsUi {
         self.open && self.session == Some(binding.session) && self.revision == binding.revision
     }
     fn at(s: &mut State, binding: DiagnosticBinding) -> Option<&mut Self> {
-        if !s.chat_surface_current(binding.surface) || !s.sandbox_ui.diagnostics.admits(binding) {
+        if !binding.surface.current(s) || !s.sandbox_ui.diagnostics.admits(binding) {
             return None;
         }
         Some(&mut s.sandbox_ui.diagnostics)
     }
     fn close(s: &mut State, binding: DiagnosticBinding) {
-        if s.chat_surface_current(binding.surface)
-            && s.sandbox_ui.diagnostics.session == Some(binding.session)
-        {
+        if binding.surface.current(s) && s.sandbox_ui.diagnostics.session == Some(binding.session) {
             s.sandbox_ui.diagnostics = Self::default();
         }
     }
@@ -1307,7 +1324,7 @@ fn request_view(
         .label(s.t(i18n("rune.diagnostics.resize", "Изменить ширину панелей")))
         .tab_stop(true)
         .on_change(move |s: &mut State, ratio| {
-            if s.chat_surface_current(binding.surface)
+            if binding.surface.current(s)
                 && s.sandbox_ui.diagnostics.session == Some(binding.session)
             {
                 s.sandbox_ui.diagnostics.split = ratio;

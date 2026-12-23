@@ -256,8 +256,6 @@ fn bubble(
     name: String,
     text: String,
 ) -> El {
-    let colors = palette(message.role);
-    let size = font(s);
     let id = message.event_id;
     let key = id.0;
     let images = if last {
@@ -288,13 +286,7 @@ fn bubble(
         }
         card = card
             .children(extras)
-            .children(timestamp(s, message).map(|(time, full)| {
-                row()
-                    .key(format!("sandbox-message-timestamp-{key}-{index}"))
-                    .w_full()
-                    .justify_end()
-                    .child(label(time, (size - 3.0).max(7.0), 400.0, colors.time).help(full))
-            }));
+            .children(time_label(s, message, index));
     }
     let scope = MessageScope::new(s, snapshot);
     let menu_key = format!("sandbox-message-menu-{key}-{index}");
@@ -355,6 +347,19 @@ fn text_card(
         }))
 }
 
+fn time_label(s: &State, message: &ProjectedMessage, index: usize) -> Option<El> {
+    let colors = palette(message.role);
+    let size = font(s);
+    let key = message.event_id.0;
+    timestamp(s, message).map(|(time, full)| {
+        row()
+            .key(format!("sandbox-message-timestamp-{key}-{index}"))
+            .w_full()
+            .justify_end()
+            .child(label(time, (size - 3.0).max(7.0), 400.0, colors.time).help(full))
+    })
+}
+
 pub(super) fn personal(
     s: &State,
     snapshot: &ConversationSnapshot,
@@ -363,7 +368,7 @@ pub(super) fn personal(
     let name = sender(s, snapshot, message);
     let card = bubble_limit(
         s,
-        text_card(s, message, 0, true, &name, &message.content),
+        text_card(s, message, 0, true, &name, &message.content).children(time_label(s, message, 0)),
         0.0,
     );
     message_line(s, snapshot, message, &name, true, card)

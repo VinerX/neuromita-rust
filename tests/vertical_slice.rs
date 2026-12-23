@@ -4097,6 +4097,15 @@ async fn persistent_bootstrap_and_preset_presenter_survive_restart() {
 
     let app = ApplicationLifecycle::start(setup()).await.unwrap();
     assert_eq!(app.at().branch_id, original_branch);
+    let sandbox = app
+        .presenter()
+        .personal_sandbox
+        .snapshot(neuromita::presentation::ChatRoster::single(
+            CharacterId::Crazy,
+        ))
+        .await
+        .unwrap();
+    assert!(sandbox.latest_usage.is_some());
     let restored = app
         .character(CharacterId::Crazy)
         .unwrap()

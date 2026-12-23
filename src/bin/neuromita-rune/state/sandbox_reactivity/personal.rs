@@ -202,7 +202,7 @@ fn personal_native_toggle_in_hardcore_has_no_game_actions() {
     answer.content = "Давай испечём печенье и выберем фильм. Ты за комедию или детектив?".into();
     let history = snapshot(1, 11, vec![], vec![question, answer]);
     rt.update_if(|s, tx| {
-        s.apply_rendered(
+        let redraw = s.apply_rendered(
             Update::Personal(PersonalReceipt {
                 ticket,
                 history: Ok(history),
@@ -210,9 +210,22 @@ fn personal_native_toggle_in_hardcore_has_no_game_actions() {
                 failure: None,
             }),
             tx,
-        )
+        );
+        assert!(
+            redraw,
+            "receiving the active history must invalidate the loading frame"
+        );
+        redraw
     });
     frame(&mut rt);
+    rt.settle_all();
+    frame(&mut rt);
+    assert!(rt.elements().iter().any(|e| {
+        !e.exiting
+            && e.text
+                .as_deref()
+                .is_some_and(|text| text.contains("Давай испечём"))
+    }));
     assert!(text(&rt, "history-live-mode").unwrap().contains("Hardcore"));
     let origin = rt.state.origin().unwrap();
     let game = request_tick(
@@ -481,4 +494,32 @@ fn intent(s: &mut State, epoch: u64, intent: RosterIntent) {
 fn select(s: &mut State, epoch: u64, id: CharacterId) {
     intent(s, epoch, RosterIntent::Toggle);
     intent(s, epoch, RosterIntent::Select(id));
+}
+
+#[test]
+fn personal_diagnostics_only_accept_explicit_requests_in_the_displayed_history() {
+    let (mut s, mut rx) = fixture(true);
+    s.choose_history(s.navigation_epoch(), false);
+    let load = read(&mut rx, CharacterId::Crazy);
+    let epoch = s.navigation_epoch();
+    s.personal_diagnostics(epoch);
+    assert!(rx.try_recv().is_err());
+    let Update::Personal(mut data) = receipt(load, false) else {
+        unreachable!()
+    };
+    let id = neuromita::request::RequestId(uuid::Uuid::new_v4());
+    let mut reply = message(2, MessageRole::Assistant);
+    reply.diagnostic_request_id = Some(id);
+    data.history = Ok(snapshot(1, 2, vec![], vec![reply]));
+    s.apply(Update::Personal(data));
+    s.personal_diagnostics(epoch);
+    let Command::DiagnosticView(owner, ticket, Some(request)) = rx.try_recv().unwrap() else {
+        panic!("missing scoped request")
+    };
+    assert_eq!(request, id);
+    s.choose_history(epoch, true);
+    assert!(!s.sandbox_ui.diagnostics.open);
+    assert!(!s.apply(Update::DiagnosticView(owner, ticket, None)));
+    s.personal_diagnostics(epoch);
+    assert!(rx.try_recv().is_err());
 }

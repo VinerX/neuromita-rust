@@ -27,7 +27,7 @@ pub(in crate::desktop) struct PersonalUi {
 pub(in crate::desktop) struct Thread {
     pub editor: rune::TextEdit,
     pub history: Option<Arc<ConversationSnapshot>>,
-    pub non_system: Arc<[usize]>,
+    pub rows: Arc<crate::desktop::features::chat::HistoryRows>,
     pub failure: Option<String>,
     pending: Option<(Uuid, bool)>,
     pub interrupted: bool,
@@ -38,7 +38,7 @@ impl Default for Thread {
         Self {
             editor: rune::TextEdit::new(""),
             history: None,
-            non_system: Default::default(),
+            rows: Default::default(),
             failure: None,
             pending: None,
             interrupted: false,
@@ -156,13 +156,9 @@ impl PersonalUi {
                 thread.failure = Some(wrong_mode);
             }
             Ok(snapshot) => {
-                use neuromita::timeline::domain::MessageRole;
-                thread.non_system = snapshot
-                    .messages
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, m)| (m.role != MessageRole::System).then_some(i))
-                    .collect();
+                let mut rows = crate::desktop::features::chat::HistoryRows::default();
+                rows.observe_transition(None, &snapshot);
+                thread.rows = Arc::new(rows);
                 thread.history = Some(Arc::from(snapshot));
             }
             Err(error) => {
@@ -193,7 +189,7 @@ impl State {
         self.personal.saved.clear();
         for thread in self.personal.sandbox.values_mut() {
             thread.history = None;
-            thread.non_system = Default::default();
+            thread.rows = Default::default();
             thread.failure = None;
             if !thread.sending() {
                 thread.pending = None;
@@ -309,6 +305,41 @@ impl State {
             self.personal.sandbox_roster = Some(roster);
             self.personal.sandbox.entry(roster).or_default();
             self.refresh_personal();
+        }
+    }
+
+    pub(in crate::desktop) fn personal_diagnostic_request(
+        &self,
+    ) -> Option<neuromita::request::RequestId> {
+        let (_, thread) = self.personal.current()?;
+        thread
+            .history
+            .as_ref()?
+            .messages
+            .iter()
+            .rev()
+            .filter(|message| message.role == neuromita::timeline::domain::MessageRole::Assistant)
+            .find_map(|message| message.diagnostic_request())
+    }
+
+    pub(in crate::desktop) fn personal_diagnostics(&mut self, epoch: u64) {
+        if !self.personal_current(epoch) || !self.personal_connected() {
+            return;
+        }
+        let (Some(origin), Some(request)) = (self.origin(), self.personal_diagnostic_request())
+        else {
+            return;
+        };
+        // A missing archive must never fall back to the live character's latest trace.
+        let ticket = uuid::Uuid::new_v4();
+        if self.dispatch(crate::desktop_common::contracts::Command::DiagnosticView(
+            origin,
+            ticket,
+            Some(request),
+        )) {
+            self.sandbox_ui
+                .diagnostics
+                .begin_at(ticket, crate::desktop::sandbox_diagnostics::Section::Prompt);
         }
     }
 

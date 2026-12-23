@@ -432,6 +432,7 @@ impl State {
             | Update::RosterReceipt(..)
             | Update::ChangePreviewReceipt(..)
             | Update::ChangeDecisionReceipt(..)
+            | Update::Personal(..)
             | Update::DiagnosticView(..)
             | Update::GroupActionError(..) => self.page == Page::Sandbox,
             Update::Selection(next) => {
