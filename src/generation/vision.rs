@@ -116,7 +116,7 @@ impl VisionRoute {
                     }
                 }
             }
-            if images.len() == 1
+            if (images.len() == 1 || message.is_frame_sequence())
                 && let Some(text) = message.image_description()
             {
                 descriptions.insert(id, text);

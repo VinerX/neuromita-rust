@@ -131,7 +131,7 @@ pub(crate) fn response_schema(settings: ToolAvailability<'_>) -> Value {
     }
     if settings.image_description {
         schema["properties"]["image_description"] = serde_json::json!({
-            "type":"string", "description":"Brief factual description of the current image for future history"
+            "type":"string", "description":"Brief factual description of the current image or frame sequence for future history"
         });
     }
     let mut names = vec![Value::String("reminder".into())];

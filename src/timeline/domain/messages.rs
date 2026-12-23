@@ -37,6 +37,14 @@ pub struct ProjectedMessage {
 }
 
 impl ProjectedMessage {
+    pub(crate) fn is_frame_sequence(&self) -> bool {
+        self.kind == EventKind::CharacterObservation
+            && self.fields.get("provenance").is_some_and(|origin| {
+                origin["representation"] == "sequence"
+                    && matches!(origin["source"].as_str(), Some("mita_camera" | "tv_observer"))
+            })
+    }
+
     pub(crate) fn image_description(&self) -> Option<String> {
         let clean = |value: &Value| {
             let text = value.as_str()?.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -64,7 +72,7 @@ impl ProjectedMessage {
     }
 }
 
-/// A caption is bound by the host to one visible image, never to a model-supplied id.
+/// The host binds a caption to one visible image or one ordered camera/TV observation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImageDescriptionTarget {
     pub(crate) event: EventId,
@@ -81,7 +89,9 @@ impl ImageDescriptionTarget {
         let content = message.fields.get("content")?;
         let parts = parse_message_content(content).ok()?;
         let mut media = parts.iter().filter(|part| part.asset().is_some());
-        if !matches!(media.next(), Some(TimelineMessagePart::Image { .. })) || media.next().is_some() {
+        if !matches!(media.next(), Some(TimelineMessagePart::Image { .. }))
+            || media.any(|part| !message.is_frame_sequence() || !matches!(part, TimelineMessagePart::Image { .. }))
+        {
             return None;
         }
         Some(Self { event: message.event_id, content: content.clone() })

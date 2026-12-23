@@ -89,7 +89,7 @@ async fn separate_caption_receives_only_current_frames_and_revocation_stops_disp
                 preset.clone(),
                 Some("private-memory".into()),
             )
-            .with_image_history(true, 4)
+            .with_image_history(false, 4)
             .with_assets(Some(assets.clone()))
         };
         let mut observation = Observe::default();

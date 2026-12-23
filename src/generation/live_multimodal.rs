@@ -86,11 +86,8 @@ fn select_media(candidates: &mut [MediaCandidate<'_>], keep_recent: u8) -> HashS
         .filter(|item| item.image_count > 0 && (!has_player || item.player_image))
         .take(usize::from(keep_recent))
         .map(|item| item.id).collect();
-    for item in candidates.iter_mut().filter(|item| recent.contains(&item.id)) {
-        item.described = None;
-    }
     let history = || candidates.iter().rev()
-        .filter(|item| !item.required && item.described.is_none());
+        .filter(|item| !item.required && (item.described.is_none() || recent.contains(&item.id)));
     for item in history().filter(|item| recent.contains(&item.id))
         .chain(history().filter(|item| !recent.contains(&item.id)))
     {
@@ -101,6 +98,10 @@ fn select_media(candidates: &mut [MediaCandidate<'_>], keep_recent: u8) -> HashS
             history_images = new_images;
             selected.insert(item.id);
         }
+    }
+    // A recent sequence can exceed the remaining history budget. Keep its caption in that case.
+    for item in candidates.iter_mut().filter(|item| selected.contains(&item.id)) {
+        item.described = None;
     }
     selected
 }
@@ -224,11 +225,12 @@ impl LiveMedia {
                     && ![original.fields.get("image_source"), provenance.and_then(|p| p.get("source"))]
                         .into_iter().flatten().filter_map(Value::as_str)
                         .any(|source| source.eq_ignore_ascii_case("mita_camera"));
-                let described = if !required && image_count == 1 {
+                let described = if !required && (image_count == 1 || original.is_frame_sequence()) {
                     original.image_description().map(|description| {
-                        parts.into_iter().map(|part| match part {
-                            TimelineMessagePart::Text { text } => text,
-                            _ => format!("[Earlier image — description: {description}]"),
+                        let mut caption = Some(format!("[Earlier image — description: {description}]"));
+                        parts.into_iter().filter_map(|part| match part {
+                            TimelineMessagePart::Text { text } => Some(text),
+                            _ => caption.take(),
                         }).collect()
                     })
                 } else {
@@ -623,7 +625,11 @@ mod tests {
             let frame = assets.import("image/jpeg", Cursor::new([index])).unwrap();
             parts.push(json!({"type":"image", "asset":frame}));
         }
-        observation.payload.insert("message".into(), json!({"content":parts}));
+        observation.payload.insert("message".into(), json!({
+            "content":parts,
+            "provenance":{"representation":"sequence","source":"tv_observer"},
+            "image_description":"A new view of the street"
+        }));
         let observation_id = observation.id;
         let mut input = EventDraft::new(EventKind::PlayerMessage);
         input.actor = Some("player".into());
@@ -651,6 +657,15 @@ mod tests {
             assert_eq!(entry.parts.len(), 9);
             assert!(!entry.parts.iter().any(|part| part.to_string().contains("Earlier image not included")));
         }
+        c.current_observation = None;
+        for dialect in [LiveDialect::Gemini, LiveDialect::OpenAiChat, LiveDialect::OpenAiResponses] {
+            let media = LiveMedia::prepare(&c, &view, None, dialect).unwrap().unwrap();
+            let parts = &media.entries[&observation_id].parts;
+            let text = serde_json::to_string(parts).unwrap();
+            assert_eq!(text.matches("A new view of the street").count(), 1);
+            assert!(text.contains("Heard on TV: hello"));
+        }
+        c.current_observation = Some(observation_id);
         c.messages.retain(|message| message.source != Some(observation_id));
         assert!(LiveMedia::prepare(&c, &view, Some(&assets), LiveDialect::Gemini).is_err());
         fs::remove_dir_all(root).ok();

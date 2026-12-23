@@ -359,7 +359,7 @@ impl ResponseGenerator {
         let prompt_variables = request.prompt_variables;
         let context_variables = request.context.variables.clone();
         let tools = request.tools;
-        let image_target = (request.image_descriptions && request.assets.is_some())
+        let image_target = ((request.image_descriptions || vision_text.is_some()) && request.assets.is_some())
             .then(|| super::live_multimodal::description_target(captured)).flatten();
         let external_caption = vision_text.as_ref().and_then(|captions| {
             let target = image_target.as_ref()?;
