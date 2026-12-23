@@ -308,7 +308,7 @@ impl MessageHandler {
                 } else if history_policy.mode == HistoryGenerationMode::Off {
                     record.history_route(HistoryRoute::HistoryDisabled);
                 }
-                let mut active_memory = None;
+                let mut reservation = crate::knowledge::memory_context::MemoryReservation::default();
                 let (history_window, selected) = if !profile.knowledge_enabled {
                     let window = profile.history_message_limit.map(|limit| HistoryWindow::capture(&context.view, focus, limit));
                     (window, None)
@@ -365,7 +365,7 @@ impl MessageHandler {
                         }
                         record.history_selection(trace);
                         let selected = result.map_err(|_| GenerationError::Retrieval("private history retrieval failed".into()))?;
-                        active_memory = selected.active_memory;
+                        reservation = selected.reservation;
                         (selected.uses_archive.then_some(window), selected.text)
                     } else {
                         let query = LlmConversation::memory_query(&context);
@@ -373,7 +373,8 @@ impl MessageHandler {
                             .select_with_relations_at(context.character_id, &context.memories,
                                 &context.memory_islands, &context.memory_relations, &query, context.turn)
                             .await.map_err(|_| GenerationError::Retrieval("private memory retrieval failed".into()))?;
-                        (None, facts)
+                        reservation = facts.reservation;
+                        (None, facts.text)
                     }
                 } else {
                     let knowledge = self.knowledge.read().await.map_err(|error| GenerationError::Retrieval(format!("knowledge runtime unavailable: {error}")))?;
@@ -409,12 +410,14 @@ impl MessageHandler {
                     let mut selected = if joint_lexical || joint_semantic {
                         None
                     } else {
-                        knowledge
+                        let facts = knowledge
                             .select_with_relations_at(context.character_id, &context.memories, &context.memory_islands, &context.memory_relations, &query, context.turn)
                             .await
                             .map_err(|error| GenerationError::Retrieval(
                                 format!("knowledge retrieval failed: {error}")
-                            ))?
+                            ))?;
+                        reservation = facts.reservation;
+                        facts.text
                     };
                     if let Some(window) = history_window.as_ref() {
                         let history_query = if tail.is_some() {
@@ -451,7 +454,7 @@ impl MessageHandler {
                             ).await.map_err(|error| GenerationError::Retrieval(
                                 format!("combined semantic generation evidence rejected: {error}")
                             ))?;
-                            active_memory = joint.active_memory;
+                            reservation = joint.reservation;
                             selected = joint.text;
                         } else {
                             let config = HistorySearchConfig {
@@ -499,7 +502,7 @@ impl MessageHandler {
                                 ).map_err(|error| GenerationError::Retrieval(format!(
                                     "combined generation evidence rejected: {error}"
                                 )))?;
-                                active_memory = joint.active_memory;
+                                reservation = joint.reservation;
                                 selected = joint.text;
                             } else if let Some(evidence) = render_archived_history_evidence(
                                 context.character_id, &context.view, window, &history_result,
@@ -566,8 +569,16 @@ impl MessageHandler {
                 context.view.restrict_images(|message| {
                     super::image_access::allowed(&settings.values.capture, current_capture.as_ref(), message)
                 });
+                let active_memory = if profile.knowledge_enabled {
+                    reservation.fill(&context.memories, settings.values.memory)
+                } else {
+                    Default::default()
+                };
+                if let Some(budget) = active_memory.overflow {
+                    record.memory_budget(budget);
+                }
                 let request = GenerationRequest::new(context, preset, selected)
-                    .with_active_memory(active_memory)
+                    .with_active_memory(active_memory.text)
                     .with_retries(settings.values.dialogue.retries)
                     .with_timing(settings.values.dialogue.timing)
                     .with_image_history(

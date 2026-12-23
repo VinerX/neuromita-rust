@@ -39,7 +39,7 @@ use crate::{
 use embedding::EmbeddingError;
 use forgotten_recall::{ForgottenRecall, MAX_RECALL_RESULTS};
 use memory_context::{
-    lexical_ranked_scoped, render_memory_context, render_memory_islands,
+    lexical_ranked_scoped, render_memory_islands,
     render_ranked_memory_context_scoped, render_relation_context,
 };
 use retrieval_fusion::{FusionConfig, FusionMode, fuse};
@@ -369,7 +369,7 @@ impl KnowledgeRetrieval {
         relations: &[MemoryRelation],
         query: &str,
         turn: crate::timeline::selection::TimelineTurn,
-    ) -> Result<Option<String>, EmbeddingError> {
+    ) -> Result<generation_fusion::RenderedSelection, EmbeddingError> {
         self.select_with_relations_inner(character, memories, islands, relations, query, Some(turn))
             .await
     }
@@ -383,7 +383,7 @@ impl KnowledgeRetrieval {
         query: &str,
     ) -> Result<Option<String>, EmbeddingError> {
         self.select_with_relations_inner(character, memories, islands, relations, query, None)
-            .await
+            .await.map(|result| result.text)
     }
 
     async fn select_with_relations_inner(
@@ -394,19 +394,20 @@ impl KnowledgeRetrieval {
         relations: &[MemoryRelation],
         query: &str,
         turn: Option<crate::timeline::selection::TimelineTurn>,
-    ) -> Result<Option<String>, EmbeddingError> {
-        let selected = self
+    ) -> Result<generation_fusion::RenderedSelection, EmbeddingError> {
+        let mut selected = self
             .select_with_islands_inner(character, memories, islands, query, turn)
             .await?;
         let links = match &self.mode {
             KnowledgeMode::Semantic { .. } => render_relation_context(relations, query),
             KnowledgeMode::Lexical => None,
         };
-        Ok(match (selected, links) {
+        selected.text = match (selected.text, links) {
             (Some(text), Some(links)) => Some(format!("{text}\n{links}")),
             (None, Some(links)) => Some(links),
             (text, None) => text,
-        })
+        };
+        Ok(selected)
     }
 
     /// Islands are rendered separately from ranked facts and never embedded.
@@ -419,7 +420,7 @@ impl KnowledgeRetrieval {
         query: &str,
     ) -> Result<Option<String>, EmbeddingError> {
         self.select_with_islands_inner(character, memories, islands, query, None)
-            .await
+            .await.map(|result| result.text)
     }
 
     async fn select_with_islands_inner(
@@ -429,9 +430,11 @@ impl KnowledgeRetrieval {
         islands: &[MemoryRecord],
         query: &str,
         turn: Option<crate::timeline::selection::TimelineTurn>,
-    ) -> Result<Option<String>, EmbeddingError> {
-        let selected = match &self.mode {
-            KnowledgeMode::Lexical => render_memory_context(memories, query),
+    ) -> Result<generation_fusion::RenderedSelection, EmbeddingError> {
+        let (selected, ids) = match &self.mode {
+            KnowledgeMode::Lexical => memory_context::render_ranked_memory_context(
+                memory_context::lexical_ranked(memories, query).into_iter(),
+            ),
             KnowledgeMode::Semantic { retriever, fusion } => {
                 let result = retriever
                     .retrieve_with_fusion_at(
@@ -452,15 +455,17 @@ impl KnowledgeRetrieval {
                     cache_hits = result.cost.cache_hits,
                     "knowledge retrieval finished"
                 );
-                result.rendered
+                (result.rendered, result.selected_ids)
             }
         };
+        let reservation = memory_context::MemoryReservation::new(ids, selected.as_deref());
         let islands = render_memory_islands(islands);
-        Ok(match (islands, selected) {
+        let text = match (islands, selected) {
             (Some(islands), Some(facts)) => Some(format!("{islands}\n{facts}")),
             (Some(islands), None) => Some(islands),
             (None, facts) => facts,
-        })
+        };
+        Ok(generation_fusion::RenderedSelection { reservation, text, uses_archive: false })
     }
 }
 

@@ -294,11 +294,11 @@ pub use crate::generation_contract::{OperationPresets, PresetSelection};
 
 pub use crate::generation_contract::{CharacterSettings, PresetDeletion};
 
-/// Model-proposed facts only; manual edits use their explicit MemoryCommand.
-/// Disabled by default to preserve existing Rust memory-write behavior.
+/// Prompt admission and model-proposed writes. Manual edits use MemoryCommand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MemorySettings {
+    pub prompt_fact_limit: u16,
     pub model_add_dedup_enabled: bool,
     pub threshold_per_mille: u16,
 }
@@ -306,6 +306,7 @@ pub struct MemorySettings {
 impl Default for MemorySettings {
     fn default() -> Self {
         Self {
+            prompt_fact_limit: Self::SHORTLIST,
             model_add_dedup_enabled: false,
             threshold_per_mille: 800,
         }
@@ -313,7 +314,13 @@ impl Default for MemorySettings {
 }
 
 impl MemorySettings {
+    pub const SHORTLIST: u16 = 12;
+    pub const MAX_PROMPT_FACTS: u16 = crate::memory::MAX_ACTIVE_FACTS as u16;
+
     pub fn validate(self) -> Result<(), SettingsError> {
+        if !(Self::SHORTLIST..=Self::MAX_PROMPT_FACTS).contains(&self.prompt_fact_limit) {
+            return Err(SettingsError::Validation("invalid prompt fact limit".into()));
+        }
         if !(500..=1000).contains(&self.threshold_per_mille) {
             return Err(SettingsError::Validation(
                 "model memory dedup threshold must be 500..1000 per mille".into(),

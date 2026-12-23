@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq,Ord,PartialOrd)]
 pub(super) enum Number {
-    ChatFont, BubbleWidth, ToolDepth, Dedup, Results, Content, Window,
+    ChatFont, BubbleWidth, ToolDepth, Dedup, PromptFacts, Results, Content, Window,
     DialogueRounds, DialogueChainTurns, DialogueContinuations, GameMasterRepeat, HistoryImageKeepRecent, QualityStart, QualityInitial, QualityMinimum, QualityStep, HistoryGapMinutes, RetryAttempts, RetryDelay, RetryMaximum,
     ScreenQuality, ScreenWidth, ScreenHeight,
     WebcamQuality, WebcamWidth, WebcamHeight,
@@ -27,8 +27,8 @@ enum NumericChange {
 }
 
 impl Number {
-    const ALL: [Self; 40] = [
-        Self::ChatFont, Self::BubbleWidth, Self::ToolDepth, Self::Dedup,
+    const ALL: [Self; 41] = [
+        Self::ChatFont, Self::BubbleWidth, Self::ToolDepth, Self::Dedup, Self::PromptFacts,
         Self::Results, Self::Content, Self::Window,
         Self::DialogueRounds, Self::DialogueChainTurns, Self::DialogueContinuations, Self::GameMasterRepeat, Self::HistoryImageKeepRecent, Self::QualityStart, Self::QualityInitial, Self::QualityMinimum, Self::QualityStep, Self::HistoryGapMinutes, Self::RetryAttempts, Self::RetryDelay, Self::RetryMaximum,
         Self::ScreenQuality, Self::ScreenWidth, Self::ScreenHeight,
@@ -41,6 +41,7 @@ impl Number {
         match self {
             Self::ChatFont => "chat-font", Self::BubbleWidth => "chat-bubble-width",
             Self::ToolDepth => "tool-depth", Self::Dedup => "dedup-threshold",
+            Self::PromptFacts => "memory-prompt-limit",
             Self::Results => "rag-results", Self::Content => "rag-chars", Self::Window => "rag-window",
             Self::DialogueRounds => "dialogue-rounds", Self::DialogueChainTurns => "dialogue-chain-turns",
             Self::GameMasterRepeat => "game-master-repeat",
@@ -74,7 +75,7 @@ impl Number {
         match self {
             Self::ChatFont | Self::BubbleWidth => StandardSurface::Chat,
             Self::ToolDepth => StandardSurface::Request,
-            Self::Dedup => StandardSurface::Memory,
+            Self::Dedup | Self::PromptFacts => StandardSurface::Memory,
             Self::Results | Self::Content | Self::Window | Self::RagTopicTurns | Self::RagTopicRecords | Self::RagTopicDecay | Self::RagTailMessages | Self::RagTailChars
                 | Self::RagCache | Self::RagRrfK
                 | Self::RagMinMethods | Self::RagRerankWeight | Self::RagRerankLimit => StandardSurface::Rag,
@@ -93,6 +94,10 @@ impl Number {
             Self::QualityStart | Self::HistoryGapMinutes | Self::RetryDelay | Self::RetryMaximum => (0, u32::MAX, 1),
             Self::ChatFont => (6, 96, 1), Self::BubbleWidth => (0, 8192, 50),
             Self::ToolDepth => (1, 5, 1), Self::Dedup => (500, 1000, 10),
+            Self::PromptFacts => {
+                use neuromita::settings::MemorySettings;
+                (MemorySettings::SHORTLIST.into(), MemorySettings::MAX_PROMPT_FACTS.into(), 1)
+            }
             Self::DialogueRounds | Self::DialogueChainTurns | Self::DialogueContinuations | Self::GameMasterRepeat | Self::HistoryImageKeepRecent => {
                 use neuromita::settings::DialogueSettings;
                 let range = match self {
@@ -145,6 +150,7 @@ impl Number {
             Self::HistoryImageKeepRecent => v.dialogue.history_image_keep_recent.into(),
             Self::DialogueContinuations => v.dialogue.maximum_continuations.into(),
             Self::Dedup => v.memory.threshold_per_mille.into(),
+            Self::PromptFacts => v.memory.prompt_fact_limit.into(),
             Self::Results => v.history_generation.max_results.into(),
             Self::Content => v.history_generation.max_content_chars.into(),
             Self::Window => v.history_generation.active_messages.into(),
@@ -251,6 +257,11 @@ impl Number {
                 _ => unreachable!(),
             }
             Section::Dialogue(next)
+        },
+        Self::PromptFacts => {
+            let mut next = v.memory;
+            next.prompt_fact_limit = n as u16;
+            Section::Memory(next)
         },
         Self::Dedup=>{let mut p=v.memory;p.threshold_per_mille=n as u16;Section::Memory(p)},
         Self::Results | Self::Content | Self::Window | Self::RagTopicTurns | Self::RagTopicRecords | Self::RagTopicDecay | Self::RagTailMessages | Self::RagTailChars => {

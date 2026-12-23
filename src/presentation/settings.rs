@@ -1326,7 +1326,7 @@ mod tests {
 
         presenter.set_memory_dedup_enabled(true).unwrap();
         presenter.set_memory_dedup_threshold(920).unwrap();
-        let enabled = MemorySettings { model_add_dedup_enabled: true, threshold_per_mille: 920 };
+        let enabled = MemorySettings { model_add_dedup_enabled: true, threshold_per_mille: 920, ..Default::default() };
         assert_eq!(observer.next().await.unwrap(), enabled);
         assert_eq!(owner.snapshot_all().unwrap().values.memory, enabled);
 

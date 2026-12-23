@@ -111,7 +111,7 @@ mod private_vectors;
 use super::history_selection::{HistorySelection, Selection};
 
 pub(crate) struct RenderedSelection {
-    pub active_memory: Option<String>,
+    pub reservation: super::memory_context::MemoryReservation,
     pub text: Option<String>,
     pub uses_archive: bool,
 }
@@ -136,7 +136,7 @@ pub(crate) async fn select_private_generation(
     {
         if !empty_archive { trace.outcome = Selection::EmptyQuery; }
         return Ok(RenderedSelection {
-            active_memory: super::memory_context::active_memory(&context.memories, &[], None),
+            reservation: Default::default(),
             text: render_memory_islands(&context.memory_islands),
             uses_archive: false,
         });
@@ -606,7 +606,7 @@ fn render_generation_selection(
         config.max_content_chars,
     )?;
     if let Some(trace) = trace { trace.finish(&rendered_ids); }
-    let active_memory = super::memory_context::active_memory(memories, &rendered_ids, memory_text.as_deref());
+    let reservation = super::memory_context::MemoryReservation::new(rendered_ids, memory_text.as_deref());
     let sections = [
         render_memory_islands(islands),
         memory_text,
@@ -617,7 +617,7 @@ fn render_generation_selection(
     .flatten()
     .collect::<Vec<_>>();
     Ok(RenderedSelection {
-        active_memory,
+        reservation,
         text: (!sections.is_empty()).then(|| sections.join("\n")),
         uses_archive: !history.hits.is_empty(),
     })

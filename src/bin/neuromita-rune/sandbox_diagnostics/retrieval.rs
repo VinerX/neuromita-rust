@@ -143,6 +143,19 @@ pub(super) fn view(s: &State, v: &DiagnosticView, binding: DiagnosticBinding) ->
                 s.t(i18n("rune.retrieval.epoch", "Эпоха памяти")), identity.epoch)).wrap());
         }
     }
+    if let Some(budget) = v.context.as_ref().and_then(|ctx| ctx.memory_budget.as_ref()) {
+        let used = s.t(i18n("rune.retrieval.memory-size", "Символов в блоке памяти"));
+        let omitted = s.t(i18n("rune.retrieval.memory-overflow", "Активные факты, которые не поместились в блок памяти"));
+        let limit = s.t(i18n("rune.memory.prompt-limit", "Воспоминаний в запросе"));
+        let limited = s.t(i18n("rune.retrieval.memory-count", "Не вошли из-за ограничения числа воспоминаний"));
+        body = body.child(label(format!("{used}  {} / {}  ·  {limit}  ≤ {}",
+            budget.used_chars, budget.max_chars, budget.max_records), 13.0, 600.0, YELLOW).wrap());
+        for (reason, ids) in [(omitted, &budget.omitted), (limited, &budget.limited)] {
+            if ids.is_empty() { continue; }
+            body = body.child(label(format!("{reason}  ·  {}", ids.len()), 12.0, 600.0, YELLOW).wrap())
+                .child(sk::hint(ids.iter().map(ToString::to_string).collect::<Vec<_>>().join("  ·  ")).wrap());
+        }
+    }
     if let Some(selection) = v.context.as_ref().and_then(|ctx| ctx.history_selection.as_ref()) {
         let (summary, rows) = selection_text(s, selection);
         body = body.child(label(summary, 13.0, 600.0, PURPLE).wrap());
