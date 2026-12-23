@@ -2889,6 +2889,7 @@ impl AiHubNativeService {
         }
         let mut slot = self.rvc.lock().await;
         let execution = self.current_rvc_execution(&context)?;
+        let started = std::time::Instant::now();
         if slot.as_mut().is_some_and(|session| {
             !session.matches(&context.model, execution) || !session.poll_ready()
         }) {
@@ -2906,7 +2907,9 @@ impl AiHubNativeService {
                 .map_err(|error| error.to_string())??;
         }
         if slot.is_none() {
+            let verified = started.elapsed();
             let prepared = self.prepare_rvc(&context.model).await?;
+            let prepared_at = started.elapsed();
             if self.current_rvc_execution(&context)? != execution {
                 return Err("RVC execution selection changed during preparation".into());
             }
@@ -2933,6 +2936,14 @@ impl AiHubNativeService {
             )
             .await
             .map_err(|_| "RVC worker setup exceeded its deadline")??;
+            tracing::info!(
+                target: "neuromita::diagnostics::worker",
+                session_id = %worker.snapshot().session_id,
+                voice_verify_ms = verified.as_millis() as u64,
+                prepare_ms = (prepared_at - verified).as_millis() as u64,
+                launch_ms = (started.elapsed() - prepared_at).as_millis() as u64,
+                "RVC session initialized"
+            );
             *slot = Some(super::native_worker_rvc::RvcSession::new(
                 worker,
                 context.model.clone(),
