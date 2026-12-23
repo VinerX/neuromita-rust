@@ -140,7 +140,7 @@ pub(crate) fn edit_memory_snapshot(
     expected: &CharacterMemorySnapshot,
     commands: &[MemoryCommand],
 ) -> Result<MemoryEditResult, TimelineError> {
-    apply_memory_batch(timeline, character, expected, commands, None)
+    apply_memory_batch(timeline, character, expected, commands, MemoryBatch::Edit)
 }
 
 pub(super) fn initialize_prompt_memory(
@@ -156,7 +156,12 @@ pub(super) fn initialize_prompt_memory(
     )) {
         return Err(TimelineError::Invalid("invalid prompt initialization command"));
     }
-    apply_memory_batch(timeline, character, expected, commands, scope)
+    apply_memory_batch(timeline, character, expected, commands, MemoryBatch::Initialize(scope))
+}
+
+enum MemoryBatch<'a> {
+    Edit,
+    Initialize(Option<&'a crate::identity::HardcoreTurnScope>),
 }
 
 fn apply_memory_batch(
@@ -164,7 +169,7 @@ fn apply_memory_batch(
     character: CharacterId,
     expected: &CharacterMemorySnapshot,
     commands: &[MemoryCommand],
-    scope: Option<&crate::identity::HardcoreTurnScope>,
+    batch: MemoryBatch<'_>,
 ) -> Result<MemoryEditResult, TimelineError> {
     if expected.character != character {
         return Err(TimelineError::ConcurrentWrite);
@@ -201,7 +206,11 @@ fn apply_memory_batch(
     let start = commands.iter().any(|command| matches!(command,
         MemoryCommand::SeedFromPrompt { days_before_start: Some(_), .. }
     )).then(|| lore_world_start(&world, chrono::Utc::now().timestamp_millis() as u64));
-    let changes = memories.resolve_at_world_start(commands, start).map_err(TimelineError::Invalid)?;
+    let (changes, scope) = match batch {
+        MemoryBatch::Initialize(scope) => (memories.resolve_prompt(commands, start), scope),
+        MemoryBatch::Edit => (memories.resolve_at_world_start(commands, start), None),
+    };
+    let changes = changes.map_err(TimelineError::Invalid)?;
     if !changes.is_empty() {
         timeline.append_character_memory_changes(
             character,

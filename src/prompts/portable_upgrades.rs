@@ -12,6 +12,7 @@ const ORIGINALS: &str = include_str!("portable-26cca3cb7.sha256");
 const ROLEPLAY_ORIGINALS: &str = include_str!("portable-roleplay-9f079bc44.sha256");
 const LORE_ORIGINALS: &str = include_str!("portable-9f079bc44.sha256");
 const WORLD_ORIGINALS: &str = include_str!("portable-world-f7d54b486.sha256");
+const ROOM_ORIGINALS: &str = include_str!("portable-rooms-35bc6ab2c.sha256");
 const ROLEPLAY: &str = "Common/roleplay_actions.script";
 const TEXT_POLICY: &str = "Common/roleplay_text_policy.script";
 
@@ -19,7 +20,7 @@ pub(super) fn apply(
     root: &Path,
     files: &mut BTreeMap<PathBuf, Arc<str>>,
 ) -> Result<(), PromptError> {
-    for line in ORIGINALS.lines().chain(LORE_ORIGINALS.lines()).chain(ROLEPLAY_ORIGINALS.lines()).chain(WORLD_ORIGINALS.lines()) {
+    for line in ORIGINALS.lines().chain(LORE_ORIGINALS.lines()).chain(ROLEPLAY_ORIGINALS.lines()).chain(WORLD_ORIGINALS.lines()).chain(ROOM_ORIGINALS.lines()) {
         let (expected, path) = line.split_once("  ").expect("bundled prompt fingerprint");
         let Some(current) = files.get_mut(&root.join(path)) else {
             continue;

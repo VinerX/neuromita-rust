@@ -1,5 +1,6 @@
 //! Pure memory aggregate and validated changes. Persistence and character mailboxes are separate owners.
 mod lexical_dedup;
+mod seed_upgrades;
 
 use std::collections::{BTreeMap, BTreeSet};
 

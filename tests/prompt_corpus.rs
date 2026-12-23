@@ -270,6 +270,44 @@ fn dated_lore_is_character_scoped_and_opt_in() {
 }
 
 #[test]
+fn room_lore_follows_both_switches_and_stays_out_of_visible_memory() {
+    use neuromita::prompts::PromptInitializationDeclaration;
+    let catalog = PromptCatalog::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Prompts"));
+    let expected: Vec<_> = include_str!("../Prompts/Common/InitialMemories/rooms_knowledge.script")
+        .lines()
+        .filter_map(|line| line.strip_prefix("SEED_RAG_MEMORY Normal | "))
+        .map(|line| line.split_once(" ENTITIES ").unwrap().0)
+        .collect();
+    assert_eq!(expected.len(), 44);
+    for actor in [CharacterId::Kind, CharacterId::Crazy] {
+        for set in ["Default", "Lite"] {
+            let snapshot = catalog.capture(actor, Some(set)).unwrap().unwrap();
+            for (initial, rooms) in [(false, false), (true, false), (false, true), (true, true)] {
+                let output = snapshot.render(BTreeMap::from([
+                    ("SEED_INITIAL_MEMORIES".into(), Value::Bool(initial)),
+                    ("SEED_ROOMS_LORE".into(), Value::Bool(rooms)),
+                ]), "main_template.txt").unwrap();
+                let mut found = Vec::new();
+                for item in &output.initialization {
+                    if let PromptInitializationDeclaration::Memory { content, rag_only, priority, .. } = item {
+                        assert!(!content.starts_with("A digital wall safe in the Basement"));
+                        if expected.contains(&content.as_str()) {
+                            assert!(*rag_only && priority.eq_ignore_ascii_case("normal"));
+                            found.push(content.as_str());
+                        }
+                    }
+                }
+                if initial && rooms {
+                    assert_eq!(found, expected, "{actor} {set}");
+                } else {
+                    assert!(found.is_empty(), "{actor} {set}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn world_facts_require_both_switches_and_stay_out_of_visible_memory() {
     use neuromita::prompts::PromptInitializationDeclaration;
     let catalog = PromptCatalog::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Prompts"));
