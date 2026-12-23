@@ -3278,6 +3278,10 @@
     "source": "Будут заменены",
     "translation": "Will be updated"
   },
+  "rune.python.fish-keys": {
+    "source": "Заменить отличающиеся ключи Fish Audio ключами из Python",
+    "translation": "Replace conflicting Fish Audio keys with keys from Python"
+  },
   "rune.python.fish-active": {
     "source": "Выбрать активный пресет Python",
     "translation": "Select the active Python preset"

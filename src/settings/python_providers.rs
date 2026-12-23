@@ -131,10 +131,20 @@ fn catalog_id(id: &str) -> Result<String, String> {
         .map_err(|_| "Incompatible Fish Audio preset ID".into())
 }
 
+struct FishMerge {
+    config: RemoteVoiceConfig,
+    active: String,
+    added: usize,
+    updated: usize,
+    conflicts: usize,
+    key_only: usize,
+}
+
 fn merged(
     bytes: &[u8],
     current: &RemoteVoiceConfig,
-) -> Result<(RemoteVoiceConfig, String, usize, usize), String> {
+    replace_keys: bool,
+) -> Result<FishMerge, String> {
     let invalid = || "Incompatible Fish Audio catalog".to_owned();
     let json = parse_unique_json(bytes).map_err(|_| invalid())?;
     let catalog: Catalog = serde_json::from_value(json).map_err(|_| invalid())?;
@@ -145,6 +155,8 @@ fn merged(
     let mut next = current.clone();
     let mut added = 0;
     let mut updated = 0;
+    let mut conflicts = 0;
+    let mut key_only = 0;
     let mut existing = BTreeMap::new();
     for (index, preset) in next.presets.iter().enumerate() {
         if existing.insert(catalog_id(&preset.id)?, index).is_some() {
@@ -187,6 +199,14 @@ fn merged(
             }
             if preset.api_key.is_empty() {
                 preset.api_key.clone_from(&old.api_key);
+            } else if !old.api_key.is_empty() && old.api_key != preset.api_key {
+                conflicts += 1;
+                if !replace_keys {
+                    preset.api_key.clone_from(&old.api_key);
+                    if *old == preset {
+                        key_only += 1;
+                    }
+                }
             }
             if *old != preset {
                 updated += 1;
@@ -205,28 +225,52 @@ fn merged(
     if serde_json::to_vec(&next).map_err(|_| invalid())?.len() > 128 * 1024 {
         return Err(invalid());
     }
-    Ok((next, active, added, updated))
+    Ok(FishMerge {
+        config: next,
+        active,
+        added,
+        updated,
+        conflicts,
+        key_only,
+    })
 }
 
 pub struct FishReview {
     source: Source,
     revision: u64,
     pub added: usize,
-    pub updated: usize,
+    updated: usize,
+    key_only: usize,
+    pub key_conflicts: usize,
+    pub replace_keys: bool,
     pub active_differs: bool,
 }
 
 impl FishReview {
+    pub fn updated(&self) -> usize {
+        self.updated + if self.replace_keys { self.key_only } else { 0 }
+    }
+
     pub fn inspect(root: PathBuf, owner: &RemoteVoicePresenter) -> Result<Self, String> {
         let (source, bytes) = Source::open(root, "remote_voice.json")?;
         let current = owner.configuration_snapshot();
-        let (_, active, added, updated) = merged(&bytes, &current.config)?;
+        let FishMerge {
+            active,
+            added,
+            updated,
+            conflicts,
+            key_only,
+            ..
+        } = merged(&bytes, &current.config, false)?;
         Ok(Self {
             source,
             revision: current.revision,
             added,
             updated,
             active_differs: active != current.config.active_id,
+            key_conflicts: conflicts,
+            key_only,
+            replace_keys: false,
         })
     }
 
@@ -236,7 +280,13 @@ impl FishReview {
         if current.revision != self.revision {
             return Err("Fish Audio catalog changed".into());
         }
-        let (mut next, active, added, updated) = merged(&bytes, &current.config)?;
+        let FishMerge {
+            config: mut next,
+            active,
+            added,
+            updated,
+            ..
+        } = merged(&bytes, &current.config, self.replace_keys)?;
         if select_active {
             next.active_id = active;
         }

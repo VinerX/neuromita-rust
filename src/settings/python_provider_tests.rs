@@ -31,7 +31,12 @@ fn legacy_versions_merge_by_id_and_preserve_credentials() {
     for version in 1..=3 {
         let input = catalog(version);
         let bytes = serde_json::to_vec(&input).unwrap();
-        let (first, _, added, updated) = merged(&bytes, &RemoteVoiceConfig::default()).unwrap();
+        let FishMerge {
+            config: first,
+            added,
+            updated,
+            ..
+        } = merged(&bytes, &RemoteVoiceConfig::default(), false).unwrap();
         assert_eq!((added, updated), (0, 1));
         assert_eq!(first.presets[0].speed_percent, 125);
         assert_eq!(
@@ -40,8 +45,12 @@ fn legacy_versions_merge_by_id_and_preserve_credentials() {
         );
         let mut blank = input;
         blank["presets"][0]["api_key"] = json!("");
-        let (again, _, added, updated) =
-            merged(&serde_json::to_vec(&blank).unwrap(), &first).unwrap();
+        let FishMerge {
+            config: again,
+            added,
+            updated,
+            ..
+        } = merged(&serde_json::to_vec(&blank).unwrap(), &first, false).unwrap();
         assert_eq!((added, updated), (0, 0));
         assert_eq!(again.presets[0].api_key, "fixture-marker");
     }
@@ -55,7 +64,8 @@ fn malformed_or_duplicate_catalog_never_produces_a_partial_plan() {
     assert!(
         merged(
             &serde_json::to_vec(&input).unwrap(),
-            &RemoteVoiceConfig::default()
+            &RemoteVoiceConfig::default(),
+            false,
         )
         .is_err()
     );
@@ -64,6 +74,7 @@ fn malformed_or_duplicate_catalog_never_produces_a_partial_plan() {
     let error = merged(
         &serde_json::to_vec(&input).unwrap(),
         &RemoteVoiceConfig::default(),
+        false,
     )
     .err()
     .unwrap();
@@ -133,11 +144,60 @@ fn fish_names_count_characters_instead_of_encoded_bytes() {
         let result = merged(
             &serde_json::to_vec(&source).unwrap(),
             &RemoteVoiceConfig::default(),
+            false,
         );
         if length <= 128 {
-            assert_eq!(result.unwrap().0.presets[0].name, name);
+            assert_eq!(result.unwrap().config.presets[0].name, name);
         } else {
             assert!(result.is_err());
         }
     }
+}
+
+#[test]
+fn fish_conflicts_require_opt_in_and_survive_restart() {
+    let root = Folder::new();
+    let dir = root.0.join("Settings");
+    let file = dir.join("remote_voice.json");
+    let open = || {
+        RemoteVoicePresenter::new(Arc::new(
+            RemoteVoiceAdmin::new(RemoteVoiceStore {
+                path: root.0.join("voice.json"),
+            })
+            .unwrap(),
+        ))
+    };
+    let mut input = catalog(3);
+    fs::write(&file, input.to_string()).unwrap();
+    let owner = open();
+    FishReview::inspect(root.0.clone(), &owner)
+        .unwrap()
+        .apply(&owner, false)
+        .unwrap();
+    drop(owner);
+    let owner = open();
+    input["presets"][0]["api_key"] = json!("fixture-replacement");
+    fs::write(&file, input.to_string()).unwrap();
+    let review = || FishReview::inspect(dir.clone(), &owner).unwrap();
+    let safe = review();
+    assert_eq!((safe.key_conflicts, safe.updated()), (1, 0));
+    safe.apply(&owner, false).unwrap();
+    assert!(owner.configuration_snapshot().config.presets[0].api_key == "fixture-marker");
+    input["presets"][0]["speed"] = json!(1.5);
+    fs::write(&file, input.to_string()).unwrap();
+    let mixed = review();
+    assert_eq!((mixed.key_conflicts, mixed.updated()), (1, 1));
+    mixed.apply(&owner, false).unwrap();
+    let saved = owner.configuration_snapshot();
+    assert!(saved.config.presets[0].api_key == "fixture-marker");
+    assert_eq!(saved.config.presets[0].speed_percent, 150);
+    let mut allow = review();
+    allow.replace_keys = true;
+    assert_eq!(allow.updated(), 1);
+    allow.apply(&owner, false).unwrap();
+    drop(owner);
+    let reopened = open();
+    assert!(reopened.configuration_snapshot().config.presets[0].api_key == "fixture-replacement");
+    let same = FishReview::inspect(dir, &reopened).unwrap();
+    assert_eq!((same.key_conflicts, same.updated(), same.added), (0, 0, 0));
 }

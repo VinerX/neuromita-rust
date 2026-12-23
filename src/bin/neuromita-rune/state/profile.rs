@@ -642,8 +642,29 @@ pub(in crate::desktop) fn panel(s: &State) -> El {
                         s.t(i18n("rune.python.fish-added", "Новые")),
                         review.added,
                         s.t(i18n("rune.python.fish-updated", "Будут заменены")),
-                        review.updated
+                        review.updated()
                     )));
+                    if review.key_conflicts > 0 {
+                        body = body.child(sk::labeled_checkbox_for(
+                            "profile-fish-keys",
+                            s.t(i18n(
+                                "rune.python.fish-keys",
+                                "Заменить отличающиеся ключи Fish Audio ключами из Python",
+                            )),
+                            review.replace_keys,
+                            enabled,
+                            move |s: &mut State| {
+                                if current(s, epoch)
+                                    && s.profile_ui.preview_id == preview
+                                    && s.profile_ui.ticket.is_none()
+                                    && let Some(Ok(ProfileResult::FishReview(review, _))) =
+                                        &mut s.profile_ui.result
+                                {
+                                    review.replace_keys = !review.replace_keys;
+                                }
+                            },
+                        ));
+                    }
                     if review.active_differs {
                         body = body.child(sk::labeled_checkbox_for(
                             "profile-fish-active",
@@ -670,7 +691,7 @@ pub(in crate::desktop) fn panel(s: &State) -> El {
                             "rune.python.fish-apply",
                             "Сохранить пресеты и ключи Fish Audio",
                         )),
-                        review.added + review.updated > 0 || *active,
+                        review.added + review.updated() > 0 || *active,
                     )
                 }
                 _ => (
