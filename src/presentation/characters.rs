@@ -424,7 +424,7 @@ impl CharactersPresenter {
         expected: CharacterMemorySnapshot,
         commands: Vec<MemoryCommand>,
     ) -> Result<MemoryEditResult, CharacterError> {
-        let capacity = self.memory_settings.get().eviction_limit();
+        let capacity = self.memory_settings.get().eviction_policy();
         self.get(id)?.edit_memories_with_capacity(expected, commands, capacity).await
     }
     /// UI receives the same definitions used to instantiate owned characters.

@@ -238,14 +238,15 @@ impl MessageHandler {
             volume: voice_settings.volume,
         });
         let turn = context.turn;
-        let acceptance = AcceptanceContext {
+        let mut acceptance = AcceptanceContext {
+            retrieved_facts: Vec::new(),
             anchor: context.anchor,
             intent: context.focus.intent,
             state_revision: context.state.revision,
             turn: context.turn,
             game: context.game_key,
             game_guard: context.game_guard,
-            memory_capacity: settings.values.memory.eviction_limit(),
+            memory_capacity: settings.values.memory.eviction_policy(),
             require_exact_timeline_prefix: settings.values.history_generation.mode
                 != HistoryGenerationMode::Off || settings.values.history_generation.limit_without_retrieval,
         };
@@ -586,6 +587,9 @@ impl MessageHandler {
                 context.view.restrict_images(|message| {
                     super::image_access::allowed(&settings.values.capture, current_capture.as_ref(), message)
                 });
+                if profile.knowledge_enabled && history_policy.mode != HistoryGenerationMode::Off {
+                    acceptance.retrieved_facts = reservation.retrieved_facts(&context.memories);
+                }
                 let active_memory = if profile.knowledge_enabled {
                     reservation.fill(&context.memories, settings.values.memory)
                 } else {

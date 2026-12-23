@@ -3502,6 +3502,10 @@
     "source": "Лимит активных воспоминаний",
     "translation": "Active memory limit"
   },
+  "rune.memory.use-retrieval": {
+    "source": "При равном приоритете дольше хранить найденное через RAG",
+    "translation": "Keep memories found by RAG longer when priorities are equal"
+  },
   "rune.memory.profile-forget": {
     "source": "Забывать при добавлении новых воспоминаний",
     "translation": "Forget older memories when adding new ones"

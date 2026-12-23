@@ -114,6 +114,7 @@ async fn b83_foreign_knowledge_change_rejects_post_dispatch_acceptance(
         game_guard: context.game_guard,
         require_exact_timeline_prefix: false,
         memory_capacity: None,
+        retrieved_facts: Vec::new(),
     };
     let mut structured = crate::generation::StructuredResponse::spoken("post-dispatch response");
     structured.attitude_change = 4.0;

@@ -382,8 +382,15 @@ pub enum MemoryChange {
     },
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EvictionPolicy {
+    pub limit: u16,
+    pub use_retrieval: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CharacterMemories {
+    retrieved: BTreeSet<MemoryId>,
     records: BTreeMap<MemoryId, MemoryRecord>,
     revision_counter: u64,
     creation_order: BTreeMap<MemoryId, u64>,
@@ -393,6 +400,12 @@ pub struct CharacterMemories {
 }
 
 impl CharacterMemories {
+    pub(crate) fn mark_retrieved(&mut self, id: MemoryId) -> bool {
+        self.records.get(&id).is_some_and(|r| {
+            r.kind == MemoryKind::Fact && r.state == MemoryState::Active
+        }) && self.retrieved.insert(id)
+    }
+
     pub(crate) fn ensure_unique(&self) -> Result<(), &'static str> {
         let mut facts = BTreeSet::new();
         let mut rag_only = BTreeSet::new();
@@ -648,6 +661,7 @@ impl CharacterMemories {
                 }
                 self.records.remove(id);
                 self.creation_order.remove(id);
+                self.retrieved.remove(id);
                 self.revisions.remove(id);
                 self.extracted.remove(id);
             }
@@ -698,16 +712,17 @@ impl CharacterMemories {
     pub(crate) fn resolve_model(
         &self,
         commands: &[MemoryCommand],
-        capacity: Option<u16>,
+        capacity: Option<EvictionPolicy>,
     ) -> Result<Vec<MemoryChange>, &'static str> {
         self.resolve_batch(commands, None, capacity)
     }
 
     fn reserve_fact_slot(
         &mut self,
-        limit: usize,
+        policy: EvictionPolicy,
         changes: &mut Vec<MemoryChange>,
     ) -> Result<(), &'static str> {
+        let limit = usize::from(policy.limit);
         if !(1..=MAX_ACTIVE_FACTS).contains(&limit) {
             return Err("invalid active memory capacity");
         }
@@ -720,10 +735,13 @@ impl CharacterMemories {
         }
         let mut candidates = active
             .filter(|record| !record.protected && record.priority != MemoryPriority::Critical)
-            .map(|record| (record.priority, self.creation_order[&record.id], record.id))
+            .map(|record| {
+                let useful = policy.use_retrieval && self.retrieved.contains(&record.id);
+                (record.priority, useful, self.creation_order[&record.id], record.id)
+            })
             .collect::<Vec<_>>();
         candidates.sort_unstable();
-        for (_, _, id) in candidates.into_iter().take(needed) {
+        for (_, _, _, id) in candidates.into_iter().take(needed) {
             let mut record = self.records[&id].clone();
             record.state = MemoryState::Forgotten;
             let change = MemoryChange::Upsert(record);
@@ -737,7 +755,7 @@ impl CharacterMemories {
         &self,
         commands: &[MemoryCommand],
         world_start: Option<u64>,
-        capacity: Option<u16>,
+        capacity: Option<EvictionPolicy>,
     ) -> Result<Vec<MemoryChange>, &'static str> {
         let mut next = self.clone();
         let mut changes = Vec::new();
@@ -796,7 +814,7 @@ impl CharacterMemories {
                         continue;
                     }
                     if let Some(limit) = capacity {
-                        next.reserve_fact_slot(limit.into(), &mut changes)?;
+                        next.reserve_fact_slot(limit, &mut changes)?;
                     }
                     let change = MemoryChange::Upsert(MemoryRecord::fact(
                         MemoryId::new(),
@@ -1304,6 +1322,44 @@ mod tests {
         }
     }
 
+    fn capacity(limit: u16) -> Option<EvictionPolicy> {
+        Some(EvictionPolicy { limit, use_retrieval: true })
+    }
+
+    #[test]
+    fn forgetting_uses_retrieval_as_a_binary_tiebreaker_after_priority() {
+        let ids = [9, 3, 5].map(|n| MemoryId(Uuid::from_u128(n)));
+        let mut book = CharacterMemories::default();
+        for (id, name) in ids.into_iter().zip(["a", "b", "c"]) {
+            let item = MemoryRecord::fact(id, MemoryPriority::Normal, name);
+            book.apply_committed(&MemoryChange::Upsert(item)).unwrap();
+        }
+        let victims = |state: &CharacterMemories, use_retrieval| {
+            let add = MemoryCommand::Add { priority: MemoryPriority::Normal, content: "d".into() };
+            let policy = EvictionPolicy { limit: 2, use_retrieval };
+            state.resolve_model(&[add], Some(policy)).unwrap().into_iter()
+                .filter_map(|change| match change {
+                    MemoryChange::Upsert(r) if r.state == MemoryState::Forgotten => Some(r.content),
+                    _ => None,
+                }).collect::<Vec<_>>()
+        };
+        assert_eq!(victims(&book, true), ["a", "b"]);
+        for _ in 0..100 {
+            book.mark_retrieved(ids[0]);
+        }
+        assert_eq!(victims(&book, true), ["b", "c"]);
+        assert_eq!(victims(&book, false), ["a", "b"]);
+        let mut lower = book.clone();
+        let mut record = lower.get(ids[0]).unwrap().clone();
+        record.priority = MemoryPriority::Low;
+        lower.apply_committed(&MemoryChange::Upsert(record)).unwrap();
+        assert_eq!(victims(&lower, true), ["a", "b"]);
+        for &id in &ids[1..] {
+            book.mark_retrieved(id);
+        }
+        assert_eq!(victims(&book, true), ["a", "b"]);
+    }
+
     #[test]
     fn model_capacity_is_atomic_and_uses_priority_then_creation_instead_of_uuid() {
         let mut book = CharacterMemories::default();
@@ -1321,11 +1377,11 @@ mod tests {
         book.apply_committed(&MemoryChange::Upsert(edited)).unwrap();
         let add = |content: &str| MemoryCommand::Add { priority: MemoryPriority::Normal, content: content.into() };
         let before = book.clone();
-        assert!(book.resolve_model(&[add("edited")], Some(3)).unwrap().is_empty());
+        assert!(book.resolve_model(&[add("edited")], capacity(3)).unwrap().is_empty());
         assert_eq!(book.resolve_model(&[add("new")], None).unwrap().len(), 1);
-        assert!(book.resolve_model(&[add("new"), add("")], Some(5)).is_err());
+        assert!(book.resolve_model(&[add("new"), add("")], capacity(5)).is_err());
         assert_eq!(book, before);
-        let changes = book.resolve_model(&[add("first"), add("second")], Some(5)).unwrap();
+        let changes = book.resolve_model(&[add("first"), add("second")], capacity(5)).unwrap();
         assert_eq!(changes.len(), 4);
         for change in changes {
             book.apply_committed(&change).unwrap();
@@ -1346,7 +1402,7 @@ mod tests {
         }]);
         let changes = book.resolve_model(&[MemoryCommand::Add {
             priority: MemoryPriority::Normal, content: "fresh".into(),
-        }], Some(1)).unwrap();
+        }], capacity(1)).unwrap();
         assert_eq!(changes.len(), 1);
         book.apply_committed(&changes[0]).unwrap();
         assert_eq!(book.list().len(), 2);

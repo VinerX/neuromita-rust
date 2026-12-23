@@ -110,6 +110,11 @@ fn python_memory_profiles_match_rune_without_activating_forgetting() {
         manual.memory.active_capacity += 1;
         assert_eq!(MemoryProfile::detect(&manual), None);
     }
+    let bytes = source(json!({"MEMORY_FORGET_USE_RETRIEVAL": false}));
+    let preview = PythonSettingsMigration.preview(&bytes, &current).unwrap();
+    let memory = preview.transfer.stored().settings.memory;
+    assert!(!memory.forget_use_retrieval);
+    assert!(!memory.auto_forget);
     for capacity in [0, 257, 65537] {
         let bytes = source(json!({"MEMORY_CAPACITY":capacity, "CHAT_FONT_SIZE":33}));
         let preview = PythonSettingsMigration.preview(&bytes, &current).unwrap();

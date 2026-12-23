@@ -134,6 +134,12 @@ impl MemoryReservation {
         Self { ids, chars: rendered.map_or(0, |text| text.chars().count()) }
     }
 
+    pub(crate) fn retrieved_facts(&self, memories: &[MemoryRecord]) -> Vec<MemoryId> {
+        self.ids.iter().copied().filter(|id| {
+            memories.iter().any(|r| r.id == *id && r.kind == MemoryKind::Fact && r.state == MemoryState::Active)
+        }).collect()
+    }
+
     pub(crate) fn fill(&self, memories: &[MemoryRecord], settings: crate::settings::MemorySettings) -> ActiveMemory {
         active_memory(memories, &self.ids, self.chars, settings)
     }

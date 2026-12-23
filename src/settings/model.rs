@@ -336,6 +336,7 @@ impl MemoryProfile {
 pub struct MemorySettings {
     pub active_capacity: u16,
     pub auto_forget: bool,
+    pub forget_use_retrieval: bool,
     pub prompt_fact_limit: u16,
     pub prompt_char_limit: u32,
     pub model_add_dedup_enabled: bool,
@@ -347,6 +348,7 @@ impl Default for MemorySettings {
         Self {
             active_capacity: 50,
             auto_forget: false,
+            forget_use_retrieval: true,
             prompt_fact_limit: Self::SHORTLIST,
             prompt_char_limit: Self::SHORTLIST_CHARS,
             model_add_dedup_enabled: false,
@@ -357,8 +359,11 @@ impl Default for MemorySettings {
 
 impl MemorySettings {
     pub const CAPACITY_RANGE: std::ops::RangeInclusive<u16> = 1..=crate::memory::MAX_ACTIVE_FACTS as u16;
-    pub fn eviction_limit(self) -> Option<u16> {
-        self.auto_forget.then_some(self.active_capacity)
+    pub(crate) fn eviction_policy(self) -> Option<crate::memory::EvictionPolicy> {
+        self.auto_forget.then_some(crate::memory::EvictionPolicy {
+            limit: self.active_capacity,
+            use_retrieval: self.forget_use_retrieval,
+        })
     }
 
     pub const SHORTLIST: u16 = 12;

@@ -195,6 +195,9 @@ impl PythonSettingsMigration {
                         tts.telegram_interval_seconds = seconds as u16;
                     }
                 }
+                "MEMORY_FORGET_USE_RETRIEVAL" => {
+                    proposed.settings.memory.forget_use_retrieval = python_bool(key, value)?;
+                }
                 "MEMORY_CAPACITY" => {
                     let Some(n) = python_u64(value, key, "expected whole count").ok()
                         .and_then(|n| u16::try_from(n).ok())

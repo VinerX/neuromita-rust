@@ -2893,7 +2893,7 @@ impl SessionTimeline {
         &mut self,
         reply: GeneratedReply,
     ) -> Result<EventId, domain::TimelineError> {
-        self.append_reply_tracked(reply, None)
+        self.append_reply_tracked(reply, None, &[])
             .map(|accepted| accepted.message)
     }
 
@@ -2901,6 +2901,7 @@ impl SessionTimeline {
         &mut self,
         reply: GeneratedReply,
         game_state: Option<GameCommit>,
+        retrieved_facts: &[domain::MemoryId],
     ) -> Result<AcceptedReplyEvents, domain::TimelineError> {
         let GeneratedReply {
             request,
@@ -3011,7 +3012,10 @@ impl SessionTimeline {
                 event_id: cause,
             });
         }
-        let draft = message.into_draft()?;
+        let mut draft = message.into_draft()?;
+        if !retrieved_facts.is_empty() {
+            draft.payload.insert("retrieved_facts".into(), serde_json::json!(retrieved_facts));
+        }
         let mut drafts = vec![draft];
         let mut changes_memory = false;
         let occurred_at = crate::reminder_contract::UtcInstant::from_unix_micros(

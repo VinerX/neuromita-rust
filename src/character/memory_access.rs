@@ -149,7 +149,7 @@ pub(super) fn edit_memory_with_capacity(
     character: CharacterId,
     expected: &CharacterMemorySnapshot,
     commands: &[MemoryCommand],
-    capacity: Option<u16>,
+    capacity: Option<crate::memory::EvictionPolicy>,
 ) -> Result<MemoryEditResult, TimelineError> {
     apply_memory_batch(timeline, character, expected, commands, MemoryBatch::Edit(capacity))
 }
@@ -171,7 +171,7 @@ pub(super) fn initialize_prompt_memory(
 }
 
 enum MemoryBatch<'a> {
-    Edit(Option<u16>),
+    Edit(Option<crate::memory::EvictionPolicy>),
     Initialize(Option<&'a crate::identity::HardcoreTurnScope>),
 }
 

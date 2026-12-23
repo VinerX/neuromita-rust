@@ -473,6 +473,7 @@ pub(super) enum ModelsEdit {
     },
     MemoryProfile(neuromita::settings::MemoryProfile),
     AutoForget { observed: bool },
+    UseRetrieval { observed: bool },
     MemoryDedup { observed: bool },
     LimitWithoutRetrieval { observed: bool },
     TopicEnabled { observed: bool },
@@ -485,7 +486,7 @@ impl ModelsEdit {
         match self {
             Self::Tools { field: ToolToggle::LoadSkill, .. } | Self::SkillMode { .. } => StandardSurface::Skills,
             Self::Tools { .. } => StandardSurface::Request,
-            Self::MemoryProfile(_) | Self::AutoForget { .. } | Self::MemoryDedup { .. } => StandardSurface::Memory,
+            Self::MemoryProfile(_) | Self::AutoForget { .. } | Self::UseRetrieval { .. } | Self::MemoryDedup { .. } => StandardSurface::Memory,
             Self::LimitWithoutRetrieval { .. } | Self::TopicEnabled { .. } | Self::QueryTailEnabled { .. } | Self::QueryTailRole { .. } => StandardSurface::Rag,
             Self::Reminders(_) => StandardSurface::Reminders,
         }
@@ -500,6 +501,11 @@ impl ModelsEdit {
             },
             Self::MemoryProfile(profile) if neuromita::settings::MemoryProfile::detect(values) != Some(profile) => {
                 Some(Section::MemoryProfile(profile))
+            }
+            Self::UseRetrieval { observed } if observed == values.memory.forget_use_retrieval => {
+                let mut next = values.memory;
+                next.forget_use_retrieval = !observed;
+                Some(Section::Memory(next))
             }
             Self::AutoForget { observed } if observed == values.memory.auto_forget => {
                 let mut next = values.memory;

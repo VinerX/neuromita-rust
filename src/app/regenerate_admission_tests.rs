@@ -2567,6 +2567,7 @@ async fn same_branch_character_handle_acceptance_survives_post_commit_cancel() {
         game_guard: context.game_guard,
         require_exact_timeline_prefix: false,
         memory_capacity: None,
+        retrieved_facts: Vec::new(),
     };
     let mut structured = crate::generation::StructuredResponse::spoken("generated response");
     structured.attitude_change = 3.0;

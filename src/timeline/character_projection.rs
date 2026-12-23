@@ -185,6 +185,18 @@ pub(crate) fn character_memories_at(
         if resets_hardcore_actor(fact, character) {
             book = CharacterMemories::default();
         }
+        // A successful reply owns its retrieval evidence on this branch. Other
+        // observers of the dialogue must never inherit the speaker's accesses.
+        if fact.draft.kind == EventKind::CharacterMessage
+            && fact.draft.actor.as_deref().and_then(CharacterId::parse) == Some(character)
+            && let Some(value) = fact.draft.payload.get("retrieved_facts")
+        {
+            let ids: Vec<crate::memory::MemoryId> = serde_json::from_value(value.clone())
+                .map_err(|_| TimelineError::Invalid("invalid reply memory retrieval"))?;
+            for id in ids {
+                book.mark_retrieved(id);
+            }
+        }
         if fact.draft.kind != EventKind::CharacterMemoryChanged
             || fact
                 .draft

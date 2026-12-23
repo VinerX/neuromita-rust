@@ -81,6 +81,10 @@ CREATE TABLE IF NOT EXISTS timeline_events(
 CREATE INDEX IF NOT EXISTS timeline_regenerate_events_by_request
     ON timeline_events(branch_id, json_extract(fact_json,'$.draft.payload.request_id'), sequence)
     WHERE json_extract(fact_json,'$.draft.payload.request_id') IS NOT NULL;
+CREATE INDEX IF NOT EXISTS timeline_retrieved_facts
+    ON timeline_events(branch_id, json_extract(fact_json,'$.draft.actor'), sequence)
+    WHERE json_extract(fact_json,'$.draft.kind')='CharacterMessage'
+      AND json_type(fact_json,'$.draft.payload.retrieved_facts')='array';
 CREATE INDEX IF NOT EXISTS timeline_context_actor_kind
     ON timeline_events(branch_id, json_extract(fact_json,'$.draft.actor'),
         json_extract(fact_json,'$.draft.kind'), sequence)
@@ -1131,7 +1135,13 @@ impl<'a> IndexedWorld<'a> {
                    AND json_extract(fact_json,'$.draft.kind') IN (
                      'CharacterStateChanged', 'CharacterWorkingStateReplaced',
                      'CharacterMemoryChanged', 'CharacterVariablesChanged',
-                     'GameStateCaptured')",
+                     'GameStateCaptured')
+                 UNION ALL
+                 SELECT fact_json FROM timeline_events INDEXED BY timeline_retrieved_facts
+                 WHERE branch_id=?1 AND sequence<=?2
+                   AND json_extract(fact_json,'$.draft.actor')=?3
+                   AND json_extract(fact_json,'$.draft.kind')='CharacterMessage'
+                   AND json_type(fact_json,'$.draft.payload.retrieved_facts')='array'",
                 &[
                     &branch.0.to_string(),
                     &cutoff.to_string(),

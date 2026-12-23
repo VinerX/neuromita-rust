@@ -111,8 +111,9 @@ pub struct AcceptedResponse {
     pub game_invite: Option<ReactionInvite>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct AcceptanceContext {
+    pub retrieved_facts: Vec<crate::memory::MemoryId>,
     pub anchor: ContextAnchor,
     pub intent: TurnIntent,
     pub state_revision: u64,
@@ -122,7 +123,7 @@ pub(crate) struct AcceptanceContext {
     /// An explicitly opted-in external evidence selection must still have the
     /// exact same authoritative Timeline head when the turn is accepted.
     pub require_exact_timeline_prefix: bool,
-    pub memory_capacity: Option<u16>,
+    pub memory_capacity: Option<crate::memory::EvictionPolicy>,
 }
 
 enum Command {
@@ -163,7 +164,7 @@ enum Command {
         reply: oneshot::Sender<Result<CharacterVariablesSnapshot, CharacterError>>,
     },
     EditMemory {
-        capacity: Option<u16>,
+        capacity: Option<crate::memory::EvictionPolicy>,
         expected: CharacterMemorySnapshot,
         commands: Vec<MemoryCommand>,
         reply: oneshot::Sender<Result<MemoryEditResult, CharacterError>>,
@@ -292,7 +293,7 @@ impl CharacterHandle {
         &self,
         expected: CharacterMemorySnapshot,
         commands: Vec<MemoryCommand>,
-        capacity: Option<u16>,
+        capacity: Option<crate::memory::EvictionPolicy>,
     ) -> Result<MemoryEditResult, CharacterError> {
         let (reply, receive) = oneshot::channel();
         self.commands
@@ -1280,7 +1281,10 @@ impl CharacterHandler {
             stress: self.character.state.stress,
         };
         let mut effects = Vec::with_capacity(proposed.effects().len());
-        let current_memories = current.memories;
+        let mut current_memories = current.memories;
+        let first_hits: Vec<_> = context.retrieved_facts.iter().copied()
+            .filter(|id| current_memories.mark_retrieved(*id))
+            .collect();
         for effect in proposed.effects().iter() {
             match effect {
                 ResponseEffect::DescribeImage(target, text) => {
@@ -1405,6 +1409,7 @@ impl CharacterHandler {
                     state: next_game.clone(),
                     expected_head: current_at.through,
                 }),
+                &first_hits,
             )
             .map_err(|error| match error {
                 crate::timeline::domain::TimelineError::ConcurrentWrite => {
@@ -1789,6 +1794,7 @@ mod turn_tests {
             game_guard: context.game_guard,
             require_exact_timeline_prefix: false,
             memory_capacity: None,
+            retrieved_facts: Vec::new(),
         }
     }
 

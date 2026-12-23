@@ -496,6 +496,8 @@ pub fn models(s:&State,v:&AppSettings,layer:&mut Vec<El>)->El{
             .child(number(s, Number::Capacity, s.t(i18n("rune.memory.profile-capacity", "Лимит активных воспоминаний"))))
             .child(models_toggle(s, "memory-auto-forget", s.t(i18n("rune.memory.profile-forget", "Забывать при добавлении новых воспоминаний")),
                 v.memory.auto_forget, true, ModelsEdit::AutoForget { observed: v.memory.auto_forget }))
+            .child(models_toggle(s, "memory-use-retrieval", s.t(i18n("rune.memory.use-retrieval", "При равном приоритете дольше хранить найденное через RAG")),
+                v.memory.forget_use_retrieval, v.memory.auto_forget, ModelsEdit::UseRetrieval { observed: v.memory.forget_use_retrieval }))
             .child(sk::hint(s.t(i18n("rune.memory.profile-help", "При включении Мита освобождает место для новой записи, начиная с наименее важных и самых старых. Критические и защищённые записи остаются. Забытые можно восстановить."))).wrap())
             .child(number(s, Number::PromptFacts, s.t(i18n("rune.memory.prompt-limit", "Воспоминаний в запросе"))))
             .child(number(s, Number::PromptChars, s.t(i18n("rune.memory.prompt-chars", "Символов на воспоминания"))))
