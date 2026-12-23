@@ -903,6 +903,19 @@ impl CharacterMemories {
                         if previous.protected {
                             return Err("protected memory cannot be re-seeded");
                         }
+                        if previous.kind == MemoryKind::Fact
+                            && previous.state == MemoryState::Forgotten
+                            && next
+                                .records
+                                .values()
+                                .filter(|r| {
+                                    r.kind == MemoryKind::Fact && r.state == MemoryState::Active
+                                })
+                                .count()
+                                >= MAX_ACTIVE_FACTS
+                        {
+                            continue;
+                        }
                         previous.state = MemoryState::Active;
                         previous.priority = *priority;
                         previous.lore_date = lore_date.or(previous.lore_date);

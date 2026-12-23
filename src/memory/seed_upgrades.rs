@@ -119,7 +119,20 @@ impl CharacterMemories {
             for row in catalog {
                 let target = row.replacement.as_deref();
                 if let Some(text) = target {
-                    skip.insert((rag, text));
+                    // Current SEED_MEMORY facts still follow normal initialization after
+                    // capacity eviction. Never revive retired lore or edited records.
+                    let reseed = !rag
+                        && !records.contains_key(&(true, text))
+                        && matches!(records.get(&(false, text)).map(Vec::as_slice),
+                            Some([record]) if record.state == MemoryState::Forgotten
+                                && !record.protected
+                                && record.priority == row.target_priority
+                                && record.entities == row.target_entities()
+                                && record.expires_at_unix_ms.is_none()
+                                && record.lore_date.is_none());
+                    if !reseed {
+                        skip.insert((rag, text));
+                    }
                 }
                 let Some([old]) = records.get(&(rag, row.content.as_str())).map(Vec::as_slice)
                 else {
@@ -252,6 +265,53 @@ mod tests {
                 assert_eq!(current.state, MemoryState::Forgotten);
             }
         }
+        assert!(book.resolve_prompt(&commands, None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn current_stock_facts_reseed_after_forgetting_without_reviving_user_edits() {
+        let (_, catalog) = catalogs().into_iter().find(|(rag, _)| !rag).unwrap();
+        let commands: Vec<_> = catalog
+            .iter()
+            .filter_map(|row| {
+                Some(MemoryCommand::SeedFromPrompt {
+                    priority: row.target_priority,
+                    content: row.replacement.clone()?,
+                    entities: row.target_entities().to_vec(),
+                    rag_only: false,
+                    days_before_start: None,
+                })
+            })
+            .collect();
+        let mut book = CharacterMemories::default();
+        for change in book.resolve_prompt(&commands, None).unwrap() {
+            book.apply_committed(&change).unwrap();
+        }
+        let originals = book.list();
+        for (i, mut record) in originals.iter().take(4).cloned().enumerate() {
+            record.state = MemoryState::Forgotten;
+            match i {
+                1 => record.state = MemoryState::Deleted,
+                3 => record.entities.push("custom".into()),
+                _ => {}
+            }
+            book.apply_committed(&MemoryChange::Upsert(record)).unwrap();
+        }
+        book.apply_committed(&MemoryChange::SetProtection {
+            id: originals[2].id,
+            protected: true,
+        })
+        .unwrap();
+        let mut full = book.clone();
+        for n in full.list().len()..MAX_ACTIVE_FACTS {
+            let item =
+                MemoryRecord::fact(MemoryId::new(), MemoryPriority::High, format!("item {n}"));
+            full.apply_committed(&MemoryChange::Upsert(item)).unwrap();
+        }
+        assert!(full.resolve_prompt(&commands, None).unwrap().is_empty());
+        let changes = book.resolve_prompt(&commands, None).unwrap();
+        assert_eq!(changes, [MemoryChange::Upsert(originals[0].clone())]);
+        book.apply_committed(&changes[0]).unwrap();
         assert!(book.resolve_prompt(&commands, None).unwrap().is_empty());
     }
 
