@@ -408,6 +408,7 @@ fn ranked_message_history_residency_profile() {
     use std::hint::black_box;
     fn row(i:usize)->Arc<ProjectedMessage> {
         Arc::new(ProjectedMessage {
+            diagnostic_request_id:None,
             event_id:EventId(uuid::Uuid::from_u128(i as u128+1)),request_id:None,
             kind:EventKind::PlayerMessage,message_id:i.to_string(),external_message_id:None,
             sequence:i as u64*3+1,learned_at:0,occurred_at_unix_ms:0,role:MessageRole::User,

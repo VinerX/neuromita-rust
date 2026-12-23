@@ -127,6 +127,7 @@ async fn transient_roster_intersection_matches_full_views_through_mutations_and_
 fn standalone_ranked_snapshot_retains_subjective_order_and_old_versions() {
     use neuromita::timeline::{MessageHistory,EventId,domain::{EventKind,MessageRole,ProjectedMessage}};
     let rows:Vec<_>=[9,2,7,1].into_iter().enumerate().map(|(i,sequence)|Arc::new(ProjectedMessage {
+        diagnostic_request_id:None,
         event_id:EventId(uuid::Uuid::from_u128(i as u128+1)),request_id:None,
         kind:EventKind::PlayerMessage,message_id:i.to_string(),external_message_id:None,
         sequence,learned_at:i as u64,occurred_at_unix_ms:0,role:MessageRole::User,speaker:None,
