@@ -312,3 +312,58 @@ async fn cancelling_stream_discards_partial_and_no_response_is_accepted() {
 async fn total_request_deadline_stops_stalled_stream() {
     run_stream(Some(OpenAiProtocol::Compatible), false, false, false, true).await;
 }
+
+#[tokio::test]
+async fn retry_sleep_respects_cancellation_and_the_original_request_deadline() {
+    use neuromita::settings::{AppSettings, DialogueRetries, SettingsSource};
+    let _guard = APPLICATION.lock().await;
+    for cancel in [true, false] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/", listener.local_addr().unwrap());
+        let deadline = if cancel { 5000 } else { 600 };
+        let template = GeminiTemplate::new(
+            &endpoint, "stream-fixture", "fixture-key",
+            GenerationSettings::new(0.2, 256, Duration::from_millis(deadline)).unwrap(),
+        ).unwrap().with_options(GeminiRequestOptions {
+            stream: true, max_retries: 0, ..Default::default()
+        }).unwrap();
+        let provider = Arc::new(GeminiProvider::new().unwrap()) as Arc<dyn GenerationProvider>;
+        let mut config = ApplicationConfig::minimal(
+            GenerationPreset::new(ProviderTemplate::Gemini(template)),
+            ResponseGenerator::new([provider]).unwrap(), limits(), "127.0.0.1:0".parse().unwrap(),
+        );
+        let mut settings = AppSettings::initial_profile();
+        settings.dialogue.retries = DialogueRetries {
+            attempts: 4, fixed_delay: true, delay_ms: 1500, max_delay_ms: 1500,
+        };
+        config.settings.source = SettingsSource::initial(settings);
+        let app = ApplicationLifecycle::start(config).await.unwrap();
+        let request = app.presenter().conversation.reply(CharacterId::Crazy, "hello".into()).unwrap();
+        let mut updates = request.observe();
+        let (socket, _) = timeout(Duration::from_secs(5), listener.accept()).await.unwrap().unwrap();
+        let mut stream = BufReader::new(socket);
+        read_request(&mut stream).await;
+        stream.get_mut().write_all(
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ).await.unwrap();
+        drop(stream);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(!request.snapshot().state.is_terminal(), "request skipped configured retry wait");
+        if cancel { request.cancel(); }
+        let terminal = timeout(Duration::from_millis(1000), async {
+            while let Some(snapshot) = updates.next().await.unwrap() {
+                assert!(snapshot.streamed_text.is_none() && snapshot.streamed_json.is_none());
+                if snapshot.state.is_terminal() { return snapshot.state.clone(); }
+            }
+            panic!("missing terminal state");
+        }).await.expect("retry delay overran cancellation or the original deadline");
+        match terminal {
+            RequestState::Cancelled if cancel => {}
+            RequestState::Finished(RequestOutcome::TextGenerationFailed(_)) if !cancel => {}
+            other => panic!("unexpected terminal state {other:?}"),
+        }
+        assert!(timeout(Duration::from_millis(1650), listener.accept()).await.is_err(),
+            "a delayed request was sent after the turn ended");
+        app.shutdown().await.unwrap();
+    }
+}

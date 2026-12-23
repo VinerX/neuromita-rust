@@ -79,6 +79,12 @@ fn rune_unity_director_loopback() {
 fn start_loopback(character: neuromita::character::CharacterId)
     -> (Profile, TcpListener, Runtime<State>, mpsc::Receiver<Update>)
 {
+    start_with_retries(character, 0)
+}
+
+fn start_with_retries(character: neuromita::character::CharacterId, retries: u8)
+    -> (Profile, TcpListener, Runtime<State>, mpsc::Receiver<Update>)
+{
     let profile =
         Profile(std::env::temp_dir().join(format!("rune-director-{}", uuid::Uuid::new_v4())));
     std::fs::create_dir(&profile.0).unwrap();
@@ -101,7 +107,7 @@ fn start_loopback(character: neuromita::character::CharacterId)
             .field_mut(Field::Model)
             .replace_text("director-fixture");
         s.api_ui.model_changed();
-        s.api_ui.field_mut(Field::Retries).replace_text("0");
+        s.api_ui.field_mut(Field::Retries).replace_text(&retries.to_string());
         s.api_ui.draft.stream = false;
         s.api_save();
         true
@@ -229,3 +235,5 @@ fn run_retry_loopback(reconnect: bool) {
     }
     panic!("Unity retry timeout, calls={calls} clicked={clicked}");
 }
+
+mod hardcore_outage;

@@ -1,0 +1,165 @@
+use super::*;
+use crate::desktop_common::contracts::GenerationIssue;
+use std::net::TcpStream;
+
+fn id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+struct Client(BufReader<TcpStream>);
+
+impl Client {
+    fn connect(rt: &Runtime<State>) -> Self {
+        let addr = rt.state.runtime.as_ref().unwrap().test_link.get().unwrap();
+        let socket = TcpStream::connect(addr).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        let mut client = Self(BufReader::new(socket));
+        client.send(json!({"action":"hello","client_role":"game"}));
+        client.receive("hello_ack");
+        client
+    }
+
+    fn send(&mut self, frame: Value) {
+        writeln!(self.0.get_mut(), "{frame}").unwrap();
+    }
+
+    fn receive(&mut self, kind: &str) -> Value {
+        loop {
+            let mut line = String::new();
+            assert!(self.0.read_line(&mut line).unwrap() > 0);
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            assert_ne!(frame["type"], "error", "{frame}");
+            if frame["type"] == kind && frame["status"] != "PENDING" {
+                return frame;
+            }
+        }
+    }
+
+    fn command(&mut self, name: &str, mut fields: Value) -> Value {
+        fields["action"] = json!("timeline");
+        fields["protocol_version"] = json!(1);
+        fields["req_id"] = json!(id());
+        fields["command"] = json!(name);
+        self.send(fields);
+        let result = self.receive("timeline_result");
+        assert_eq!(result["ok"], true, "{name} {result}");
+        result["body"].clone()
+    }
+
+    fn start(&mut self) -> Value {
+        let root = self.command("hardcore_readiness", json!({}));
+        let snapshot = || json!({"snapshot_id":id(),"version":1,"sha256":uuid::Uuid::new_v4().simple().to_string().repeat(2),"scene":"KindHouse"});
+        let op = id();
+        let target = self.command("prepare", json!({
+                "kind":"hardcore_new", "operation_id":op, "expected_branch_id":root["active_branch_id"],
+                "snapshot":snapshot(), "initial_world":snapshot()
+            }));
+        for cmd in ["commit", "ack"] {
+            self.command(cmd, json!({"operation_id":op}));
+        }
+        let actor = id();
+        self.command("hardcore_actor_bind", json!({"session_id":target["target_session_id"],
+                "expected_branch_id":target["target_branch_id"], "actor_id":actor, "template_id":"Kind"}));
+        json!({"session_id":target["target_session_id"],"branch_id":target["target_branch_id"],
+                "actor_instance_id":actor,"character_id":"Kind","epoch":0})
+    }
+
+    fn turn(&mut self, owner: &Value, message: &str) {
+        let actor = &owner["actor_instance_id"];
+        self.send(
+            json!({"action":"create_task","req_id":id(),"type":"answer","character":"Kind",
+                "sender":"Player","participants":[],"data":{"message":message},
+                "context":{"exact_gameplay_context":"synthetic room","hardcore_actor_memory":owner,
+                    "dialogue":{"speaker_actor_id":"Player","responder_actor_id":actor,
+                        "participants":[{"actor_id":actor,"character_id":"Kind"}]}}}),
+        );
+    }
+}
+
+fn respond(listener: &TcpListener, marker: &str, success: bool) {
+    let until = Instant::now() + Duration::from_secs(15);
+    let mut socket = loop {
+        match listener.accept() {
+            Ok((s, _)) => break s,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(10))
+            }
+            Err(e) => panic!("missing request {marker}: {e}"),
+        }
+    };
+    let prompt = read_model_request(&mut socket);
+    assert!(
+        prompt.contains(marker),
+        "unexpected generation before {marker}"
+    );
+    let (status, data) = if success {
+        let answer = json!({"segments":[{"text":"RecoveryConfirmed"}]});
+        (
+            "200 OK",
+            json!({"choices":[{"index":0,"message":{"role":"assistant",
+                "content":answer.to_string()},"finish_reason":"stop"}]})
+            .to_string(),
+        )
+    } else {
+        ("503 Service Unavailable", "{}".to_owned())
+    };
+    write!(socket, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}", data.len()).unwrap();
+}
+
+#[test]
+fn hardcore_retry_exhaustion_shows_http_issue_and_reopens_same_branch() {
+    let _exclusive = crate::CORE_TEST_MUTEX.blocking_lock();
+    let (profile, listener, mut rt, rx) =
+        start_with_retries(neuromita::character::CharacterId::Kind, 2);
+    rt.update_if(|s, _| {
+        s.navigate(Page::Sandbox);
+        true
+    });
+    let mut game = Client::connect(&rt);
+    let owner = game.start();
+    game.turn(&owner, "OutageProbe");
+    for _ in 0..3 {
+        respond(&listener, "OutageProbe", false);
+    }
+    let failure = game.receive("task_update");
+    assert_eq!(failure["status"], "FAILED_ON_GENERATION", "{failure}");
+    assert_eq!(failure["body"]["result"]["hardcore_provider_failure"], true);
+    wait_for(&mut rt, &rx, |s| s.generation_error.is_some());
+    let event = rt.state.generation_error.unwrap();
+    assert_eq!(event.issue, Some(GenerationIssue::Http(503)));
+    assert_eq!(event.character, neuromita::character::CharacterId::Kind);
+    rt.frame(0.016);
+    rt.settle_all();
+    rt.frame(0.016);
+    assert!(rt.find("game-generation-status").is_some());
+    assert!(rt.find("game-generation-retry").is_none());
+    Screenshots::new().capture(&mut rt, "hardcore-http-503");
+    drop(game);
+    drop(rt);
+    drop(rx);
+
+    let (mut rt, rx) = open_with_capture(&profile, None);
+    let mut game = Client::connect(&rt);
+    let ready = game.command("hardcore_readiness", json!({}));
+    assert_eq!(ready["active_branch_id"], owner["branch_id"]);
+    assert_eq!(ready["active_session_id"], owner["session_id"]);
+    game.turn(&owner, "RecoveryProbe");
+    respond(&listener, "RecoveryProbe", true);
+    let result = game.receive("task_update");
+    assert_eq!(result["status"], "SUCCESS", "{result}");
+    assert_eq!(result["body"]["data"]["hardcore_actor_memory"], owner);
+    assert!(
+        result["body"]["result"]
+            .to_string()
+            .contains("RecoveryConfirmed")
+    );
+    drop(game);
+    wait_for(&mut rt, &rx, |s| s.games_ui.link_sessions == Some(0));
+    assert!(rt.state.generation_error.is_none());
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}

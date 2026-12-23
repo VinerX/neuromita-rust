@@ -25,6 +25,8 @@ pub use super::contracts::*;
 pub use super::chat_fence;
 
 pub struct DesktopRuntime {
+    #[cfg(test)]
+    pub(crate) test_link: std::sync::Arc<std::sync::OnceLock<String>>,
     pub commands: mpsc::Sender<Command>,
     stop: CancellationToken,
     thread: Option<thread::JoinHandle<()>>,
@@ -34,7 +36,7 @@ impl DesktopRuntime {
     #[cfg(test)]
     pub(crate) fn test_channel() -> (Self, mpsc::Receiver<Command>) {
         let (commands, receive) = mpsc::channel(32);
-        (Self { commands, stop: CancellationToken::new(), thread: None }, receive)
+        (Self { commands, stop: CancellationToken::new(), thread: None, test_link: Default::default() }, receive)
     }
 
     pub fn spawn(
@@ -69,6 +71,10 @@ impl DesktopRuntime {
         let (commands, receive) = mpsc::channel(32);
         let stop = CancellationToken::new();
         let stopped = stop.clone();
+        #[cfg(test)]
+        let test_link = std::sync::Arc::new(std::sync::OnceLock::new());
+        #[cfg(test)]
+        let link_address = test_link.clone();
         let thread = thread::Builder::new()
             .name("neuromita-desktop".into())
             .spawn(move || {
@@ -118,7 +124,9 @@ impl DesktopRuntime {
                     .build()
                 {
                     Ok(runtime) => {
-                        runtime.block_on(run(directory, model, capture, receive, stopped, publish));
+                        runtime.block_on(run(directory, model, capture, receive, stopped, publish,
+                            #[cfg(test)] link_address,
+                        ));
                         tracing::info!(target: "neuromita::diagnostics::desktop", "desktop runtime thread finished");
                     }
                     Err(error) => publish(Update::Error(error.to_string())),
@@ -128,6 +136,8 @@ impl DesktopRuntime {
             commands,
             stop,
             thread: Some(thread),
+            #[cfg(test)]
+            test_link,
         })
     }
 }
@@ -148,6 +158,7 @@ async fn run(
     mut receive: mpsc::Receiver<Command>,
     stop: CancellationToken,
     publish: impl Fn(Update) + Send + Sync,
+    #[cfg(test)] link_address: std::sync::Arc<std::sync::OnceLock<String>>,
 ) {
     tracing::debug!(directory = %directory.display(), "desktop runtime thread started");
     publish(Update::Connecting);
@@ -179,6 +190,7 @@ async fn run(
     };
     #[cfg(test)]
     if let Some(link) = app.game_link() {
+        link_address.set(link.address().to_string()).unwrap();
         eprintln!("Rune test GameLink {}", link.address());
     }
     publish(Update::Connected(app.server().address().to_string()));
