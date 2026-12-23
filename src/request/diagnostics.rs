@@ -555,6 +555,12 @@ pub struct PromptTrace {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HardcoreIdentity {
+    pub actor_instance_id: BoundedText,
+    pub epoch: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContextSummary {
     pub branch_id: Uuid,
     pub through: u64,
@@ -565,6 +571,8 @@ pub struct ContextSummary {
     pub history_selection: Option<crate::knowledge::history_selection::HistorySelection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<crate::timeline::domain::ActorKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardcore: Option<HardcoreIdentity>,
     pub accepted_replies: u64,
 }
 
@@ -777,6 +785,14 @@ impl RequestTrace {
             memory_islands: context.memory_islands.len(),
             history_selection: None,
             owner: Some(context.actor_key()),
+            hardcore: context.runtime_context.as_ref()
+                .and_then(|runtime| runtime.hardcore_scope.as_ref())
+                .map(|scope| HardcoreIdentity {
+                    actor_instance_id: BoundedText::capture(
+                        &mut self.redactor, &scope.actor_instance_id, self.limits.max_text_bytes,
+                    ),
+                    epoch: scope.epoch,
+                }),
             accepted_replies: context.state.accepted_replies,
         });
         let current = context.current_input.as_ref();

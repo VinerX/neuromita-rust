@@ -737,6 +737,15 @@ async fn lost_commit_and_ack_recover_one_run_and_preserve_both_sandbox_houses() 
         .await;
         let catalog = game.ok("catalog", json!({})).await;
         assert_eq!(catalog["branches"].as_array().unwrap().len(), 2);
+        let source = current_branch(&catalog, root);
+        assert_eq!(source["name"], "Основная ветка");
+        assert_eq!(source["session_name"], "Песочница");
+        assert_eq!(source["checkpoints"][0]["label"], "Контрольная точка");
+        let target = current_branch(&catalog, iron);
+        assert_eq!(target["session_name"], "Хардкор");
+        for label in ["Начало прохождения", "Контрольная точка"] {
+            assert!(target["checkpoints"].as_array().unwrap().iter().any(|cp| cp["label"] == label));
+        }
         assert_eq!(
             current_branch(&catalog, iron)["checkpoints"]
                 .as_array()

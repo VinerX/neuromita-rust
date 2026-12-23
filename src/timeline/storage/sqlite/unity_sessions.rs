@@ -825,14 +825,14 @@ fn catalog(connection: &Connection) -> Result<Value, TimelineError> {
         )?;
         let branch_name = names.get(&row[0]).map(String::as_str).unwrap_or_else(|| {
             if branch.parent.is_none() {
-                "РћСЃРЅРѕРІРЅР°СЏ РІРµС‚РєР°"
+                "Основная ветка"
             } else {
-                "РћС‚РІРµС‚РІР»РµРЅРёРµ"
+                "Ответвление"
             }
         });
         let run = hardcore_run(connection, branch.session_id)?;
         let mode = if run.is_some() { "hardcore" } else { "sandbox" };
-        let default_name = if run.is_some() { "РҐР°СЂРґРєРѕСЂ" } else { "РџРµСЃРѕС‡РЅРёС†Р°" };
+        let default_name = if run.is_some() { "Хардкор" } else { "Песочница" };
         let session_name = names
             .get(&branch.session_id.0.to_string())
             .map_or(default_name, String::as_str);
@@ -960,7 +960,7 @@ fn prepare(
     if let Some(name) = request.name.as_deref() {
         validate_name(name)?;
     }
-    let label = request.label.as_deref().unwrap_or("РљРѕРЅС‚СЂРѕР»СЊРЅР°СЏ С‚РѕС‡РєР°");
+    let label = request.label.as_deref().unwrap_or("Контрольная точка");
     let label = validate_name(label)?.to_owned();
     let source = if menu_source == Some("confirmed_menu_archive") {
         let identity = request.source_operation_id.ok_or_else(|| invalid("missing menu archive operation"))?;
@@ -1191,12 +1191,12 @@ fn advance(
                 write_checkpoint(
                     connection,
                     operation.target_branch,
-                    "РќР°С‡Р°Р»Рѕ РІРµС‚РєРё".into(),
+                    "Начало ветки".into(),
                     operation.target.snapshot.clone(),
                     BTreeMap::new(),
                     &format!("unity:target:{identity}"),
                 )?;
-                let name = operation.intent["name"].as_str().unwrap_or("РћС‚РІРµС‚РІР»РµРЅРёРµ");
+                let name = operation.intent["name"].as_str().unwrap_or("Ответвление");
                 set_name(connection, operation.target_branch.0, name)?;
             }
             if matches!(operation.kind, Kind::HardcoreNew | Kind::NewSession) {
@@ -1221,12 +1221,12 @@ fn advance(
                 operation.target = write_checkpoint(
                     connection,
                     operation.target_branch,
-                    if hardcore { "РќР°С‡Р°Р»Рѕ РїСЂРѕС…РѕР¶РґРµРЅРёСЏ" } else { "РќР°С‡Р°Р»Рѕ РІРµС‚РєРё" }.into(),
+                    if hardcore { "Начало прохождения" } else { "Начало ветки" }.into(),
                     operation.target.snapshot.clone(),
                     BTreeMap::new(),
                     &format!("unity:target:{identity}"),
                 )?;
-                let name = operation.intent["name"].as_str().unwrap_or(if hardcore { "РҐР°СЂРґРєРѕСЂ" } else { "РќРѕРІР°СЏ РёСЃС‚РѕСЂРёСЏ" });
+                let name = operation.intent["name"].as_str().unwrap_or(if hardcore { "Хардкор" } else { "Новая история" });
                 set_name(connection, session.0, name)?;
                 set_name(connection, operation.target_branch.0, name)?;
             }

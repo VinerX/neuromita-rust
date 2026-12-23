@@ -46,6 +46,10 @@ async fn followups_retain_only_the_addressed_kind_owners_archive() {
             let summary = game.app.presenter().chat.latest_diagnostic_view(input.character_id)
                 .unwrap().context.unwrap();
             assert_eq!(summary.owner, Some(input.actor_key()));
+            let identity = summary.hardcore.unwrap();
+            assert_eq!(identity.actor_instance_id.text, actor["actor_id"]);
+            assert!(!identity.actor_instance_id.truncated);
+            assert_eq!(identity.epoch, 0);
             let trace = summary.history_selection.unwrap();
             for row in trace.candidates.iter().filter(|row| row.history) {
                 assert_eq!(row.decision == Decision::Included,
@@ -122,6 +126,10 @@ async fn archived_evidence_stays_with_each_kind_owner() {
                 .unwrap().context.unwrap();
             assert_eq!(summary.branch_id, input.view.branch.0);
             assert_eq!(summary.owner, Some(input.actor_key()));
+            let identity = summary.hardcore.unwrap();
+            assert_eq!(identity.actor_instance_id.text, actor["actor_id"]);
+            assert!(!identity.actor_instance_id.truncated);
+            assert_eq!(identity.epoch, 0);
             let trace = summary.history_selection.unwrap();
             use neuromita::knowledge::history_selection::{Decision, Selection};
             assert_eq!(trace.mode, mode);
@@ -151,6 +159,11 @@ async fn archived_evidence_stays_with_each_kind_owner() {
     game.blocked(player(&b, 0, "quartz")).await;
     let request = player(&b, 1, "quartz");
     let (task, call) = game.begin(&request).await;
+    let summary = game.app.presenter().chat.latest_diagnostic_view(call.context.character_id)
+        .unwrap().context.unwrap();
+    let identity = summary.hardcore.unwrap();
+    assert_eq!(identity.actor_instance_id.text, b["actor_id"]);
+    assert_eq!(identity.epoch, 1);
     knowledge(&call, &["quartz"], &["AlphaPrivate", "BetaPrivate"]);
     assert!(call.context.history_window.is_none());
     assert!(call.context.prepared_knowledge.is_none());

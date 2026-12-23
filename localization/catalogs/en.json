@@ -3542,6 +3542,14 @@
     "source": "Ветка",
     "translation": "Branch"
   },
+  "rune.retrieval.owner": {
+    "source": "Владелец памяти",
+    "translation": "Memory owner"
+  },
+  "rune.retrieval.epoch": {
+    "source": "Эпоха памяти",
+    "translation": "Memory epoch"
+  },
   "rune.retrieval.actor": {
     "source": "Экземпляр персонажа",
     "translation": "Character instance"

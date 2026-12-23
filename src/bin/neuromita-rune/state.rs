@@ -2861,6 +2861,37 @@ mod api_acceptance {
 
 
     #[test]
+    #[ignore = "requires a synthetic GameLink RequestContexts trace and a GPU capture directory"]
+    fn diagnostic_viewer_hardcore_trace() {
+        let _exclusive = crate::CORE_TEST_MUTEX.blocking_lock();
+        let path = std::env::var_os("NEUROMITA_TEST_HARDCORE_TRACE").expect("trace file");
+        let view: neuromita::request::DiagnosticView =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let ctx = view.context.as_ref().unwrap();
+        assert!(ctx.owner.is_some() && ctx.hardcore.is_some());
+        assert!(ctx.history_selection.is_some());
+        let mut state = State::fixture();
+        state.navigate(Page::Sandbox);
+        let ticket = uuid::Uuid::new_v4();
+        state.sandbox_ui.diagnostics.begin(ticket);
+        assert!(state.sandbox_ui.diagnostics.observe(ticket, Some(Arc::new(view))));
+        let mut rt = Runtime::new(state, super::super::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.set_font_families("Segoe UI Variable, Segoe UI, Arial, Arimo, Liberation Sans, Inter", "ui-monospace");
+        rt.add_font(include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
+        rt.frame(0.016);
+        rt.settle_all();
+        rt.frame(0.016);
+        let mut screenshots = Screenshots::new();
+        assert!(screenshots.target.is_some());
+        screenshots.capture(&mut rt, "hardcore-request");
+        tap(&mut rt, "diagnostic-tab-retrieval");
+        assert!(rt.find("diagnostic-retrieval").is_some());
+        screenshots.capture(&mut rt, "hardcore-retrieval");
+        tap(&mut rt, "diagnostic-close");
+        assert!(!rt.state.sandbox_ui.diagnostics.open);
+    }
+
+    #[test]
     fn diagnostic_viewer_renders_groups_and_selected_message() {
         let _exclusive=crate::CORE_TEST_MUTEX.blocking_lock();
         let bounded=|text:&str|serde_json::json!({"text":text,"bytes":text.len(),"truncated":false});

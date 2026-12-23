@@ -117,13 +117,20 @@ fn selection_text(s: &State, trace: &neuromita::knowledge::history_selection::Hi
 pub(super) fn view(s: &State, v: &DiagnosticView, binding: DiagnosticBinding) -> El {
     let mut body=col().key("diagnostic-retrieval").w_full().grow(1.0).min_h(0.0).padding(12.0).gap(10.0)
         .scroll(ScrollSpec::default());
-    if let Some(selection) = v.context.as_ref().and_then(|ctx| ctx.history_selection.as_ref()) {
-        if let Some(ctx) = &v.context && let Some(owner) = ctx.owner {
-            body = body.child(sk::hint(format!("{}  {}\n{}  {}\n{}  {}",
-                s.t(i18n("rune.retrieval.session", "Сессия")), owner.session.0,
-                s.t(i18n("rune.retrieval.branch", "Ветка")), ctx.branch_id,
-                s.t(i18n("rune.retrieval.actor", "Экземпляр персонажа")), owner.actor.0)).wrap());
+    if let Some(ctx) = &v.context && let Some(owner) = ctx.owner {
+        body = body.child(sk::hint(format!("{}  {}\n{}  {}\n{}  {}",
+            s.t(i18n("rune.retrieval.session", "Сессия")), owner.session.0,
+            s.t(i18n("rune.retrieval.branch", "Ветка")), ctx.branch_id,
+            s.t(i18n("rune.retrieval.owner", "Владелец памяти")), owner.actor.0)).wrap());
+        if let Some(identity) = &ctx.hardcore {
+            let id = &identity.actor_instance_id;
+            body = body.child(sk::hint(format!("{}  {}{}\n{}  {}",
+                s.t(i18n("rune.retrieval.actor", "Экземпляр персонажа")), id.text,
+                if id.truncated { "…" } else { "" },
+                s.t(i18n("rune.retrieval.epoch", "Эпоха памяти")), identity.epoch)).wrap());
         }
+    }
+    if let Some(selection) = v.context.as_ref().and_then(|ctx| ctx.history_selection.as_ref()) {
         let (summary, rows) = selection_text(s, selection);
         body = body.child(label(summary, 13.0, 600.0, PURPLE).wrap());
         for ((title, ranks), candidate) in rows.into_iter().zip(&selection.candidates) {
