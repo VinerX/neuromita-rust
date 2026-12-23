@@ -27,9 +27,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: '1.98.1'
-          components: rustfmt
-      - name: Check Rust formatting
-        run: cargo fmt --all -- --check
       - name: Verify backend and asset receipt boundaries
         env:
           CARGO_BUILD_JOBS: '2'

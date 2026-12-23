@@ -6,6 +6,8 @@ on:
 permissions:
   contents: read
 jobs:
+  formatting:
+    uses: ./.github/workflows/rust-format.yml
   windows-gui:
     runs-on: windows-latest
     timeout-minutes: 40
@@ -14,10 +16,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: '1.100.0'
-          components: rustfmt
       - name: Check native GUI notice boundary
         run: cargo check --locked --offline --features rune-ui --bin neuromita
       - name: Check all project targets
         run: cargo check --locked --offline --all-targets
-      - name: Rust formatting
-        run: cargo fmt --all -- --check

@@ -13,6 +13,8 @@ permissions:
   contents: read
 
 jobs:
+  formatting:
+    uses: ./.github/workflows/rust-format.yml
   backend:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -24,11 +26,9 @@ jobs:
           sudo apt-get install -y pkg-config libasound2-dev
       - name: Rust 1.98.1
         run: |
-          rustup toolchain install 1.98.1 --profile minimal --component rustfmt
+          rustup toolchain install 1.98.1 --profile minimal
           rustup default 1.98.1
           rustc --version
-      - name: Format
-        run: cargo fmt --all -- --check
       - name: Check all targets offline
         run: cargo check --locked --offline --all-targets
       - name: Backend regression

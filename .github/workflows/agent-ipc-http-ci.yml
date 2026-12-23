@@ -33,9 +33,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: '1.100.0'
-          components: rustfmt
-      - name: Formatting
-        run: cargo fmt -p neuromita -- --check
       - name: IPC, HTTP and MCP checks
         env:
           CARGO_BUILD_JOBS: '2'

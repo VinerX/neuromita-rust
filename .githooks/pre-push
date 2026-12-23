@@ -1,0 +1,20 @@
+#!/bin/sh
+set -eu
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+    case "$remote_ref" in
+        refs/heads/*) ;;
+        *) continue ;;
+    esac
+    case "$local_sha" in
+        *[!0]*) ;;
+        *) continue ;;
+    esac
+    # Older branches have no formatting policy. Never check an unrelated checkout.
+    git cat-file -e "$local_sha:.githooks/pre-push" 2>/dev/null || continue
+    if ! git diff --quiet "$local_sha" -- Cargo.toml build.rs localization/extract.rs src tests; then
+        echo "Check out the branch being pushed with clean Rust sources before running rustfmt." >&2
+        exit 1
+    fi
+    cargo +1.100.0 fmt --package neuromita -- --check
+done

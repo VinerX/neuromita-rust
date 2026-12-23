@@ -23,9 +23,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: '1.100.0'
-          components: rustfmt
-      - name: Formatting
-        run: cargo fmt --package neuromita -- --check
       - name: TCP conversation acceptance
         env:
           CARGO_BUILD_JOBS: '2'
