@@ -30,7 +30,12 @@ pub(super) struct IndexedSemanticWorker {
 }
 
 impl IndexedSemanticWorker {
-    pub fn new(worker: IndexedWorkerSession, identity: ServiceModel, claim: WorkerClaim, changed: watch::Sender<()>) -> Self {
+    pub fn new(
+        worker: IndexedWorkerSession,
+        identity: ServiceModel,
+        claim: WorkerClaim,
+        changed: watch::Sender<()>,
+    ) -> Self {
         Self {
             observed: watch::channel(Some(worker.snapshot())).0,
             worker: Mutex::new(Some(worker)),
@@ -42,7 +47,12 @@ impl IndexedSemanticWorker {
 
     fn publish(&self, next: Option<NativeModelSnapshot>) {
         if self.observed.send_if_modified(|old| {
-            if *old == next { false } else { *old = next; true }
+            if *old == next {
+                false
+            } else {
+                *old = next;
+                true
+            }
         }) {
             self.changed.send_replace(());
         }

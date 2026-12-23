@@ -336,10 +336,7 @@ async fn complete_minimal_contracts() {
         .react(CharacterId::Crazy, observation, "react to the lamp".into())
         .unwrap();
     let call = next(&mut generations).await;
-    assert!(
-        call.context
-            .view.message_by_event(observation).is_some()
-    );
+    assert!(call.context.view.message_by_event(observation).is_some());
     call.reply.send(Ok(Arc::from("blue lamp"))).unwrap();
     assert!(matches!(
         done(&reaction).await.state,
@@ -351,7 +348,9 @@ async fn complete_minimal_contracts() {
             .context(CharacterId::Crazy, origin)
             .await
             .unwrap()
-            .view.count() == 0
+            .view
+            .count()
+            == 0
     );
     let old = presenter
         .characters
@@ -366,7 +365,9 @@ async fn complete_minimal_contracts() {
             .context(CharacterId::Kind, observed_at)
             .await
             .unwrap()
-            .view.count() == 0
+            .view
+            .count()
+            == 0
     );
 
     assert!(matches!(

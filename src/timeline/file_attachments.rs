@@ -84,7 +84,11 @@ pub(crate) fn prepare_local_file_cancellable(
         }
     }
     fn check(stop: &tokio_util::sync::CancellationToken) -> io::Result<()> {
-        if stop.is_cancelled() { Err(io::Error::other("attachment cancelled")) } else { Ok(()) }
+        if stop.is_cancelled() {
+            Err(io::Error::other("attachment cancelled"))
+        } else {
+            Ok(())
+        }
     }
     check(stop)?;
     let media_type = file_media_type(path);
@@ -120,7 +124,12 @@ pub(crate) fn prepare_local_file_cancellable(
 }
 
 fn open_regular_source(path: &Path) -> Result<File, io::Error> {
-    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "attachment source is not a regular file");
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "attachment source is not a regular file",
+        )
+    };
     if !std::fs::metadata(path)?.is_file() {
         return Err(invalid());
     }
@@ -196,7 +205,8 @@ mod tests {
     #[test]
     fn regular_sources_allow_file_symlinks_but_reject_fifos_and_directories() {
         use std::os::unix::{ffi::OsStrExt, fs::symlink};
-        let root = std::env::temp_dir().join(format!("nm-attachment-kind-{}", uuid::Uuid::new_v4()));
+        let root =
+            std::env::temp_dir().join(format!("nm-attachment-kind-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
         let normal = root.join("regular.txt");
         let linked = root.join("linked.txt");
@@ -210,7 +220,10 @@ mod tests {
         assert!(open_regular_source(&normal).is_ok());
         assert!(open_regular_source(&linked).is_ok());
         for invalid in [&root, &fifo, &linked_fifo] {
-            assert_eq!(open_regular_source(invalid).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(
+                open_regular_source(invalid).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
         }
         std::fs::remove_dir_all(root).unwrap();
     }

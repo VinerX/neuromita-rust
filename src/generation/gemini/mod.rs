@@ -35,7 +35,8 @@ impl GeminiProvider {
     ) -> Result<super::StructuredResponse, GenerationError> {
         let mode = context.response_mode();
         let encoded = wire::encode_observed(&context, &template)?;
-        self.send_encoded(encoded, template, mode, None, context.retries, observer).await
+        self.send_encoded(encoded, template, mode, None, context.retries, observer)
+            .await
     }
 
     async fn send_encoded(
@@ -59,8 +60,12 @@ impl GeminiProvider {
             provider: ProviderKind::Gemini,
             model: template.model().into(),
             endpoint: endpoint.as_str().into(),
-            temperature: encoded.body.generation_config["temperature"].as_f64().map(|v|v as f32),
-            max_output_tokens: encoded.body.generation_config["maxOutputTokens"].as_u64().and_then(|v|u32::try_from(v).ok()),
+            temperature: encoded.body.generation_config["temperature"]
+                .as_f64()
+                .map(|v| v as f32),
+            max_output_tokens: encoded.body.generation_config["maxOutputTokens"]
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok()),
             prompt: encoded.prompt.into(),
             payload_json: if encoded.media_present {
                 "[REDACTED MULTIMODAL ATTACHMENTS]".into()
@@ -70,7 +75,15 @@ impl GeminiProvider {
             captured_at: SystemTime::now(),
         });
         match tokio::time::timeout(template.settings().timeout(), async {
-            let result = if permission.is_none() && mode != ResponseMode::GameMasterObservation && template.options().stream && template.options().parameters.as_ref().is_none_or(|p|p.streaming()) {
+            let result = if permission.is_none()
+                && mode != ResponseMode::GameMasterObservation
+                && template.options().stream
+                && template
+                    .options()
+                    .parameters
+                    .as_ref()
+                    .is_none_or(|p| p.streaming())
+            {
                 let mut parser = wire::StreamParser::default();
                 let streamed = super::http::send_sse(
                     self.client
@@ -142,13 +155,23 @@ impl GenerationProvider for GeminiProvider {
                 return Err(GenerationError::Unavailable(template.kind()));
             };
             super::VirtualPrompt::check_parameters(
-                "gemini", template.model(), template.options().parameters.as_ref(),
+                "gemini",
+                template.model(),
+                template.options().parameters.as_ref(),
             )?;
             let mut encoded = wire::encode_virtual(prompt.messages(), &template)?;
             if let Some(frame) = prompt.frame {
                 encoded.attach_frame(frame)?;
             }
-            self.send_encoded(encoded, template, ResponseMode::Speech, Some(prompt), Default::default(), observer).await
+            self.send_encoded(
+                encoded,
+                template,
+                ResponseMode::Speech,
+                Some(prompt),
+                Default::default(),
+                observer,
+            )
+            .await
         })
     }
 

@@ -92,41 +92,68 @@ async fn native_sandbox_graph_requires_live_topic_across_reselection_and_restart
         let actor = CharacterId::Kind;
         if pass == 0 {
             let owner = CharacterApi::get(actor).unwrap();
-            owner.edit_memories(owner.memories().await.unwrap(), vec![
-                MemoryCommand::Add {
-                    priority: MemoryPriority::High,
-                    content: "Синий камень спрятан в шкатулке".into(),
-                },
-                MemoryCommand::LinkEntities(MemoryRelation {
-                    subject: "Сапфир".into(), predicate: "лежит".into(), object: "Ларец".into(),
-                }),
-            ]).await.unwrap();
+            owner
+                .edit_memories(
+                    owner.memories().await.unwrap(),
+                    vec![
+                        MemoryCommand::Add {
+                            priority: MemoryPriority::High,
+                            content: "Синий камень спрятан в шкатулке".into(),
+                        },
+                        MemoryCommand::LinkEntities(MemoryRelation {
+                            subject: "Сапфир".into(),
+                            predicate: "лежит".into(),
+                            object: "Ларец".into(),
+                        }),
+                    ],
+                )
+                .await
+                .unwrap();
         }
         SettingsApi::edit::<HistoryGenerationSettings>(|s| {
             s.mode = HistoryGenerationMode::Fusion;
             s.active_messages = 32;
-            s.query_tail = Some(HistoryQueryTail { messages: 0, ..Default::default() });
-        }).unwrap();
+            s.query_tail = Some(HistoryQueryTail {
+                messages: 0,
+                ..Default::default()
+            });
+        })
+        .unwrap();
         for (index, (text, expected)) in [
-            ("А потом?", false), ("Где сапфир?", true), ("Расскажи подробнее", true),
-            ("Дальше?", false), ("Напомни, где сапфир?", true),
-        ].into_iter().enumerate() {
+            ("А потом?", false),
+            ("Где сапфир?", true),
+            ("Расскажи подробнее", true),
+            ("Дальше?", false),
+            ("Напомни, где сапфир?", true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             if index == 3 {
                 let current = game.app.timeline_selection();
-                game.app.select_timeline_branch(current.branch_id, current).unwrap();
+                game.app
+                    .select_timeline_branch(current.branch_id, current)
+                    .unwrap();
             }
             let start = Instant::now();
             game.send(json!({
                 "action":"create_task","req_id":Uuid::new_v4(),"type":"answer",
                 "character":"Kind","sender":"Player","participants":["Kind"],
                 "data":{"message":text},"context":{}
-            })).await;
+            }))
+            .await;
             let pending = receive_unity(&mut game.read, "task_update", false).await;
             assert_eq!(pending["status"], "PENDING", "{pending}");
-            let call = tokio::time::timeout(Duration::from_secs(120), game.calls.recv()).await.unwrap().unwrap();
+            let call = tokio::time::timeout(Duration::from_secs(120), game.calls.recv())
+                .await
+                .unwrap()
+                .unwrap();
             let knowledge = call.context.prepared_knowledge.as_deref().unwrap_or("");
             let count = knowledge.matches("Сапфир -> лежит -> Ларец").count();
-            eprintln!("native graph pass={pass} turn={index} links={count} elapsed_ms={}", start.elapsed().as_millis());
+            eprintln!(
+                "native graph pass={pass} turn={index} links={count} elapsed_ms={}",
+                start.elapsed().as_millis()
+            );
             assert_eq!(count, usize::from(expected), "{pass} {index}: {knowledge}");
             if index == 1 {
                 assert!(knowledge.contains("Синий камень"), "{knowledge}");
@@ -156,14 +183,21 @@ async fn native_pair_ready_on_repeated_startup() {
         tokio::time::timeout(Duration::from_secs(120), async {
             loop {
                 let snapshot = runtime.snapshot();
-                let phases = [AiService::Embedding, AiService::Reranker]
-                    .map(|s| snapshot.service(s).phase);
+                let phases =
+                    [AiService::Embedding, AiService::Reranker].map(|s| snapshot.service(s).phase);
                 assert!(!phases.contains(&RuntimePhase::Failed));
-                if phases == [RuntimePhase::ModelReady; 2] { break; }
+                if phases == [RuntimePhase::ModelReady; 2] {
+                    break;
+                }
                 observation.changed().await;
             }
-        }).await.expect("semantic workers did not become ready");
-        eprintln!("native startup pass={pass} connected_ms={connected} ready_ms={}", start.elapsed().as_millis());
+        })
+        .await
+        .expect("semantic workers did not become ready");
+        eprintln!(
+            "native startup pass={pass} connected_ms={connected} ready_ms={}",
+            start.elapsed().as_millis()
+        );
         game.stop().await;
     }
 }
@@ -186,17 +220,28 @@ async fn native_partial_start_releases_sibling_and_recovers_in_place() {
         let mut observation = presenter.ai_runtime.observe();
         loop {
             let status = presenter.ai_runtime.snapshot();
-            if services.iter().all(|&s| status.service(s).phase == RuntimePhase::Failed) {
+            if services
+                .iter()
+                .all(|&s| status.service(s).phase == RuntimePhase::Failed)
+            {
                 let reason = status.service(AiService::Reranker).last_error.unwrap();
                 assert!(reason.contains("not installed"), "{reason}");
                 break;
             }
             observation.changed().await;
         }
-    }).await.expect("partial startup did not report failure");
-    presenter.settings.apply_native_knowledge(
-        presenter.native_hub.as_ref().unwrap(), Some(broken), Some(valid),
-    ).await.unwrap();
+    })
+    .await
+    .expect("partial startup did not report failure");
+    presenter
+        .settings
+        .apply_native_knowledge(
+            presenter.native_hub.as_ref().unwrap(),
+            Some(broken),
+            Some(valid),
+        )
+        .await
+        .unwrap();
     let status = presenter.ai_runtime.refresh_status().await;
     for service in services {
         assert_eq!(status.service(service).phase, RuntimePhase::ModelReady);
@@ -253,27 +298,46 @@ async fn check_private_graph(mut game: Game, mode: HistoryGenerationMode) {
     SettingsApi::edit::<HistoryGenerationSettings>(|s| {
         s.mode = mode;
         s.active_messages = 32;
-        s.query_tail = Some(neuromita::settings::HistoryQueryTail { messages: 0, ..Default::default() });
+        s.query_tail = Some(neuromita::settings::HistoryQueryTail {
+            messages: 0,
+            ..Default::default()
+        });
         s.continuity.enabled = true;
-    }).unwrap();
+    })
+    .unwrap();
     for step in 0..3 {
-        for (actor, stone, other) in [(&a, "Сапфир", "Янтарь"), (&b, "Янтарь", "Сапфир")] {
+        for (actor, stone, other) in [(&a, "Сапфир", "Янтарь"), (&b, "Янтарь", "Сапфир")]
+        {
             let question = [stone, "А дальше?", "Поговорим про погоду"][step];
             let request = player(actor, 0, question);
             let start = Instant::now();
             let (pending, call) = private_call(&mut game, &request).await;
             let input = &call.context;
             let evidence = input.prepared_knowledge.as_deref().unwrap_or_default();
-            assert_eq!(evidence.matches(&format!("{stone} -> лежит ->")).count(),
-                usize::from(step != 2), "{step} {stone}: {evidence}");
+            assert_eq!(
+                evidence.matches(&format!("{stone} -> лежит ->")).count(),
+                usize::from(step != 2),
+                "{step} {stone}: {evidence}"
+            );
             assert!(!evidence.contains(&format!("{other} -> лежит ->")));
-            let summary = game.app.presenter().chat.latest_diagnostic_view(input.character_id)
-                .unwrap().context.unwrap();
+            let summary = game
+                .app
+                .presenter()
+                .chat
+                .latest_diagnostic_view(input.character_id)
+                .unwrap()
+                .context
+                .unwrap();
             assert_eq!(summary.owner, Some(input.actor_key()));
             let trace = summary.history_selection.unwrap();
             assert_eq!(trace.native_vectors, mode == HistoryGenerationMode::Fusion);
-            eprintln!("private graph step={step} elapsed_ms={} timing={:?}", start.elapsed().as_millis(), trace.timing);
-            game.finish_turn(&request, &pending["uid"], call, "Хорошо").await;
+            eprintln!(
+                "private graph step={step} elapsed_ms={} timing={:?}",
+                start.elapsed().as_millis(),
+                trace.timing
+            );
+            game.finish_turn(&request, &pending["uid"], call, "Хорошо")
+                .await;
         }
     }
     game.stop().await;
@@ -287,7 +351,9 @@ async fn private_graph_follows_the_addressed_owner() {
     let mut cfg = config(sent);
     cfg.prompts = Some(graph_catalog(&db, false));
     cfg.game_link = Some(GameLinkConfig::new("127.0.0.1:0".parse().unwrap()));
-    cfg.timeline = TimelineConfig::Persistent { database: db.path() };
+    cfg.timeline = TimelineConfig::Persistent {
+        database: db.path(),
+    };
     let game = Game::connect(ApplicationLifecycle::start(cfg).await.unwrap(), calls).await;
     check_private_graph(game, HistoryGenerationMode::Keyword).await;
 }
@@ -354,8 +420,10 @@ async fn native_private_rerank_matches_each_actor_prompt() {
         assert_eq!(trace.outcome, Selection::Selected);
         assert!(trace.native_vectors);
         let t = &trace.timing;
-        let stages = t.model_wait_us.unwrap_or_default() + t.query_us.unwrap()
-            + t.documents_us.unwrap() + t.rerank_us.unwrap();
+        let stages = t.model_wait_us.unwrap_or_default()
+            + t.query_us.unwrap()
+            + t.documents_us.unwrap()
+            + t.rerank_us.unwrap();
         assert!(stages <= t.total_us.unwrap());
         eprintln!("native timing {t:?}");
         assert_eq!(trace.limit, 2);

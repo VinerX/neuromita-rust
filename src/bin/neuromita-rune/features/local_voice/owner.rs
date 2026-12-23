@@ -37,7 +37,9 @@ pub struct VoiceControls {
 }
 
 impl VoiceControls {
-    pub fn epoch(&self) -> VoiceEpoch { VoiceEpoch(self.epoch) }
+    pub fn epoch(&self) -> VoiceEpoch {
+        VoiceEpoch(self.epoch)
+    }
     pub fn retire(&mut self) {
         self.epoch = self.epoch.checked_add(1).expect("voice epoch exhausted");
     }
@@ -45,32 +47,69 @@ impl VoiceControls {
         self.retire();
         self.clear_volume();
     }
-    pub fn volume_draft(&self) -> Option<u8> { self.volume_draft }
-    pub fn clear_volume(&mut self) { self.volume_draft = None; }
+    pub fn volume_draft(&self) -> Option<u8> {
+        self.volume_draft
+    }
+    pub fn clear_volume(&mut self) {
+        self.volume_draft = None;
+    }
 
     pub fn observe(&mut self, previous: Option<&AppSettings>, next: &AppSettings) -> bool {
         let changed = previous.is_none_or(|old| {
-            old.speech.tts != next.speech.tts || old.speech.tts_model != next.speech.tts_model
-                || old.speech.voice_set != next.speech.voice_set || old.voice != next.voice
+            old.speech.tts != next.speech.tts
+                || old.speech.tts_model != next.speech.tts_model
+                || old.speech.voice_set != next.speech.voice_set
+                || old.voice != next.voice
         });
-        if changed { self.reset(); }
+        if changed {
+            self.reset();
+        }
         changed
     }
 
-    pub fn plan_toggle(&self, epoch: VoiceEpoch, settings: &AppSettings, field: Toggle, expected: bool) -> Option<bool> {
-        (self.epoch() == epoch && field.available(settings.speech.tts.backend) && field.value(settings) == expected).then_some(!expected)
+    pub fn plan_toggle(
+        &self,
+        epoch: VoiceEpoch,
+        settings: &AppSettings,
+        field: Toggle,
+        expected: bool,
+    ) -> Option<bool> {
+        (self.epoch() == epoch
+            && field.available(settings.speech.tts.backend)
+            && field.value(settings) == expected)
+            .then_some(!expected)
     }
 
-    pub fn plan_backend(&self, epoch: VoiceEpoch, settings: &AppSettings, backend: TtsBackend) -> Option<TtsBackend> {
+    pub fn plan_backend(
+        &self,
+        epoch: VoiceEpoch,
+        settings: &AppSettings,
+        backend: TtsBackend,
+    ) -> Option<TtsBackend> {
         (self.epoch() == epoch && settings.speech.tts.backend != backend).then_some(backend)
     }
 
-    pub fn volume(&mut self, epoch: VoiceEpoch, settings: &AppSettings, value: f32, done: bool) -> Option<u8> {
-        if self.epoch() != epoch || settings.speech.tts.backend == TtsBackend::Telegram || !value.is_finite() || !(0.0..=100.0).contains(&value) {
+    pub fn volume(
+        &mut self,
+        epoch: VoiceEpoch,
+        settings: &AppSettings,
+        value: f32,
+        done: bool,
+    ) -> Option<u8> {
+        if self.epoch() != epoch
+            || settings.speech.tts.backend == TtsBackend::Telegram
+            || !value.is_finite()
+            || !(0.0..=100.0).contains(&value)
+        {
             return None;
         }
         let value = value.round() as u8;
-        if done { Some(value) } else { self.volume_draft = Some(value); None }
+        if done {
+            Some(value)
+        } else {
+            self.volume_draft = Some(value);
+            None
+        }
     }
 }
 
@@ -84,17 +123,42 @@ mod tests {
         let mut local = AppSettings::initial_profile();
         local.speech.tts.backend = TtsBackend::Local;
         let first = controls.epoch();
-        assert_eq!(controls.plan_toggle(first, &local, Toggle::Preload, local.speech.tts.local_auto_load), Some(!local.speech.tts.local_auto_load));
+        assert_eq!(
+            controls.plan_toggle(
+                first,
+                &local,
+                Toggle::Preload,
+                local.speech.tts.local_auto_load
+            ),
+            Some(!local.speech.tts.local_auto_load)
+        );
         let mut api = local.clone();
         api.speech.tts.backend = TtsBackend::Api;
         controls.observe(Some(&local), &api);
-        assert_eq!(controls.plan_toggle(controls.epoch(), &api, Toggle::Preload, api.speech.tts.local_auto_load), None);
+        assert_eq!(
+            controls.plan_toggle(
+                controls.epoch(),
+                &api,
+                Toggle::Preload,
+                api.speech.tts.local_auto_load
+            ),
+            None
+        );
         controls.observe(Some(&api), &local);
         assert_eq!(controls.plan_backend(first, &local, TtsBackend::Api), None);
-        assert_eq!(controls.plan_toggle(first, &local, Toggle::Enabled, local.speech.tts.enabled), None);
+        assert_eq!(
+            controls.plan_toggle(first, &local, Toggle::Enabled, local.speech.tts.enabled),
+            None
+        );
         let current = controls.epoch();
-        assert_eq!(controls.plan_toggle(current, &local, Toggle::Enabled, !local.speech.tts.enabled), None);
-        assert_eq!(controls.plan_backend(current, &local, TtsBackend::Api), Some(TtsBackend::Api));
+        assert_eq!(
+            controls.plan_toggle(current, &local, Toggle::Enabled, !local.speech.tts.enabled),
+            None
+        );
+        assert_eq!(
+            controls.plan_backend(current, &local, TtsBackend::Api),
+            Some(TtsBackend::Api)
+        );
     }
 
     #[test]
@@ -125,14 +189,23 @@ mod tests {
         let epoch = controls.epoch();
         controls.volume(epoch, &settings, 23.0, false);
         let mut next = settings.clone();
-        next.voice.volume = neuromita::settings::Volume::new(if settings.voice.volume.get() == 24 { 25 } else { 24 }).unwrap();
+        next.voice.volume =
+            neuromita::settings::Volume::new(if settings.voice.volume.get() == 24 {
+                25
+            } else {
+                24
+            })
+            .unwrap();
         assert!(controls.observe(Some(&settings), &next));
         assert_eq!(controls.volume_draft(), None);
         assert_eq!(controls.volume(epoch, &next, 23.0, true), None);
         next.speech.tts.backend = TtsBackend::Telegram;
         let epoch = controls.epoch();
         assert_eq!(controls.volume(epoch, &next, 50.0, true), None);
-        assert_eq!(controls.plan_toggle(epoch, &next, Toggle::Launcher, next.voice.in_launcher), None);
+        assert_eq!(
+            controls.plan_toggle(epoch, &next, Toggle::Launcher, next.voice.in_launcher),
+            None
+        );
         assert_eq!(controls.volume(epoch, &settings, f32::NAN, true), None);
     }
 }

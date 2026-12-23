@@ -241,10 +241,7 @@ mod tests {
     use crate::settings::SpeechModelReference;
 
     fn model(service: AiService, model: SpeechModelReference) -> ServiceModel {
-        ServiceModel {
-            service,
-            model,
-        }
+        ServiceModel { service, model }
     }
 
     #[test]

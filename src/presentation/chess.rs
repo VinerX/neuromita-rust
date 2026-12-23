@@ -32,7 +32,10 @@ impl CharactersPresenter {
         id: CharacterId,
         action: ChessAction,
     ) -> Result<Option<ChessProjection>, CharacterError> {
-        Ok(self.chess_action_with_expectation(id, action, GameExpectation::Any).await?.chess)
+        Ok(self
+            .chess_action_with_expectation(id, action, GameExpectation::Any)
+            .await?
+            .chess)
     }
 
     pub async fn chess_action_at(
@@ -41,7 +44,8 @@ impl CharactersPresenter {
         action: ChessAction,
         expected: GamePosition,
     ) -> Result<GameReceipt, CharacterError> {
-        self.chess_action_with_expectation(id, action, GameExpectation::Position(expected)).await
+        self.chess_action_with_expectation(id, action, GameExpectation::Position(expected))
+            .await
     }
 
     async fn chess_action_with_expectation(
@@ -58,7 +62,7 @@ impl CharactersPresenter {
                     return Err(CharacterError::InvalidGame(GameError::StaleState));
                 }
                 return Ok(receipt);
-            },
+            }
             ChessAction::Start {
                 player_white,
                 difficulty,

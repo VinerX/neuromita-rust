@@ -47,7 +47,8 @@ impl ContextReadVersion {
 #[derive(Clone)]
 pub(super) struct ContextSummary {
     pub state: CharacterState,
-    pub accepted_state_changes: std::sync::Arc<crate::timeline::character_projection::AcceptedStateChanges>,
+    pub accepted_state_changes:
+        std::sync::Arc<crate::timeline::character_projection::AcceptedStateChanges>,
     pub working_state: CharacterWorkingState,
     pub variables: std::collections::BTreeMap<String, serde_json::Value>,
     pub memories: CharacterMemories,
@@ -74,7 +75,8 @@ impl ContextSummary {
         use crate::timeline::character_projection as projection;
         let (game, game_token) = SessionTimeline::game_from_facts(character, at, facts)
             .map_err(TimelineError::Storage)?;
-        let (state, accepted_state_changes) = projection::character_state_projection(facts, character, replies)?;
+        let (state, accepted_state_changes) =
+            projection::character_state_projection(facts, character, replies)?;
         Ok(Self {
             state,
             accepted_state_changes: std::sync::Arc::new(accepted_state_changes),
@@ -147,19 +149,28 @@ impl ContextSummaryCache {
             _ => None,
         };
         let state_after = prior.map_or(0, |entry| entry.prefix.anchor.through);
-        let identity_after = prior.filter(|entry| entry.knowledge_epoch == version.knowledge_epoch)
+        let identity_after = prior
+            .filter(|entry| entry.knowledge_epoch == version.knowledge_epoch)
             .map(|entry| entry.prefix.anchor.through);
         // Complete all fallible reads and state validation before changing a
         // cached fold. Both reads share the same repository snapshot.
         let known = read_known(identity_after.unwrap_or(0))?;
         let (facts, replies) = read_state(state_after)?;
-        let state = crate::timeline::character_projection::advance_character_state(prior.map(|entry| &entry.state), &facts, character, replies)?;
-        let entry = self.conversation.entry(character).or_insert_with(|| ConversationProjection {
-            prefix,
-            knowledge_epoch: version.knowledge_epoch,
-            state: state.clone(),
-            fold: Default::default(),
-        });
+        let state = crate::timeline::character_projection::advance_character_state(
+            prior.map(|entry| &entry.state),
+            &facts,
+            character,
+            replies,
+        )?;
+        let entry = self
+            .conversation
+            .entry(character)
+            .or_insert_with(|| ConversationProjection {
+                prefix,
+                knowledge_epoch: version.knowledge_epoch,
+                state: state.clone(),
+                fold: Default::default(),
+            });
         if identity_after.is_none() {
             entry.fold = Default::default();
         }
@@ -169,7 +180,10 @@ impl ContextSummaryCache {
         entry.prefix = prefix;
         entry.knowledge_epoch = version.knowledge_epoch;
         entry.state = state.clone();
-        Ok(crate::timeline::CharacterConversationView { state, visible_messages: entry.fold.visible().clone() })
+        Ok(crate::timeline::CharacterConversationView {
+            state,
+            visible_messages: entry.fold.visible().clone(),
+        })
     }
 }
 

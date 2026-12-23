@@ -37,11 +37,21 @@ pub use crate::ai_contract::TensorRtRuntime;
 
 impl TensorRtRuntime {
     fn directory(&self, root: &Path) -> Result<PathBuf, NativeHttpsError> {
-        Ok(root.join("tensorrt-rtx").join(self.revision().map_err(|error| match error {
-            crate::ai_contract::TensorRtReferenceError::Invalid(detail) => NativeHttpsError::Invalid(detail),
-            crate::ai_contract::TensorRtReferenceError::Digest(detail) => NativeHttpsError::Registry(super::native_registry::NativeRegistryError::Invalid(detail)),
-            crate::ai_contract::TensorRtReferenceError::Json(error) => NativeHttpsError::Json(error),
-        })?))
+        Ok(root
+            .join("tensorrt-rtx")
+            .join(self.revision().map_err(|error| match error {
+                crate::ai_contract::TensorRtReferenceError::Invalid(detail) => {
+                    NativeHttpsError::Invalid(detail)
+                }
+                crate::ai_contract::TensorRtReferenceError::Digest(detail) => {
+                    NativeHttpsError::Registry(
+                        super::native_registry::NativeRegistryError::Invalid(detail),
+                    )
+                }
+                crate::ai_contract::TensorRtReferenceError::Json(error) => {
+                    NativeHttpsError::Json(error)
+                }
+            })?))
     }
 
     fn verify(&self, directory: &Path) -> Result<(), NativeHttpsError> {

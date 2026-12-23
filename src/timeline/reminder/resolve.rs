@@ -1,6 +1,13 @@
-use std::time::Duration;
-use crate::{identity::CharacterId, reminder_contract::{ReminderRequest, ReminderChange, ReminderError, UtcInstant, TimeZoneId, LocalTimePolicy, ReminderKind, RepeatRule, DueSpec, ReminderToolCommand, ReminderToolReply, UpdateReminder, DeliveryState, parse_friendly_due, parse_structured_due}};
 use super::projection::ReminderProjection;
+use crate::{
+    identity::CharacterId,
+    reminder_contract::{
+        DeliveryState, DueSpec, LocalTimePolicy, ReminderChange, ReminderError, ReminderKind,
+        ReminderRequest, ReminderToolCommand, ReminderToolReply, RepeatRule, TimeZoneId,
+        UpdateReminder, UtcInstant, parse_friendly_due, parse_structured_due,
+    },
+};
+use std::time::Duration;
 
 pub(crate) fn resolve_requests(
     projection: &mut ReminderProjection,

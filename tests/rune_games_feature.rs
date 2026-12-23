@@ -2,32 +2,62 @@
 #[allow(dead_code)]
 #[path = "../src/bin/desktop-common/contracts/game.rs"]
 pub mod game_contract;
-mod desktop_common { pub mod contracts { pub use crate::game_contract as game; } }
+mod desktop_common {
+    pub mod contracts {
+        pub use crate::game_contract as game;
+    }
+}
 #[allow(dead_code)]
 #[path = "../src/bin/neuromita-rune/features/games.rs"]
 mod games;
 
-use std::sync::Arc;
 use game_contract::{Completion, Scope};
 use games::{GameUi, Intent, MutationAction};
-use neuromita::{character::CharacterId, games::{GameId, GamePosition, UserGameCommand, chess::ChessDifficulty}, presentation::{ChessAction, GameSnapshot}, timeline::domain::BranchId};
+use neuromita::{
+    character::CharacterId,
+    games::{GameId, GamePosition, UserGameCommand, chess::ChessDifficulty},
+    presentation::{ChessAction, GameSnapshot},
+    timeline::domain::BranchId,
+};
+use std::sync::Arc;
 use uuid::Uuid;
 
 fn scope(kind: GameId, character: CharacterId) -> Scope {
-    Scope { kind, character, binding: Uuid::new_v4() }
+    Scope {
+        kind,
+        character,
+        binding: Uuid::new_v4(),
+    }
 }
 fn empty() -> Arc<GameSnapshot> {
-    Arc::new(GameSnapshot { position: GamePosition { branch: BranchId::new(), key: None, next_generation: 0, auto_reactions: false }, chess: None, sea_battle: None })
+    Arc::new(GameSnapshot {
+        position: GamePosition {
+            branch: BranchId::new(),
+            key: None,
+            next_generation: 0,
+            auto_reactions: false,
+        },
+        chess: None,
+        sea_battle: None,
+    })
 }
 fn applied(snapshot: &Arc<GameSnapshot>) -> Completion {
-    Completion::Applied { snapshot: snapshot.clone(), warning: None }
+    Completion::Applied {
+        snapshot: snapshot.clone(),
+        warning: None,
+    }
 }
 fn open(ui: &mut GameUi, scope: Scope, snapshot: &Arc<GameSnapshot>) {
     let ticket = Uuid::new_v4();
     ui.opened(scope, ticket, game_contract::WatchOwner::default());
     assert!(ui.complete(scope, ticket, applied(snapshot)));
 }
-fn start() -> Intent { Intent::Chess(ChessAction::Start { player_white: true, difficulty: ChessDifficulty::Medium }) }
+fn start() -> Intent {
+    Intent::Chess(ChessAction::Start {
+        player_white: true,
+        difficulty: ChessDifficulty::Medium,
+    })
+}
 
 #[test]
 fn exact_binding_ticket_and_single_flight() {
@@ -39,7 +69,14 @@ fn exact_binding_ticket_and_single_flight() {
     ui.opened(chess, ticket, game_contract::WatchOwner::default());
     open(&mut ui, sea, &snapshot);
     assert!(!ui.complete(sea, ticket, applied(&snapshot)));
-    assert!(!ui.complete(Scope { character: CharacterId::Kind, ..chess }, ticket, applied(&snapshot)));
+    assert!(!ui.complete(
+        Scope {
+            character: CharacterId::Kind,
+            ..chess
+        },
+        ticket,
+        applied(&snapshot)
+    ));
     assert!(!ui.complete(chess, Uuid::new_v4(), applied(&snapshot)));
     assert!(!ui.observe(chess, snapshot.clone()));
     assert!(ui.plan(GameId::Chess, start(), true).is_none());
@@ -49,17 +86,30 @@ fn exact_binding_ticket_and_single_flight() {
     let mutation = ui.plan(GameId::Chess, start(), true).unwrap();
     assert_eq!(mutation.scope, chess);
     assert_eq!(mutation.at, snapshot.position);
-    assert!(matches!(mutation.action, MutationAction::Chess(ChessAction::Start { .. })));
+    assert!(matches!(
+        mutation.action,
+        MutationAction::Chess(ChessAction::Start { .. })
+    ));
     assert!(!ui.begin(chess, empty().position, ticket));
     let next = Uuid::new_v4();
     assert!(ui.begin(chess, mutation.at, next));
     assert!(!ui.begin(chess, mutation.at, ticket));
     assert!(!ui.observe(chess, empty()));
     let current = empty();
-    assert!(ui.complete(chess, next, Completion::Failed { error: "stale".into(), current: Some(current.clone()) }));
+    assert!(ui.complete(
+        chess,
+        next,
+        Completion::Failed {
+            error: "stale".into(),
+            current: Some(current.clone())
+        }
+    ));
     assert_eq!(ui.window(GameId::Chess).snapshot(), Some(current.as_ref()));
     assert_eq!(ui.window(GameId::Chess).error(), Some("stale"));
-    assert_eq!(ui.window(GameId::SeaBattle).snapshot(), Some(snapshot.as_ref()));
+    assert_eq!(
+        ui.window(GameId::SeaBattle).snapshot(),
+        Some(snapshot.as_ref())
+    );
 }
 
 #[test]
@@ -91,18 +141,35 @@ fn sea_drafts_and_failure_recovery_require_observed_slot() {
     let sea = scope(GameId::SeaBattle, CharacterId::Kind);
     let snapshot = empty();
     open(&mut ui, sea, &snapshot);
-    assert!(ui.plan(GameId::SeaBattle, Intent::Sea(UserGameCommand::Close), true).is_none());
-    assert!(ui.plan(GameId::SeaBattle, Intent::Length(0), true).is_none());
+    assert!(
+        ui.plan(GameId::SeaBattle, Intent::Sea(UserGameCommand::Close), true)
+            .is_none()
+    );
+    assert!(
+        ui.plan(GameId::SeaBattle, Intent::Length(0), true)
+            .is_none()
+    );
     assert_eq!(ui.sea_battle().length, 4);
     assert!(ui.plan(GameId::SeaBattle, Intent::Auto, true).is_none());
     assert!(!ui.sea_battle().auto_reactions);
-    let intent = || Intent::Sea(UserGameCommand::Start { auto_reactions: false });
+    let intent = || {
+        Intent::Sea(UserGameCommand::Start {
+            auto_reactions: false,
+        })
+    };
     assert!(ui.plan(GameId::SeaBattle, intent(), false).is_none());
     let mutation = ui.plan(GameId::SeaBattle, intent(), true).unwrap();
     assert_eq!(mutation.scope, sea);
     let ticket = Uuid::new_v4();
     assert!(ui.begin(sea, mutation.at, ticket));
-    assert!(ui.complete(sea, ticket, Completion::Failed { error: "unavailable".into(), current: None }));
+    assert!(ui.complete(
+        sea,
+        ticket,
+        Completion::Failed {
+            error: "unavailable".into(),
+            current: None
+        }
+    ));
     assert!(ui.plan(GameId::SeaBattle, intent(), true).is_none());
     assert!(ui.observe(sea, snapshot.clone()));
     assert!(!ui.observe(sea, snapshot));

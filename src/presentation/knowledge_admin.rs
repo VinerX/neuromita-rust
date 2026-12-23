@@ -8,7 +8,10 @@ use uuid::Uuid;
 
 use crate::{
     character::CharacterId,
-    knowledge::{actions::MemoryActions, maintenance::{GraphMaintenanceMode, GraphMaintenancePreview}},
+    knowledge::{
+        actions::MemoryActions,
+        maintenance::{GraphMaintenanceMode, GraphMaintenancePreview},
+    },
     memory::MemoryId,
 };
 
@@ -34,10 +37,7 @@ pub struct GraphReview {
 }
 
 impl GraphMaintenancePresenter {
-    pub(crate) fn new(
-        actions: MemoryActions,
-        stop: CancellationToken,
-    ) -> Self {
+    pub(crate) fn new(actions: MemoryActions, stop: CancellationToken) -> Self {
         Self {
             pending: Arc::new(Mutex::new(None)),
             actions,
@@ -61,9 +61,7 @@ impl GraphMaintenancePresenter {
         if self.stop.is_cancelled() {
             return Err("application is stopping".into());
         }
-        if mode == GraphMaintenanceMode::Reindex
-            && !self.reindex_available()?
-        {
+        if mode == GraphMaintenanceMode::Reindex && !self.reindex_available()? {
             return Err("Graph Reindex backend is unavailable".into());
         }
         let as_of_unix_ms = std::time::SystemTime::now()
@@ -72,7 +70,9 @@ impl GraphMaintenancePresenter {
             .as_millis()
             .try_into()
             .unwrap_or(u64::MAX);
-        let plan = self.actions.preview_graph(character, &[memory_id], as_of_unix_ms, mode)
+        let plan = self
+            .actions
+            .preview_graph(character, &[memory_id], as_of_unix_ms, mode)
             .await
             .map_err(|e| e.to_string())?;
         if self.stop.is_cancelled() {
@@ -103,8 +103,11 @@ impl GraphMaintenancePresenter {
                 _ => return Err("Graph preview is missing or belongs to another selection".into()),
             }
         };
-        if self.stop.is_cancelled() { return Err("application is stopping".into()); }
-        self.actions.apply_graph(character, plan, true, &self.stop)
+        if self.stop.is_cancelled() {
+            return Err("application is stopping".into());
+        }
+        self.actions
+            .apply_graph(character, plan, true, &self.stop)
             .await
             .map(|_| ())
             .map_err(|e| e.to_string())

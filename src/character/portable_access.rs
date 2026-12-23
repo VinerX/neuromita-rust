@@ -65,7 +65,8 @@ pub(crate) fn import_portable_snapshot(
         return Err(TimelineError::ConcurrentWrite);
     }
     let (_, _, world) = timeline.selected_world_snapshot()?;
-    let projection = crate::timeline::character_projection::character_memories_at(&world, character)?;
+    let projection =
+        crate::timeline::character_projection::character_memories_at(&world, character)?;
     let memory_changes = projection
         .resolve(memory_commands)
         .map_err(TimelineError::Invalid)?;
@@ -82,7 +83,8 @@ pub(crate) fn import_portable_snapshot(
         }
     }
     if !merged.is_empty() {
-        crate::timeline::character_projection::validate_character_variables(&merged).map_err(TimelineError::Invalid)?;
+        crate::timeline::character_projection::validate_character_variables(&merged)
+            .map_err(TimelineError::Invalid)?;
     }
     if !memory_changes.is_empty() || !additions.is_empty() {
         timeline.append_character_portable_changes(

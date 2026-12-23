@@ -40,9 +40,9 @@ use crate::{
     lifecycle::Lifecycle,
     migration::{MigrationError, StartupMigrationError, StartupMigrations},
     presentation::{
-        speech_capture::SharedSpeechCapture,
         CharactersPresenter, ConnectionsPresenter, ConversationPresenter, GuiPresenter,
         PresenterRunner, PresetsPresenter, ReleasesPresenter, SettingsPresenter,
+        speech_capture::SharedSpeechCapture,
     },
     prompts::PromptCatalog,
     reminders::{ReminderConfig, ReminderService},
@@ -85,7 +85,10 @@ impl PresetRepository for LeasedPresetRepository {
         self.inner.save(value)
     }
 
-    fn save_report(&self, value: &crate::generation::StoredPresets) -> Result<crate::portable::PublicationDurability, PresetCatalogError> {
+    fn save_report(
+        &self,
+        value: &crate::generation::StoredPresets,
+    ) -> Result<crate::portable::PublicationDurability, PresetCatalogError> {
         self.inner.save_report(value)
     }
 }
@@ -597,7 +600,9 @@ impl RequestIngress for TimelineRequestIngress {
             .timeline
             .lock()
             .map_err(|_| SubmitError::TimelineUnavailable)?;
-        timeline.assert_sandbox_write().map_err(|_| SubmitError::StaleTimeline)?;
+        timeline
+            .assert_sandbox_write()
+            .map_err(|_| SubmitError::StaleTimeline)?;
         let selection = timeline.selection();
         let event_id = message.id;
         timeline
@@ -618,7 +623,9 @@ impl RequestIngress for TimelineRequestIngress {
         timeline
             .assert_selection(timeline.selection())
             .map_err(|_| SubmitError::TimelineUnavailable)?;
-        timeline.assert_sandbox_write().map_err(|_| SubmitError::StaleTimeline)?;
+        timeline
+            .assert_sandbox_write()
+            .map_err(|_| SubmitError::StaleTimeline)?;
         timeline
             .publish_player_message(character, input.event_id(), Arc::clone(input.text()))
             .map_err(|_| SubmitError::TimelineUnavailable)?;
@@ -645,7 +652,9 @@ impl RequestIngress for TimelineRequestIngress {
         }) {
             return Err(SubmitError::StaleTimeline);
         }
-        let instance = timeline.for_game_scope(character, scope).map_err(|_| SubmitError::StaleTimeline)?;
+        let instance = timeline
+            .for_game_scope(character, scope)
+            .map_err(|_| SubmitError::StaleTimeline)?;
         let timeline = instance.as_ref().map_or(&*timeline, |(_, scoped)| scoped);
         if let TurnIntent::Reply(_) | TurnIntent::React(_) = intent {
             timeline
@@ -669,23 +678,36 @@ impl RequestIngress for TimelineRequestIngress {
         let expected = ConversationAudience::player_to(character);
         if message.speaker != ConversationSpeaker::Player
             || message.audience.targets != expected.targets
-            || !message.audience.participants.is_superset(&expected.participants)
+            || !message
+                .audience
+                .participants
+                .is_superset(&expected.participants)
             || !message.audience.seen_by.contains(&character)
             || (scope.is_some() && message.audience != expected)
-            || message.request_id.is_some() || message.reply_to.is_some()
+            || message.request_id.is_some()
+            || message.reply_to.is_some()
         {
             return Err(SubmitError::InvalidTargetEvent);
         }
-        let mut timeline = self.timeline.lock().map_err(|_| SubmitError::TimelineUnavailable)?;
+        let mut timeline = self
+            .timeline
+            .lock()
+            .map_err(|_| SubmitError::TimelineUnavailable)?;
         if timeline.selection() != fence.selection || timeline.anchor() != fence.at {
             return Err(SubmitError::StaleTimeline);
         }
-        let mut instance = timeline.for_game_scope(character, scope).map_err(|_| SubmitError::StaleTimeline)?;
-        let timeline = instance.as_mut().map_or(&mut *timeline, |(_, scoped)| scoped);
-        let admission = timeline.admission(character, fence.selection)
+        let mut instance = timeline
+            .for_game_scope(character, scope)
+            .map_err(|_| SubmitError::StaleTimeline)?;
+        let timeline = instance
+            .as_mut()
+            .map_or(&mut *timeline, |(_, scoped)| scoped);
+        let admission = timeline
+            .admission(character, fence.selection)
             .map_err(|_| SubmitError::TimelineUnavailable)?;
         message.request_id = request;
-        timeline.publish_conversation_message(fence.selection, message)
+        timeline
+            .publish_conversation_message(fence.selection, message)
             .map_err(|error| match error {
                 TimelineError::ConcurrentWrite => SubmitError::StaleTimeline,
                 _ => SubmitError::TimelineUnavailable,
@@ -704,7 +726,9 @@ impl RequestIngress for TimelineRequestIngress {
             .timeline
             .lock()
             .map_err(|_| SubmitError::TimelineUnavailable)?;
-        timeline.assert_sandbox_write().map_err(|_| SubmitError::StaleTimeline)?;
+        timeline
+            .assert_sandbox_write()
+            .map_err(|_| SubmitError::StaleTimeline)?;
         if fence.at.branch_id != fence.selection.branch_id.0 {
             return Err(SubmitError::StaleTimeline);
         }
@@ -736,7 +760,9 @@ impl RequestIngress for TimelineRequestIngress {
             .timeline
             .lock()
             .map_err(|_| SubmitError::TimelineUnavailable)?;
-        timeline.assert_sandbox_write().map_err(|_| SubmitError::StaleTimeline)?;
+        timeline
+            .assert_sandbox_write()
+            .map_err(|_| SubmitError::StaleTimeline)?;
         if fence.selection.branch_id.0 != fence.at.branch_id {
             return Err(SubmitError::StaleTimeline);
         }
@@ -781,7 +807,9 @@ impl RequestIngress for TimelineRequestIngress {
 fn personal_store(database: &std::path::Path) -> TimelineConfig {
     let mut path = database.as_os_str().to_owned();
     path.push(".personal.sqlite3");
-    TimelineConfig::Persistent { database: path.into() }
+    TimelineConfig::Persistent {
+        database: path.into(),
+    }
 }
 
 struct ApplicationOwner {
@@ -921,19 +949,27 @@ impl ApplicationLifecycle {
         let settings = SettingsLifecycle::prepare(settings).await?;
         let settings_owner = settings.owner();
         let presets = Arc::new(presets);
-        let updater_root = download_sources_root.as_deref()
-            .map(|root| crate::portable::PortableDataRoot::resolve(Some(root))).transpose()?;
+        let updater_root = download_sources_root
+            .as_deref()
+            .map(|root| crate::portable::PortableDataRoot::resolve(Some(root)))
+            .transpose()?;
         let (download_sources, release_feed) = if let Some(root) = download_sources_root {
-            let sources = tokio::task::spawn_blocking(move || crate::download_sources::DownloadSources::open(&root))
-                .await
-                .map_err(|error| ApplicationError::Task(error.to_string()))?
-                .map_err(|error| SettingsError::Storage(error.to_string()))?;
-            let feed: Arc<dyn crate::releases::ReleaseFeed> = Arc::new(
-                crate::releases::GithubReleaseFeed::new(sources.active().application_repository.clone()),
-            );
+            let sources = tokio::task::spawn_blocking(move || {
+                crate::download_sources::DownloadSources::open(&root)
+            })
+            .await
+            .map_err(|error| ApplicationError::Task(error.to_string()))?
+            .map_err(|error| SettingsError::Storage(error.to_string()))?;
+            let feed: Arc<dyn crate::releases::ReleaseFeed> =
+                Arc::new(crate::releases::GithubReleaseFeed::new(
+                    sources.active().application_repository.clone(),
+                ));
             (sources, feed)
         } else {
-            (crate::download_sources::DownloadSources::default(), release_feed)
+            (
+                crate::download_sources::DownloadSources::default(),
+                release_feed,
+            )
         };
         let ai_hub_native = ai_hub_install_root
             .zip(installation.as_ref())
@@ -949,8 +985,22 @@ impl ApplicationLifecycle {
         let (server_lifecycle, server) = ServerLifecycle::bind(server).await?;
         let game_link = match game_link {
             Some(config) => Some(match profile_beat_cache {
-                Some(cache) if game_beats.is_none() => GameLinkLifecycle::bind_profile_beats(config, cache, Arc::clone(&settings_owner), ai_hub_native.clone()).await?,
-                Some(_) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "conflicting Beat Sync scopes").into()),
+                Some(cache) if game_beats.is_none() => {
+                    GameLinkLifecycle::bind_profile_beats(
+                        config,
+                        cache,
+                        Arc::clone(&settings_owner),
+                        ai_hub_native.clone(),
+                    )
+                    .await?
+                }
+                Some(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "conflicting Beat Sync scopes",
+                    )
+                    .into());
+                }
                 None => GameLinkLifecycle::bind_with_beats(config, game_beats).await?,
             }),
             None => None,
@@ -1019,12 +1069,15 @@ impl ApplicationLifecycle {
                     Arc::clone(&service_workers),
                 )) as Arc<dyn crate::audio::session::SpeechTranscriber>
             });
-        let voice: Arc<dyn VoiceProvider> = Arc::new(RoutedSpeechVoice::new(
-            Arc::clone(&settings_owner),
-            voice,
-            ai_hub_native.clone(),
-            Arc::clone(&service_workers),
-        ).with_runtime(live_speech.as_ref()));
+        let voice: Arc<dyn VoiceProvider> = Arc::new(
+            RoutedSpeechVoice::new(
+                Arc::clone(&settings_owner),
+                voice,
+                ai_hub_native.clone(),
+                Arc::clone(&service_workers),
+            )
+            .with_runtime(live_speech.as_ref()),
+        );
         let remote_voice_admin = remote_voice_store
             .map(|path| {
                 crate::remote_voice::RemoteVoiceAdmin::new(crate::remote_voice::RemoteVoiceStore {
@@ -1090,12 +1143,18 @@ impl ApplicationLifecycle {
         let knowledge = Arc::new(knowledge);
         if let Some(selection) = native_knowledge {
             let native = ai_hub_native.clone();
-            owners.push(knowledge.start_loading(async move {
-                match native {
-                    Some(native) => native.knowledge_retrieval(selection).await,
-                    None => Err(EmbeddingError::Configuration("Native AI Hub unavailable".into())),
-                }
-            }).await);
+            owners.push(
+                knowledge
+                    .start_loading(async move {
+                        match native {
+                            Some(native) => native.knowledge_retrieval(selection).await,
+                            None => Err(EmbeddingError::Configuration(
+                                "Native AI Hub unavailable".into(),
+                            )),
+                        }
+                    })
+                    .await,
+            );
         }
         for id in CharacterId::ALL {
             let (memory_updates, context_updates) = {
@@ -1115,9 +1174,15 @@ impl ApplicationLifecycle {
             )));
         }
         let games = Arc::new(games);
-        let personal_policy = Arc::new(GamePolicy { enabled: false, auto_reactions: false });
+        let personal_policy = Arc::new(GamePolicy {
+            enabled: false,
+            auto_reactions: false,
+        });
         let (personal_characters, personal_owners) = CharacterRegistry::spawn_personal(
-            Arc::clone(&personal_timeline), owners_stop.clone(), limits.character_commands.get(), *personal_policy,
+            Arc::clone(&personal_timeline),
+            owners_stop.clone(),
+            limits.character_commands.get(),
+            *personal_policy,
         );
         owners.extend(personal_owners);
         let mut workers = Vec::new();
@@ -1163,13 +1228,22 @@ impl ApplicationLifecycle {
                     knowledge: Arc::clone(&knowledge),
                     voice: Arc::clone(&voice),
                     admission: Arc::downgrade(&api),
-                    prompt_preparation: crate::request::prompt_preparation::PromptPreparation::new(),
+                    prompt_preparation: crate::request::prompt_preparation::PromptPreparation::new(
+                    ),
                     isolated_history,
-                    finetune: if isolated_history { None } else { finetune.clone() },
+                    finetune: if isolated_history {
+                        None
+                    } else {
+                        finetune.clone()
+                    },
                     selection_updates: selection_updates.clone(),
                     context_updates,
                     games: Arc::clone(games),
-                    assets: if isolated_history { None } else { timeline_assets.clone() },
+                    assets: if isolated_history {
+                        None
+                    } else {
+                        timeline_assets.clone()
+                    },
                     dispatch_fence: Arc::clone(&dispatch_fence),
                 };
                 workers.push(tokio::spawn(
@@ -1180,14 +1254,22 @@ impl ApplicationLifecycle {
         };
         let api = start_chat(&timeline, &characters, registry, &games, false);
         let personal_registry = Arc::new(RequestRegistry::with_archive(
-            limits.discovery_buffer.get(), crate::request::DiagnosticsLimits::default(), None,
+            limits.discovery_buffer.get(),
+            crate::request::DiagnosticsLimits::default(),
+            None,
         ));
         let personal_api = start_chat(
-            &personal_timeline, &personal_characters, personal_registry, &personal_policy, true,
+            &personal_timeline,
+            &personal_characters,
+            personal_registry,
+            &personal_policy,
+            true,
         );
         let (personal_chat, personal_runner) = PresenterRunner::new(
-            Arc::clone(&personal_api), personal_api.registry.observe(),
-            limits.presenter_updates.get(), limits.retained_finished.get(),
+            Arc::clone(&personal_api),
+            personal_api.registry.observe(),
+            limits.presenter_updates.get(),
+            limits.retained_finished.get(),
         );
         owners.push(tokio::spawn(personal_runner.run(owners_stop.clone())));
         let reminders_stop = CancellationToken::new();
@@ -1208,15 +1290,25 @@ impl ApplicationLifecycle {
         );
         let presenter_task = Some(tokio::spawn(runner.run(presenter_stop.clone())));
         let settings_presenter = Arc::new(
-            SettingsPresenter::new(Arc::clone(&settings_owner), Arc::clone(&presets), prompts.clone())
-                .with_knowledge_runtime(Arc::clone(&knowledge)),
+            SettingsPresenter::new(
+                Arc::clone(&settings_owner),
+                Arc::clone(&presets),
+                prompts.clone(),
+            )
+            .with_knowledge_runtime(Arc::clone(&knowledge)),
         );
         let settings_stop = CancellationToken::new();
         let settings_task = Some(tokio::spawn(settings.run(settings_stop.clone())));
         let server_stop = CancellationToken::new();
-        let game_actions = crate::request::GameActions::new(characters.clone(), Arc::clone(&api), Arc::clone(&games));
+        let game_actions = crate::request::GameActions::new(
+            characters.clone(),
+            Arc::clone(&api),
+            Arc::clone(&games),
+        );
         let memory_actions = crate::knowledge::actions::MemoryActions::new(
-            characters.clone(), graph_extractor.as_ref().map(Arc::downgrade), server_stop.clone(),
+            characters.clone(),
+            graph_extractor.as_ref().map(Arc::downgrade),
+            server_stop.clone(),
         );
         let bindings = Arc::new(ApiBindings {
             core_instance_id: id,
@@ -1237,7 +1329,10 @@ impl ApplicationLifecycle {
             live_speech.as_ref().map(Arc::downgrade).unwrap_or_default(),
         );
         let ai_runtime_status = ai_runtime_status.with_native_owner(
-            ai_hub_native.as_ref().map(Arc::downgrade).unwrap_or_default(),
+            ai_hub_native
+                .as_ref()
+                .map(Arc::downgrade)
+                .unwrap_or_default(),
             Arc::downgrade(&knowledge),
         );
         let speech_controller = Arc::new(tokio::sync::Mutex::new(
@@ -1303,8 +1398,9 @@ impl ApplicationLifecycle {
         };
         owner.lease.publish(Arc::clone(&bindings));
         if let Some((lifecycle, _handle)) = game_link {
-            owner.game_link_task = Some(tokio::spawn(
-                lifecycle.run_with_api(owner.server_stop.clone(), Arc::new(crate::game_link::GameLinkServices {
+            owner.game_link_task = Some(tokio::spawn(lifecycle.run_with_api(
+                owner.server_stop.clone(),
+                Arc::new(crate::game_link::GameLinkServices {
                     generator: Arc::clone(&generator),
                     desktop: crate::game_link::desktop::Hub::new(video_capture.clone()),
                     settings: Arc::clone(&bindings.settings),
@@ -1312,12 +1408,17 @@ impl ApplicationLifecycle {
                     timeline_assets: bindings.timeline_assets.clone(),
                     chat: Arc::clone(&bindings.chat),
                     speech_capture: speech_capture.clone(),
-                })),
-            ));
+                }),
+            )));
         }
         let conversation_presenter = ConversationPresenter::new(
             chat.clone(),
-            CharactersPresenter::new(bindings.characters.clone(), Arc::downgrade(&knowledge), owner.server_stop.clone(), settings_presenter.memory.state.clone()),
+            CharactersPresenter::new(
+                bindings.characters.clone(),
+                Arc::downgrade(&knowledge),
+                owner.server_stop.clone(),
+                settings_presenter.memory.state.clone(),
+            ),
             Arc::clone(&timeline),
             Arc::clone(&bindings.settings),
             Arc::clone(&presets),
@@ -1327,15 +1428,18 @@ impl ApplicationLifecycle {
         .with_attachment_store(timeline_assets.clone())
         .with_video_capture(video_capture);
         let presets_presenter = PresetsPresenter::new(Arc::clone(&presets));
-        let graph_presenter =
-            crate::presentation::GraphMaintenancePresenter::new(bindings.memory.clone(), owner.server_stop.clone());
+        let graph_presenter = crate::presentation::GraphMaintenancePresenter::new(
+            bindings.memory.clone(),
+            owner.server_stop.clone(),
+        );
         let guide_persistence = crate::presentation::GuidePersistencePresenter::new();
         let prompt_folder = crate::presentation::PromptFolderPresenter::new(
             prompts.clone(),
             Arc::clone(&settings_presenter),
         );
-        let selection_presenter =
-            std::sync::Arc::new(crate::presentation::ChatSelectionPresenter::new(speech_capture.clone()));
+        let selection_presenter = std::sync::Arc::new(
+            crate::presentation::ChatSelectionPresenter::new(speech_capture.clone()),
+        );
         let speech_chat_presenter = crate::presentation::SpeechChatPresenter::new(
             chat.clone(),
             conversation_presenter.clone(),
@@ -1369,9 +1473,13 @@ impl ApplicationLifecycle {
         let native_hub_presenter = ai_hub_native
             .as_ref()
             .map(|owner| crate::presentation::NativeHubApi::new(Arc::clone(owner)));
-        let updater = updater_root.map(|root| crate::updater::application::ApplicationUpdater::new(
-            root, download_sources.active().application_repository.clone(), stop.child_token(),
-        ));
+        let updater = updater_root.map(|root| {
+            crate::updater::application::ApplicationUpdater::new(
+                root,
+                download_sources.active().application_repository.clone(),
+                stop.child_token(),
+            )
+        });
         owner.updater = updater.clone();
         let presenter = GuiPresenter {
             updater,
@@ -1387,19 +1495,31 @@ impl ApplicationLifecycle {
             releases,
             connections: ConnectionsPresenter::new(server.observe()),
             conversation: conversation_presenter,
-            personal_sandbox: crate::presentation::PersonalSandboxPresenter(ConversationPresenter::new(
-                personal_chat,
-                CharactersPresenter::new(personal_characters, std::sync::Weak::new(), owner.server_stop.clone(), settings_presenter.memory.state.clone()),
-                personal_timeline,
-                Arc::clone(&bindings.settings),
-                Arc::clone(&presets),
-                settings_presenter.voice.volume.clone(),
-                std::sync::Weak::new(),
-            )),
+            personal_sandbox: crate::presentation::PersonalSandboxPresenter(
+                ConversationPresenter::new(
+                    personal_chat,
+                    CharactersPresenter::new(
+                        personal_characters,
+                        std::sync::Weak::new(),
+                        owner.server_stop.clone(),
+                        settings_presenter.memory.state.clone(),
+                    ),
+                    personal_timeline,
+                    Arc::clone(&bindings.settings),
+                    Arc::clone(&presets),
+                    settings_presenter.voice.volume.clone(),
+                    std::sync::Weak::new(),
+                ),
+            ),
             chat,
             settings: Arc::clone(&settings_presenter),
             presets: presets_presenter,
-            characters: CharactersPresenter::new(bindings.characters.clone(), Arc::downgrade(&knowledge), owner.server_stop.clone(), settings_presenter.memory.state.clone()),
+            characters: CharactersPresenter::new(
+                bindings.characters.clone(),
+                Arc::downgrade(&knowledge),
+                owner.server_stop.clone(),
+                settings_presenter.memory.state.clone(),
+            ),
             graph: graph_presenter,
             guide_persistence,
             prompt_folder,
@@ -1424,7 +1544,9 @@ impl ApplicationLifecycle {
         #[cfg(feature = "mcp")]
         let mcp_status = mcp.observe();
         #[cfg(feature = "mcp")]
-        { owner.mcp = Some(mcp); }
+        {
+            owner.mcp = Some(mcp);
+        }
         let stopped = stop.clone();
         let (completed, completion) = oneshot::channel();
         tokio::spawn(async move {
@@ -1540,7 +1662,9 @@ impl ApplicationLifecycle {
         self.speech_capture.transcripts.subscribe()
     }
 
-    pub fn observe_partial_transcripts(&self) -> tokio::sync::watch::Receiver<Option<crate::audio::transcript_bridge::RoutedPartial>> {
+    pub fn observe_partial_transcripts(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<crate::audio::transcript_bridge::RoutedPartial>> {
         self.speech_capture.transcripts.observe_partial()
     }
 
@@ -1576,7 +1700,9 @@ impl ApplicationLifecycle {
         &self.server
     }
     pub fn dataset_administration(&self) -> Option<crate::finetune::DatasetAdministration> {
-        self.finetune.as_ref().map(FineTuneCollector::administration)
+        self.finetune
+            .as_ref()
+            .map(FineTuneCollector::administration)
     }
 
     pub fn finetune(&self) -> Option<&FineTuneCollector> {
@@ -1838,7 +1964,10 @@ impl ApplicationOwner {
                 Err(error) => failure = Some(ApplicationError::Task(error.to_string())),
             }
         }
-        tracing::debug!(elapsed_ms = shutdown_started.elapsed().as_millis() as u64, "server shutdown completed");
+        tracing::debug!(
+            elapsed_ms = shutdown_started.elapsed().as_millis() as u64,
+            "server shutdown completed"
+        );
         // Stop the reminder scheduler before character workers so an in-flight
         // delivery is interrupted with the Shutdown cause and stays pending.
         self.reminders_stop.cancel();
@@ -1853,7 +1982,10 @@ impl ApplicationOwner {
                 failure = Some(ApplicationError::Task(error.to_string()));
             }
         }
-        tracing::debug!(elapsed_ms = shutdown_started.elapsed().as_millis() as u64, "request worker shutdown completed");
+        tracing::debug!(
+            elapsed_ms = shutdown_started.elapsed().as_millis() as u64,
+            "request worker shutdown completed"
+        );
         if let Some(collector) = &self.finetune {
             let status = collector.drain(crate::finetune::DELIVERY_DRAIN, true).await;
             if status.pending > 0 || status.errors > 0 || status.dropped > 0 {
@@ -1896,9 +2028,15 @@ impl ApplicationOwner {
             installation.shutdown();
         }
         if let Some(native) = self.ai_hub_native.take() {
-            tracing::debug!(elapsed_ms = shutdown_started.elapsed().as_millis() as u64, "native worker shutdown started");
+            tracing::debug!(
+                elapsed_ms = shutdown_started.elapsed().as_millis() as u64,
+                "native worker shutdown started"
+            );
             native.shutdown().await;
-            tracing::debug!(elapsed_ms = shutdown_started.elapsed().as_millis() as u64, "native worker shutdown completed");
+            tracing::debug!(
+                elapsed_ms = shutdown_started.elapsed().as_millis() as u64,
+                "native worker shutdown completed"
+            );
         }
         self.settings_stop.cancel();
         if let Some(task) = self.settings_task.take() {
@@ -1908,7 +2046,10 @@ impl ApplicationOwner {
                 Err(error) => failure = Some(ApplicationError::Task(error.to_string())),
             }
         }
-        tracing::debug!(elapsed_ms = shutdown_started.elapsed().as_millis() as u64, "application shutdown completed");
+        tracing::debug!(
+            elapsed_ms = shutdown_started.elapsed().as_millis() as u64,
+            "application shutdown completed"
+        );
         match failure {
             Some(error) => Err(error),
             None => Ok(()),

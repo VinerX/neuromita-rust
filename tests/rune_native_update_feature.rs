@@ -8,12 +8,24 @@ use neuromita::updater::check::{NativeDownloadResult as Download, NativeUpdateRe
 use uuid::Uuid;
 
 fn receipt() -> Download {
-    Download::Verified { tag: "v9.0.0".into(), asset_name: "fixture.zip".into(), sha256: "a".repeat(64), size: 1234, reused: true }
+    Download::Verified {
+        tag: "v9.0.0".into(),
+        asset_name: "fixture.zip".into(),
+        sha256: "a".repeat(64),
+        size: 1234,
+        reused: true,
+    }
 }
 fn downloaded(ui: &mut NativeUpdateUi) {
     let check = Uuid::new_v4();
     assert!(ui.begin_check(check));
-    assert!(ui.observe_checked(check, Ok(Check::Available { tag: "v9.0.0".into(), asset_name: "fixture.zip".into() })));
+    assert!(ui.observe_checked(
+        check,
+        Ok(Check::Available {
+            tag: "v9.0.0".into(),
+            asset_name: "fixture.zip".into()
+        })
+    ));
     let download = Uuid::new_v4();
     assert!(ui.begin_download(download));
     assert!(ui.observe_downloaded(download, Ok(receipt())));
@@ -33,7 +45,13 @@ fn exact_phase_and_single_flight() {
     assert!(!ui.observe_checked(foreign, Ok(Check::NotPublished)));
     assert!(ui.admits(epoch));
     assert_eq!(ui.pending(), Some(Operation::Check(check)));
-    assert!(ui.observe_checked(check, Ok(Check::Available { tag: "v9.0.0".into(), asset_name: "fixture.zip".into() })));
+    assert!(ui.observe_checked(
+        check,
+        Ok(Check::Available {
+            tag: "v9.0.0".into(),
+            asset_name: "fixture.zip".into()
+        })
+    ));
     assert!(!ui.admits(epoch));
     assert!(ui.can_download());
     assert!(!ui.observe_checked(check, Ok(Check::NotPublished)));
@@ -100,7 +118,10 @@ fn admitted_manual_check_satisfies_startup_and_only_matching_results_change_noti
     let foreign = Uuid::new_v4();
     assert!(ui.begin_check(manual));
     assert!(!ui.startup_due());
-    let available = Ok(Check::Available { tag: "v9.0.0".into(), asset_name: "fixture.zip".into() });
+    let available = Ok(Check::Available {
+        tag: "v9.0.0".into(),
+        asset_name: "fixture.zip".into(),
+    });
     assert!(!ui.home_notice_changed(foreign, &available));
     assert!(ui.home_notice_changed(manual, &available));
     assert!(ui.observe_checked(manual, available.clone()));

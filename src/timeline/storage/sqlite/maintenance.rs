@@ -2,7 +2,10 @@ use std::{collections::BTreeSet, path::Path};
 
 use ring::digest::{SHA256, digest};
 
-use super::{Connection, SCHEMA, SCHEMA_VERSION, SqliteTimelineRepository, index_fact, load, revision, storage};
+use super::{
+    Connection, SCHEMA, SCHEMA_VERSION, SqliteTimelineRepository, index_fact, load, revision,
+    storage,
+};
 use crate::timeline::domain::TimelineError;
 
 const MAX_PREVIEW_EVENTS: usize = 100_000;

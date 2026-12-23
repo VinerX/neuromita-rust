@@ -57,7 +57,9 @@ impl CreationOrder {
     ) -> Self {
         match origin {
             Some(source) => Self {
-                millis: source.created.map_or(i64::MIN, |date| date.timestamp_millis()),
+                millis: source
+                    .created
+                    .map_or(i64::MIN, |date| date.timestamp_millis()),
                 row: source.row_id,
                 revision,
             },

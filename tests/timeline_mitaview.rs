@@ -87,7 +87,10 @@ fn run_projection_contract(repo: &mut dyn TimelineRepository) {
     let first = TimelineMessageQueries::capture(repo, branch, CharacterId::Crazy, None).unwrap();
     assert_eq!(first.through, 1);
     assert_eq!(first.count(), 1);
-    assert_eq!(first.message_by_event(secret_id).unwrap().content, "private");
+    assert_eq!(
+        first.message_by_event(secret_id).unwrap().content,
+        "private"
+    );
     assert_eq!(
         first.provider_messages()[0]["content"],
         json!([{"type": "text", "text": "private"}])
@@ -133,8 +136,14 @@ fn run_projection_contract(repo: &mut dyn TimelineRepository) {
     let edited = TimelineMessageQueries::capture(repo, branch, CharacterId::Crazy, None).unwrap();
     assert_eq!(edited.count(), 1);
     assert_eq!(edited.messages()[0].content, "edited");
-    assert_eq!(edited.message_by_event(secret_id).unwrap().content, "edited");
-    assert_eq!(first.message_by_event(secret_id).unwrap().content, "private");
+    assert_eq!(
+        edited.message_by_event(secret_id).unwrap().content,
+        "edited"
+    );
+    assert_eq!(
+        first.message_by_event(secret_id).unwrap().content,
+        "private"
+    );
     assert_eq!(
         edited.provider_messages()[0]["annotation"],
         "after revision"
@@ -179,7 +188,10 @@ fn run_projection_contract(repo: &mut dyn TimelineRepository) {
     let restored = TimelineMessageQueries::capture(repo, branch, CharacterId::Crazy, None).unwrap();
     assert_eq!(restored.count(), 1);
     assert_eq!(restored.messages()[0].content, "edited");
-    assert_eq!(restored.message_by_event(secret_id).unwrap().content, "edited");
+    assert_eq!(
+        restored.message_by_event(secret_id).unwrap().content,
+        "edited"
+    );
 
     let reset = mutation(
         EventKind::CharacterContextReset,

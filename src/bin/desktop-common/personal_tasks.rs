@@ -23,9 +23,18 @@ impl PersonalTasks {
     ) {
         let handle = self.jobs.spawn(async move {
             if matches!(action, PersonalAction::ReadHardcore) {
-                let history = tokio::task::spawn_blocking(move || game.saved_hardcore(ticket.character))
-                    .await.map_err(|error| error.to_string()).and_then(|result| result).map(Box::new);
-                PersonalReceipt { ticket, admitted: false, failure: None, history }
+                let history =
+                    tokio::task::spawn_blocking(move || game.saved_hardcore(ticket.character))
+                        .await
+                        .map_err(|error| error.to_string())
+                        .and_then(|result| result)
+                        .map(Box::new);
+                PersonalReceipt {
+                    ticket,
+                    admitted: false,
+                    failure: None,
+                    history,
+                }
             } else {
                 run(api, speech, ticket, action).await
             }

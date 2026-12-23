@@ -406,7 +406,11 @@ mod tests {
             .post_dsl
             .as_ref()
             .unwrap()
-            .apply(response.segments, response.custom_fields, &prepared.context.variables)
+            .apply(
+                response.segments,
+                response.custom_fields,
+                &prepared.context.variables,
+            )
             .unwrap();
         assert_eq!(applied.variables["Love"], serde_json::json!(9));
         assert_eq!(timeline.lock().unwrap().anchor(), initial_anchor);

@@ -62,7 +62,9 @@ pub(super) fn lexical_ranked_scoped<'a>(
                     || (include_forgotten && record.state == MemoryState::Forgotten))
         })
         .map(|record| {
-            let matches = tokens(&names.document(&record.content, &record.entities)).intersection(&query_tokens).count();
+            let matches = tokens(&names.document(&record.content, &record.entities))
+                .intersection(&query_tokens)
+                .count();
             (record, matches, priority_rank(record.priority))
         })
         .collect();
@@ -105,7 +107,15 @@ pub(super) fn render_ranked_memory_context_scoped<'a>(
     records: impl Iterator<Item = &'a MemoryRecord>,
     include_forgotten: bool,
 ) -> (Option<String>, Vec<crate::timeline::domain::MemoryId>) {
-    render_facts(records, include_forgotten, HEADER, FOOTER, MAX_RETRIEVED_RECORDS, 0, SHORTLIST_CHARS)
+    render_facts(
+        records,
+        include_forgotten,
+        HEADER,
+        FOOTER,
+        MAX_RETRIEVED_RECORDS,
+        0,
+        SHORTLIST_CHARS,
+    )
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -131,16 +141,29 @@ pub(crate) struct MemoryReservation {
 
 impl MemoryReservation {
     pub(super) fn new(ids: Vec<MemoryId>, rendered: Option<&str>) -> Self {
-        Self { ids, chars: rendered.map_or(0, |text| text.chars().count()) }
+        Self {
+            ids,
+            chars: rendered.map_or(0, |text| text.chars().count()),
+        }
     }
 
     pub(crate) fn retrieved_facts(&self, memories: &[MemoryRecord]) -> Vec<MemoryId> {
-        self.ids.iter().copied().filter(|id| {
-            memories.iter().any(|r| r.id == *id && r.kind == MemoryKind::Fact && r.state == MemoryState::Active)
-        }).collect()
+        self.ids
+            .iter()
+            .copied()
+            .filter(|id| {
+                memories.iter().any(|r| {
+                    r.id == *id && r.kind == MemoryKind::Fact && r.state == MemoryState::Active
+                })
+            })
+            .collect()
     }
 
-    pub(crate) fn fill(&self, memories: &[MemoryRecord], settings: crate::settings::MemorySettings) -> ActiveMemory {
+    pub(crate) fn fill(
+        &self,
+        memories: &[MemoryRecord],
+        settings: crate::settings::MemorySettings,
+    ) -> ActiveMemory {
         active_memory(memories, &self.ids, self.chars, settings)
     }
 }
@@ -158,10 +181,12 @@ pub(super) fn active_memory(
     let now = chrono::Utc::now().timestamp_millis() as u64;
     let mut current: Vec<_> = memories
         .iter()
-        .filter(|m| m.kind == MemoryKind::Fact
-            && m.state == MemoryState::Active
-            && m.expires_at_unix_ms.is_none_or(|expires| expires > now)
-            && !selected.contains(&m.id))
+        .filter(|m| {
+            m.kind == MemoryKind::Fact
+                && m.state == MemoryState::Active
+                && m.expires_at_unix_ms.is_none_or(|expires| expires > now)
+                && !selected.contains(&m.id)
+        })
         .collect();
     // Stable sort preserves the captured branch's revision order within each priority.
     current.sort_by_key(|m| std::cmp::Reverse(priority_rank(m.priority)));
@@ -226,9 +251,10 @@ fn render_facts<'a>(
         } else {
             ""
         };
-        let age = record.lore_date.map(|date| {
-            format!(" [{}]", describe_lore_age(date.age_days(now)))
-        }).unwrap_or_default();
+        let age = record
+            .lore_date
+            .map(|date| format!(" [{}]", describe_lore_age(date.age_days(now))))
+            .unwrap_or_default();
         let line = format!(
             "{} ({:?}){}{age}: {}\n",
             record.id.0, record.priority, state, record.content
@@ -315,10 +341,13 @@ impl<'a> RelationSelection<'a> {
         let mut matches = relations
             .iter()
             .filter_map(|relation| {
-                let relation_terms = tokens(&names.document(&format!(
-                    "{} {} {}",
-                    relation.subject, relation.predicate, relation.object
-                ), &[]));
+                let relation_terms = tokens(&names.document(
+                    &format!(
+                        "{} {} {}",
+                        relation.subject, relation.predicate, relation.object
+                    ),
+                    &[],
+                ));
                 let score = query_terms.intersection(&relation_terms).count();
                 (score > 0).then_some((score, relation))
             })
@@ -337,7 +366,10 @@ impl<'a> RelationSelection<'a> {
     }
 
     fn line(relation: &crate::memory::MemoryRelation) -> String {
-        format!("{} -> {} -> {}\n", relation.subject, relation.predicate, relation.object)
+        format!(
+            "{} -> {} -> {}\n",
+            relation.subject, relation.predicate, relation.object
+        )
     }
 
     pub(super) fn include(&mut self, relation: &'a crate::memory::MemoryRelation) -> bool {
@@ -400,7 +432,11 @@ mod tests {
         let short = reserved.fill(&records, legacy);
         assert_eq!(short.text.unwrap().matches(&content).count(), 2);
         assert_eq!(short.overflow.unwrap().omitted.len(), 73);
-        for profile in [MemoryProfile::Optimized, MemoryProfile::Balanced, MemoryProfile::Large] {
+        for profile in [
+            MemoryProfile::Optimized,
+            MemoryProfile::Balanced,
+            MemoryProfile::Large,
+        ] {
             let mut values = AppSettings::initial_profile();
             profile.apply(&mut values);
             let limit = usize::from(values.memory.prompt_fact_limit);
@@ -409,7 +445,10 @@ mod tests {
             assert_eq!(full.text.unwrap().matches(&content).count(), limit);
         }
         for invalid in [5_999, MemorySettings::MAX_PROMPT_CHARS + 1] {
-            let settings = MemorySettings { prompt_char_limit: invalid, ..legacy };
+            let settings = MemorySettings {
+                prompt_char_limit: invalid,
+                ..legacy
+            };
             assert!(settings.validate().is_err());
         }
     }
@@ -424,7 +463,17 @@ mod tests {
         records[3].expires_at_unix_ms = Some(1);
         records[19].priority = MemoryPriority::High;
         let (retrieved, ids) = render_ranked_memory_context(records.iter().take(1));
-        let current = active_memory(&records, &ids, retrieved.as_ref().unwrap().chars().count(), crate::settings::MemorySettings { prompt_fact_limit: 50, ..Default::default() }).text.unwrap();
+        let current = active_memory(
+            &records,
+            &ids,
+            retrieved.as_ref().unwrap().chars().count(),
+            crate::settings::MemorySettings {
+                prompt_fact_limit: 50,
+                ..Default::default()
+            },
+        )
+        .text
+        .unwrap();
         assert_eq!(current.matches("item-").count(), 16);
         assert!(current.find("item-20.").unwrap() < current.find("item-5.").unwrap());
         assert!(current.find("item-5.").unwrap() < current.find("item-6.").unwrap());
@@ -433,10 +482,20 @@ mod tests {
             assert!(!current.contains(&format!("item-{i}.")));
         }
         let full = "x".repeat(SHORTLIST_CHARS);
-        let limited = active_memory(&records, &ids, 0, Default::default()).overflow.unwrap();
+        let limited = active_memory(&records, &ids, 0, Default::default())
+            .overflow
+            .unwrap();
         assert_eq!(limited.limited.len(), 5);
         assert!(limited.omitted.is_empty());
-        let omitted = active_memory(&records, &ids, full.chars().count(), crate::settings::MemorySettings { prompt_fact_limit: 50, ..Default::default() });
+        let omitted = active_memory(
+            &records,
+            &ids,
+            full.chars().count(),
+            crate::settings::MemorySettings {
+                prompt_fact_limit: 50,
+                ..Default::default()
+            },
+        );
         assert!(omitted.text.is_none());
         let budget = omitted.overflow.unwrap();
         assert_eq!(budget.used_chars, SHORTLIST_CHARS);
@@ -452,27 +511,44 @@ mod tests {
             memory(1, MemoryPriority::High, "newer"),
             memory(2, MemoryPriority::High, "edited"),
             memory(3, MemoryPriority::Normal, "normal"),
-        ].map(MemoryChange::Upsert);
+        ]
+        .map(MemoryChange::Upsert);
         let mut state = CharacterMemories::default();
         for change in &changes {
             state.apply_committed(change).unwrap();
         }
-        let text = active_memory(&state.generation_at(0), &[], 0, Default::default()).text.unwrap();
+        let text = active_memory(&state.generation_at(0), &[], 0, Default::default())
+            .text
+            .unwrap();
         assert!(text.find("edited").unwrap() < text.find("newer").unwrap());
         assert!(text.find("newer").unwrap() < text.find("normal").unwrap());
         let mut restored = CharacterMemories::default();
         for change in &changes {
             restored.apply_committed(change).unwrap();
         }
-        assert_eq!(active_memory(&restored.generation_at(0), &[], 0, Default::default()).text.unwrap(), text);
+        assert_eq!(
+            active_memory(&restored.generation_at(0), &[], 0, Default::default())
+                .text
+                .unwrap(),
+            text
+        );
     }
 
     #[test]
     fn lore_age_tracks_offline_time_without_leaking_calendar_dates_or_changing_text() {
         let start = chrono::Utc::now().timestamp_millis() as u64;
-        let date = crate::memory::LoreDate { world_start_unix_ms: start, days_before_start: 180 };
-        assert_eq!(describe_lore_age(date.age_days(start)), "около 6 месяцев назад");
-        assert_eq!(describe_lore_age(date.age_days(start + 90 * 86_400_000)), "около 9 месяцев назад");
+        let date = crate::memory::LoreDate {
+            world_start_unix_ms: start,
+            days_before_start: 180,
+        };
+        assert_eq!(
+            describe_lore_age(date.age_days(start)),
+            "около 6 месяцев назад"
+        );
+        assert_eq!(
+            describe_lore_age(date.age_days(start + 90 * 86_400_000)),
+            "около 9 месяцев назад"
+        );
         assert_eq!(describe_lore_age(540), "около полутора лет назад");
         assert_eq!(describe_lore_age(730), "около 2 лет назад");
         let mut dated = memory(1, MemoryPriority::Normal, "archive");
@@ -485,7 +561,12 @@ mod tests {
         assert!(text.contains("около 6 месяцев назад"));
         assert!(!text.contains(&start.to_string()));
         assert_eq!(dated.content, "archive");
-        assert!(serde_json::to_value(&ordinary).unwrap().get("lore_date").is_none());
+        assert!(
+            serde_json::to_value(&ordinary)
+                .unwrap()
+                .get("lore_date")
+                .is_none()
+        );
     }
 
     #[test]

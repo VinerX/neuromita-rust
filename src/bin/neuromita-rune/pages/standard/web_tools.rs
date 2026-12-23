@@ -1,10 +1,10 @@
-use super::{local, note, sk, State, El, col, row};
-use neuromita::generation::ToolSettings;
+use super::{El, State, col, local, note, row, sk};
 use crate::desktop::standard_state::{WebEditor, WebIntent};
+use neuromita::generation::ToolSettings;
 
-pub(super) fn view(s:&State, tools:&ToolSettings)->El {
-    let read=s.web_read(tools);
-    let binding=read.binding;
+pub(super) fn view(s: &State, tools: &ToolSettings) -> El {
+    let read = s.web_read(tools);
+    let binding = read.binding;
     col().gap(8.0)
         .child(sk::field_row(local(s,"HTTPS endpoint поиска","HTTPS search endpoint"),sk::line_edit_opt(read.endpoint,"web-search-endpoint","HTTPS endpoint","https://search.example.org/search".into(),read.editable,move|s:&mut State|s.web_editor(binding,WebEditor::Endpoint))))
         .child(sk::field_row(local(s,"Разрешённые домены","Allowed domains"),sk::line_edit_opt(read.hosts,"web-reader-hosts","Allowed domains","example.org, docs.example.org".into(),read.editable,move|s:&mut State|s.web_editor(binding,WebEditor::Hosts))))

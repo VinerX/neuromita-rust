@@ -5,7 +5,7 @@ use super::*;
 use crate::{
     game_context::unity_prompt::{has_runtime_events, visible_to},
     generation::ResponseSegment,
-    request::unity_service::{ServiceInput, ServiceContext, observation_request},
+    request::unity_service::{ServiceContext, ServiceInput, observation_request},
     timeline::{ContextAnchor, selection::TimelineTurn},
 };
 use tokio::sync::Mutex as AsyncMutex;
@@ -34,7 +34,10 @@ pub(super) fn prepare(
             has_events: has_runtime_events(task.context.get("runtime_events"), character),
         }
     };
-    let ServiceContext { runtime, instruction } = input.prepare(character, task.game_context(None)?)?;
+    let ServiceContext {
+        runtime,
+        instruction,
+    } = input.prepare(character, task.game_context(None)?)?;
     if observe {
         let permit = observation
             .clone()

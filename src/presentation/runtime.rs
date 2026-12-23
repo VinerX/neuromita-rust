@@ -5,7 +5,10 @@ use std::sync::Weak;
 use tokio::sync::watch;
 
 use crate::{
-    ai_runtime::{AiService, runtime_status::{RuntimePhase, RuntimeSnapshot, ServiceRuntimeStatus}},
+    ai_runtime::{
+        AiService,
+        runtime_status::{RuntimePhase, RuntimeSnapshot, ServiceRuntimeStatus},
+    },
     knowledge::runtime::KnowledgeRuntime,
 };
 
@@ -20,7 +23,9 @@ pub struct RuntimeStatePresenter {
 }
 
 impl RuntimeStatePresenter {
-    pub(crate) fn new(live_speech: Weak<crate::ai_runtime::live_speech::LiveSpeechRuntime>) -> Self {
+    pub(crate) fn new(
+        live_speech: Weak<crate::ai_runtime::live_speech::LiveSpeechRuntime>,
+    ) -> Self {
         Self {
             live_speech,
             startup_failure: None,
@@ -47,7 +52,11 @@ impl RuntimeStatePresenter {
         self
     }
 
-    pub(crate) fn with_native_owner(mut self, native: Weak<crate::ai_runtime::native_service::AiHubNativeService>, knowledge: Weak<KnowledgeRuntime>) -> Self {
+    pub(crate) fn with_native_owner(
+        mut self,
+        native: Weak<crate::ai_runtime::native_service::AiHubNativeService>,
+        knowledge: Weak<KnowledgeRuntime>,
+    ) -> Self {
         self.native = native;
         self.knowledge = knowledge;
         self
@@ -68,12 +77,27 @@ impl RuntimeStatePresenter {
             |runtime| runtime.snapshot(),
         );
         if let Some(native) = self.native.upgrade() {
-            snapshot.services.extend(native.auxiliary_runtime_snapshot().services);
+            snapshot
+                .services
+                .extend(native.auxiliary_runtime_snapshot().services);
         }
-        if let Some((selection, failure)) = self.knowledge.upgrade().and_then(|runtime| runtime.native_failure()) {
+        if let Some((selection, failure)) = self
+            .knowledge
+            .upgrade()
+            .and_then(|runtime| runtime.native_failure())
+        {
             for service in [AiService::Embedding, AiService::Reranker] {
-                if service == AiService::Reranker && selection.reranker.is_none() { continue; }
-                snapshot.services.insert(service, ServiceRuntimeStatus { phase: RuntimePhase::Failed, last_error: Some(failure.clone()), ..Default::default() });
+                if service == AiService::Reranker && selection.reranker.is_none() {
+                    continue;
+                }
+                snapshot.services.insert(
+                    service,
+                    ServiceRuntimeStatus {
+                        phase: RuntimePhase::Failed,
+                        last_error: Some(failure.clone()),
+                        ..Default::default()
+                    },
+                );
             }
         }
         snapshot
@@ -85,8 +109,14 @@ impl RuntimeStatePresenter {
         RuntimeObservation {
             presenter: self.clone(),
             speech: self.live_speech.upgrade().map(|runtime| runtime.observe()),
-            auxiliary: self.native.upgrade().map(|native| native.observe_auxiliary_runtime()),
-            knowledge: self.knowledge.upgrade().map(|runtime| runtime.observe_native_failure()),
+            auxiliary: self
+                .native
+                .upgrade()
+                .map(|native| native.observe_auxiliary_runtime()),
+            knowledge: self
+                .knowledge
+                .upgrade()
+                .map(|runtime| runtime.observe_native_failure()),
             delivered: None,
         }
     }
@@ -160,7 +190,9 @@ impl RuntimeObservation {
     }
 }
 
-async fn owner_changed<T>(receiver: &mut Option<watch::Receiver<T>>) -> Result<(), watch::error::RecvError> {
+async fn owner_changed<T>(
+    receiver: &mut Option<watch::Receiver<T>>,
+) -> Result<(), watch::error::RecvError> {
     match receiver {
         Some(receiver) => receiver.changed().await,
         None => std::future::pending().await,
@@ -170,37 +202,84 @@ async fn owner_changed<T>(receiver: &mut Option<watch::Receiver<T>>) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ai_runtime::{
-        AiService,
-        runtime_status::RuntimePhase,
-    };
+    use crate::ai_runtime::{AiService, runtime_status::RuntimePhase};
 
     #[tokio::test]
     async fn configured_knowledge_failure_is_not_an_active_worker() {
-        use crate::{knowledge::{embedding::EmbeddingError, retrieval_fusion::FusionMode}, settings::{InstalledWorkerReference, NativeKnowledgeSelection}};
+        use crate::{
+            knowledge::{embedding::EmbeddingError, retrieval_fusion::FusionMode},
+            settings::{InstalledWorkerReference, NativeKnowledgeSelection},
+        };
         let root = std::env::temp_dir().join(format!("native-presenter-{}", uuid::Uuid::new_v4()));
         let native = crate::ai_runtime::native_service::AiHubNativeService::new(root.clone());
-        let knowledge = std::sync::Arc::new(KnowledgeRuntime::new(
-            Err(EmbeddingError::Configuration("missing selected embedding".into())),
-            Some(NativeKnowledgeSelection { embedding: InstalledWorkerReference { model_id: "missing".into(), package_id: "semantic".into() }, cache_entries: 128, fusion: FusionMode::VectorOnly, reranker: None }),
-            std::sync::Arc::new(|_,_| Box::pin(async { Err(EmbeddingError::StaleKnowledge) })),
-        ).unwrap());
-        let presenter = RuntimeStatePresenter::new(Weak::new()).with_native_owner(std::sync::Arc::downgrade(&native),std::sync::Arc::downgrade(&knowledge));
+        let knowledge = std::sync::Arc::new(
+            KnowledgeRuntime::new(
+                Err(EmbeddingError::Configuration(
+                    "missing selected embedding".into(),
+                )),
+                Some(NativeKnowledgeSelection {
+                    embedding: InstalledWorkerReference {
+                        model_id: "missing".into(),
+                        package_id: "semantic".into(),
+                    },
+                    cache_entries: 128,
+                    fusion: FusionMode::VectorOnly,
+                    reranker: None,
+                }),
+                std::sync::Arc::new(|_, _| Box::pin(async { Err(EmbeddingError::StaleKnowledge) })),
+            )
+            .unwrap(),
+        );
+        let presenter = RuntimeStatePresenter::new(Weak::new()).with_native_owner(
+            std::sync::Arc::downgrade(&native),
+            std::sync::Arc::downgrade(&knowledge),
+        );
         let snapshot = presenter.refresh_status().await;
-        assert_eq!(snapshot.service(AiService::Embedding).phase, RuntimePhase::Failed);
-        assert!(snapshot.service(AiService::Embedding).last_error.unwrap().contains("missing selected embedding"));
-        assert!(snapshot.service(AiService::Embedding).active_model.is_none());
-        assert_eq!(snapshot.services[&AiService::Reranker].phase, RuntimePhase::Stopped);
+        assert_eq!(
+            snapshot.service(AiService::Embedding).phase,
+            RuntimePhase::Failed
+        );
+        assert!(
+            snapshot
+                .service(AiService::Embedding)
+                .last_error
+                .unwrap()
+                .contains("missing selected embedding")
+        );
+        assert!(
+            snapshot
+                .service(AiService::Embedding)
+                .active_model
+                .is_none()
+        );
+        assert_eq!(
+            snapshot.services[&AiService::Reranker].phase,
+            RuntimePhase::Stopped
+        );
         assert!(!snapshot.services.contains_key(&AiService::Beats));
         let mut observation = presenter.observe();
         assert_eq!(observation.sample(), Some(snapshot.clone()));
         let mut transition = knowledge.transition().await;
-        assert_eq!(presenter.snapshot(), snapshot, "failure may not disappear under a write lease");
+        assert_eq!(
+            presenter.snapshot(),
+            snapshot,
+            "failure may not disappear under a write lease"
+        );
         transition.failure = Some("replacement failed".into());
-        assert_eq!(presenter.snapshot(), snapshot, "uncommitted failure must not leak");
+        assert_eq!(
+            presenter.snapshot(),
+            snapshot,
+            "uncommitted failure must not leak"
+        );
         drop(transition);
-        let changed = tokio::time::timeout(std::time::Duration::from_secs(1), observation.changed()).await.unwrap();
-        assert_eq!(changed.service(AiService::Embedding).last_error.as_deref(), Some("replacement failed"));
+        let changed =
+            tokio::time::timeout(std::time::Duration::from_secs(1), observation.changed())
+                .await
+                .unwrap();
+        assert_eq!(
+            changed.service(AiService::Embedding).last_error.as_deref(),
+            Some("replacement failed")
+        );
         assert_eq!(observation.sample(), None);
         native.shutdown().await;
         assert!(!root.exists());
@@ -253,6 +332,10 @@ mod tests {
         assert_eq!(observed.sample(), Some(RuntimeSnapshot::default()));
         assert_eq!(observed.sample(), None);
         assert_eq!(observed.reconcile().await, None);
-        assert!(tokio::time::timeout(std::time::Duration::from_millis(10), observed.changed()).await.is_err());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), observed.changed())
+                .await
+                .is_err()
+        );
     }
 }

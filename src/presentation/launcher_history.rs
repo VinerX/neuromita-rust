@@ -1,13 +1,19 @@
 //! User-facing chronology from one committed Timeline prefix. The launcher
 //! is not a character's subjective knowledge and cannot authorize generation.
-use std::{collections::{BTreeMap, BTreeSet, HashMap}, sync::Arc};
 use super::ChatRoster;
 use crate::{
     character::{AcceptedReplyDetails, LauncherReplyEffects},
     identity::{CharacterId, EventId},
-    timeline::{ContextAnchor, EventSet, MessageHistory, SharedEventMap, SessionTimeline, conversation::ConversationSpeaker,
+    timeline::{
+        ContextAnchor, EventSet, MessageHistory, SessionTimeline, SharedEventMap,
+        conversation::ConversationSpeaker,
         domain::{EventKind, LauncherMessageProjection, MessageRole, TimelineError, TimelineFact},
-        prefix::CommittedPrefix},
+        prefix::CommittedPrefix,
+    },
+};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    sync::Arc,
 };
 
 /// Shared immutable participant sets, including inherited reply markers.
@@ -50,7 +56,13 @@ struct LauncherFold {
 
 impl LauncherFold {
     fn observe(&mut self, fact: TimelineFact) -> Result<(), TimelineError> {
-        let Self { messages, participants, effects, published_effects, rosters } = self;
+        let Self {
+            messages,
+            participants,
+            effects,
+            published_effects,
+            rosters,
+        } = self;
         messages.observe(&fact, |event, message, added| {
             // These are notifications from the canonical visibility/revision fold,
             // not an independent interpreter of message action payloads.
@@ -58,11 +70,15 @@ impl LauncherFold {
                 if added {
                     let entry = rosters.entry(roster).or_default();
                     entry.events.insert(event);
-                    if message.role == MessageRole::User { entry.inputs.insert(message.sequence,event); }
+                    if message.role == MessageRole::User {
+                        entry.inputs.insert(message.sequence, event);
+                    }
                 } else if let Some(entry) = rosters.get_mut(&roster) {
                     entry.events.remove(&event);
                     entry.inputs.remove(&message.sequence);
-                    if entry.events.is_empty() { rosters.remove(&roster); }
+                    if entry.events.is_empty() {
+                        rosters.remove(&roster);
+                    }
                 }
             }
             if added {
@@ -76,8 +92,13 @@ impl LauncherFold {
         if let Some(set) = participants_of(&fact, participants) {
             Arc::make_mut(participants).insert_shared(fact.draft.id, set);
         }
-        if let Some(reply) = effects.observe(&fact)? && messages.is_visible(&reply) {
-            Arc::make_mut(published_effects).insert_shared(reply, Arc::clone(effects.details(&reply).expect("new contribution")));
+        if let Some(reply) = effects.observe(&fact)?
+            && messages.is_visible(&reply)
+        {
+            Arc::make_mut(published_effects).insert_shared(
+                reply,
+                Arc::clone(effects.details(&reply).expect("new contribution")),
+            );
         }
         Ok(())
     }
@@ -90,9 +111,19 @@ impl LauncherFold {
             // At most 2^CharacterId::ALL.len()-1 distinct canonical rosters.
             // Each immutable event set shares its root; only active roster
             // input chronology is kept in the mutable fold.
-            rosters: self.rosters.iter().map(|(roster,fold)| (*roster,RosterHistory {
-                events: fold.events.clone(), last_input: fold.inputs.last_key_value().map(|(_,id)|*id),
-            })).collect(),
+            rosters: self
+                .rosters
+                .iter()
+                .map(|(roster, fold)| {
+                    (
+                        *roster,
+                        RosterHistory {
+                            events: fold.events.clone(),
+                            last_input: fold.inputs.last_key_value().map(|(_, id)| *id),
+                        },
+                    )
+                })
+                .collect(),
         }
     }
 }
@@ -110,11 +141,19 @@ pub(super) struct LauncherHistoryCache(Option<CachedLauncher>);
 
 impl LauncherHistoryCache {
     pub(super) fn cached(&self, at: ContextAnchor) -> Option<Arc<LauncherHistory>> {
-        self.0.as_ref().filter(|entry| entry.prefix.anchor == at).map(|entry| Arc::clone(&entry.history))
+        self.0
+            .as_ref()
+            .filter(|entry| entry.prefix.anchor == at)
+            .map(|entry| Arc::clone(&entry.history))
     }
 
-    pub(super) fn read(&mut self, timeline: &SessionTimeline, at: ContextAnchor) -> Result<Arc<LauncherHistory>, TimelineError> {
-        let delta = timeline.read_projection_prefix(at, self.0.as_ref().map(|entry| entry.prefix))?;
+    pub(super) fn read(
+        &mut self,
+        timeline: &SessionTimeline,
+        at: ContextAnchor,
+    ) -> Result<Arc<LauncherHistory>, TimelineError> {
+        let delta =
+            timeline.read_projection_prefix(at, self.0.as_ref().map(|entry| entry.prefix))?;
         // If a publish fails, do not retain a partly updated fold. The previous
         // published snapshot is immutable and remains valid for its own fence.
         let mut fold = if delta.extends {
@@ -127,21 +166,41 @@ impl LauncherHistoryCache {
             fold.observe(fact)?;
         }
         let history = Arc::new(fold.publish());
-        self.0 = Some(CachedLauncher { prefix: delta.prefix, fold, history: Arc::clone(&history) });
+        self.0 = Some(CachedLauncher {
+            prefix: delta.prefix,
+            fold,
+            history: Arc::clone(&history),
+        });
         Ok(history)
     }
 }
 
-fn participants_of(fact: &TimelineFact, history: &ParticipantHistory) -> Option<Arc<BTreeSet<ConversationSpeaker>>> {
+fn participants_of(
+    fact: &TimelineFact,
+    history: &ParticipantHistory,
+) -> Option<Arc<BTreeSet<ConversationSpeaker>>> {
     let draft = &fact.draft;
-    if !matches!(draft.kind, EventKind::PlayerMessage | EventKind::CharacterMessage) { return None; }
-    let participants = draft.payload.get("message").and_then(|v| v.get("participants"))
-        .and_then(serde_json::Value::as_array).and_then(|values| {
-            values.iter().map(|value| match value.as_str()? {
-                "player" => Some(ConversationSpeaker::Player),
-                character => CharacterId::parse(character).map(ConversationSpeaker::Character),
-            }).collect::<Option<BTreeSet<_>>>()
-        }).filter(|values| !values.is_empty());
+    if !matches!(
+        draft.kind,
+        EventKind::PlayerMessage | EventKind::CharacterMessage
+    ) {
+        return None;
+    }
+    let participants = draft
+        .payload
+        .get("message")
+        .and_then(|v| v.get("participants"))
+        .and_then(serde_json::Value::as_array)
+        .and_then(|values| {
+            values
+                .iter()
+                .map(|value| match value.as_str()? {
+                    "player" => Some(ConversationSpeaker::Player),
+                    character => CharacterId::parse(character).map(ConversationSpeaker::Character),
+                })
+                .collect::<Option<BTreeSet<_>>>()
+        })
+        .filter(|values| !values.is_empty());
     participants.map(Arc::new).or_else(|| {
         let reply_to = draft.payload.get("reply_to")?.as_str()?;
         let id = EventId(uuid::Uuid::parse_str(reply_to).ok()?);

@@ -164,21 +164,42 @@ async fn cartridge_terminal_play_mode() {
     let (app, game, mut calls) = setup_database(Some(&root.path())).await;
     drop(game);
     wait_for_disconnect(&app, 0).await;
-    eprintln!("UNITY_CARTRIDGE_PORT={}", app.game_link().unwrap().address().port());
-    let first = timeout(Duration::from_secs(180), calls.recv()).await.unwrap().unwrap();
+    eprintln!(
+        "UNITY_CARTRIDGE_PORT={}",
+        app.game_link().unwrap().address().port()
+    );
+    let first = timeout(Duration::from_secs(180), calls.recv())
+        .await
+        .unwrap()
+        .unwrap();
     let original = prompt_text(&first.0);
     assert_eq!(original.matches("terminal-retry-probe").count(), 1);
     drop(first);
-    let VirtualCall(messages, reply) = timeout(Duration::from_secs(35), calls.recv()).await.unwrap().unwrap();
+    let VirtualCall(messages, reply) = timeout(Duration::from_secs(35), calls.recv())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(prompt_text(&messages), original);
-    reply.send(StructuredResponse::spoken("terminal-retry-result")).unwrap();
-    let stale = timeout(Duration::from_secs(30), calls.recv()).await.unwrap().unwrap();
+    reply
+        .send(StructuredResponse::spoken("terminal-retry-result"))
+        .unwrap();
+    let stale = timeout(Duration::from_secs(30), calls.recv())
+        .await
+        .unwrap()
+        .unwrap();
     assert!(prompt_text(&stale.0).contains("terminal-before-disconnect"));
     drop(stale);
-    let VirtualCall(messages, reply) = timeout(Duration::from_secs(45), calls.recv()).await.unwrap().unwrap();
+    let VirtualCall(messages, reply) = timeout(Duration::from_secs(45), calls.recv())
+        .await
+        .unwrap()
+        .unwrap();
     let text = prompt_text(&messages);
-    assert!(text.contains("terminal-after-reconnect") && !text.contains("terminal-before-disconnect"));
-    reply.send(StructuredResponse::spoken("terminal-fresh-result")).unwrap();
+    assert!(
+        text.contains("terminal-after-reconnect") && !text.contains("terminal-before-disconnect")
+    );
+    reply
+        .send(StructuredResponse::spoken("terminal-fresh-result"))
+        .unwrap();
     wait_for_disconnect(&app, 0).await;
     assert!(calls.try_recv().is_err());
     app.shutdown().await.unwrap();
@@ -198,23 +219,42 @@ async fn terminal_retry_requires_current_failed_attempt_and_commits_once() {
     for field in ["req_id", "insertion", "failed"] {
         let mut stale = retry.clone();
         stale[field] = json!(Uuid::new_v4());
-        assert_eq!(game.exchange(&stale).await["type"], "cartridge_retry_rejected");
+        assert_eq!(
+            game.exchange(&stale).await["type"],
+            "cartridge_retry_rejected"
+        );
     }
     assert!(calls.try_recv().is_err());
     let pending = game.exchange(&retry).await;
     assert_eq!(pending["status"], "PENDING", "{pending}");
     assert_ne!(pending["uid"], failed["uid"]);
-    assert_eq!(pending["body"]["data"]["unity_retry_message_id"],
-        failed["body"]["data"]["unity_retry_message_id"]);
-    assert_eq!(game.exchange(&retry).await["type"], "cartridge_retry_rejected");
+    assert_eq!(
+        pending["body"]["data"]["unity_retry_message_id"],
+        failed["body"]["data"]["unity_retry_message_id"]
+    );
+    assert_eq!(
+        game.exchange(&retry).await["type"],
+        "cartridge_retry_rejected"
+    );
     let VirtualCall(messages, reply) = next_virtual(&mut calls).await;
-    assert_eq!(prompt_text(&messages).matches("unique-terminal-input").count(), 1);
-    reply.send(StructuredResponse::spoken("unique-terminal-reply")).unwrap();
+    assert_eq!(
+        prompt_text(&messages)
+            .matches("unique-terminal-input")
+            .count(),
+        1
+    );
+    reply
+        .send(StructuredResponse::spoken("unique-terminal-reply"))
+        .unwrap();
     let done = game.status("SUCCESS").await;
     assert_eq!(done["uid"], pending["uid"]);
     assert_eq!(game.submit(&request, "SUCCESS").await["uid"], done["uid"]);
-    assert_eq!(game.exchange(&retry).await["type"], "cartridge_retry_rejected");
-    game.submit(&card("probe", "active", "next"), "PENDING").await;
+    assert_eq!(
+        game.exchange(&retry).await["type"],
+        "cartridge_retry_rejected"
+    );
+    game.submit(&card("probe", "active", "next"), "PENDING")
+        .await;
     let VirtualCall(messages, reply) = next_virtual(&mut calls).await;
     let text = prompt_text(&messages);
     assert_eq!(text.matches("unique-terminal-input").count(), 1);
@@ -252,12 +292,17 @@ async fn failed_cartridge_replay_is_bound_to_the_insertion_and_does_not_retry_an
     second.submit(&next, "PENDING").await;
     let stale = json!({"action":"retry_cartridge","req_id":request["req_id"],
         "insertion":"first-insertion","failed":failed["uid"]});
-    assert_eq!(second.exchange(&stale).await["type"], "cartridge_retry_rejected");
+    assert_eq!(
+        second.exchange(&stale).await["type"],
+        "cartridge_retry_rejected"
+    );
     let VirtualCall(messages, reply) = next_virtual(&mut calls).await;
     let text = prompt_text(&messages);
     assert!(text.contains("second-input") && !text.contains("unaccepted-input"));
     second.submit(&request, "ABORTED").await;
-    reply.send(StructuredResponse::spoken("new insertion")).unwrap();
+    reply
+        .send(StructuredResponse::spoken("new insertion"))
+        .unwrap();
     second.status("SUCCESS").await;
     let mut npc = card("probe", "second-insertion", "NPC turn");
     npc["sender"] = json!("Kind");
@@ -268,7 +313,10 @@ async fn failed_cartridge_replay_is_bound_to_the_insertion_and_does_not_retry_an
     assert!(npc_failed["body"]["data"]["cartridge_retry_available"].is_null());
     let retry = json!({"action":"retry_cartridge","req_id":npc["req_id"],
         "insertion":"second-insertion","failed":npc_failed["uid"]});
-    assert_eq!(second.exchange(&retry).await["type"], "cartridge_retry_rejected");
+    assert_eq!(
+        second.exchange(&retry).await["type"],
+        "cartridge_retry_rejected"
+    );
     assert!(calls.try_recv().is_err());
     drop(second);
     app.shutdown().await.unwrap();

@@ -60,20 +60,52 @@ async fn manual_add_obeys_current_forgetting_settings_and_rolls_back_invalid_bat
     let mut memory = initial.values.memory;
     memory.active_capacity = 2;
     memory.auto_forget = false;
-    gui.settings.save_standard(initial.revision, StandardSettingsEdit::Memory(memory)).await.unwrap();
+    gui.settings
+        .save_standard(initial.revision, StandardSettingsEdit::Memory(memory))
+        .await
+        .unwrap();
     let empty = presenter.memories(id).await.unwrap();
-    let three = presenter.edit_memories(id, empty, vec![add("a"), add("b"), add("c")]).await.unwrap();
+    let three = presenter
+        .edit_memories(id, empty, vec![add("a"), add("b"), add("c")])
+        .await
+        .unwrap();
     assert_eq!(three.snapshot.records().len(), 3);
-    assert!(three.snapshot.records().iter().all(|r| r.state == MemoryState::Active));
+    assert!(
+        three
+            .snapshot
+            .records()
+            .iter()
+            .all(|r| r.state == MemoryState::Active)
+    );
 
     memory.auto_forget = true;
-    gui.settings.save_standard(gui.settings.snapshot().unwrap().revision, StandardSettingsEdit::Memory(memory)).await.unwrap();
+    gui.settings
+        .save_standard(
+            gui.settings.snapshot().unwrap().revision,
+            StandardSettingsEdit::Memory(memory),
+        )
+        .await
+        .unwrap();
     let before = three.snapshot;
-    assert!(presenter.edit_memories(id, before.clone(), vec![add("d"), add("")]).await.is_err());
-    assert_eq!(presenter.memories(id).await.unwrap().records(), before.records());
-    let duplicate = presenter.edit_memories(id, before.clone(), vec![add("c")]).await.unwrap();
+    assert!(
+        presenter
+            .edit_memories(id, before.clone(), vec![add("d"), add("")])
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        presenter.memories(id).await.unwrap().records(),
+        before.records()
+    );
+    let duplicate = presenter
+        .edit_memories(id, before.clone(), vec![add("c")])
+        .await
+        .unwrap();
     assert!(duplicate.applied.is_empty());
-    let after = presenter.edit_memories(id, before.clone(), vec![add("d")]).await.unwrap();
+    let after = presenter
+        .edit_memories(id, before.clone(), vec![add("d")])
+        .await
+        .unwrap();
     assert_eq!(after.applied.len(), 3);
     assert_eq!(after.snapshot.records().len(), 4);
     for record in after.snapshot.records() {
@@ -84,8 +116,14 @@ async fn manual_add_obeys_current_forgetting_settings_and_rolls_back_invalid_bat
         };
         assert_eq!(record.state, expected);
     }
-    assert!(matches!(presenter.edit_memories(id, before, vec![add("e")]).await, Err(CharacterError::StaleState)));
-    assert_eq!(presenter.memories(id).await.unwrap().records(), after.snapshot.records());
+    assert!(matches!(
+        presenter.edit_memories(id, before, vec![add("e")]).await,
+        Err(CharacterError::StaleState)
+    ));
+    assert_eq!(
+        presenter.memories(id).await.unwrap().records(),
+        after.snapshot.records()
+    );
     app.shutdown().await.unwrap();
 }
 

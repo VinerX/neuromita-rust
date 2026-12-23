@@ -140,18 +140,29 @@ fn version_two_archive_adds_twod_and_preserves_every_previous_actor() {
     let assets = TimelineAssetStore::new(temp.path().join("assets"), 1024).unwrap();
     let mut origin = TimelineStore::new();
     let (session, ..) = build_session(&mut origin, &assets);
-    let previous: Vec<_> = origin.owners(session).unwrap().into_iter()
-        .filter(|owner| owner.template() != CharacterId::TwoD).collect();
+    let previous: Vec<_> = origin
+        .owners(session)
+        .unwrap()
+        .into_iter()
+        .filter(|owner| owner.template() != CharacterId::TwoD)
+        .collect();
     let archive = export_memory(&origin, session, &assets).unwrap();
     let legacy = bytes_with_change(&archive, |value| {
         value["version"] = serde_json::json!(2);
-        value["actors"].as_array_mut().unwrap().retain(|actor| actor["template"] != "TwoD");
+        value["actors"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|actor| actor["template"] != "TwoD");
     });
     let mut target = TimelineStore::new();
     import_memory(&mut target, &legacy, &assets).unwrap();
     let owners = target.owners(session).unwrap();
     assert!(previous.iter().all(|owner| owners.contains(owner)));
-    assert!(owners.iter().any(|owner| owner.template() == CharacterId::TwoD && owner.is_primary()));
+    assert!(
+        owners
+            .iter()
+            .any(|owner| owner.template() == CharacterId::TwoD && owner.is_primary())
+    );
 }
 
 #[test]
@@ -453,17 +464,33 @@ fn sqlite_restore_reopen_and_reexport_match_byte_for_byte() {
         let mut origin = SqliteTimelineRepository::open(temp.path().join("origin.sqlite")).unwrap();
         (session, root, branch, _, _, _) = build_session(&mut origin, &asset1);
         use neuromita::memory::{MemoryChange, MemoryId, MemoryPriority, MemoryRecord};
-        let fact = MemoryRecord::fact(MemoryId::new(), MemoryPriority::High, "The player reads a novel");
+        let fact = MemoryRecord::fact(
+            MemoryId::new(),
+            MemoryPriority::High,
+            "The player reads a novel",
+        );
         let character = CharacterId::Crazy;
         let mut memory = EventDraft::new(EventKind::CharacterMemoryChanged);
         memory.actor = Some(character.to_string());
         memory.observers.insert(character);
-        memory.payload.insert("change".into(), json!(MemoryChange::Upsert(fact)));
+        memory
+            .payload
+            .insert("change".into(), json!(MemoryChange::Upsert(fact)));
         let mut variables = EventDraft::new(EventKind::CharacterVariablesChanged);
         variables.actor = Some(character.to_string());
         variables.observers.insert(character);
-        variables.payload.insert("variables".into(), json!({"page_number": 12}));
-        origin.append(branch, 4, "restore-roundtrip-state", json!({}), vec![memory, variables]).unwrap();
+        variables
+            .payload
+            .insert("variables".into(), json!({"page_number": 12}));
+        origin
+            .append(
+                branch,
+                4,
+                "restore-roundtrip-state",
+                json!({}),
+                vec![memory, variables],
+            )
+            .unwrap();
         archive = export_sqlite(&origin, session, &asset1).unwrap();
         let exported = String::from_utf8_lossy(&archive);
         for value in ["branch only", "The player reads a novel", "page_number"] {
@@ -490,15 +517,38 @@ fn sqlite_restore_reopen_and_reexport_match_byte_for_byte() {
     fs::create_dir(&profile).unwrap();
     let binary = env!("CARGO_BIN_EXE_neuromita");
     let imported = std::process::Command::new(binary)
-        .arg("timeline-archive").arg("import").arg(&profile).arg(&input).output().unwrap();
-    assert!(imported.status.success(), "{}", String::from_utf8_lossy(&imported.stderr));
+        .arg("timeline-archive")
+        .arg("import")
+        .arg(&profile)
+        .arg(&input)
+        .output()
+        .unwrap();
+    assert!(
+        imported.status.success(),
+        "{}",
+        String::from_utf8_lossy(&imported.stderr)
+    );
     let output = temp.path().join("reexported.json");
     let exported = std::process::Command::new(binary)
-        .arg("timeline-archive").arg("export").arg(&profile).arg(&output).output().unwrap();
-    assert!(exported.status.success(), "{}", String::from_utf8_lossy(&exported.stderr));
+        .arg("timeline-archive")
+        .arg("export")
+        .arg(&profile)
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(
+        exported.status.success(),
+        "{}",
+        String::from_utf8_lossy(&exported.stderr)
+    );
     assert_eq!(fs::read(output).unwrap(), archive);
     let replay = std::process::Command::new(binary)
-        .arg("timeline-archive").arg("import").arg(&profile).arg(&input).output().unwrap();
+        .arg("timeline-archive")
+        .arg("import")
+        .arg(&profile)
+        .arg(&input)
+        .output()
+        .unwrap();
     assert!(!replay.status.success());
 }
 

@@ -78,7 +78,11 @@ impl BoundedText {
 
     fn bounded(&self, limit: usize) -> Self {
         let text = truncate_utf8(&self.text, limit).to_owned();
-        Self { truncated: text.len() < self.bytes, text, bytes: self.bytes }
+        Self {
+            truncated: text.len() < self.bytes,
+            text,
+            bytes: self.bytes,
+        }
     }
 
     pub fn as_str(&self) -> &str {
@@ -791,11 +795,15 @@ impl RequestTrace {
             history_route: None,
             memory_budget: None,
             owner: Some(context.actor_key()),
-            hardcore: context.runtime_context.as_ref()
+            hardcore: context
+                .runtime_context
+                .as_ref()
                 .and_then(|runtime| runtime.hardcore_scope.as_ref())
                 .map(|scope| HardcoreIdentity {
                     actor_instance_id: BoundedText::capture(
-                        &mut self.redactor, &scope.actor_instance_id, self.limits.max_text_bytes,
+                        &mut self.redactor,
+                        &scope.actor_instance_id,
+                        self.limits.max_text_bytes,
                     ),
                     epoch: scope.epoch,
                 }),
@@ -819,13 +827,31 @@ impl RequestTrace {
         self.mark("provider_request");
         self.provider_started = Some(Instant::now());
         let archive = self.archive.is_some();
-        let limit = if archive { usize::MAX } else { self.limits.max_text_bytes };
-        let body_limit = if archive { usize::MAX } else { self.limits.max_body_bytes };
-        let messages_limit = if archive { usize::MAX } else { self.limits.max_messages };
+        let limit = if archive {
+            usize::MAX
+        } else {
+            self.limits.max_text_bytes
+        };
+        let body_limit = if archive {
+            usize::MAX
+        } else {
+            self.limits.max_body_bytes
+        };
+        let messages_limit = if archive {
+            usize::MAX
+        } else {
+            self.limits.max_messages
+        };
         // Preserve the first leading system instruction separately for the existing viewer.
         // Any later system instructions remain in the ordered message list.
-        let leading_system = request.prompt.first().is_some_and(|message| message.role == PromptRole::System);
-        let system_instruction = request.prompt.first().filter(|_| leading_system)
+        let leading_system = request
+            .prompt
+            .first()
+            .is_some_and(|message| message.role == PromptRole::System);
+        let system_instruction = request
+            .prompt
+            .first()
+            .filter(|_| leading_system)
             .map(|message| BoundedText::capture(&mut self.redactor, &message.text, limit));
         let mut prompt = PromptTrace {
             system_instruction,
@@ -845,7 +871,10 @@ impl RequestTrace {
         }
         self.usage.estimated.set_input(
             request.prompt.iter().map(|message| {
-                (prompt_role_name(message.role).to_owned(), message.text.chars().count())
+                (
+                    prompt_role_name(message.role).to_owned(),
+                    message.text.chars().count(),
+                )
             }),
             messages_limit.saturating_add(usize::from(leading_system)),
         );
@@ -853,21 +882,36 @@ impl RequestTrace {
             provider: provider_name(request.provider),
             protocol: request.protocol.to_string(),
             dialect: request.dialect.to_string(),
-            model: BoundedText::capture(&mut self.redactor, &request.model, self.limits.max_text_bytes),
-            endpoint: BoundedText::capture(&mut self.redactor, &request.endpoint, self.limits.max_text_bytes),
+            model: BoundedText::capture(
+                &mut self.redactor,
+                &request.model,
+                self.limits.max_text_bytes,
+            ),
+            endpoint: BoundedText::capture(
+                &mut self.redactor,
+                &request.endpoint,
+                self.limits.max_text_bytes,
+            ),
             temperature: request.temperature,
             max_output_tokens: request.max_output_tokens,
             body: BoundedText::capture(&mut self.redactor, &request.payload_json, body_limit),
         };
         if let Some(archive) = &mut self.archive {
             self.prompt = Some(PromptTrace {
-                system_instruction: prompt.system_instruction.as_ref().map(|text| text.bounded(self.limits.max_text_bytes)),
-                messages: prompt.messages.iter().take(self.limits.max_messages)
+                system_instruction: prompt
+                    .system_instruction
+                    .as_ref()
+                    .map(|text| text.bounded(self.limits.max_text_bytes)),
+                messages: prompt
+                    .messages
+                    .iter()
+                    .take(self.limits.max_messages)
                     .map(|message| PromptMessageTrace {
                         index: message.index,
                         role: message.role.clone(),
                         text: message.text.bounded(self.limits.max_text_bytes),
-                    }).collect(),
+                    })
+                    .collect(),
                 messages_truncated: prompt.messages.len() > self.limits.max_messages,
             });
             self.provider_request = Some(ProviderRequestTrace {
@@ -878,7 +922,9 @@ impl RequestTrace {
             archive.provider_request = Some(Arc::new(provider_request));
             archive.estimates = Some(Arc::new(self.usage.estimated.per_message.clone()));
             self.usage.estimated.per_message.truncate(
-                self.limits.max_messages.saturating_add(usize::from(leading_system)),
+                self.limits
+                    .max_messages
+                    .saturating_add(usize::from(leading_system)),
             );
         } else {
             self.prompt = Some(prompt);
@@ -895,11 +941,23 @@ impl RequestTrace {
             raw_body: BoundedText::capture(
                 &mut self.redactor,
                 &reply.raw_body,
-                if self.archive.is_some() { usize::MAX } else { self.limits.max_body_bytes },
+                if self.archive.is_some() {
+                    usize::MAX
+                } else {
+                    self.limits.max_body_bytes
+                },
             ),
-            answer_text: reply.answer_text.as_ref().map(|answer| BoundedText::capture(
-                &mut self.redactor, answer, if self.archive.is_some() { usize::MAX } else { limit },
-            )),
+            answer_text: reply.answer_text.as_ref().map(|answer| {
+                BoundedText::capture(
+                    &mut self.redactor,
+                    answer,
+                    if self.archive.is_some() {
+                        usize::MAX
+                    } else {
+                        limit
+                    },
+                )
+            }),
             complete: reply.complete,
             finish_reason: reply
                 .finish_reason
@@ -910,7 +968,10 @@ impl RequestTrace {
         self.provider_response = Some(if let Some(archive) = &mut self.archive {
             let bounded = ProviderResponseTrace {
                 raw_body: response.raw_body.bounded(self.limits.max_body_bytes),
-                answer_text: response.answer_text.as_ref().map(|answer|answer.bounded(limit)),
+                answer_text: response
+                    .answer_text
+                    .as_ref()
+                    .map(|answer| answer.bounded(limit)),
                 ..response.clone()
             };
             archive.provider_response = Some(Arc::new(response));
@@ -921,7 +982,9 @@ impl RequestTrace {
         self.usage.actual = reply.usage.as_ref().map(ActualUsage::from);
         self.redaction = self.redactor.redactions.clone();
         if let Some(response) = &self.provider_response
-            && let Some(status) = response.status.filter(|status| !(200..300).contains(status))
+            && let Some(status) = response
+                .status
+                .filter(|status| !(200..300).contains(status))
         {
             tracing::warn!(
                 target: "neuromita::diagnostics::provider",
@@ -984,13 +1047,15 @@ impl RequestTrace {
                 GenerationError::Http(code) => Some(*code),
                 _ => reply.and_then(|r| r.status),
             };
-            let finish_reason = reply.and_then(|r| r.finish_reason.as_ref()).map(|r| {
-                match r.text.as_str() {
-                    reason @ ("stop" | "STOP" | "length" | "MAX_TOKENS" | "SAFETY"
-                    | "content_filter" | "RECITATION" | "completed" | "tool_calls") => reason,
-                    _ => "other",
-                }
-            });
+            let finish_reason =
+                reply
+                    .and_then(|r| r.finish_reason.as_ref())
+                    .map(|r| match r.text.as_str() {
+                        reason @ ("stop" | "STOP" | "length" | "MAX_TOKENS" | "SAFETY"
+                        | "content_filter" | "RECITATION" | "completed"
+                        | "tool_calls") => reason,
+                        _ => "other",
+                    });
             tracing::warn!(target: "neuromita::diagnostics::generation",
                 request_id = %self.metadata.id.0, stage = ?FailureStage::from_generation(error, malformed),
                 http_status = status, finish_reason, complete = reply.map(|r| r.complete),
@@ -1286,7 +1351,10 @@ fn ingress_text(context: &CharacterContext) -> Option<&str> {
         TurnIntent::Reply(id) | TurnIntent::React(id) => id,
         TurnIntent::Initiate => return None,
     };
-    context.view.message_by_event(event_id).map(|event| event.content.as_str())
+    context
+        .view
+        .message_by_event(event_id)
+        .map(|event| event.content.as_str())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1729,15 +1797,28 @@ mod tests {
 
     #[test]
     fn estimated_context_sums_the_full_prompt_even_when_trace_messages_are_bounded() {
-        let limits = DiagnosticsLimits { max_messages: 1, max_text_bytes: 8, ..DiagnosticsLimits::default() };
+        let limits = DiagnosticsLimits {
+            max_messages: 1,
+            max_text_bytes: 8,
+            ..DiagnosticsLimits::default()
+        };
         let mut trace = RequestTrace::new(metadata(CharacterId::Kind), "input", limits);
-        let prompt = [PromptRole::System, PromptRole::User, PromptRole::Assistant].map(|role| crate::generation::PromptMessage {
-            role, text: Arc::from("a".repeat(100)),
+        let prompt = [PromptRole::System, PromptRole::User, PromptRole::Assistant].map(|role| {
+            crate::generation::PromptMessage {
+                role,
+                text: Arc::from("a".repeat(100)),
+            }
         });
         trace.provider_requested(PreparedRequest {
-            protocol: "google".into(), dialect: "gemini".into(), provider: ProviderKind::Gemini,
-            model: "fixture".into(), endpoint: "https://example.test".into(), temperature: None,
-            max_output_tokens: None, prompt: Vec::from(prompt).into(), payload_json: "{}".into(),
+            protocol: "google".into(),
+            dialect: "gemini".into(),
+            provider: ProviderKind::Gemini,
+            model: "fixture".into(),
+            endpoint: "https://example.test".into(),
+            temperature: None,
+            max_output_tokens: None,
+            prompt: Vec::from(prompt).into(),
+            payload_json: "{}".into(),
             captured_at: SystemTime::now(),
         });
         assert_eq!(trace.usage.estimated.input_chars, 300);

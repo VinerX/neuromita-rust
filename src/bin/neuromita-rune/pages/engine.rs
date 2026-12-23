@@ -1,6 +1,6 @@
 //! Native AI Engine settings. Shared card geometry and typed status projections.
 use super::super::{
-    engine_state::{EngineRead, EngineIntent, Maintenance},
+    engine_state::{EngineIntent, EngineRead, Maintenance},
     settings_kit as sk,
     state::State,
     strings as tr,
@@ -119,10 +119,11 @@ fn hardware(s: &State, ui: &EngineRead<'_>) -> El {
         String::new(),
         Some('\u{f2f1}'),
         false,
-        refresh, |visual| visual
-    .label(s.t(tr::engine_refresh()))
-    .size(32.0, 32.0))
-    .on_press(move |s: &mut State| s.engine_intent(binding, EngineIntent::Refresh)).build();
+        refresh,
+        |visual| visual.label(s.t(tr::engine_refresh())).size(32.0, 32.0),
+    )
+    .on_press(move |s: &mut State| s.engine_intent(binding, EngineIntent::Refresh))
+    .build();
     card(
         "engine-hardware",
         '\u{f108}',
@@ -184,9 +185,11 @@ fn components(s: &State, ui: &EngineRead<'_>) -> El {
                     "engine-open-hub",
                     s.t(tr::engine_open_hub()),
                     Some('\u{f35d}'),
-                    true, |visual| visual
-                .h(38.0))
-                .on_press(move |s: &mut State| s.engine_intent(binding, EngineIntent::OpenHub)).build(),
+                    true,
+                    |visual| visual.h(38.0),
+                )
+                .on_press(move |s: &mut State| s.engine_intent(binding, EngineIntent::OpenHub))
+                .build(),
             ),
         ),
     )
@@ -220,13 +223,15 @@ fn service(s: &State, ui: &EngineRead<'_>, name: &str, id: AiService) -> El {
         result = result.child(subtitle(model.plugin_id.clone()));
     }
     result.children(crate::desktop::components::worker_diagnostics::lines(
-        s, &format!("engine-service-{name}-feedback"),
+        s,
+        &format!("engine-service-{name}-feedback"),
         crate::desktop::features::engine::WorkerDiagnostics::project(status),
     ))
 }
 fn processes(s: &State, ui: &EngineRead<'_>) -> El {
     let status = if let Some(runtime) = ui.runtime {
-        let n = runtime.services
+        let n = runtime
+            .services
             .values()
             .filter(|v| v.phase == RuntimePhase::ModelReady)
             .count();
@@ -280,8 +285,10 @@ fn processes(s: &State, ui: &EngineRead<'_>) -> El {
                         s.t(tr::engine_unavailable()),
                         None,
                         false,
-                        false, |visual| visual
-                    .w(128.0)).build(),
+                        false,
+                        |visual| visual.w(128.0),
+                    )
+                    .build(),
                 ),
         )
         .child(subtitle(s.t(tr::engine_native_detail())))
@@ -317,7 +324,11 @@ fn maintenance(s: &State, ui: &EngineRead<'_>) -> El {
         "settings.ai-engine.cleanup-runtime",
         "Очистить неиспользуемые зависимости",
     ));
-    let mut body=col().w_full().gap(10.0).child(subtitle(s.t(tr::engine_cleanup_detail()))).child(sk::hint(s.t(tr::engine_cleanup_scope())));
+    let mut body = col()
+        .w_full()
+        .gap(10.0)
+        .child(subtitle(s.t(tr::engine_cleanup_detail())))
+        .child(sk::hint(s.t(tr::engine_cleanup_scope())));
     match ui.maintenance {
         Maintenance::Confirm => {
             body = body
@@ -331,13 +342,26 @@ fn maintenance(s: &State, ui: &EngineRead<'_>) -> El {
                                 s.t(tr::hub_confirm()),
                                 None,
                                 false,
-                                ui.can_clean, |visual| visual
-                            .fill(c("#DB4348")))
-                            .on_press(move |s: &mut State| s.engine_intent(binding, EngineIntent::Confirm)).build(),
+                                ui.can_clean,
+                                |visual| visual.fill(c("#DB4348")),
+                            )
+                            .on_press(move |s: &mut State| {
+                                s.engine_intent(binding, EngineIntent::Confirm)
+                            })
+                            .build(),
                         )
                         .child(
-                            sk::button("engine-clean-cancel", s.t(tr::hub_cancel()), None, false, std::convert::identity)
-                                .on_press(move |s: &mut State| s.engine_intent(binding, EngineIntent::Cancel)).build(),
+                            sk::button(
+                                "engine-clean-cancel",
+                                s.t(tr::hub_cancel()),
+                                None,
+                                false,
+                                std::convert::identity,
+                            )
+                            .on_press(move |s: &mut State| {
+                                s.engine_intent(binding, EngineIntent::Cancel)
+                            })
+                            .build(),
                         ),
                 );
         }
@@ -348,27 +372,37 @@ fn maintenance(s: &State, ui: &EngineRead<'_>) -> El {
                     clean,
                     Some('\u{f1f8}'),
                     false,
-                    ui.can_clean, |visual| visual
-                .w_full()
-                .fill(c(if ui.can_clean {
-                    "#DB4348"
-                } else {
-                    SETTINGS_BUTTON
-                })))
-                .on_press(move |s: &mut State| s.engine_intent(binding, EngineIntent::Review)).build(),
+                    ui.can_clean,
+                    |visual| {
+                        visual.w_full().fill(c(if ui.can_clean {
+                            "#DB4348"
+                        } else {
+                            SETTINGS_BUTTON
+                        }))
+                    },
+                )
+                .on_press(move |s: &mut State| s.engine_intent(binding, EngineIntent::Review))
+                .build(),
             );
             let status = match other {
                 Maintenance::Running(_) => Some((s.t(tr::engine_cleanup_running()), MUTED)),
                 Maintenance::Finished(Ok(0)) => Some((s.t(tr::engine_cleanup_empty()), SUCCESS)),
-                Maintenance::Finished(Ok(n)) => Some((s.t(tr::engine_cleanup_done().arg("count", n.to_string())), SUCCESS)),
+                Maintenance::Finished(Ok(n)) => Some((
+                    s.t(tr::engine_cleanup_done().arg("count", n.to_string())),
+                    SUCCESS,
+                )),
                 Maintenance::Finished(Err(error)) => Some((error.clone(), DANGER)),
                 _ => None,
             };
             body = body.child(sk::operation_feedback("engine-cleanup-feedback", status));
         }
     }
-    body = body.child(sk::operation_feedback("engine-cleanup-blocked-feedback",
-        ui.catalog.busy.then(|| (s.t(tr::engine_cleanup_blocked()), MUTED))));
+    body = body.child(sk::operation_feedback(
+        "engine-cleanup-blocked-feedback",
+        ui.catalog
+            .busy
+            .then(|| (s.t(tr::engine_cleanup_blocked()), MUTED)),
+    ));
     sk::collapsible(
         s,
         "engine-maintenance",

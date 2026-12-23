@@ -14,36 +14,74 @@ use rune::{El, FileDialogOptions, ScrollSpec, TextStyle, col, row, text_input};
 use rune_kit::Dialog;
 use uuid::Uuid;
 
-
-use super::features::memory::{MemoryEditor, MemoryFileIntent, MemoryEpoch, MemoryObservation, MemoryReceipt, MemoryReceiptKind, Operation};
+use super::features::memory::{
+    MemoryEditor, MemoryEpoch, MemoryFileIntent, MemoryObservation, MemoryReceipt,
+    MemoryReceiptKind, Operation,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct MemoryScope { navigation: u64, editor: MemoryEpoch }
+struct MemoryScope {
+    navigation: u64,
+    editor: MemoryEpoch,
+}
 
 pub(super) struct MemoryDialog {
     editor: MemoryEditor,
     pub(super) graph: Option<super::character_memory_graph::GraphBrowser>,
 }
 impl MemoryDialog {
-    pub(super) fn new(character: CharacterId) -> Self { Self { editor: MemoryEditor::new(character), graph: None } }
-    fn scope(&self, navigation: u64) -> MemoryScope { MemoryScope { navigation, editor: self.editor.epoch() } }
-    pub(super) fn editor(&self) -> &MemoryEditor { &self.editor }
-    pub(super) fn graph_and_snapshot(&mut self) -> Option<(&mut super::character_memory_graph::GraphBrowser, &neuromita::character::CharacterMemorySnapshot)> {
+    pub(super) fn new(character: CharacterId) -> Self {
+        Self {
+            editor: MemoryEditor::new(character),
+            graph: None,
+        }
+    }
+    fn scope(&self, navigation: u64) -> MemoryScope {
+        MemoryScope {
+            navigation,
+            editor: self.editor.epoch(),
+        }
+    }
+    pub(super) fn editor(&self) -> &MemoryEditor {
+        &self.editor
+    }
+    pub(super) fn graph_and_snapshot(
+        &mut self,
+    ) -> Option<(
+        &mut super::character_memory_graph::GraphBrowser,
+        &neuromita::character::CharacterMemorySnapshot,
+    )> {
         Some((self.graph.as_mut()?, self.editor.page()?.snapshot()))
     }
-    pub(super) fn browse(&self) -> bool { self.editor.browse() }
-    pub(super) fn observes_graph_capability(&self) -> bool { self.editor.page().is_some() && self.graph.is_none() && self.editor.maintenance_open() }
+    pub(super) fn browse(&self) -> bool {
+        self.editor.browse()
+    }
+    pub(super) fn observes_graph_capability(&self) -> bool {
+        self.editor.page().is_some() && self.graph.is_none() && self.editor.maintenance_open()
+    }
     #[cfg(test)]
-    pub(super) fn recall_ticket(&self) -> Option<Uuid> { self.editor.draft()?.recall_pending() }
+    pub(super) fn recall_ticket(&self) -> Option<Uuid> {
+        self.editor.draft()?.recall_pending()
+    }
     #[cfg(test)]
-    pub(super) fn recall_result(&self) -> Option<&Result<Option<String>, String>> { self.editor.draft()?.recall_result() }
-    pub(super) fn open_maintenance(&mut self) { self.editor.open_maintenance(); }
-    pub(super) fn close_graph(&mut self) { self.graph = None; self.editor.retire_scope(); }
+    pub(super) fn recall_result(&self) -> Option<&Result<Option<String>, String>> {
+        self.editor.draft()?.recall_result()
+    }
+    pub(super) fn open_maintenance(&mut self) {
+        self.editor.open_maintenance();
+    }
+    pub(super) fn close_graph(&mut self) {
+        self.graph = None;
+        self.editor.retire_scope();
+    }
 }
 
 fn receipt_kind(action: &Action) -> MemoryReceiptKind {
     match action {
-        Action::Read | Action::Edit(..) | Action::ApplyImport(..) | Action::ApplyMaintenance(..) => MemoryReceiptKind::Page,
+        Action::Read
+        | Action::Edit(..)
+        | Action::ApplyImport(..)
+        | Action::ApplyMaintenance(..) => MemoryReceiptKind::Page,
         Action::PreviewImport(..) => MemoryReceiptKind::ImportPreview,
         Action::PreviewMaintenance(..) => MemoryReceiptKind::MaintenancePreview,
         Action::Export(..) => MemoryReceiptKind::Exported,
@@ -59,61 +97,130 @@ fn receipt(outcome: Outcome) -> MemoryReceipt {
 }
 
 impl State {
-    fn memory_graph_dialog_at(&mut self, scope: super::character_memory_graph::Scope) -> Option<&mut MemoryDialog> {
-        if self.mount().settings() != Some(super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Characters))
-            || !self.characters_live() { return None; }
+    fn memory_graph_dialog_at(
+        &mut self,
+        scope: super::character_memory_graph::Scope,
+    ) -> Option<&mut MemoryDialog> {
+        if self.mount().settings()
+            != Some(super::settings_state::Tab::Section(
+                neuromita::settings::SettingsArea::Characters,
+            ))
+            || !self.characters_live()
+        {
+            return None;
+        }
         let navigation = self.navigation_epoch();
         let selected = self.characters_ui.profile().selected();
-        self.characters_ui.data.memory_mut().filter(|d| d.editor().character() == selected && d.browse()
-            && d.graph.as_ref().is_some_and(|g| g.scope(navigation) == scope))
+        self.characters_ui.data.memory_mut().filter(|d| {
+            d.editor().character() == selected
+                && d.browse()
+                && d.graph
+                    .as_ref()
+                    .is_some_and(|g| g.scope(navigation) == scope)
+        })
     }
-    pub(super) fn memory_graph_at(&mut self, scope: super::character_memory_graph::Scope)
-        -> Option<(&mut super::character_memory_graph::GraphBrowser, &neuromita::character::CharacterMemorySnapshot)> {
+    pub(super) fn memory_graph_at(
+        &mut self,
+        scope: super::character_memory_graph::Scope,
+    ) -> Option<(
+        &mut super::character_memory_graph::GraphBrowser,
+        &neuromita::character::CharacterMemorySnapshot,
+    )> {
         self.memory_graph_dialog_at(scope)?.graph_and_snapshot()
     }
     pub(super) fn close_memory_graph_at(&mut self, scope: super::character_memory_graph::Scope) {
-        if let Some(d) = self.memory_graph_dialog_at(scope) { d.close_graph(); }
+        if let Some(d) = self.memory_graph_dialog_at(scope) {
+            d.close_graph();
+        }
     }
     fn memory_scope_current(&self, scope: MemoryScope) -> bool {
-        self.mount().settings() == Some(super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Characters))
+        self.mount().settings()
+            == Some(super::settings_state::Tab::Section(
+                neuromita::settings::SettingsArea::Characters,
+            ))
             && self.characters_live()
-            && self.characters_ui.data.memory().is_some_and(|d| d.scope(self.navigation_epoch()) == scope
-                && d.editor.character() == self.characters_ui.profile().selected())
+            && self.characters_ui.data.memory().is_some_and(|d| {
+                d.scope(self.navigation_epoch()) == scope
+                    && d.editor.character() == self.characters_ui.profile().selected()
+            })
     }
     fn memory_at(&mut self, scope: MemoryScope) -> Option<&mut MemoryDialog> {
-        if !self.memory_scope_current(scope) { return None; }
+        if !self.memory_scope_current(scope) {
+            return None;
+        }
         self.characters_ui.data.memory_mut()
     }
-    fn memory_read(&self) -> Option<&MemoryDialog> { self.characters_ui.data.memory() }
-    fn memory_reindex_available(&self) -> bool { self.characters_ui.graph_reindex }
+    fn memory_read(&self) -> Option<&MemoryDialog> {
+        self.characters_ui.data.memory()
+    }
+    fn memory_reindex_available(&self) -> bool {
+        self.characters_ui.graph_reindex
+    }
     fn memory_refresh_at(&mut self, scope: MemoryScope) {
-        if self.memory_at(scope).is_some_and(|d| d.browse()) { self.memory_request(Action::Read); }
+        if self.memory_at(scope).is_some_and(|d| d.browse()) {
+            self.memory_request(Action::Read);
+        }
     }
     fn memory_close_at(&mut self, scope: MemoryScope) {
-        if self.memory_at(scope).is_some_and(|d| !d.editor.pending() && !d.editor.dirty()) {
+        if self
+            .memory_at(scope)
+            .is_some_and(|d| !d.editor.pending() && !d.editor.dirty())
+        {
             self.characters_ui.data = Default::default();
         }
     }
     fn memory_graph_open_at(&mut self, scope: MemoryScope) {
-        let Some(d) = self.memory_at(scope).filter(|d| d.browse() && d.graph.is_none()) else { return; };
+        let Some(d) = self
+            .memory_at(scope)
+            .filter(|d| d.browse() && d.graph.is_none())
+        else {
+            return;
+        };
         if let Some(page) = d.editor.page() {
-            d.graph = Some(super::character_memory_graph::GraphBrowser::new(page.snapshot()));
+            d.graph = Some(super::character_memory_graph::GraphBrowser::new(
+                page.snapshot(),
+            ));
             d.editor.retire_scope();
         }
     }
     fn memory_records_at(&mut self, scope: MemoryScope) -> Option<&mut MemoryEditor> {
-        self.memory_at(scope).filter(|d| d.graph.is_none()).map(|d| &mut d.editor)
+        self.memory_at(scope)
+            .filter(|d| d.graph.is_none())
+            .map(|d| &mut d.editor)
     }
-    pub(super) fn memory_initial_read(&mut self) { self.memory_request(Action::Read); }
+    pub(super) fn memory_initial_read(&mut self) {
+        self.memory_request(Action::Read);
+    }
     fn memory_request(&mut self, action: Action) {
-        if !self.characters_live() { return; }
-        let Some(d) = self.characters_ui.data.memory().filter(|d| !d.editor.pending()) else { return; };
+        if !self.characters_live() {
+            return;
+        }
+        let Some(d) = self
+            .characters_ui
+            .data
+            .memory()
+            .filter(|d| !d.editor.pending())
+        else {
+            return;
+        };
         let character = d.editor.character();
         let ticket = Uuid::new_v4();
         let kind = receipt_kind(&action);
         let sent = self.dispatch(Command::CharacterMemory(ticket, character, action));
-        let result = if sent { Ok(()) } else { Err(self.error.clone().unwrap_or_else(|| "Memory command was not admitted".into())) };
-        self.characters_ui.data.memory_mut().expect("synchronous dispatch").editor.record_request(ticket, kind, result);
+        let result = if sent {
+            Ok(())
+        } else {
+            Err(self
+                .error
+                .clone()
+                .unwrap_or_else(|| "Memory command was not admitted".into()))
+        };
+        self.characters_ui
+            .data
+            .memory_mut()
+            .expect("synchronous dispatch")
+            .editor
+            .record_request(ticket, kind, result);
     }
     fn memory_maintenance_preview(&mut self, request: Maintenance) {
         let Some(d) = self.characters_ui.data.memory().filter(|d| d.browse()) else {
@@ -131,8 +238,7 @@ impl State {
         let Some(d) = self.characters_ui.data.memory() else {
             return;
         };
-        let Some(limit) = d.editor.capacity_limit(revision)
-        else {
+        let Some(limit) = d.editor.capacity_limit(revision) else {
             return;
         };
         self.memory_maintenance_preview(Maintenance::Capacity(limit));
@@ -142,7 +248,9 @@ impl State {
             return;
         }
         let Some(id) = self
-            .characters_ui.data.memory()
+            .characters_ui
+            .data
+            .memory()
             .and_then(|d| d.editor.record())
             .filter(|r| {
                 matches!(r.kind, MemoryKind::Fact | MemoryKind::RagOnly)
@@ -159,7 +267,9 @@ impl State {
             return;
         }
         let Some(d) = self
-            .characters_ui.data.memory_mut()
+            .characters_ui
+            .data
+            .memory_mut()
             .filter(|d| !d.editor.pending() && !d.editor.dirty())
         else {
             return;
@@ -185,47 +295,115 @@ impl State {
         };
         self.memory_request(Action::Edit(Box::new(page.snapshot().clone()), command));
     }
-    pub fn character_memory_result(&mut self, ticket: Uuid, character: CharacterId, result: Result<Outcome, String>) -> bool {
-        let Some(d) = self.characters_ui.data.memory_mut() else { return false; };
-        let observation = d.editor.finish_request(ticket, character, result.map(receipt));
-        if observation == MemoryObservation::Page && let Some(graph) = &mut d.graph {
+    pub fn character_memory_result(
+        &mut self,
+        ticket: Uuid,
+        character: CharacterId,
+        result: Result<Outcome, String>,
+    ) -> bool {
+        let Some(d) = self.characters_ui.data.memory_mut() else {
+            return false;
+        };
+        let observation = d
+            .editor
+            .finish_request(ticket, character, result.map(receipt));
+        if observation == MemoryObservation::Page
+            && let Some(graph) = &mut d.graph
+        {
             graph.refresh(d.editor.page().expect("accepted page").snapshot());
         }
         observation != MemoryObservation::Ignored
     }
     fn memory_recall(&mut self, revision: u64) {
-        if !self.characters_live() { return; }
-        let Some(d) = self.characters_ui.data.memory() else { return; };
-        let Some((id, query)) = d.editor.recall_intent(revision) else { return; };
+        if !self.characters_live() {
+            return;
+        }
+        let Some(d) = self.characters_ui.data.memory() else {
+            return;
+        };
+        let Some((id, query)) = d.editor.recall_intent(revision) else {
+            return;
+        };
         let ticket = Uuid::new_v4();
-        let sent = self.dispatch(Command::MemoryRecall(ticket, d.editor.character(), id, query));
-        let result = if sent { Ok(()) } else { Err(self.error.clone().unwrap_or_else(|| "Memory recall was not admitted".into())) };
-        self.characters_ui.data.memory_mut().expect("synchronous dispatch").editor.record_recall(ticket, result);
+        let sent = self.dispatch(Command::MemoryRecall(
+            ticket,
+            d.editor.character(),
+            id,
+            query,
+        ));
+        let result = if sent {
+            Ok(())
+        } else {
+            Err(self
+                .error
+                .clone()
+                .unwrap_or_else(|| "Memory recall was not admitted".into()))
+        };
+        self.characters_ui
+            .data
+            .memory_mut()
+            .expect("synchronous dispatch")
+            .editor
+            .record_recall(ticket, result);
     }
-    pub fn character_memory_recall_result(&mut self, ticket: Uuid, result: Result<Option<String>, String>) -> bool {
-        self.characters_ui.data.memory_mut().is_some_and(|d| d.editor.finish_recall(ticket, result))
+    pub fn character_memory_recall_result(
+        &mut self,
+        ticket: Uuid,
+        result: Result<Option<String>, String>,
+    ) -> bool {
+        self.characters_ui
+            .data
+            .memory_mut()
+            .is_some_and(|d| d.editor.finish_recall(ticket, result))
     }
     fn memory_file(&mut self, scope: MemoryScope, tx: &mut rune::Tx, export: bool) {
         let navigation = self.navigation_epoch();
-        let Some(d) = self.memory_at(scope).filter(|d| d.graph.is_none()) else { return; };
-        let Some(ticket) = d.editor.begin_file(export) else { return; };
+        let Some(d) = self.memory_at(scope).filter(|d| d.graph.is_none()) else {
+            return;
+        };
+        let Some(ticket) = d.editor.begin_file(export) else {
+            return;
+        };
         let scope = d.scope(navigation);
         let character = d.editor.character();
-        let title = if export { self.t(super::strings::memory_export()) } else { self.t(super::strings::memory_import()) };
-        let options = FileDialogOptions { title, file_name: export.then(|| format!("{}-memory.json", character.as_str())), ..Default::default() }.filter("JSON", &["json"]);
+        let title = if export {
+            self.t(super::strings::memory_export())
+        } else {
+            self.t(super::strings::memory_import())
+        };
+        let options = FileDialogOptions {
+            title,
+            file_name: export.then(|| format!("{}-memory.json", character.as_str())),
+            ..Default::default()
+        }
+        .filter("JSON", &["json"]);
         let answer = move |s: &mut State, result: rune::FileDialogResult, tx: &mut rune::Tx| {
-            let Some(d) = s.memory_at(scope).filter(|d| d.graph.is_none()) else { tx.live_only(); return; };
-            match d.editor.finish_file(ticket, result.map_err(|e| e.to_string())) {
+            let Some(d) = s.memory_at(scope).filter(|d| d.graph.is_none()) else {
+                tx.live_only();
+                return;
+            };
+            match d
+                .editor
+                .finish_file(ticket, result.map_err(|e| e.to_string()))
+            {
                 Some(MemoryFileIntent::Export(path)) => s.memory_request(Action::Export(path)),
-                Some(MemoryFileIntent::Import(path)) => s.memory_request(Action::PreviewImport(path)),
-                None => {},
+                Some(MemoryFileIntent::Import(path)) => {
+                    s.memory_request(Action::PreviewImport(path))
+                }
+                None => {}
             }
         };
-        if export { tx.save_file(options, answer) } else { tx.open_file(options, answer) };
+        if export {
+            tx.save_file(options, answer)
+        } else {
+            tx.open_file(options, answer)
+        };
     }
     fn memory_import_apply(&mut self) {
         let Some(d) = self
-            .characters_ui.data.memory_mut()
+            .characters_ui
+            .data
+            .memory_mut()
             .filter(|d| !d.editor.pending() && !d.editor.dirty())
         else {
             return;
@@ -248,10 +426,13 @@ pub(super) fn maintenance_entry(s: &State) -> El {
                 s.t(super::strings::memory_maintenance_open()),
                 Some('\u{f013}'),
                 false,
-                s.characters_live(), std::convert::identity)
+                s.characters_live(),
+                std::convert::identity,
+            )
             .on_press(move |s: &mut State| {
                 s.memory_maintenance_entry(binding);
-            }).build(),
+            })
+            .build(),
         )
 }
 
@@ -276,10 +457,15 @@ pub(super) fn entry(s: &State) -> El {
                 title,
                 Some('\u{f5dc}'),
                 false,
-                s.characters_live(), |visual| visual
-            .w(180.0)
-            .h(34.0))
-            .on_press(move |s: &mut State| if s.character_data_entry_current(epoch) { s.memory_open(); }).build(),
+                s.characters_live(),
+                |visual| visual.w(180.0).h(34.0),
+            )
+            .on_press(move |s: &mut State| {
+                if s.character_data_entry_current(epoch) {
+                    s.memory_open();
+                }
+            })
+            .build(),
         )
 }
 
@@ -313,21 +499,35 @@ fn op_button(
         title,
         None,
         accent,
-        s.characters_live() && revision.is_some_and(|r| d.editor.command(op, r).is_some()), std::convert::identity)
-    .on_press(move |s: &mut State| if let Some(revision) = revision && s.memory_scope_current(scope) { s.memory_apply(op, revision); }).build()
+        s.characters_live() && revision.is_some_and(|r| d.editor.command(op, r).is_some()),
+        std::convert::identity,
+    )
+    .on_press(move |s: &mut State| {
+        if let Some(revision) = revision
+            && s.memory_scope_current(scope)
+        {
+            s.memory_apply(op, revision);
+        }
+    })
+    .build()
 }
 fn editor(s: &State, d: &MemoryDialog) -> El {
     let scope = d.scope(s.navigation_epoch());
-    let mut body = col().grow(1.0).min_w(0.0).gap(8.0).child(sk::ink(s.t(i18n("memory.content", "Содержимое воспоминания"))).key("memory-editor-heading"));
+    let mut body = col().grow(1.0).min_w(0.0).gap(8.0).child(
+        sk::ink(s.t(i18n("memory.content", "Содержимое воспоминания")))
+            .key("memory-editor-heading"),
+    );
     let Some(draft) = d.editor.draft() else {
-        return body.child(sk::hint(s.t(super::strings::memory_select())).key("memory-editor-empty"));
+        return body
+            .child(sk::hint(s.t(super::strings::memory_select())).key("memory-editor-empty"));
     };
     let revision = draft.content().content_revision();
     let record = d.editor.record();
     let idle = d.editor.idle() && s.characters_live();
     let editable = d.editor.content_editable() && s.characters_live();
     body = body.child(
-        col().key("memory-content-frame")
+        col()
+            .key("memory-content-frame")
             .w_full()
             .h(130.0)
             .padding(10.0)
@@ -349,7 +549,8 @@ fn editor(s: &State, d: &MemoryDialog) -> El {
             ),
     );
     body = body.child(
-        row().key("memory-editor-save-actions")
+        row()
+            .key("memory-editor-save-actions")
             .gap(8.0)
             .child(op_button(
                 s,
@@ -365,16 +566,22 @@ fn editor(s: &State, d: &MemoryDialog) -> El {
                     s.t(i18n("rune.api.pipeline-cancel", "Отмена")),
                     None,
                     false,
-                    idle, std::convert::identity)
+                    idle,
+                    std::convert::identity,
+                )
                 .on_press(move |s: &mut State| {
-                    if let Some(d) = s.memory_records_at(scope) { d.discard(revision); }
-                }).build(),
+                    if let Some(d) = s.memory_records_at(scope) {
+                        d.discard(revision);
+                    }
+                })
+                .build(),
             ),
     );
     if let Some(r) = record {
         body = body
             .child(
-                row().key("memory-editor-state-actions")
+                row()
+                    .key("memory-editor-state-actions")
                     .gap(8.0)
                     .child(op_button(
                         s,
@@ -394,7 +601,8 @@ fn editor(s: &State, d: &MemoryDialog) -> El {
                     )),
             )
             .child(
-                row().key("memory-editor-protection-actions")
+                row()
+                    .key("memory-editor-protection-actions")
                     .gap(8.0)
                     .child(op_button(
                         s,
@@ -410,21 +618,32 @@ fn editor(s: &State, d: &MemoryDialog) -> El {
                             s.t(i18n("settings.delete", "Удалить")),
                             None,
                             false,
-                            idle && !d.editor.dirty() && !r.protected && r.state != MemoryState::Deleted, std::convert::identity)
+                            idle && !d.editor.dirty()
+                                && !r.protected
+                                && r.state != MemoryState::Deleted,
+                            std::convert::identity,
+                        )
                         .on_press(move |s: &mut State| {
-                            if let Some(d) = s.memory_records_at(scope) { d.request_delete(); }
-                        }).build(),
+                            if let Some(d) = s.memory_records_at(scope) {
+                                d.request_delete();
+                            }
+                        })
+                        .build(),
                     ),
             );
         if draft.delete_confirm() {
             body = body.child(
-                row().key("memory-editor-delete-confirmation")
+                row()
+                    .key("memory-editor-delete-confirmation")
                     .gap(6.0)
                     .child(op_button(
                         s,
                         d,
                         "memory-delete-confirm",
-                        s.t(i18n("memory.delete.confirm", "Подтвердить перенос в корзину")),
+                        s.t(i18n(
+                            "memory.delete.confirm",
+                            "Подтвердить перенос в корзину",
+                        )),
                         Operation::Delete,
                         true,
                     ))
@@ -433,10 +652,15 @@ fn editor(s: &State, d: &MemoryDialog) -> El {
                             "memory-delete-cancel",
                             s.t(i18n("rune.api.pipeline-cancel", "Отмена")),
                             None,
-                            false, std::convert::identity)
+                            false,
+                            std::convert::identity,
+                        )
                         .on_press(move |s: &mut State| {
-                            if let Some(d) = s.memory_records_at(scope) { d.cancel_delete(); }
-                        }).build(),
+                            if let Some(d) = s.memory_records_at(scope) {
+                                d.cancel_delete();
+                            }
+                        })
+                        .build(),
                     ),
             );
         }
@@ -444,7 +668,13 @@ fn editor(s: &State, d: &MemoryDialog) -> El {
             let recall_revision = draft.recall_query().content_revision();
             let query = s.t(i18n("memory.recall.query", "Поисковый запрос"));
             body = body
-                .child(sk::hint(s.t(i18n("memory.recall.title", "Просмотр забытого воспоминания (без восстановления)"))).key("memory-recall-heading"))
+                .child(
+                    sk::hint(s.t(i18n(
+                        "memory.recall.title",
+                        "Просмотр забытого воспоминания (без восстановления)",
+                    )))
+                    .key("memory-recall-heading"),
+                )
                 .child(sk::line_edit_opt(
                     draft.recall_query(),
                     "memory-recall-query",
@@ -460,18 +690,31 @@ fn editor(s: &State, d: &MemoryDialog) -> El {
                         None,
                         false,
                         idle && draft.recall_pending().is_none()
-                            && !draft.recall_query().text.trim().is_empty(), std::convert::identity)
-                    .on_press(move |s: &mut State| if s.memory_scope_current(scope) { s.memory_recall(recall_revision); }).build(),
+                            && !draft.recall_query().text.trim().is_empty(),
+                        std::convert::identity,
+                    )
+                    .on_press(move |s: &mut State| {
+                        if s.memory_scope_current(scope) {
+                            s.memory_recall(recall_revision);
+                        }
+                    })
+                    .build(),
                 );
             if draft.recall_pending().is_some() {
-                body = body.child(sk::hint(s.t(i18n("memory.recall.loading", "Проверка Timeline и поиск…"))).key("memory-recall-loading"));
+                body = body.child(
+                    sk::hint(s.t(i18n("memory.recall.loading", "Проверка Timeline и поиск…")))
+                        .key("memory-recall-loading"),
+                );
             }
             if let Some(result) = draft.recall_result() {
-                body = body.child((match result {
-                    Ok(Some(text)) => label(text.clone(), 12.0, 400.0, TEXT).wrap(),
-                    Ok(None) => sk::hint(s.t(super::strings::memory_no_recall())),
-                    Err(e) => label(e.clone(), 12.0, 400.0, DANGER).wrap(),
-                }).key("memory-recall-result"));
+                body = body.child(
+                    (match result {
+                        Ok(Some(text)) => label(text.clone(), 12.0, 400.0, TEXT).wrap(),
+                        Ok(None) => sk::hint(s.t(super::strings::memory_no_recall())),
+                        Err(e) => label(e.clone(), 12.0, 400.0, DANGER).wrap(),
+                    })
+                    .key("memory-recall-result"),
+                );
             }
         }
     }
@@ -488,10 +731,15 @@ fn maintenance_view(s: &State, d: &MemoryDialog) -> El {
             title,
             Some('\u{f013}'),
             false,
-            browse && d.editor.page().is_some(), std::convert::identity)
+            browse && d.editor.page().is_some(),
+            std::convert::identity,
+        )
         .on_press(move |s: &mut State| {
-            if let Some(d) = s.memory_records_at(scope) { d.toggle_maintenance(); }
-        }).build(),
+            if let Some(d) = s.memory_records_at(scope) {
+                d.toggle_maintenance();
+            }
+        })
+        .build(),
     );
     if !d.editor.maintenance_open() {
         return body;
@@ -524,8 +772,15 @@ fn maintenance_view(s: &State, d: &MemoryDialog) -> El {
                         s.t(super::strings::memory_maintenance_preview()),
                         None,
                         false,
-                        browse && limit.is_some(), std::convert::identity)
-                    .on_press(move |s: &mut State| if s.memory_scope_current(scope) { s.memory_capacity_preview(capacity_revision); }).build(),
+                        browse && limit.is_some(),
+                        std::convert::identity,
+                    )
+                    .on_press(move |s: &mut State| {
+                        if s.memory_scope_current(scope) {
+                            s.memory_capacity_preview(capacity_revision);
+                        }
+                    })
+                    .build(),
                 ),
         )
         .child(sk::hint(s.t(super::strings::memory_graph_note())))
@@ -539,8 +794,15 @@ fn maintenance_view(s: &State, d: &MemoryDialog) -> El {
                         s.t(super::strings::memory_graph_clear()),
                         None,
                         false,
-                        browse && source.is_some(), std::convert::identity)
-                    .on_press(move |s: &mut State| if s.memory_scope_current(scope) { s.memory_graph_preview(GraphMaintenanceMode::Clear); }).build(),
+                        browse && source.is_some(),
+                        std::convert::identity,
+                    )
+                    .on_press(move |s: &mut State| {
+                        if s.memory_scope_current(scope) {
+                            s.memory_graph_preview(GraphMaintenanceMode::Clear);
+                        }
+                    })
+                    .build(),
                 )
                 .child(
                     sk::button_enabled(
@@ -548,17 +810,23 @@ fn maintenance_view(s: &State, d: &MemoryDialog) -> El {
                         s.t(super::strings::memory_graph_reindex()),
                         None,
                         false,
-                        browse && source.is_some() && s.memory_reindex_available(), std::convert::identity)
+                        browse && source.is_some() && s.memory_reindex_available(),
+                        std::convert::identity,
+                    )
                     .on_press(move |s: &mut State| {
-                        if s.memory_scope_current(scope) { s.memory_graph_preview(GraphMaintenanceMode::Reindex); }
-                    }).build(),
+                        if s.memory_scope_current(scope) {
+                            s.memory_graph_preview(GraphMaintenanceMode::Reindex);
+                        }
+                    })
+                    .build(),
                 ),
         );
     if !s.memory_reindex_available() {
         body = body.child(sk::hint(s.t(super::strings::memory_graph_unavailable())));
     }
     if let Some(plan) = d.editor.maintenance() {
-        let mut review = col().key("memory-maintenance-review")
+        let mut review = col()
+            .key("memory-maintenance-review")
             .w_full()
             .gap(8.0)
             .padding(10.0)
@@ -567,21 +835,23 @@ fn maintenance_view(s: &State, d: &MemoryDialog) -> El {
         let can_apply = match plan {
             Plan::Capacity(p) => {
                 let plan = p.plan();
-                review = review.child(sk::ink(format!(
-                    "{}: {} → {} · {}: {}",
-                    s.t(super::strings::memory_capacity_active()),
-                    plan.active_facts(),
-                    plan.active_facts() - plan.victims().len(),
-                    s.t(super::strings::memory_capacity_forget()),
-                    plan.victims().len()
-                )).key("memory-capacity-summary"));
+                review = review.child(
+                    sk::ink(format!(
+                        "{}: {} → {} · {}: {}",
+                        s.t(super::strings::memory_capacity_active()),
+                        plan.active_facts(),
+                        plan.active_facts() - plan.victims().len(),
+                        s.t(super::strings::memory_capacity_forget()),
+                        plan.victims().len()
+                    ))
+                    .key("memory-capacity-summary"),
+                );
                 for id in plan.victims() {
                     if let Some(r) = p.snapshot().records().iter().find(|r| r.id == *id) {
-                        review = review.child(sk::hint(format!(
-                            "{} · {}",
-                            priority_title(s, r.priority),
-                            r.content
-                        )).key(format!("memory-capacity-victim-{}", id.0)));
+                        review = review.child(
+                            sk::hint(format!("{} · {}", priority_title(s, r.priority), r.content))
+                                .key(format!("memory-capacity-victim-{}", id.0)),
+                        );
                     }
                 }
                 true
@@ -594,16 +864,27 @@ fn maintenance_view(s: &State, d: &MemoryDialog) -> El {
                 };
                 review = review.child(sk::ink(title).key("memory-graph-review-title"));
                 for entry in p.entries() {
-                    let mut entry_view = col().key(format!("memory-graph-review-{}-{}",entry.source.record.id.0,entry.source.revision)).w_full().gap(8.0)
+                    let mut entry_view = col()
+                        .key(format!(
+                            "memory-graph-review-{}-{}",
+                            entry.source.record.id.0, entry.source.revision
+                        ))
+                        .w_full()
+                        .gap(8.0)
                         .child(sk::hint(entry.source.record.content.clone()).key("source"));
                     for (n, relation) in entry.existing_relations.iter().enumerate() {
-                        entry_view = entry_view.child(sk::hint(format!(
-                            "{} → {} → {}",
-                            relation.subject, relation.predicate, relation.object
-                        )).key(format!("relation-{n}")));
+                        entry_view = entry_view.child(
+                            sk::hint(format!(
+                                "{} → {} → {}",
+                                relation.subject, relation.predicate, relation.object
+                            ))
+                            .key(format!("relation-{n}")),
+                        );
                     }
                     if entry.existing_relations.is_empty() {
-                        entry_view = entry_view.child(sk::hint(s.t(super::strings::memory_graph_empty())).key("empty"));
+                        entry_view = entry_view.child(
+                            sk::hint(s.t(super::strings::memory_graph_empty())).key("empty"),
+                        );
                     }
                     review = review.child(entry_view);
                 }
@@ -612,7 +893,8 @@ fn maintenance_view(s: &State, d: &MemoryDialog) -> El {
         };
         body = body.child(
             review.child(
-                row().key("memory-maintenance-actions")
+                row()
+                    .key("memory-maintenance-actions")
                     .gap(8.0)
                     .child(
                         sk::button_enabled(
@@ -620,8 +902,15 @@ fn maintenance_view(s: &State, d: &MemoryDialog) -> El {
                             s.t(i18n("conversation.confirm", "Подтвердить")),
                             None,
                             true,
-                            !d.editor.pending() && can_apply, std::convert::identity)
-                        .on_press(move |s: &mut State| if s.memory_scope_current(scope) { s.memory_maintenance_apply(); }).build(),
+                            !d.editor.pending() && can_apply,
+                            std::convert::identity,
+                        )
+                        .on_press(move |s: &mut State| {
+                            if s.memory_scope_current(scope) {
+                                s.memory_maintenance_apply();
+                            }
+                        })
+                        .build(),
                     )
                     .child(
                         sk::button_enabled(
@@ -629,10 +918,15 @@ fn maintenance_view(s: &State, d: &MemoryDialog) -> El {
                             s.t(i18n("rune.api.pipeline-cancel", "Отмена")),
                             None,
                             false,
-                            !d.editor.pending(), std::convert::identity)
+                            !d.editor.pending(),
+                            std::convert::identity,
+                        )
                         .on_press(move |s: &mut State| {
-                            if let Some(d) = s.memory_records_at(scope) { d.cancel_maintenance(); }
-                        }).build(),
+                            if let Some(d) = s.memory_records_at(scope) {
+                                d.cancel_maintenance();
+                            }
+                        })
+                        .build(),
                     ),
             ),
         );
@@ -641,20 +935,56 @@ fn maintenance_view(s: &State, d: &MemoryDialog) -> El {
 }
 
 pub(super) fn view(s: &State, layer: &mut Vec<El>, tabs: El) {
-    let Some(d) = s.memory_read() else { return; };
+    let Some(d) = s.memory_read() else {
+        return;
+    };
     let scope = d.scope(s.navigation_epoch());
     let browse = d.browse() && s.characters_live();
     let mut content = col().w_full().padding(16.0).gap(10.0).child(tabs);
-    let feedback = d.editor.error().map(|error| (error.to_owned(), DANGER))
-        .or_else(|| d.editor.pending().then(|| (s.t(super::strings::memory_pending()), MUTED)))
-        .or_else(|| d.editor.exported().then(|| (s.t(super::strings::memory_exported()), SUCCESS)));
-    content = content.child(sk::operation_feedback("memory-operation-feedback", feedback));
+    let feedback = d
+        .editor
+        .error()
+        .map(|error| (error.to_owned(), DANGER))
+        .or_else(|| {
+            d.editor
+                .pending()
+                .then(|| (s.t(super::strings::memory_pending()), MUTED))
+        })
+        .or_else(|| {
+            d.editor
+                .exported()
+                .then(|| (s.t(super::strings::memory_exported()), SUCCESS))
+        });
+    content = content.child(sk::operation_feedback(
+        "memory-operation-feedback",
+        feedback,
+    ));
     if let (Some(page), Some(graph)) = (d.editor.page(), &d.graph) {
-        content = content.child(super::character_memory_graph::view(s, graph, page.snapshot(), browse));
+        content = content.child(super::character_memory_graph::view(
+            s,
+            graph,
+            page.snapshot(),
+            browse,
+        ));
     } else if let Some(page) = d.editor.page() {
-        content = content.child(sk::button_enabled("memory-graph-open", if s.locale.as_str()=="ru" {"Граф связей".into()} else {"Relation graph".into()}, None, false, browse, std::convert::identity).on_press(move|s:&mut State| {
-            s.memory_graph_open_at(scope);
-        }).build());
+        content = content.child(
+            sk::button_enabled(
+                "memory-graph-open",
+                if s.locale.as_str() == "ru" {
+                    "Граф связей".into()
+                } else {
+                    "Relation graph".into()
+                },
+                None,
+                false,
+                browse,
+                std::convert::identity,
+            )
+            .on_press(move |s: &mut State| {
+                s.memory_graph_open_at(scope);
+            })
+            .build(),
+        );
         let summary = page.summary();
         content = content.child(sk::hint(format!(
             "{}: {} / {} / {}",
@@ -667,7 +997,7 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>, tabs: El) {
         for r in page.records() {
             let id = r.id;
             let record = r.clone();
-            let anchor=page.snapshot().anchor();
+            let anchor = page.snapshot().anchor();
             let selected = d.editor.draft().is_some_and(|d| d.id() == Some(id));
             let mut subtitle = format!(
                 "{} · {}",
@@ -678,25 +1008,37 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>, tabs: El) {
                 subtitle.push_str(&format!(" · {}", s.t(i18n("memory.protected", "Защищено"))));
             }
             cards = cards.child(
-                rune_kit::headless::Button::new(col()
-                    .key(format!("memory-record-{}", id.0))
-                    .w_full()
-                    .min_h(61.0)
-                    .padding(9.0)
-                    .gap(4.0)
-                    .radius(8.0)
-                    .border(1.0, c(if selected { ACCENT } else { SETTINGS_BORDER }))
-                    .fill(c(if selected {
-                        ACCENT_SOFT
-                    } else {
-                        SETTINGS_FIELD
-                    }))
-                    .child(sk::hint(subtitle))
-                    .child(label(r.content.clone(), 12.0, 400.0, TEXT).wrap()))
-                    .label(&r.content).disabled(!browse)
-                    .on_press(move |s: &mut State| {
-                        if let Some(d) = s.memory_records_at(scope).filter(|d| d.browse() && d.page().is_some_and(|p| p.snapshot().anchor()==anchor && p.records().iter().any(|r|r==&record))) { d.select(Some(id)); }
-                    }).build(),
+                rune_kit::headless::Button::new(
+                    col()
+                        .key(format!("memory-record-{}", id.0))
+                        .w_full()
+                        .min_h(61.0)
+                        .padding(9.0)
+                        .gap(4.0)
+                        .radius(8.0)
+                        .border(1.0, c(if selected { ACCENT } else { SETTINGS_BORDER }))
+                        .fill(c(if selected {
+                            ACCENT_SOFT
+                        } else {
+                            SETTINGS_FIELD
+                        }))
+                        .child(sk::hint(subtitle))
+                        .child(label(r.content.clone(), 12.0, 400.0, TEXT).wrap()),
+                )
+                .label(&r.content)
+                .disabled(!browse)
+                .on_press(move |s: &mut State| {
+                    if let Some(d) = s.memory_records_at(scope).filter(|d| {
+                        d.browse()
+                            && d.page().is_some_and(|p| {
+                                p.snapshot().anchor() == anchor
+                                    && p.records().iter().any(|r| r == &record)
+                            })
+                    }) {
+                        d.select(Some(id));
+                    }
+                })
+                .build(),
             );
         }
         let search_revision = d.editor.search().content_revision();
@@ -721,10 +1063,20 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>, tabs: El) {
                         move |s: &mut State| s.memory_records_at(scope)?.search_mut(),
                     )))
                     .child(
-                        sk::button_enabled("memory-search-submit", search, None, false, browse, std::convert::identity)
-                            .on_press(move |s: &mut State| {
-                                if let Some(d) = s.memory_records_at(scope) { d.paginate(0, Some(search_revision)); }
-                            }).build(),
+                        sk::button_enabled(
+                            "memory-search-submit",
+                            search,
+                            None,
+                            false,
+                            browse,
+                            std::convert::identity,
+                        )
+                        .on_press(move |s: &mut State| {
+                            if let Some(d) = s.memory_records_at(scope) {
+                                d.paginate(0, Some(search_revision));
+                            }
+                        })
+                        .build(),
                     ),
             )
             .child(
@@ -733,8 +1085,15 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>, tabs: El) {
                     s.t(i18n("memory.add", "Добавить воспоминание")),
                     Some('\u{f067}'),
                     false,
-                    browse, std::convert::identity)
-                .on_press(move |s: &mut State| if let Some(d) = s.memory_records_at(scope) { d.select(None); }).build(),
+                    browse,
+                    std::convert::identity,
+                )
+                .on_press(move |s: &mut State| {
+                    if let Some(d) = s.memory_records_at(scope) {
+                        d.select(None);
+                    }
+                })
+                .build(),
             )
             .child(
                 col()
@@ -755,10 +1114,15 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>, tabs: El) {
                             s.t(i18n("memory.previous", "Назад")),
                             None,
                             false,
-                            browse && d.editor.offset() > 0, std::convert::identity)
+                            browse && d.editor.offset() > 0,
+                            std::convert::identity,
+                        )
                         .on_press(move |s: &mut State| {
-                            if let Some(d) = s.memory_records_at(scope) { d.paginate(prev, None); }
-                        }).build(),
+                            if let Some(d) = s.memory_records_at(scope) {
+                                d.paginate(prev, None);
+                            }
+                        })
+                        .build(),
                     )
                     .child(
                         sk::button_enabled(
@@ -766,10 +1130,17 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>, tabs: El) {
                             s.t(i18n("memory.next", "Далее")),
                             None,
                             false,
-                            browse && next.is_some(), std::convert::identity)
+                            browse && next.is_some(),
+                            std::convert::identity,
+                        )
                         .on_press(move |s: &mut State| {
-                            if let Some(next) = next && let Some(d) = s.memory_records_at(scope) { d.paginate(next, None); }
-                        }).build(),
+                            if let Some(next) = next
+                                && let Some(d) = s.memory_records_at(scope)
+                            {
+                                d.paginate(next, None);
+                            }
+                        })
+                        .build(),
                     )
                     .child(sk::hint(format!(
                         "{} / {}",
@@ -817,18 +1188,30 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>, tabs: El) {
                                 s.t(i18n("conversation.confirm", "Подтвердить")),
                                 None,
                                 true,
-                                !d.editor.pending(), std::convert::identity)
-                            .on_press(move |s: &mut State| if s.memory_scope_current(scope) { s.memory_import_apply(); }).build(),
+                                !d.editor.pending(),
+                                std::convert::identity,
+                            )
+                            .on_press(move |s: &mut State| {
+                                if s.memory_scope_current(scope) {
+                                    s.memory_import_apply();
+                                }
+                            })
+                            .build(),
                         )
                         .child(
                             sk::button(
                                 "memory-import-cancel",
                                 s.t(i18n("rune.api.pipeline-cancel", "Отмена")),
                                 None,
-                                false, std::convert::identity)
+                                false,
+                                std::convert::identity,
+                            )
                             .on_press(move |s: &mut State| {
-                                if let Some(d) = s.memory_records_at(scope) { d.cancel_import(); }
-                            }).build(),
+                                if let Some(d) = s.memory_records_at(scope) {
+                                    d.cancel_import();
+                                }
+                            })
+                            .build(),
                         ),
                 ),
         );
@@ -844,10 +1227,13 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>, tabs: El) {
                 s.t(super::strings::memory_refresh()),
                 Some('\u{f021}'),
                 false,
-                browse, std::convert::identity)
+                browse,
+                std::convert::identity,
+            )
             .on_press(move |s: &mut State| {
                 s.memory_refresh_at(scope);
-            }).build(),
+            })
+            .build(),
         )
         .child(
             sk::button_enabled(
@@ -855,8 +1241,14 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>, tabs: El) {
                 s.t(super::strings::memory_import()),
                 None,
                 false,
-                browse && d.editor.page().is_some() && d.graph.is_none() && !d.editor.file_picker_pending(), std::convert::identity)
-            .on_press(move |s: &mut State, tx: &mut rune::Tx| s.memory_file(scope, tx, false)).build(),
+                browse
+                    && d.editor.page().is_some()
+                    && d.graph.is_none()
+                    && !d.editor.file_picker_pending(),
+                std::convert::identity,
+            )
+            .on_press(move |s: &mut State, tx: &mut rune::Tx| s.memory_file(scope, tx, false))
+            .build(),
         )
         .child(
             sk::button_enabled(
@@ -864,8 +1256,14 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>, tabs: El) {
                 s.t(super::strings::memory_export()),
                 None,
                 false,
-                browse && d.editor.page().is_some() && d.graph.is_none() && !d.editor.file_picker_pending(), std::convert::identity)
-            .on_press(move |s: &mut State, tx: &mut rune::Tx| s.memory_file(scope, tx, true)).build(),
+                browse
+                    && d.editor.page().is_some()
+                    && d.graph.is_none()
+                    && !d.editor.file_picker_pending(),
+                std::convert::identity,
+            )
+            .on_press(move |s: &mut State, tx: &mut rune::Tx| s.memory_file(scope, tx, true))
+            .build(),
         )
         .child(spacer())
         .child(
@@ -874,10 +1272,13 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>, tabs: El) {
                 s.t(i18n("rune.api.close", "Закрыть")),
                 None,
                 false,
-                !d.editor.pending() && !d.editor.dirty(), std::convert::identity)
+                !d.editor.pending() && !d.editor.dirty(),
+                std::convert::identity,
+            )
             .on_press(move |s: &mut State| {
                 s.memory_close_at(scope);
-            }).build(),
+            })
+            .build(),
         );
     Dialog::new(
         "characters-memory-dialog",
@@ -909,8 +1310,11 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>, tabs: El) {
 
 #[cfg(test)]
 mod scope_tests {
+    use super::super::{
+        settings_state::Tab,
+        state::{Connection, Page},
+    };
     use super::*;
-    use super::super::{state::{Connection, Page}, settings_state::Tab};
     use neuromita::settings::SettingsArea;
 
     #[test]
@@ -921,29 +1325,50 @@ mod scope_tests {
         s.navigate(Page::Settings);
         s.select_settings_tab(Tab::Section(SettingsArea::Characters));
         s.memory_open();
-        let (first, character) = std::iter::from_fn(|| commands.try_recv().ok()).find_map(|command| match command {
-            Command::CharacterMemory(ticket, character, Action::Read) => Some((ticket, character)),
-            _ => None,
-        }).unwrap();
-        let old = s.characters_ui.data.memory().unwrap().scope(s.navigation_epoch());
+        let (first, character) = std::iter::from_fn(|| commands.try_recv().ok())
+            .find_map(|command| match command {
+                Command::CharacterMemory(ticket, character, Action::Read) => {
+                    Some((ticket, character))
+                }
+                _ => None,
+            })
+            .unwrap();
+        let old = s
+            .characters_ui
+            .data
+            .memory()
+            .unwrap()
+            .scope(s.navigation_epoch());
         assert!(s.memory_at(old).is_some());
         s.navigate(Page::Home);
         assert!(s.memory_at(old).is_none());
         s.navigate(Page::Settings);
         s.select_settings_tab(Tab::Section(SettingsArea::Characters));
         s.memory_open();
-        let second = std::iter::from_fn(|| commands.try_recv().ok()).find_map(|command| match command {
-            Command::CharacterMemory(ticket, target, Action::Read) if target == character => Some(ticket),
-            _ => None,
-        }).unwrap();
+        let second = std::iter::from_fn(|| commands.try_recv().ok())
+            .find_map(|command| match command {
+                Command::CharacterMemory(ticket, target, Action::Read) if target == character => {
+                    Some(ticket)
+                }
+                _ => None,
+            })
+            .unwrap();
         assert_ne!(first, second);
-        let current = s.characters_ui.data.memory().unwrap().scope(s.navigation_epoch());
+        let current = s
+            .characters_ui
+            .data
+            .memory()
+            .unwrap()
+            .scope(s.navigation_epoch());
         assert!(s.memory_at(old).is_none());
         assert!(s.memory_records_at(old).is_none());
         assert!(s.memory_at(current).is_some());
         assert!(!s.character_memory_result(first, character, Err("retired".into())));
         assert!(s.characters_ui.data.memory().unwrap().editor().pending());
         assert!(s.character_memory_result(second, character, Err("current".into())));
-        assert_eq!(s.characters_ui.data.memory().unwrap().editor().error(), Some("current"));
+        assert_eq!(
+            s.characters_ui.data.memory().unwrap().editor().error(),
+            Some("current")
+        );
     }
 }

@@ -3,8 +3,17 @@
 mod choices;
 pub(super) use choices::{Choice, SpeechPickerProjection};
 use neuromita::{
-    ai_runtime::{AiService, native_model::NativeBackend, native_worker_package::{IndexedCatalog, IndexedModelReadiness, WorkerBackendDependency, WorkerPackagePlan}, voice_set::{VoiceRequirements, VoiceSetInventory}},
-    presentation::ai_hub_catalog::{PublishedWorkerPackageKey, SpeechHubResourceState, UnifiedHubCatalog, worker_label},
+    ai_runtime::{
+        AiService,
+        native_model::NativeBackend,
+        native_worker_package::{
+            IndexedCatalog, IndexedModelReadiness, WorkerBackendDependency, WorkerPackagePlan,
+        },
+        voice_set::{VoiceRequirements, VoiceSetInventory},
+    },
+    presentation::ai_hub_catalog::{
+        PublishedWorkerPackageKey, SpeechHubResourceState, UnifiedHubCatalog, worker_label,
+    },
     settings::{InstalledWorkerReference, WorkerInferenceOptions},
 };
 
@@ -203,9 +212,14 @@ pub(super) enum CatalogObservation {
     Failed(String),
 }
 impl CatalogObservation {
-    pub fn awaiting(&self) -> bool { matches!(self, Self::Awaiting) }
+    pub fn awaiting(&self) -> bool {
+        matches!(self, Self::Awaiting)
+    }
     pub fn error(&self) -> Option<&str> {
-        match self { Self::Failed(error) => Some(error), _ => None }
+        match self {
+            Self::Failed(error) => Some(error),
+            _ => None,
+        }
     }
 }
 
@@ -220,36 +234,75 @@ pub(super) struct ModelCatalog {
 }
 
 impl ModelCatalog {
-    pub fn catalog_observation(&self) -> &CatalogObservation { &self.catalog_observation }
-    pub fn voice_inventory(&self) -> &Option<Result<Box<VoiceSetInventory>, String>> { &self.voice_inventory }
-    pub fn cards(&self) -> &[Card] { &self.cards }
-    pub fn packages(&self) -> &[Package] { &self.packages }
-    pub fn loaded(&self) -> bool { self.loaded }
-    pub fn discovery_errors(&self) -> usize { self.discovery_errors }
+    pub fn catalog_observation(&self) -> &CatalogObservation {
+        &self.catalog_observation
+    }
+    pub fn voice_inventory(&self) -> &Option<Result<Box<VoiceSetInventory>, String>> {
+        &self.voice_inventory
+    }
+    pub fn cards(&self) -> &[Card] {
+        &self.cards
+    }
+    pub fn packages(&self) -> &[Package] {
+        &self.packages
+    }
+    pub fn loaded(&self) -> bool {
+        self.loaded
+    }
+    pub fn discovery_errors(&self) -> usize {
+        self.discovery_errors
+    }
 
     pub(super) fn fixture(cards: Vec<Card>, packages: Vec<Package>) -> Self {
-        Self { cards, packages, loaded: true, ..Self::default() }
+        Self {
+            cards,
+            packages,
+            loaded: true,
+            ..Self::default()
+        }
     }
 
     #[cfg(test)]
-    pub(super) fn fixture_packages_mut(&mut self) -> &mut Vec<Package> { &mut self.packages }
+    pub(super) fn fixture_packages_mut(&mut self) -> &mut Vec<Package> {
+        &mut self.packages
+    }
     #[cfg(test)]
-    pub(super) fn fixture_cards_mut(&mut self) -> &mut Vec<Card> { &mut self.cards }
+    pub(super) fn fixture_cards_mut(&mut self) -> &mut Vec<Card> {
+        &mut self.cards
+    }
     #[cfg(test)]
-    pub(super) fn fixture_observation(&mut self, value: CatalogObservation) { self.catalog_observation = value; }
+    pub(super) fn fixture_observation(&mut self, value: CatalogObservation) {
+        self.catalog_observation = value;
+    }
     #[cfg(test)]
-    pub(super) fn fixture_voice_inventory(&mut self, value: Option<Result<Box<VoiceSetInventory>, String>>) { self.voice_inventory = value; }
+    pub(super) fn fixture_voice_inventory(
+        &mut self,
+        value: Option<Result<Box<VoiceSetInventory>, String>>,
+    ) {
+        self.voice_inventory = value;
+    }
 
     pub(super) fn observe_error(&mut self, error: String) -> bool {
         let next = CatalogObservation::Failed(error);
-        if self.catalog_observation == next { return false; }
+        if self.catalog_observation == next {
+            return false;
+        }
         self.catalog_observation = next;
         true
     }
 
-    pub(super) fn save_execution(&mut self, key: &Key, id: &str, execution: (NativeBackend, Option<String>, bool)) {
-        if let Some(model) = self.packages.iter_mut().find(|p| &p.key == key)
-            .and_then(|p| p.models.iter_mut().find(|m| m.id == id)) {
+    pub(super) fn save_execution(
+        &mut self,
+        key: &Key,
+        id: &str,
+        execution: (NativeBackend, Option<String>, bool),
+    ) {
+        if let Some(model) = self
+            .packages
+            .iter_mut()
+            .find(|p| &p.key == key)
+            .and_then(|p| p.models.iter_mut().find(|m| m.id == id))
+        {
             model.execution = Some(execution);
         }
     }
@@ -272,7 +325,9 @@ impl ModelCatalog {
                     _ => None,
                 },
                 issue: None,
-                version: None, bytes: None, update_available: false,
+                version: None,
+                bytes: None,
+                update_available: false,
             })
             .chain(projected.pending_packages.into_iter().map(|p| Card {
                 key: Some(Key {
@@ -287,24 +342,37 @@ impl ModelCatalog {
                 selected: false,
                 dependency: None,
                 issue: Some(p.metadata_error),
-                version: None, bytes: None, update_available: false,
+                version: None,
+                bytes: None,
+                update_available: false,
             }))
             .collect();
-        let metadata = catalog.packages.iter().map(|plan| &plan.package)
-            .chain(catalog.discovered.iter()).chain(catalog.issues.iter().map(|issue| &issue.package))
+        let metadata = catalog
+            .packages
+            .iter()
+            .map(|plan| &plan.package)
+            .chain(catalog.discovered.iter())
+            .chain(catalog.issues.iter().map(|issue| &issue.package))
             .collect::<Vec<_>>();
         for card in &mut cards {
-            let Some(key) = &card.key else { continue; };
-            if let Some(package) = metadata.iter().find(|p| p.package_id == key.package_id && p.archive.sha256 == key.archive_sha256) {
+            let Some(key) = &card.key else {
+                continue;
+            };
+            if let Some(package) = metadata
+                .iter()
+                .find(|p| p.package_id == key.package_id && p.archive.sha256 == key.archive_sha256)
+            {
                 card.update_available = catalog.updates.contains(&key.package_id);
                 card.version = Some(package.package_version.clone());
                 card.bytes = Some(package.archive.size_bytes);
             }
         }
-        cards.sort_by(|a,b| a.id.cmp(&b.id));
+        cards.sort_by(|a, b| a.id.cmp(&b.id));
         let packages: Vec<Package> = catalog.packages.iter().map(Package::project).collect();
-        if self.loaded && self.catalog_observation == CatalogObservation::Ready
-            && self.cards == cards && self.packages == packages
+        if self.loaded
+            && self.catalog_observation == CatalogObservation::Ready
+            && self.cards == cards
+            && self.packages == packages
             && self.discovery_errors == projected.discovery_error_count
         {
             return false;
@@ -316,30 +384,51 @@ impl ModelCatalog {
         self.catalog_observation = CatalogObservation::Ready;
         true
     }
-    pub(super) fn observe_voice_inventory(&mut self, result: Result<Box<neuromita::ai_runtime::voice_set::VoiceSetInventory>, String>) -> bool {
+    pub(super) fn observe_voice_inventory(
+        &mut self,
+        result: Result<Box<neuromita::ai_runtime::voice_set::VoiceSetInventory>, String>,
+    ) -> bool {
         use neuromita::ai_runtime::voice_set::VoiceSetSummary;
         fn summaries_equal(a: &[VoiceSetSummary], b: &[VoiceSetSummary]) -> bool {
-            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| {
-                a.identity == b.identity && a.name == b.name && a.locale == b.locale
-                    && a.version == b.version && a.catalog_verified == b.catalog_verified
-            })
+            a.len() == b.len()
+                && a.iter().zip(b).all(|(a, b)| {
+                    a.identity == b.identity
+                        && a.name == b.name
+                        && a.locale == b.locale
+                        && a.version == b.version
+                        && a.catalog_verified == b.catalog_verified
+                })
         }
         let unchanged = match (&self.voice_inventory, &result) {
-            (Some(Ok(old)), Ok(next)) => old.issues == next.issues
-                && summaries_equal(&old.installed, &next.installed)
-                && summaries_equal(&old.available, &next.available),
+            (Some(Ok(old)), Ok(next)) => {
+                old.issues == next.issues
+                    && summaries_equal(&old.installed, &next.installed)
+                    && summaries_equal(&old.available, &next.available)
+            }
             (Some(Err(old)), Err(next)) => old == next,
             _ => false,
         };
-        if unchanged { return false; }
+        if unchanged {
+            return false;
+        }
         self.voice_inventory = Some(result);
         true
     }
     pub(super) fn replace_plan(&mut self, plan: &WorkerPackagePlan) -> Option<Key> {
         let p = Package::project(plan);
         let key = p.key.clone();
-        if !self.cards.iter().any(|card| card.key.as_ref() == Some(&key)) { return None; }
-        if let Some(existing) = self.packages.iter_mut().find(|old| old.key.package_id == key.package_id) {
+        if !self
+            .cards
+            .iter()
+            .any(|card| card.key.as_ref() == Some(&key))
+        {
+            return None;
+        }
+        if let Some(existing) = self
+            .packages
+            .iter_mut()
+            .find(|old| old.key.package_id == key.package_id)
+        {
             *existing = p;
         } else {
             self.packages.push(p);

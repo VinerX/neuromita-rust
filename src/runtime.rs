@@ -4,8 +4,8 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::{
-    character::CharacterRegistry, generation::PresetCatalog,
-    request::ChatApiState, settings::SettingsOwner,
+    character::CharacterRegistry, generation::PresetCatalog, request::ChatApiState,
+    settings::SettingsOwner,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

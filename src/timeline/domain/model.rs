@@ -12,7 +12,7 @@ pub use crate::character_state::{CharacterBehavior, CharacterStateDelta, Charact
 use crate::identity::{ActorId, CharacterId, EventId};
 use crate::memory::MemoryChange;
 
-pub use crate::identity::{SessionId, BranchId};
+pub use crate::identity::{BranchId, SessionId};
 
 /// Mutable-state key of one character instance inside a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

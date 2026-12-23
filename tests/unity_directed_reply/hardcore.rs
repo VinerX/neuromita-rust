@@ -39,19 +39,26 @@ impl Database {
         if prompts {
             struct ActorVoice;
             impl neuromita::voice::VoiceProvider for ActorVoice {
-                fn synthesize(&self, text: std::sync::Arc<str>, options: neuromita::voice::VoiceOptions)
-                    -> neuromita::voice::VoiceFuture<'_>
-                {
+                fn synthesize(
+                    &self,
+                    text: std::sync::Arc<str>,
+                    options: neuromita::voice::VoiceOptions,
+                ) -> neuromita::voice::VoiceFuture<'_> {
                     Box::pin(async move {
                         match options.character {
-                            Some(super::CharacterId::Crazy) => assert_eq!(&*text, "synthetic response"),
+                            Some(super::CharacterId::Crazy) => {
+                                assert_eq!(&*text, "synthetic response")
+                            }
                             Some(super::CharacterId::Kind) => assert_eq!(&*text, "No thanks"),
                             other => panic!("unexpected voice owner {other:?}"),
                         }
                         let samples = vec![12i16; 320];
-                        let bytes = neuromita::audio::segment::SpeechSegment { samples }.as_wav().unwrap();
+                        let bytes = neuromita::audio::segment::SpeechSegment { samples }
+                            .as_wav()
+                            .unwrap();
                         Ok(neuromita::voice::AudioArtifact {
-                            format: neuromita::voice::AudioFormat::Wave, bytes: bytes.into(),
+                            format: neuromita::voice::AudioFormat::Wave,
+                            bytes: bytes.into(),
                         })
                     })
                 }
@@ -91,7 +98,11 @@ impl Game {
     async fn connect(app: ApplicationLifecycle, calls: mpsc::UnboundedReceiver<LlmCall>) -> Self {
         Self::connect_with(app, calls, None).await
     }
-    async fn connect_with(app: ApplicationLifecycle, calls: mpsc::UnboundedReceiver<LlmCall>, proof: Option<Value>) -> Self {
+    async fn connect_with(
+        app: ApplicationLifecycle,
+        calls: mpsc::UnboundedReceiver<LlmCall>,
+        proof: Option<Value>,
+    ) -> Self {
         let (read, write) = TcpStream::connect(app.game_link().unwrap().address())
             .await
             .unwrap()
@@ -103,7 +114,9 @@ impl Game {
             write,
         };
         let mut greeting = json!({"action":"hello","client_role":"game"});
-        if let Some(proof) = proof { greeting["sandbox_retry"] = proof; }
+        if let Some(proof) = proof {
+            greeting["sandbox_retry"] = proof;
+        }
         game.send(greeting).await;
         let hello = receive_unity(&mut game.read, "hello_ack", false).await;
         assert_eq!(hello["protocol_version"], 1);
@@ -264,7 +277,10 @@ async fn sandbox_retry_recovers_undelivered_gift_after_server_restart() {
     assert_ne!(reply["uid"], json!(failed));
     assert_eq!(reply["uid"], json!(attempt));
     assert_eq!(reply["body"]["data"]["req_id"], request["req_id"]);
-    assert_eq!(&reply["body"]["result"]["segments"][0]["intents"][0]["payload"]["offer_id"], token);
+    assert_eq!(
+        &reply["body"]["result"]["segments"][0]["intents"][0]["payload"]["offer_id"],
+        token
+    );
     game.stop().await;
 }
 
@@ -276,18 +292,29 @@ async fn retry_gift(game: &mut Game) -> (Value, Uuid, Uuid, LlmCall) {
         "data":{"message":"Would you like this?", "player_gift_offer_id":token},"context":{}
     });
     let (session, failed) = fail_generation(game, &request).await;
-    let attempt = game.app.game_link().unwrap().retry_unity_reply(session, failed).unwrap();
+    let attempt = game
+        .app
+        .game_link()
+        .unwrap()
+        .retry_unity_reply(session, failed)
+        .unwrap();
     let pending = receive_unity(&mut game.read, "task_update", false).await;
     assert_eq!(pending["uid"], json!(attempt));
-    let call = tokio::time::timeout(std::time::Duration::from_secs(10), game.calls.recv()).await.unwrap().unwrap();
+    let call = tokio::time::timeout(std::time::Duration::from_secs(10), game.calls.recv())
+        .await
+        .unwrap()
+        .unwrap();
     (request, failed, attempt, call)
 }
 
 fn decline_gift(call: LlmCall, token: &Value) {
     let mut decision = neuromita::generation::StructuredResponse::spoken("No thanks");
-    decision.segments[0].intents.push(serde_json::from_value(json!({
-        "type":"inventory.respond_to_mita_offer","payload":{"offer_id":token,"accept":false}
-    })).unwrap());
+    decision.segments[0].intents.push(
+        serde_json::from_value(json!({
+            "type":"inventory.respond_to_mita_offer","payload":{"offer_id":token,"accept":false}
+        }))
+        .unwrap(),
+    );
     call.reply.structured(decision);
 }
 
@@ -299,30 +326,42 @@ async fn sandbox_retry_voice_and_gift_receipt_follow_the_attempt_after_reconnect
     neuromita::settings::SettingsApi::edit::<neuromita::settings::VoiceSettings>(|s| {
         s.in_game = true;
         s.in_launcher = false;
-    }).unwrap();
+    })
+    .unwrap();
     let (request, failed, attempt, call) = retry_gift(&mut game).await;
     let token = request["data"]["player_gift_offer_id"].clone();
     decline_gift(call, &token);
     let reply = receive_unity(&mut game.read, "task_update", true).await;
     assert_eq!(reply["status"], "SUCCESS", "{reply}");
     let result = &reply["body"]["result"];
-    assert_eq!(result["segments"][0]["intents"][0]["payload"]["offer_id"], token);
+    assert_eq!(
+        result["segments"][0]["intents"][0]["payload"]["offer_id"],
+        token
+    );
     let audio = result["voiceover_path"].as_str().unwrap();
     assert!(std::fs::read(audio).unwrap().starts_with(b"RIFF"));
-    let ack = |turn| json!({"action":"action_receipt","character":"Kind",
-        "data":{"turn_uid":turn,"receipts":[{"segment":0,"index":0,"field":"intents","seq":1,"status":"applied"}]}});
+    let ack = |turn| {
+        json!({"action":"action_receipt","character":"Kind",
+        "data":{"turn_uid":turn,"receipts":[{"segment":0,"index":0,"field":"intents","seq":1,"status":"applied"}]}})
+    };
     game.send(ack(failed)).await;
     let denied = receive_unity(&mut game.read, "error", false).await;
     assert!(denied.to_string().contains("action_receipt_rejected"));
     game.send(ack(attempt)).await;
-    assert_eq!(receive_unity(&mut game.read, "action_receipt_ack", false).await["stored"], 1);
+    assert_eq!(
+        receive_unity(&mut game.read, "action_receipt_ack", false).await["stored"],
+        1
+    );
     let mut game = game.redial().await;
     game.send(request.clone()).await;
     let replay = receive_unity(&mut game.read, "task_update", true).await;
     assert_eq!(replay["uid"], json!(attempt));
     assert_eq!(replay["body"]["result"], *result);
     game.send(ack(attempt)).await;
-    assert_eq!(receive_unity(&mut game.read, "action_receipt_ack", false).await["stored"], 0);
+    assert_eq!(
+        receive_unity(&mut game.read, "action_receipt_ack", false).await["stored"],
+        0
+    );
     std::fs::remove_file(audio).unwrap();
     game.send(request).await;
     let no_audio = receive_unity(&mut game.read, "task_update", true).await;
@@ -354,19 +393,33 @@ async fn sandbox_retry_moves_only_after_the_new_client_confirms_the_exact_turn()
     assert_eq!(replay["status"], "FAILED_ON_GENERATION");
     let recipient = Uuid::parse_str(replay["body"]["data"]["client_id"].as_str().unwrap()).unwrap();
     assert_ne!(recipient, origin);
-    assert_eq!(*retry.borrow(), Some(neuromita::game_link::UnityRetry { origin, recipient, failed, restored_character: None }));
+    assert_eq!(
+        *retry.borrow(),
+        Some(neuromita::game_link::UnityRetry {
+            origin,
+            recipient,
+            failed,
+            restored_character: None
+        })
+    );
     assert!(game.calls.try_recv().is_err());
     assert!(link.retry_unity_reply(origin, failed).is_err());
     let attempt = link.retry_unity_reply(recipient, failed).unwrap();
     assert!(link.retry_unity_reply(recipient, failed).is_err());
     let pending = receive_unity(&mut game.read, "task_update", false).await;
     assert_eq!(pending["uid"], json!(attempt));
-    let call = tokio::time::timeout(std::time::Duration::from_secs(10), game.calls.recv()).await.unwrap().unwrap();
+    let call = tokio::time::timeout(std::time::Duration::from_secs(10), game.calls.recv())
+        .await
+        .unwrap()
+        .unwrap();
     call.reply.send("After reconnect".into()).unwrap();
     let reply = receive_unity(&mut game.read, "task_update", true).await;
     assert_eq!(reply["status"], "SUCCESS", "{reply}");
     assert_eq!(reply["body"]["data"]["req_id"], request["req_id"]);
-    assert_eq!(reply["body"]["data"]["client_id"], replay["body"]["data"]["client_id"]);
+    assert_eq!(
+        reply["body"]["data"]["client_id"],
+        replay["body"]["data"]["client_id"]
+    );
     assert!(retry.borrow().is_none());
     game.stop().await;
 }
@@ -409,9 +462,15 @@ async fn sandbox_retry_hello_confirms_all_identifiers_without_replaying_the_turn
         assert!(updates.borrow().is_none(), "{field}");
     }
     game = game.redial().await;
-    game.send(json!({"action":"hello","client_role":"game","sandbox_retry":proof})).await;
-    let binding = *tokio::time::timeout(std::time::Duration::from_secs(5),
-        updates.wait_for(Option::is_some)).await.unwrap().unwrap();
+    game.send(json!({"action":"hello","client_role":"game","sandbox_retry":proof}))
+        .await;
+    let binding = *tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        updates.wait_for(Option::is_some),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let binding = binding.unwrap();
     assert_eq!((binding.origin, binding.failed), (origin, failed));
     assert_ne!(binding.recipient, origin);
@@ -423,7 +482,14 @@ async fn sandbox_retry_hello_confirms_all_identifiers_without_replaying_the_turn
     game.stop().await;
     let mut game = db.start().await.redial_with(Some(proof)).await;
     game.ready().await;
-    assert!(game.app.game_link().unwrap().observe_unity_retry().borrow().is_none());
+    assert!(
+        game.app
+            .game_link()
+            .unwrap()
+            .observe_unity_retry()
+            .borrow()
+            .is_none()
+    );
     game.stop().await;
 }
 
@@ -442,12 +508,18 @@ async fn sandbox_retry_after_restart_needs_exact_live_packet_and_explicit_click(
     });
     let (origin, failed) = fail_generation(&mut game, &request).await;
     game.stop().await;
-    let proof = json!({"req_id":request["req_id"],"origin":origin,"failed":failed,"original_task":request});
+    let proof =
+        json!({"req_id":request["req_id"],"origin":origin,"failed":failed,"original_task":request});
     let mut game = db.start_with_catalog(true).await;
     let link = game.app.game_link().unwrap().clone();
     let updates = link.observe_unity_retry();
-    for field in ["/origin", "/failed", "/original_task/context/worldMita",
-        "/original_task/context/skills_catalog/0/body", "/original_task/data/message"] {
+    for field in [
+        "/origin",
+        "/failed",
+        "/original_task/context/worldMita",
+        "/original_task/context/skills_catalog/0/body",
+        "/original_task/data/message",
+    ] {
         let mut stale = proof.clone();
         *stale.pointer_mut(field).unwrap() = json!(uid());
         game = game.redial_with(Some(stale)).await;
@@ -458,17 +530,31 @@ async fn sandbox_retry_after_restart_needs_exact_live_packet_and_explicit_click(
     game = game.redial_with(Some(proof.clone())).await;
     game.ready().await;
     let binding = updates.borrow().expect("restore failed turn");
-    assert_eq!(binding.restored_character, Some(neuromita::character::CharacterId::Kind));
+    assert_eq!(
+        binding.restored_character,
+        Some(neuromita::character::CharacterId::Kind)
+    );
     assert_eq!((binding.origin, binding.failed), (origin, failed));
     assert!(game.calls.try_recv().is_err());
     let attempt = link.retry_unity_reply(binding.recipient, failed).unwrap();
     assert!(link.retry_unity_reply(binding.recipient, failed).is_err());
-    let call = tokio::time::timeout(std::time::Duration::from_secs(10), game.calls.recv()).await.unwrap().unwrap();
+    let call = tokio::time::timeout(std::time::Duration::from_secs(10), game.calls.recv())
+        .await
+        .unwrap()
+        .unwrap();
     let restored = call.context.runtime_context.as_ref().unwrap();
-    assert_eq!(restored.executor, neuromita::game_context::GameExecutor::Unity);
+    assert_eq!(
+        restored.executor,
+        neuromita::game_context::GameExecutor::Unity
+    );
     assert_eq!(restored.scene.as_deref(), Some("KindHouse"));
-    assert_eq!(restored.skills, serde_json::from_value::<neuromita::game_context::GameSkills>(
-        request["context"]["skills_catalog"].clone()).unwrap());
+    assert_eq!(
+        restored.skills,
+        serde_json::from_value::<neuromita::game_context::GameSkills>(
+            request["context"]["skills_catalog"].clone()
+        )
+        .unwrap()
+    );
     assert!(restored.current_observation.is_none());
     let payload = super::local_gemini_payload(call.context).await.to_string();
     assert!(payload.contains("RESTORE_WORLD_MARKER"));
@@ -477,9 +563,20 @@ async fn sandbox_retry_after_restart_needs_exact_live_packet_and_explicit_click(
     assert_eq!(reply["status"], "SUCCESS");
     assert_eq!(reply["uid"], json!(attempt));
     game.stop().await;
-    let mut game = db.start_with_catalog(true).await.redial_with(Some(proof)).await;
+    let mut game = db
+        .start_with_catalog(true)
+        .await
+        .redial_with(Some(proof))
+        .await;
     game.ready().await;
-    assert!(game.app.game_link().unwrap().observe_unity_retry().borrow().is_none());
+    assert!(
+        game.app
+            .game_link()
+            .unwrap()
+            .observe_unity_retry()
+            .borrow()
+            .is_none()
+    );
     assert!(game.calls.try_recv().is_err());
     game.stop().await;
 }
@@ -512,7 +609,14 @@ async fn sandbox_retry_restart_rejects_expired_or_superseded_failure_without_lea
         let proof = json!({"req_id":request["req_id"],"origin":origin,"failed":failed,"original_task":request});
         let mut game = db.start().await.redial_with(Some(proof)).await;
         game.ready().await;
-        assert!(game.app.game_link().unwrap().observe_unity_retry().borrow().is_none());
+        assert!(
+            game.app
+                .game_link()
+                .unwrap()
+                .observe_unity_retry()
+                .borrow()
+                .is_none()
+        );
         game.send(request).await;
         let replay = receive_unity(&mut game.read, "task_update", true).await;
         assert_eq!(replay["uid"], json!(failed));
@@ -547,20 +651,35 @@ async fn sandbox_interrupted_retry_cannot_restart_generation_on_duplicate_delive
     let db = Database::new();
     let mut game = db.start_with_catalog(true).await;
     let (request, session, failed) = failed_sandbox_turn(&mut game).await;
-    let attempt = game.app.game_link().unwrap().retry_unity_reply(session, failed).unwrap();
+    let attempt = game
+        .app
+        .game_link()
+        .unwrap()
+        .retry_unity_reply(session, failed)
+        .unwrap();
     let pending = receive_unity(&mut game.read, "task_update", false).await;
     assert_eq!(pending["uid"], json!(attempt));
-    drop(tokio::time::timeout(std::time::Duration::from_secs(10), game.calls.recv()).await.unwrap().unwrap());
+    drop(
+        tokio::time::timeout(std::time::Duration::from_secs(10), game.calls.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+    );
     let error = receive_unity(&mut game.read, "task_update", true).await;
     assert_eq!(error["status"], "FAILED_ON_GENERATION");
     game.stop().await;
 
     // Interrupted between the durable claim and the final receipt, with no accepted reply.
-    assert_eq!(db.sql().execute(
-        "UPDATE timeline_unity_player_tasks SET terminal_json='' WHERE request_id IN
+    assert_eq!(
+        db.sql()
+            .execute(
+                "UPDATE timeline_unity_player_tasks SET terminal_json='' WHERE request_id IN
          (SELECT request_id FROM timeline_unity_retry_attempts WHERE attempt_id=?)",
-        [attempt.to_string()],
-    ).unwrap(), 1);
+                [attempt.to_string()],
+            )
+            .unwrap(),
+        1
+    );
     for _ in 0..2 {
         let mut game = db.start_with_catalog(true).await;
         game.send(request.clone()).await;
@@ -570,7 +689,14 @@ async fn sandbox_interrupted_retry_cannot_restart_generation_on_duplicate_delive
         assert_eq!(receipt["body"]["data"]["req_id"], request["req_id"]);
         assert!(receipt["body"]["result"].get("segments").is_none());
         assert!(game.calls.try_recv().is_err());
-        assert!(game.app.game_link().unwrap().observe_unity_retry().borrow().is_none());
+        assert!(
+            game.app
+                .game_link()
+                .unwrap()
+                .observe_unity_retry()
+                .borrow()
+                .is_none()
+        );
         game.stop().await;
     }
 }
@@ -581,17 +707,28 @@ async fn sandbox_explicit_retry_is_single_use_and_recovers_accepted_attempt() {
     let db = Database::new();
     let mut game = db.start_with_catalog(true).await;
     let (request, session, failed_id) = failed_sandbox_turn(&mut game).await;
-    let memory_count = || db.sql().query_row(
+    let memory_count = || {
+        db.sql().query_row(
         "SELECT count(*) FROM timeline_events WHERE json_extract(fact_json,'$.draft.kind')='CharacterMemoryChanged'",
         [], |row| row.get::<_, i64>(0),
-    ).unwrap();
+    ).unwrap()
+    };
     let initialized = memory_count();
-    assert!(initialized > 0, "exercise bundled first-contact initialization");
+    assert!(
+        initialized > 0,
+        "exercise bundled first-contact initialization"
+    );
     let link = game.app.game_link().unwrap().clone();
     let availability = link.observe_unity_retry();
-    assert_eq!(*availability.borrow(), Some(neuromita::game_link::UnityRetry {
-        origin: session, recipient: session, failed: failed_id, restored_character: None,
-    }));
+    assert_eq!(
+        *availability.borrow(),
+        Some(neuromita::game_link::UnityRetry {
+            origin: session,
+            recipient: session,
+            failed: failed_id,
+            restored_character: None,
+        })
+    );
     assert!(link.retry_unity_reply(Uuid::new_v4(), failed_id).is_err());
     let attempt = link.retry_unity_reply(session, failed_id).unwrap();
     assert_ne!(attempt, failed_id);
@@ -600,13 +737,23 @@ async fn sandbox_explicit_retry_is_single_use_and_recovers_accepted_attempt() {
     assert!(link.retry_unity_reply(session, attempt).is_err());
     let pending = receive_unity(&mut game.read, "task_update", false).await;
     assert_eq!(pending["uid"], json!(attempt));
-    assert_eq!(pending["body"]["data"]["unity_retry_message_id"], "in:player:retry");
-    let retry = tokio::time::timeout(std::time::Duration::from_secs(10), game.calls.recv()).await.unwrap().unwrap();
+    assert_eq!(
+        pending["body"]["data"]["unity_retry_message_id"],
+        "in:player:retry"
+    );
+    let retry = tokio::time::timeout(std::time::Duration::from_secs(10), game.calls.recv())
+        .await
+        .unwrap()
+        .unwrap();
     retry.reply.send("Yes, I hear you.".into()).unwrap();
     let success = receive_unity(&mut game.read, "task_update", true).await;
     assert_eq!(success["status"], "SUCCESS", "{success}");
     assert_eq!(success["uid"], json!(attempt));
-    assert_eq!(memory_count(), initialized, "retry duplicated initial memories");
+    assert_eq!(
+        memory_count(),
+        initialized,
+        "retry duplicated initial memories"
+    );
     assert_eq!(success["body"]["data"]["req_id"], request["req_id"]);
     assert!(link.retry_unity_reply(session, attempt).is_err());
     game.send(request.clone()).await;
@@ -628,13 +775,24 @@ async fn sandbox_explicit_retry_is_single_use_and_recovers_accepted_attempt() {
     assert_eq!(persisted["status"], "SUCCESS");
     game.stop().await;
 
-    assert_eq!(db.sql().execute("UPDATE timeline_unity_player_tasks SET terminal_json=''", []).unwrap(), 1);
+    assert_eq!(
+        db.sql()
+            .execute(
+                "UPDATE timeline_unity_player_tasks SET terminal_json=''",
+                []
+            )
+            .unwrap(),
+        1
+    );
     let mut game = db.start().await;
     game.send(request).await;
     let recovered = receive_unity(&mut game.read, "task_update", true).await;
     assert_eq!(recovered["status"], "SUCCESS", "{recovered}");
     assert_eq!(recovered["uid"], success["uid"]);
-    assert_eq!(recovered["body"]["result"]["segments"], success["body"]["result"]["segments"]);
+    assert_eq!(
+        recovered["body"]["result"]["segments"],
+        success["body"]["result"]["segments"]
+    );
     game.stop().await;
 }
 
@@ -649,20 +807,35 @@ async fn sandbox_recovery_preserves_wire_identity_without_generating_twice() {
         "data":{"message":"Can you hear me?"},"context":{}
     });
     let accepted = game.accepted(&request).await;
-    assert_eq!(accepted["body"]["data"]["unity_retry_message_id"], "in:player:turn-19");
+    assert_eq!(
+        accepted["body"]["data"]["unity_retry_message_id"],
+        "in:player:turn-19"
+    );
     game.stop().await;
 
     // Simulate interruption after the reply commit but before the delivery receipt.
-    assert_eq!(db.sql().execute(
-        "UPDATE timeline_unity_player_tasks SET terminal_json='' WHERE terminal_json<>''", [],
-    ).unwrap(), 1);
+    assert_eq!(
+        db.sql()
+            .execute(
+                "UPDATE timeline_unity_player_tasks SET terminal_json='' WHERE terminal_json<>''",
+                [],
+            )
+            .unwrap(),
+        1
+    );
     let mut game = db.start().await;
     game.send(request.clone()).await;
     let recovered = receive_unity(&mut game.read, "task_update", true).await;
     assert_eq!(recovered["status"], "SUCCESS", "{recovered}");
     assert_eq!(recovered["body"]["data"]["req_id"], request["req_id"]);
-    assert_eq!(recovered["body"]["data"]["unity_retry_message_id"], "in:player:turn-19");
-    assert_eq!(recovered["body"]["result"]["segments"], accepted["body"]["result"]["segments"]);
+    assert_eq!(
+        recovered["body"]["data"]["unity_retry_message_id"],
+        "in:player:turn-19"
+    );
+    assert_eq!(
+        recovered["body"]["result"]["segments"],
+        accepted["body"]["result"]["segments"]
+    );
     game.stop().await;
 }
 
@@ -839,7 +1012,13 @@ async fn lost_commit_and_ack_recover_one_run_and_preserve_both_sandbox_houses() 
         let target = current_branch(&catalog, iron);
         assert_eq!(target["session_name"], "Хардкор");
         for label in ["Начало прохождения", "Контрольная точка"] {
-            assert!(target["checkpoints"].as_array().unwrap().iter().any(|cp| cp["label"] == label));
+            assert!(
+                target["checkpoints"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|cp| cp["label"] == label)
+            );
         }
         assert_eq!(
             current_branch(&catalog, iron)["checkpoints"]
@@ -954,7 +1133,11 @@ impl Game {
             .unwrap();
         assert_eq!(pending["body"]["data"]["req_id"], frame["req_id"]);
         if frame["context"]["hardcore_actor_memory"].is_object() {
-            assert!(pending["body"]["data"].get("unity_retry_message_id").is_none());
+            assert!(
+                pending["body"]["data"]
+                    .get("unity_retry_message_id")
+                    .is_none()
+            );
         }
         assert_eq!(
             pending["body"]["data"]["hardcore_actor_memory"],
@@ -971,7 +1154,11 @@ impl Game {
         assert_eq!(reply["uid"], id);
         assert_eq!(reply["status"], "SUCCESS", "{reply}");
         if frame["context"]["hardcore_actor_memory"].is_object() {
-            assert!(reply["body"]["data"].get("unity_retry_message_id").is_none());
+            assert!(
+                reply["body"]["data"]
+                    .get("unity_retry_message_id")
+                    .is_none()
+            );
         }
         assert_eq!(
             reply["body"]["data"]["hardcore_actor_memory"],
@@ -990,13 +1177,30 @@ async fn exact_actor_aftermath_reaches_gemini_without_borrowing_sibling_effects(
     let actor = binding(&run, "kind-1");
     game.ok("hardcore_actor_bind", actor.clone()).await;
     let mut frame = turn(&actor, 0);
-    let parts = ["Комната 🏠", "", "[Recent Effect Aftermath]OwnMarker[/Recent Effect Aftermath]",
+    let parts = [
+        "Комната 🏠",
+        "",
+        "[Recent Effect Aftermath]OwnMarker[/Recent Effect Aftermath]",
         "[Recent Cognitive Effect Changes]EndedMarker[/Recent Cognitive Effect Changes]",
-        "rules", "catalog", "capabilities", "intents", "observation"];
+        "rules",
+        "catalog",
+        "capabilities",
+        "intents",
+        "observation",
+    ];
     let sizes = parts.map(str::len);
     frame["context"]["exact_gameplay_context"] = json!(parts.concat());
     frame["context"]["exact_section_bytes_v2"] = json!(sizes);
-    frame["context"]["exact_section_bytes_v1"] = json!([sizes[0],sizes[1]+sizes[2],sizes[3],sizes[4],sizes[5],sizes[6],sizes[7],sizes[8]]);
+    frame["context"]["exact_section_bytes_v1"] = json!([
+        sizes[0],
+        sizes[1] + sizes[2],
+        sizes[3],
+        sizes[4],
+        sizes[5],
+        sizes[6],
+        sizes[7],
+        sizes[8]
+    ]);
     frame["context"]["cognitive_effect_aftermath"] = json!([{"prompt_text":"SiblingMarker"}]);
     let (id, call) = game.begin(&frame).await;
     let payload = super::local_gemini_payload(call.context).await;
@@ -1006,7 +1210,9 @@ async fn exact_actor_aftermath_reaches_gemini_without_borrowing_sibling_effects(
     assert!(!payload.to_string().contains("SiblingMarker"));
     assert!(payload["contents"].to_string().contains("EndedMarker"));
     assert!(!payload["contents"].to_string().contains("OwnMarker"));
-    call.reply.send(std::sync::Arc::from("synthetic response")).unwrap();
+    call.reply
+        .send(std::sync::Arc::from("synthetic response"))
+        .unwrap();
     let reply = receive_unity(&mut game.read, "task_update", true).await;
     assert_eq!(reply["uid"], id);
     assert_eq!(reply["status"], "SUCCESS");
@@ -1031,23 +1237,49 @@ async fn player_gift_retries_only_the_decision_and_keeps_the_next_turn_independe
     invalid.attitude_change = 9.0;
     first.reply.structured(invalid);
     let retry = tokio::time::timeout(std::time::Duration::from_secs(8), game.calls.recv())
-        .await.unwrap().unwrap();
-    assert!(retry.context.tool_history.last().unwrap().text.contains(&token));
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        retry
+            .context
+            .tool_history
+            .last()
+            .unwrap()
+            .text
+            .contains(&token)
+    );
     let mut decision = neuromita::generation::StructuredResponse::spoken("No thanks");
-    decision.segments[0].intents.push(serde_json::from_value(json!({
-        "type":"inventory.respond_to_mita_offer","payload":{"offer_id":token,"accept":false}
-    })).unwrap());
+    decision.segments[0].intents.push(
+        serde_json::from_value(json!({
+            "type":"inventory.respond_to_mita_offer","payload":{"offer_id":token,"accept":false}
+        }))
+        .unwrap(),
+    );
     retry.reply.structured(decision);
     let reply = receive_unity(&mut game.read, "task_update", true).await;
     assert_eq!(reply["uid"], id);
     assert_eq!(reply["status"], "SUCCESS", "{reply}");
     let result = reply["body"]["result"].to_string();
-    assert!(result.contains(&token) && result.contains("No thanks"), "{result}");
+    assert!(
+        result.contains(&token) && result.contains("No thanks"),
+        "{result}"
+    );
     assert!(!result.contains("Already mine") && !result.contains("Gift received"));
     let (_, next) = game.begin(&turn(&actor, 0)).await;
     assert_eq!(next.context.state.attitude, before.attitude);
-    assert_eq!(next.context.state.accepted_replies, before.accepted_replies + 1);
-    assert!(!next.context.view.messages().iter().any(|entry| entry.content.contains("Already mine")));
+    assert_eq!(
+        next.context.state.accepted_replies,
+        before.accepted_replies + 1
+    );
+    assert!(
+        !next
+            .context
+            .view
+            .messages()
+            .iter()
+            .any(|entry| entry.content.contains("Already mine"))
+    );
     assert!(next.context.tool_history.is_empty());
     next.reply.send("Ordinary answer".into()).unwrap();
     let normal = receive_unity(&mut game.read, "task_update", true).await;
@@ -1069,18 +1301,29 @@ async fn two_invalid_gift_decisions_fail_without_a_third_call_or_accepted_reply(
     let (id, first) = game.begin(&frame).await;
     first.reply.send("Unconfirmed receipt".into()).unwrap();
     let retry = tokio::time::timeout(std::time::Duration::from_secs(8), game.calls.recv())
-        .await.unwrap().unwrap();
+        .await
+        .unwrap()
+        .unwrap();
     let mut stale = neuromita::generation::StructuredResponse::spoken("Wrong offer");
-    stale.segments[0].intents.push(serde_json::from_value(json!({
-        "type":"inventory.respond_to_mita_offer",
-        "payload":{"offer_id":Uuid::new_v4().simple().to_string(),"accept":true}
-    })).unwrap());
+    stale.segments[0].intents.push(
+        serde_json::from_value(json!({
+            "type":"inventory.respond_to_mita_offer",
+            "payload":{"offer_id":Uuid::new_v4().simple().to_string(),"accept":true}
+        }))
+        .unwrap(),
+    );
     retry.reply.structured(stale);
     let reply = receive_unity(&mut game.read, "task_update", true).await;
     assert_eq!(reply["uid"], id);
     assert_eq!(reply["status"], "FAILED_ON_GENERATION", "{reply}");
-    assert_eq!(reply["body"]["result"], json!({"hardcore_provider_failure":true}));
-    assert_eq!(*game.app.game_link().unwrap().observe_unity_retry().borrow(), None);
+    assert_eq!(
+        reply["body"]["result"],
+        json!({"hardcore_provider_failure":true})
+    );
+    assert_eq!(
+        *game.app.game_link().unwrap().observe_unity_retry().borrow(),
+        None
+    );
     game.stop().await;
 }
 
@@ -1370,11 +1613,18 @@ async fn hardcore_rejects_unscoped_service_turns_before_generation() {
     let _lock = TEST_LOCK.lock().await;
     let db = Database::new();
     let mut game = db.start().await;
-    neuromita::settings::SettingsApi::edit::<neuromita::settings::DialogueSettings>(|s| s.game_master_enabled = true).unwrap();
+    neuromita::settings::SettingsApi::edit::<neuromita::settings::DialogueSettings>(|s| {
+        s.game_master_enabled = true
+    })
+    .unwrap();
     game.ironman().await;
-    for (kind, character) in [("system_info_flush", "Kind"), ("game_master_observe", "GameMaster")] {
+    for (kind, character) in [
+        ("system_info_flush", "Kind"),
+        ("game_master_observe", "GameMaster"),
+    ] {
         game.blocked(json!({"action":"create_task","req_id":uid(),"type":kind,
-            "character":character,"sender":"Player","data":{"message":"Synthetic"}})).await;
+            "character":character,"sender":"Player","data":{"message":"Synthetic"}}))
+            .await;
     }
     game.stop().await;
 }
@@ -1385,7 +1635,13 @@ async fn bundled_hardcore_dialogue_for_crazy() {
     let db = Database::new();
     let mut game = db.start_with_catalog(true).await;
     let sandbox = game.ready().await;
-    let before = game.app.presenter().conversation.snapshot(super::CharacterId::Crazy).await.unwrap();
+    let before = game
+        .app
+        .presenter()
+        .conversation
+        .snapshot(super::CharacterId::Crazy)
+        .await
+        .unwrap();
     assert!(!before.hardcore && !before.read_only);
     let run=game.transition(json!({"operation_id":uid(),"expected_branch_id":sandbox["active_branch_id"],
         "expected_source_session_id":sandbox["active_session_id"],"source_kind":"unopened_sandbox",
@@ -1394,14 +1650,28 @@ async fn bundled_hardcore_dialogue_for_crazy() {
     owner["template_id"] = json!("Crazy");
     game.ok("hardcore_actor_bind", owner.clone()).await;
     use neuromita::settings::{SettingsApi, VoiceSettings};
-    SettingsApi::edit::<VoiceSettings>(|s| { s.in_launcher = true; s.in_game = false; }).unwrap();
+    SettingsApi::edit::<VoiceSettings>(|s| {
+        s.in_launcher = true;
+        s.in_game = false;
+    })
+    .unwrap();
     let silent = game.accepted(&turn(&owner, 0)).await;
     assert!(silent["body"]["result"].get("voiceover_path").is_none());
-    SettingsApi::edit::<VoiceSettings>(|s| { s.in_launcher = false; s.in_game = true; }).unwrap();
+    SettingsApi::edit::<VoiceSettings>(|s| {
+        s.in_launcher = false;
+        s.in_game = true;
+    })
+    .unwrap();
     let spoken = game.accepted(&turn(&owner, 0)).await;
     let first = spoken["body"]["result"]["voiceover_path"].as_str().unwrap();
     assert!(std::fs::read(first).unwrap().starts_with(b"RIFF"));
-    let after = game.app.presenter().conversation.snapshot(super::CharacterId::Crazy).await.unwrap();
+    let after = game
+        .app
+        .presenter()
+        .conversation
+        .snapshot(super::CharacterId::Crazy)
+        .await
+        .unwrap();
     assert!(after.hardcore && after.read_only);
     let mut second = binding(&run, "crazy-2");
     second["template_id"] = json!("Crazy");

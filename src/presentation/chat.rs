@@ -76,12 +76,20 @@ impl ChatPresenter {
         character: CharacterId,
     ) -> Result<Option<(RequestId, String)>, serde_json::Error> {
         self.latest_diagnostic_view(character)
-            .map(|view| serde_json::to_value(&view).and_then(|value|serde_json::to_string_pretty(&value)).map(|text| (RequestId(view.request.id), text)))
+            .map(|view| {
+                serde_json::to_value(&view)
+                    .and_then(|value| serde_json::to_string_pretty(&value))
+                    .map(|text| (RequestId(view.request.id), text))
+            })
             .transpose()
     }
 
-    pub fn latest_diagnostic_view(&self, character: CharacterId) -> Option<crate::request::DiagnosticView> {
-        self.api.registry
+    pub fn latest_diagnostic_view(
+        &self,
+        character: CharacterId,
+    ) -> Option<crate::request::DiagnosticView> {
+        self.api
+            .registry
             .diagnostics_access(crate::request::DiagnosticScope::character(character))
             .latest()
             .ok()
@@ -99,15 +107,27 @@ impl ChatPresenter {
         Ok(self.api.send(request)?)
     }
     pub(crate) fn reply_with_message(
-        &self, character: CharacterId, message: crate::timeline::conversation::ConversationMessage,
+        &self,
+        character: CharacterId,
+        message: crate::timeline::conversation::ConversationMessage,
         fence: TimelineFence,
     ) -> Result<RequestHandle, PresenterError> {
         Ok(self.api.reply_with_message(character, message, fence)?)
     }
-    pub(crate) fn reply_in_group(&self, character:CharacterId, event:EventId, roster:super::ChatRoster, fence:TimelineFence)->Result<RequestHandle,PresenterError> {
-        Ok(self.api.send(ReplyRequest::new(character,event,RequestSource::Presenter)
-            .with_audience(roster.audience(crate::timeline::conversation::ConversationSpeaker::Character(character)))
-            .with_admission_fence(fence))?)
+    pub(crate) fn reply_in_group(
+        &self,
+        character: CharacterId,
+        event: EventId,
+        roster: super::ChatRoster,
+        fence: TimelineFence,
+    ) -> Result<RequestHandle, PresenterError> {
+        Ok(self.api.send(
+            ReplyRequest::new(character, event, RequestSource::Presenter)
+                .with_audience(roster.audience(
+                    crate::timeline::conversation::ConversationSpeaker::Character(character),
+                ))
+                .with_admission_fence(fence),
+        )?)
     }
     pub fn react(
         &self,

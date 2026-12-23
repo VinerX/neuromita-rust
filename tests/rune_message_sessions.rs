@@ -6,9 +6,9 @@ mod disclosure;
 mod message_session;
 #[path = "../src/bin/neuromita-rune/features/session.rs"]
 mod session;
-use session::SessionSlot;
 use message_session::RowDisclosures;
 use neuromita::timeline::EventId;
+use session::SessionSlot;
 use uuid::Uuid;
 
 #[test]
@@ -57,7 +57,7 @@ fn image_session_replacement_and_observation_retire_receipts() {
     assert!(slot.at_mut(first).is_none());
     assert!(!slot.close(first));
     slot.at_mut(second).unwrap().1 = Some("decoded".into());
-    slot.retain(|(id,_)| *id == event);
+    slot.retain(|(id, _)| *id == event);
     assert_eq!(slot.at(second).unwrap().1.as_deref(), Some("decoded"));
     slot.retain(|_| false);
     assert!(slot.at_mut(second).is_none());
@@ -86,13 +86,13 @@ fn row_disclosure_rejects_duplicate_and_close_open_aba() {
 fn independent_rows_and_disclosure_kinds_do_not_invalidate_each_other() {
     let mut structured = RowDisclosures::default();
     let mut media = RowDisclosures::default();
-    let (a,b) = (EventId::new(),EventId::new());
+    let (a, b) = (EventId::new(), EventId::new());
     let initial_b = structured.publication(b);
     let initial_media_a = media.publication(a);
-    assert!(structured.toggle(a,structured.publication(a)));
-    assert_eq!(structured.publication(b),initial_b);
-    assert_eq!(media.publication(a),initial_media_a);
-    assert!(media.toggle(a,initial_media_a));
+    assert!(structured.toggle(a, structured.publication(a)));
+    assert_eq!(structured.publication(b), initial_b);
+    assert_eq!(media.publication(a), initial_media_a);
+    assert!(media.toggle(a, initial_media_a));
     structured.retain(|id| id != a);
     assert!(!structured.publication(a).value());
     assert!(media.publication(a).value());

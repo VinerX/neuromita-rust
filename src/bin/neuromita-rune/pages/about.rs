@@ -6,18 +6,21 @@ use super::super::{
 };
 use rune::{El, ScrollSpec, col, el, row};
 fn link(s: &State, key: &str, title: String, url: &'static str) -> El {
-    action(key, &title, |visual| visual
-        .h(47.0)
-        .grow(1.0)
-        .min_w(0.0)
-        .justify_start()
-        .child(s.assets.icon("github", 18.0, ICON))
-        .child(label(&title, 13.0, 650.0, TEXT).truncate())
-        .child(spacer())
-        .child(s.assets.icon("external", 12.0, SUBTLE)))
-        .on_press(move |_: &mut State, tx: &mut rune::Tx| {
-            let _ = tx.open_url(url);
-        }).build()
+    action(key, &title, |visual| {
+        visual
+            .h(47.0)
+            .grow(1.0)
+            .min_w(0.0)
+            .justify_start()
+            .child(s.assets.icon("github", 18.0, ICON))
+            .child(label(&title, 13.0, 650.0, TEXT).truncate())
+            .child(spacer())
+            .child(s.assets.icon("external", 12.0, SUBTLE))
+    })
+    .on_press(move |_: &mut State, tx: &mut rune::Tx| {
+        let _ = tx.open_url(url);
+    })
+    .build()
 }
 pub fn view(s: &State) -> El {
     col()
@@ -127,16 +130,34 @@ mod retained_eligibility_tests {
     #[test]
     fn about_scroll_fits_supported_viewports() {
         for locale in [LocaleId::english(), LocaleId::russian()] {
-            for (size,dpi) in [((1440.,900.),1.),((1120.,680.),1.),((1120.,680.),1.25)] {
-                let mut s=State::fixture();
-                s.locale=locale.clone();
+            for (size, dpi) in [
+                ((1440., 900.), 1.),
+                ((1120., 680.), 1.),
+                ((1120., 680.), 1.25),
+            ] {
+                let mut s = State::fixture();
+                s.locale = locale.clone();
                 s.navigate(Page::About);
-                let mut rt=Runtime::new(s,super::super::super::view,size,Env::new(true,dpi));
-                rt.add_font(include_bytes!("../../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
-                rt.frame(0.016);rt.settle_all();rt.frame(0.016);
-                let max=rt.scroll_max_f64("about-scroll").expect("mounted About scrollport");
-                println!("About locale={} viewport={size:?} dpi={dpi} scroll_max={max:?}",locale.as_str());
-                assert_eq!(max,(0.,0.),"nonzero scroll range is a retained eligibility candidate, not an accepted optimization");
+                let mut rt = Runtime::new(s, super::super::super::view, size, Env::new(true, dpi));
+                rt.add_font(
+                    include_bytes!("../../../../assets/fonts/fontawesome6-solid-6.7.2.ttf")
+                        .as_slice(),
+                );
+                rt.frame(0.016);
+                rt.settle_all();
+                rt.frame(0.016);
+                let max = rt
+                    .scroll_max_f64("about-scroll")
+                    .expect("mounted About scrollport");
+                println!(
+                    "About locale={} viewport={size:?} dpi={dpi} scroll_max={max:?}",
+                    locale.as_str()
+                );
+                assert_eq!(
+                    max,
+                    (0., 0.),
+                    "nonzero scroll range is a retained eligibility candidate, not an accepted optimization"
+                );
             }
         }
     }

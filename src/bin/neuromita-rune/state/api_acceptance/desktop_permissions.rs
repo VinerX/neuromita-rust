@@ -5,7 +5,8 @@ use neuromita::settings::SettingsArea;
 #[test]
 fn desktop_permissions_persist_through_rune_controls() {
     let _exclusive = crate::CORE_TEST_MUTEX.blocking_lock();
-    let profile = Profile(std::env::temp_dir().join(format!("rune-permissions-{}", uuid::Uuid::new_v4())));
+    let profile =
+        Profile(std::env::temp_dir().join(format!("rune-permissions-{}", uuid::Uuid::new_v4())));
     std::fs::create_dir(&profile.0).unwrap();
     let (mut rt, rx) = open_with_capture(&profile, None);
     wait_for(&mut rt, &rx, |s| s.standard_editable());
@@ -26,11 +27,12 @@ fn desktop_permissions_persist_through_rune_controls() {
     ] {
         tap_select_option(&mut rt, key);
         wait_for(&mut rt, &rx, |s| {
-            s.standard_editable() && s.settings.as_ref().is_some_and(|snapshot| {
-                snapshot.values.game_link.desktop_allowed == connect
-                    && snapshot.values.game_link.desktop_watch_allowed == watch
-                    && snapshot.persisted_revision == Some(snapshot.revision)
-            })
+            s.standard_editable()
+                && s.settings.as_ref().is_some_and(|snapshot| {
+                    snapshot.values.game_link.desktop_allowed == connect
+                        && snapshot.values.game_link.desktop_watch_allowed == watch
+                        && snapshot.persisted_revision == Some(snapshot.revision)
+                })
         });
     }
     drop(rt);

@@ -10,7 +10,8 @@ use std::io::{BufRead, BufReader};
 #[ignore = "requires an isolated Unity Play Mode client"]
 fn rune_unity_director_loopback() {
     let _exclusive = crate::CORE_TEST_MUTEX.blocking_lock();
-    let (_profile, listener, mut rt, rx) = start_loopback(neuromita::character::CharacterId::GameMaster);
+    let (_profile, listener, mut rt, rx) =
+        start_loopback(neuromita::character::CharacterId::GameMaster);
     rt.update_if(|s, _| {
         s.select_settings_tab(Tab::Section(SettingsArea::Games));
         true
@@ -76,15 +77,16 @@ fn rune_unity_director_loopback() {
     assert_eq!(calls, 1);
 }
 
-fn start_loopback(character: neuromita::character::CharacterId)
-    -> (Profile, TcpListener, Runtime<State>, mpsc::Receiver<Update>)
-{
+fn start_loopback(
+    character: neuromita::character::CharacterId,
+) -> (Profile, TcpListener, Runtime<State>, mpsc::Receiver<Update>) {
     start_with_retries(character, 0)
 }
 
-fn start_with_retries(character: neuromita::character::CharacterId, retries: u8)
-    -> (Profile, TcpListener, Runtime<State>, mpsc::Receiver<Update>)
-{
+fn start_with_retries(
+    character: neuromita::character::CharacterId,
+    retries: u8,
+) -> (Profile, TcpListener, Runtime<State>, mpsc::Receiver<Update>) {
     let profile =
         Profile(std::env::temp_dir().join(format!("rune-director-{}", uuid::Uuid::new_v4())));
     std::fs::create_dir(&profile.0).unwrap();
@@ -107,7 +109,9 @@ fn start_with_retries(character: neuromita::character::CharacterId, retries: u8)
             .field_mut(Field::Model)
             .replace_text("director-fixture");
         s.api_ui.model_changed();
-        s.api_ui.field_mut(Field::Retries).replace_text(&retries.to_string());
+        s.api_ui
+            .field_mut(Field::Retries)
+            .replace_text(&retries.to_string());
         s.api_ui.draft.stream = false;
         s.api_save();
         true
@@ -181,7 +185,10 @@ fn rune_unity_reconnect_loopback() {
 fn run_retry_loopback(reconnect: bool) {
     let _exclusive = crate::CORE_TEST_MUTEX.blocking_lock();
     let (_profile, listener, mut rt, rx) = start_loopback(neuromita::character::CharacterId::Kind);
-    rt.update_if(|s, _| { s.navigate(Page::Sandbox); true });
+    rt.update_if(|s, _| {
+        s.navigate(Page::Sandbox);
+        true
+    });
     eprintln!("Retry fixture ready");
     let deadline = Instant::now() + Duration::from_secs(180);
     let mut calls = 0;
@@ -193,10 +200,18 @@ fn run_retry_loopback(reconnect: bool) {
             }
         }
         if !reconnect && calls > 0 && calls < 2 && rt.state.games_ui.link_sessions == Some(0) {
-            panic!("Unity disconnected before retry, clicked={clicked}, error={:?}", rt.state.error);
+            panic!(
+                "Unity disconnected before retry, clicked={clicked}, error={:?}",
+                rt.state.error
+            );
         }
-        if calls == 1 && !clicked && rt.state.generation_error.is_some()
-            && rt.state.unity_retry.is_some_and(|binding| (binding.origin != binding.recipient) == reconnect)
+        if calls == 1
+            && !clicked
+            && rt.state.generation_error.is_some()
+            && rt
+                .state
+                .unity_retry
+                .is_some_and(|binding| (binding.origin != binding.recipient) == reconnect)
         {
             rt.frame(0.016);
             rt.settle_all();
@@ -207,7 +222,10 @@ fn run_retry_loopback(reconnect: bool) {
             assert!(rt.state.unity_retry.is_none(), "retry was not dispatched");
             clicked = true;
         }
-        if calls == 2 && rt.state.generation_error.is_none() && rt.state.games_ui.link_sessions == Some(0) {
+        if calls == 2
+            && rt.state.generation_error.is_none()
+            && rt.state.games_ui.link_sessions == Some(0)
+        {
             assert!(rt.state.unity_retry.is_none());
             return;
         }

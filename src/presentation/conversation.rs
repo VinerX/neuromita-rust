@@ -25,7 +25,9 @@ struct AttachmentReadJob {
 
 impl Drop for AttachmentReadJob {
     fn drop(&mut self) {
-        let Some(thread) = self.thread.take() else { return };
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
         self.stop.cancel();
         #[cfg(windows)]
         {
@@ -39,17 +41,25 @@ impl Drop for AttachmentReadJob {
                 }
                 // SAFETY: the JoinHandle owns this real thread handle, and that
                 // thread is dedicated exclusively to this attachment operation.
-                unsafe { CancelSynchronousIo(thread.as_raw_handle()); }
+                unsafe {
+                    CancelSynchronousIo(thread.as_raw_handle());
+                }
             }
             if !thread.is_finished() {
                 cancel(&thread);
-                let _ = std::thread::Builder::new().name("attachment-cancel".into()).spawn(move || {
-                    for _ in 0..20 {
-                        if thread.is_finished() { break; }
-                        std::thread::sleep(std::time::Duration::from_millis(5));
-                        if !thread.is_finished() { cancel(&thread); }
-                    }
-                });
+                let _ = std::thread::Builder::new()
+                    .name("attachment-cancel".into())
+                    .spawn(move || {
+                        for _ in 0..20 {
+                            if thread.is_finished() {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                            if !thread.is_finished() {
+                                cancel(&thread);
+                            }
+                        }
+                    });
             }
         }
         #[cfg(not(windows))]
@@ -62,20 +72,30 @@ async fn run_attachment_preparation<T: Send + 'static>(
     deadline: impl std::future::Future<Output = ()>,
     prepare: impl FnOnce(&CancellationToken) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    let permit = slot.try_acquire_owned()
+    let permit = slot
+        .try_acquire_owned()
         .map_err(|_| "An attachment is already being prepared")?;
     let (result_tx, result_rx) = tokio::sync::oneshot::channel();
     let stop = CancellationToken::new();
     let operation_stop = stop.clone();
     // A stuck filesystem driver cannot hold Tokio shutdown open. The owned
     // slot still bounds this work until the operating-system thread settles.
-    let thread = std::thread::Builder::new().name("attachment-read".into()).spawn(move || {
-        let prepared = if operation_stop.is_cancelled() { return }
-            else { prepare(&operation_stop) };
-        drop(permit);
-        let _ = result_tx.send(prepared);
-    }).map_err(|error| format!("Attachment preparation task could not start: {error}"))?;
-    let mut job = AttachmentReadJob { thread: Some(thread), stop };
+    let thread = std::thread::Builder::new()
+        .name("attachment-read".into())
+        .spawn(move || {
+            let prepared = if operation_stop.is_cancelled() {
+                return;
+            } else {
+                prepare(&operation_stop)
+            };
+            drop(permit);
+            let _ = result_tx.send(prepared);
+        })
+        .map_err(|error| format!("Attachment preparation task could not start: {error}"))?;
+    let mut job = AttachmentReadJob {
+        thread: Some(thread),
+        stop,
+    };
     tokio::select! {
         biased;
         _ = deadline => Err("Attachment preparation timed out; no message was sent".into()),
@@ -93,23 +113,44 @@ async fn timed_out_attachment_ignores_late_preparation_and_keeps_slot_until_work
     let (start_tx, start_rx) = tokio::sync::oneshot::channel();
     let (expire_tx, expire_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
-    let task = tokio::spawn(run_attachment_preparation(slot.clone(), async {
-        expire_rx.await.unwrap();
-    }, move |_| {
-        start_tx.send(()).unwrap();
-        release_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
-        Ok("late result")
-    }));
+    let task = tokio::spawn(run_attachment_preparation(
+        slot.clone(),
+        async {
+            expire_rx.await.unwrap();
+        },
+        move |_| {
+            start_tx.send(()).unwrap();
+            release_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            Ok("late result")
+        },
+    ));
     start_rx.await.unwrap();
     expire_tx.send(()).unwrap();
-    assert_eq!(task.await.unwrap().unwrap_err(), "Attachment preparation timed out; no message was sent");
-    assert_eq!(run_attachment_preparation(slot.clone(), std::future::pending(), |_| Ok(())).await.unwrap_err(),
-        "An attachment is already being prepared");
+    assert_eq!(
+        task.await.unwrap().unwrap_err(),
+        "Attachment preparation timed out; no message was sent"
+    );
+    assert_eq!(
+        run_attachment_preparation(slot.clone(), std::future::pending(), |_| Ok(()))
+            .await
+            .unwrap_err(),
+        "An attachment is already being prepared"
+    );
     release_tx.send(()).unwrap();
-    let slot_after_completion = tokio::time::timeout(std::time::Duration::from_secs(5), slot.acquire()).await.unwrap().unwrap();
+    let slot_after_completion =
+        tokio::time::timeout(std::time::Duration::from_secs(5), slot.acquire())
+            .await
+            .unwrap()
+            .unwrap();
     drop(slot_after_completion);
-    assert_eq!(run_attachment_preparation(slot.clone(), std::future::pending(), |_| Ok("fresh result")).await.unwrap(),
-        "fresh result");
+    assert_eq!(
+        run_attachment_preparation(slot.clone(), std::future::pending(), |_| Ok("fresh result"))
+            .await
+            .unwrap(),
+        "fresh result"
+    );
 }
 
 #[cfg(all(test, windows))]
@@ -121,21 +162,31 @@ async fn windows_attachment_timeout_cancels_a_pending_synchronous_read() {
     let (started_tx, started_rx) = tokio::sync::oneshot::channel();
     let (expire_tx, expire_rx) = tokio::sync::oneshot::channel();
     let (result_tx, result_rx) = tokio::sync::oneshot::channel();
-    let task = tokio::spawn(run_attachment_preparation(slot.clone(), async {
-        expire_rx.await.unwrap();
-    }, move |_| {
-        started_tx.send(()).unwrap();
-        let error = read.read(&mut [0]).unwrap_err();
-        let _ = result_tx.send(error.raw_os_error());
-        Ok(())
-    }));
+    let task = tokio::spawn(run_attachment_preparation(
+        slot.clone(),
+        async {
+            expire_rx.await.unwrap();
+        },
+        move |_| {
+            started_tx.send(()).unwrap();
+            let error = read.read(&mut [0]).unwrap_err();
+            let _ = result_tx.send(error.raw_os_error());
+            Ok(())
+        },
+    ));
     started_rx.await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(30)).await;
     expire_tx.send(()).unwrap();
     assert!(task.await.unwrap().unwrap_err().contains("timed out"));
-    let code = tokio::time::timeout(std::time::Duration::from_secs(2), result_rx).await.unwrap().unwrap();
+    let code = tokio::time::timeout(std::time::Duration::from_secs(2), result_rx)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(code, Some(995)); // ERROR_OPERATION_ABORTED
-    let _permit = tokio::time::timeout(std::time::Duration::from_secs(2), slot.acquire()).await.unwrap().unwrap();
+    let _permit = tokio::time::timeout(std::time::Duration::from_secs(2), slot.acquire())
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 #[cfg(all(test, windows))]
@@ -148,19 +199,29 @@ async fn windows_attachment_shutdown_drop_cancels_blocked_read_and_releases_slot
     let (result_tx, result_rx) = tokio::sync::oneshot::channel();
     // Dropping this pending future exercises the same shutdown arm that
     // competes with attachment preparation in SpeechChatPresenter.
-    let task = tokio::spawn(run_attachment_preparation(slot.clone(), std::future::pending(), move |_| {
-        started_tx.send(()).unwrap();
-        let error = read.read(&mut [0]).unwrap_err();
-        let _ = result_tx.send(error.raw_os_error());
-        Ok(())
-    }));
+    let task = tokio::spawn(run_attachment_preparation(
+        slot.clone(),
+        std::future::pending(),
+        move |_| {
+            started_tx.send(()).unwrap();
+            let error = read.read(&mut [0]).unwrap_err();
+            let _ = result_tx.send(error.raw_os_error());
+            Ok(())
+        },
+    ));
     started_rx.await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(30)).await;
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
-    let code = tokio::time::timeout(std::time::Duration::from_secs(2), result_rx).await.unwrap().unwrap();
+    let code = tokio::time::timeout(std::time::Duration::from_secs(2), result_rx)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(code, Some(995)); // ERROR_OPERATION_ABORTED
-    let _permit = tokio::time::timeout(std::time::Duration::from_secs(2), slot.acquire()).await.unwrap().unwrap();
+    let _permit = tokio::time::timeout(std::time::Duration::from_secs(2), slot.acquire())
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 #[derive(Debug, Error)]
@@ -213,7 +274,9 @@ pub struct ConversationChangePreview {
 }
 
 impl ConversationChangePreview {
-    pub fn character(&self) -> CharacterId { self.character }
+    pub fn character(&self) -> CharacterId {
+        self.character
+    }
 
     pub fn timeline_fence(&self) -> TimelineFence {
         TimelineFence {
@@ -340,24 +403,44 @@ struct GroupEligibility {
 }
 
 impl GroupEligibility {
-    fn reconcile(cache: &mut Option<Self>, roster: super::ChatRoster, inputs: Vec<EventSet>) -> EventSet {
-        if let Some(prior) = cache.as_mut().filter(|prior| prior.roster == roster && prior.inputs.len() == inputs.len()) {
+    fn reconcile(
+        cache: &mut Option<Self>,
+        roster: super::ChatRoster,
+        inputs: Vec<EventSet>,
+    ) -> EventSet {
+        if let Some(prior) = cache
+            .as_mut()
+            .filter(|prior| prior.roster == roster && prior.inputs.len() == inputs.len())
+        {
             let mut changed = Vec::new();
-            for (old,new) in prior.inputs.iter().zip(&inputs) {
+            for (old, new) in prior.inputs.iter().zip(&inputs) {
                 old.changed(new, |id| changed.push(id));
             }
             changed.sort_unstable();
             changed.dedup();
             for id in changed {
-                if inputs.iter().all(|set| set.contains(&id)) { prior.eligible.insert(id); }
-                else { prior.eligible.remove(&id); }
+                if inputs.iter().all(|set| set.contains(&id)) {
+                    prior.eligible.insert(id);
+                } else {
+                    prior.eligible.remove(&id);
+                }
             }
             prior.inputs = inputs;
             return prior.eligible.clone();
         }
-        let eligible: EventSet = inputs.iter().min_by_key(|set|set.len()).expect("roster input")
-            .iter().copied().filter(|id| inputs.iter().all(|set|set.contains(id))).collect();
-        *cache = Some(Self { roster, inputs, eligible: eligible.clone() });
+        let eligible: EventSet = inputs
+            .iter()
+            .min_by_key(|set| set.len())
+            .expect("roster input")
+            .iter()
+            .copied()
+            .filter(|id| inputs.iter().all(|set| set.contains(id)))
+            .collect();
+        *cache = Some(Self {
+            roster,
+            inputs,
+            eligible: eligible.clone(),
+        });
         eligible
     }
 }
@@ -369,7 +452,11 @@ enum ImageProjection {
 impl ImageProjection {
     fn message(&self, event: crate::identity::EventId) -> Option<&ProjectedMessage> {
         match self {
-            Self::Launcher(history) => history.messages.iter().find(|message| message.event_id == event).map(Arc::as_ref),
+            Self::Launcher(history) => history
+                .messages
+                .iter()
+                .find(|message| message.event_id == event)
+                .map(Arc::as_ref),
             Self::Character(messages) => messages.iter().find(|message| message.event_id == event),
         }
     }
@@ -396,8 +483,12 @@ pub struct CapturePreview {
 }
 
 impl CapturePreview {
-    pub fn character(&self) -> CharacterId { self.character }
-    pub(crate) fn fence(&self) -> TimelineFence { self.fence }
+    pub fn character(&self) -> CharacterId {
+        self.character
+    }
+    pub(crate) fn fence(&self) -> TimelineFence {
+        self.fence
+    }
     pub fn kind(&self) -> crate::video_capture::CaptureKind {
         if matches!(self.source, crate::vision::VisualSource::Webcam) {
             crate::video_capture::CaptureKind::Webcam
@@ -423,16 +514,28 @@ impl PersonalSandboxPresenter {
         self.0.current_fence()
     }
 
-    pub async fn snapshot(&self, character: CharacterId) -> Result<ConversationSnapshot, ConversationError> {
+    pub async fn snapshot(
+        &self,
+        character: CharacterId,
+    ) -> Result<ConversationSnapshot, ConversationError> {
         #[cfg(feature = "sqlite-system")]
-        self.0.timeline.lock().map_err(|_| ConversationError::TimelineUnavailable)?
+        self.0
+            .timeline
+            .lock()
+            .map_err(|_| ConversationError::TimelineUnavailable)?
             .refresh_persistent_timeline(None)?;
         self.0.snapshot(character).await
     }
 
-    pub fn reply(&self, character: CharacterId, text: String) -> Result<RequestHandle, PresenterError> {
+    pub fn reply(
+        &self,
+        character: CharacterId,
+        text: String,
+    ) -> Result<RequestHandle, PresenterError> {
         use crate::request::{SubmitError, UserInput};
-        use crate::timeline::conversation::{ConversationAudience, ConversationMessage, ConversationSpeaker};
+        use crate::timeline::conversation::{
+            ConversationAudience, ConversationMessage, ConversationSpeaker,
+        };
 
         let input = UserInput::new(text)?;
         let mut message = ConversationMessage::new(
@@ -444,9 +547,18 @@ impl PersonalSandboxPresenter {
         message.id = input.event_id();
         message.audience = ConversationAudience::player_to(character);
         let fence = {
-            let timeline = self.0.timeline.lock().map_err(|_| SubmitError::TimelineUnavailable)?;
-            timeline.assert_sandbox_write().map_err(|_| SubmitError::StaleTimeline)?;
-            TimelineFence { at: timeline.anchor(), selection: timeline.selection() }
+            let timeline = self
+                .0
+                .timeline
+                .lock()
+                .map_err(|_| SubmitError::TimelineUnavailable)?;
+            timeline
+                .assert_sandbox_write()
+                .map_err(|_| SubmitError::StaleTimeline)?;
+            TimelineFence {
+                at: timeline.anchor(),
+                selection: timeline.selection(),
+            }
         };
         self.0.chat.reply_with_message(character, message, fence)
     }
@@ -469,15 +581,37 @@ pub struct ConversationPresenter {
 }
 
 impl ConversationPresenter {
-    pub fn review_global(&self, action: crate::timeline::GlobalAction) -> Result<crate::timeline::GlobalReview, String> {
-        self.timeline.lock().map_err(|_| "Timeline unavailable")?.review_global(action).map_err(|e|e.to_string())
+    pub fn review_global(
+        &self,
+        action: crate::timeline::GlobalAction,
+    ) -> Result<crate::timeline::GlobalReview, String> {
+        self.timeline
+            .lock()
+            .map_err(|_| "Timeline unavailable")?
+            .review_global(action)
+            .map_err(|e| e.to_string())
     }
 
-    pub fn confirm_global(&self, review: crate::timeline::GlobalReview, data_root: &std::path::Path) -> Result<Option<std::path::PathBuf>, String> {
-        if self.chat.snapshot().requests.iter().any(|r| !r.snapshot.is_resolved()) {
+    pub fn confirm_global(
+        &self,
+        review: crate::timeline::GlobalReview,
+        data_root: &std::path::Path,
+    ) -> Result<Option<std::path::PathBuf>, String> {
+        if self
+            .chat
+            .snapshot()
+            .requests
+            .iter()
+            .any(|r| !r.snapshot.is_resolved())
+        {
             return Err("Wait for active requests to finish".into());
         }
-        let batch = self.timeline.lock().map_err(|_| "Timeline unavailable")?.prepare_global(review).map_err(|e|e.to_string())?;
+        let batch = self
+            .timeline
+            .lock()
+            .map_err(|_| "Timeline unavailable")?
+            .prepare_global(review)
+            .map_err(|e| e.to_string())?;
         batch.apply(&self.timeline, data_root)
     }
 
@@ -638,13 +772,23 @@ impl ConversationPresenter {
     }
 
     fn check_capture_allowed(&self, kind: crate::video_capture::CaptureKind) -> Result<(), String> {
-        let settings = self.settings.snapshot::<crate::settings::CaptureSettings>().map_err(|error| error.to_string())?;
-        kind.check(&settings.value).map_err(|error| error.to_string())
+        let settings = self
+            .settings
+            .snapshot::<crate::settings::CaptureSettings>()
+            .map_err(|error| error.to_string())?;
+        kind.check(&settings.value)
+            .map_err(|error| error.to_string())
     }
 
     pub(crate) fn screen_on_send_revision(&self) -> Result<Option<u64>, String> {
-        let settings = self.settings.snapshot::<crate::settings::CaptureSettings>().map_err(|error| error.to_string())?;
-        Ok((settings.value.screen_allowed && settings.value.screen_on_send).then_some(settings.revision))
+        let settings = self
+            .settings
+            .snapshot::<crate::settings::CaptureSettings>()
+            .map_err(|error| error.to_string())?;
+        Ok(
+            (settings.value.screen_allowed && settings.value.screen_on_send)
+                .then_some(settings.revision),
+        )
     }
 
     pub(crate) fn check_screen_on_send(&self, revision: u64) -> Result<(), String> {
@@ -656,28 +800,61 @@ impl ConversationPresenter {
     }
 
     pub(crate) async fn prepare_screen_on_send(
-        &self, character: CharacterId, fence: TimelineFence, revision: u64, cancelled: &CancellationToken,
+        &self,
+        character: CharacterId,
+        fence: TimelineFence,
+        revision: u64,
+        cancelled: &CancellationToken,
     ) -> Result<CapturePreview, String> {
         self.check_screen_on_send(revision)?;
         self.check_attachment_fence(fence)?;
-        let preview = self.prepare_capture(character, VideoSource::Screen, 1, cancelled).await?;
-        if preview.fence != fence { return Err("Timeline selection changed before sending".into()); }
+        let preview = self
+            .prepare_capture(character, VideoSource::Screen, 1, cancelled)
+            .await?;
+        if preview.fence != fence {
+            return Err("Timeline selection changed before sending".into());
+        }
         self.check_screen_on_send(revision)?;
         Ok(preview)
     }
 
     pub async fn prepare_selected_camera(
-        &self, character: CharacterId, cancelled: &CancellationToken,
+        &self,
+        character: CharacterId,
+        cancelled: &CancellationToken,
     ) -> Result<CapturePreview, String> {
-        let settings = self.settings.snapshot::<crate::settings::CaptureSettings>().map_err(|error| error.to_string())?;
-        crate::video_capture::CaptureKind::Webcam.check(&settings.value).map_err(|error| error.to_string())?;
-        let id = settings.value.camera.device_id.as_deref().ok_or("Select a webcam in settings")?;
+        let settings = self
+            .settings
+            .snapshot::<crate::settings::CaptureSettings>()
+            .map_err(|error| error.to_string())?;
+        crate::video_capture::CaptureKind::Webcam
+            .check(&settings.value)
+            .map_err(|error| error.to_string())?;
+        let id = settings
+            .value
+            .camera
+            .device_id
+            .as_deref()
+            .ok_or("Select a webcam in settings")?;
         let fence = self.current_fence()?;
-        let source = self.list_cameras(cancelled).await.map_err(|error| error.to_string())?
-            .into_iter().find(|camera| camera.id() == id).ok_or("Selected webcam is unavailable")?;
+        let source = self
+            .list_cameras(cancelled)
+            .await
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .find(|camera| camera.id() == id)
+            .ok_or("Selected webcam is unavailable")?;
         self.check_attachment_fence(fence)?;
-        let preview = self.prepare_capture(character, VideoSource::Camera(source), 1, cancelled).await?;
-        if self.settings.snapshot::<crate::settings::CaptureSettings>().map_err(|error| error.to_string())?.revision != settings.revision {
+        let preview = self
+            .prepare_capture(character, VideoSource::Camera(source), 1, cancelled)
+            .await?;
+        if self
+            .settings
+            .snapshot::<crate::settings::CaptureSettings>()
+            .map_err(|error| error.to_string())?
+            .revision
+            != settings.revision
+        {
             return Err("Webcam settings changed; take the snapshot again".into());
         }
         self.check_attachment_fence(fence)?;
@@ -726,71 +903,139 @@ impl ConversationPresenter {
         text: String,
     ) -> Result<crate::identity::EventId, String> {
         let prepared = self.prepare_attachment(
-            super::ChatRoster::single(preview.character), text, AttachmentSource::Capture(preview.clone()), preview.fence,
+            super::ChatRoster::single(preview.character),
+            text,
+            AttachmentSource::Capture(preview.clone()),
+            preview.fence,
         )?;
         self.commit_attachment(prepared).map(|(id, _)| id)
     }
 
     pub(crate) fn prepare_attachment(
-        &self, roster: super::ChatRoster, text: String, source: AttachmentSource, fence: TimelineFence,
+        &self,
+        roster: super::ChatRoster,
+        text: String,
+        source: AttachmentSource,
+        fence: TimelineFence,
     ) -> Result<PreparedAttachment, String> {
         self.prepare_attachment_cancellable(roster, text, source, fence, &CancellationToken::new())
     }
 
     fn prepare_attachment_cancellable(
-        &self, roster: super::ChatRoster, text: String, source: AttachmentSource, fence: TimelineFence,
+        &self,
+        roster: super::ChatRoster,
+        text: String,
+        source: AttachmentSource,
+        fence: TimelineFence,
         stop: &CancellationToken,
     ) -> Result<PreparedAttachment, String> {
         use crate::timeline::{
-            conversation::ConversationSpeaker, domain::TimelineMessagePart,
+            conversation::ConversationSpeaker,
+            domain::TimelineMessagePart,
             file_attachments::{compose_attachment_message, prepare_local_file_cancellable},
         };
         if text.len() > 64 * 1024 {
             return Err("attachment text exceeds 64 KiB".into());
         }
-        let assets = self.assets.as_ref().ok_or("Timeline asset owner is unavailable")?;
+        let assets = self
+            .assets
+            .as_ref()
+            .ok_or("Timeline asset owner is unavailable")?;
         self.check_attachment_fence(fence)?;
         let (character, parts, provenance, capture_kind) = match source {
             AttachmentSource::File(path) => {
-                let (part, provenance) = prepare_local_file_cancellable(assets, &path, stop).map_err(|error| error.to_string())?;
-                (roster.members().next().expect("nonempty roster"), vec![part], provenance, None)
-            },
+                let (part, provenance) = prepare_local_file_cancellable(assets, &path, stop)
+                    .map_err(|error| error.to_string())?;
+                (
+                    roster.members().next().expect("nonempty roster"),
+                    vec![part],
+                    provenance,
+                    None,
+                )
+            }
             AttachmentSource::Capture(preview) => {
                 self.check_capture_allowed(preview.kind())?;
                 if !roster.contains(preview.character) || preview.fence != fence {
                     return Err("Capture belongs to another audience or is stale".into());
                 }
-                use crate::{timeline::visual_assets, vision::{ImageInput, Perspective, Trigger}};
-                let frames = preview.frames.iter().map(|frame| ImageInput { media_type: "image/jpeg", bytes: frame.bytes() }).collect::<Vec<_>>();
-                let prepared = visual_assets::prepare(assets, preview.source, Perspective::Player, Trigger::ExplicitSend, &frames)
-                    .map_err(|error| error.to_string())?;
-                let parts = prepared.assets.into_iter().map(|asset| TimelineMessagePart::Image { asset }).collect();
-                (preview.character, parts, Some(prepared.provenance), Some(preview.kind()))
+                use crate::{
+                    timeline::visual_assets,
+                    vision::{ImageInput, Perspective, Trigger},
+                };
+                let frames = preview
+                    .frames
+                    .iter()
+                    .map(|frame| ImageInput {
+                        media_type: "image/jpeg",
+                        bytes: frame.bytes(),
+                    })
+                    .collect::<Vec<_>>();
+                let prepared = visual_assets::prepare(
+                    assets,
+                    preview.source,
+                    Perspective::Player,
+                    Trigger::ExplicitSend,
+                    &frames,
+                )
+                .map_err(|error| error.to_string())?;
+                let parts = prepared
+                    .assets
+                    .into_iter()
+                    .map(|asset| TimelineMessagePart::Image { asset })
+                    .collect();
+                (
+                    preview.character,
+                    parts,
+                    Some(prepared.provenance),
+                    Some(preview.kind()),
+                )
             }
         };
-        let visual = parts.iter().any(|part| matches!(part, TimelineMessagePart::Image { .. }));
-        let mut message = compose_attachment_message(character, text, parts, provenance).map_err(|error| error.to_string())?;
+        let visual = parts
+            .iter()
+            .any(|part| matches!(part, TimelineMessagePart::Image { .. }));
+        let mut message = compose_attachment_message(character, text, parts, provenance)
+            .map_err(|error| error.to_string())?;
         message.audience = roster.audience(ConversationSpeaker::Player);
-        Ok(PreparedAttachment { message, fence, visual, capture_kind })
+        Ok(PreparedAttachment {
+            message,
+            fence,
+            visual,
+            capture_kind,
+        })
     }
 
     pub(crate) async fn prepare_attachment_async(
-        &self, roster: super::ChatRoster, text: String, source: AttachmentSource, fence: TimelineFence,
+        &self,
+        roster: super::ChatRoster,
+        text: String,
+        source: AttachmentSource,
+        fence: TimelineFence,
     ) -> Result<PreparedAttachment, String> {
         let owner = self.clone();
         run_attachment_preparation(
             self.attachment_slot.clone(),
             tokio::time::sleep(std::time::Duration::from_secs(30)),
             move |stop| owner.prepare_attachment_cancellable(roster, text, source, fence, stop),
-        ).await
+        )
+        .await
     }
 
     pub(crate) async fn attach_file_async(
-        &self, character: CharacterId, text: String, source: std::path::PathBuf, fence: TimelineFence,
+        &self,
+        character: CharacterId,
+        text: String,
+        source: std::path::PathBuf,
+        fence: TimelineFence,
     ) -> Result<crate::identity::EventId, String> {
-        let prepared = self.prepare_attachment_async(
-            super::ChatRoster::single(character), text, AttachmentSource::File(source), fence,
-        ).await?;
+        let prepared = self
+            .prepare_attachment_async(
+                super::ChatRoster::single(character),
+                text,
+                AttachmentSource::File(source),
+                fence,
+            )
+            .await?;
         self.commit_attachment(prepared).map(|(id, _)| id)
     }
 
@@ -823,7 +1068,10 @@ impl ConversationPresenter {
         fence: TimelineFence,
     ) -> Result<crate::identity::EventId, String> {
         let prepared = self.prepare_attachment(
-            super::ChatRoster::single(character), text, AttachmentSource::File(source.to_owned()), fence,
+            super::ChatRoster::single(character),
+            text,
+            AttachmentSource::File(source.to_owned()),
+            fence,
         )?;
         self.commit_attachment(prepared).map(|(id, _)| id)
     }
@@ -833,20 +1081,29 @@ impl ConversationPresenter {
         character: CharacterId,
         prepared: PreparedAttachment,
     ) -> Result<(crate::identity::EventId, Option<RequestHandle>), String> {
-        if let Some(kind) = prepared.capture_kind { self.check_capture_allowed(kind)?; }
+        if let Some(kind) = prepared.capture_kind {
+            self.check_capture_allowed(kind)?;
+        }
         if !prepared.visual {
-            return self.commit_attachment(prepared).map(|(event, _)| (event, None));
+            return self
+                .commit_attachment(prepared)
+                .map(|(event, _)| (event, None));
         }
         let event = prepared.message.id;
-        let reply = self.chat.reply_with_message(character, prepared.message, prepared.fence)
+        let reply = self
+            .chat
+            .reply_with_message(character, prepared.message, prepared.fence)
             .map_err(|error| error.to_string())?;
         Ok((event, Some(reply)))
     }
 
     pub(crate) fn commit_attachment(
-        &self, prepared: PreparedAttachment,
+        &self,
+        prepared: PreparedAttachment,
     ) -> Result<(crate::identity::EventId, TimelineFence), String> {
-        if let Some(kind) = prepared.capture_kind { self.check_capture_allowed(kind)?; }
+        if let Some(kind) = prepared.capture_kind {
+            self.check_capture_allowed(kind)?;
+        }
         let PreparedAttachment { message, fence, .. } = prepared;
         let mut timeline = self
             .timeline
@@ -858,89 +1115,194 @@ impl ConversationPresenter {
         let fact = timeline
             .publish_conversation_message(fence.selection, message)
             .map_err(|e| e.to_string())?;
-        Ok((fact.draft.id, TimelineFence { at: timeline.anchor(), selection: timeline.selection() }))
+        Ok((
+            fact.draft.id,
+            TimelineFence {
+                at: timeline.anchor(),
+                selection: timeline.selection(),
+            },
+        ))
     }
 
-    pub(crate) fn publish_group_input(&self, roster:super::ChatRoster,text:String)->Result<(crate::identity::EventId,TimelineFence),String> {
-        use crate::{request::UserInput,timeline::conversation::{ConversationMessage,ConversationSpeaker}};
-        let input=UserInput::new(text).map_err(|e|e.to_string())?;
-        let mut message=ConversationMessage::new(input.event_id().0.to_string(),ConversationSpeaker::Player,serde_json::json!(input.text().as_ref()),roster.members());
-        message.id=input.event_id();
-        message.audience=roster.audience(ConversationSpeaker::Player);
-        let mut timeline=self.timeline.lock().map_err(|_|"Timeline mutex poisoned")?;
-        let selection=timeline.selection();
-        let fact=timeline.publish_conversation_message(selection,message).map_err(|e|e.to_string())?;
-        Ok((fact.draft.id,TimelineFence{at:timeline.anchor(),selection}))
+    pub(crate) fn publish_group_input(
+        &self,
+        roster: super::ChatRoster,
+        text: String,
+    ) -> Result<(crate::identity::EventId, TimelineFence), String> {
+        use crate::{
+            request::UserInput,
+            timeline::conversation::{ConversationMessage, ConversationSpeaker},
+        };
+        let input = UserInput::new(text).map_err(|e| e.to_string())?;
+        let mut message = ConversationMessage::new(
+            input.event_id().0.to_string(),
+            ConversationSpeaker::Player,
+            serde_json::json!(input.text().as_ref()),
+            roster.members(),
+        );
+        message.id = input.event_id();
+        message.audience = roster.audience(ConversationSpeaker::Player);
+        let mut timeline = self
+            .timeline
+            .lock()
+            .map_err(|_| "Timeline mutex poisoned")?;
+        let selection = timeline.selection();
+        let fact = timeline
+            .publish_conversation_message(selection, message)
+            .map_err(|e| e.to_string())?;
+        Ok((
+            fact.draft.id,
+            TimelineFence {
+                at: timeline.anchor(),
+                selection,
+            },
+        ))
     }
 
-    pub(crate) fn group_retry_plan(&self, turn: &super::GroupTurn) -> Result<(TimelineFence, Vec<CharacterId>), String> {
+    pub(crate) fn group_retry_plan(
+        &self,
+        turn: &super::GroupTurn,
+    ) -> Result<(TimelineFence, Vec<CharacterId>), String> {
         use crate::timeline::domain::{CausalRelation, EventKind};
-        let timeline = self.timeline.lock().map_err(|_| "Timeline mutex poisoned")?;
-        let fence = TimelineFence { at: timeline.anchor(), selection: timeline.selection() };
-        if fence.selection != turn.timeline { return Err("Timeline selection changed before group retry".into()); }
-        let facts = timeline.read_prefix(fence.at).map_err(|e|e.to_string())?;
+        let timeline = self
+            .timeline
+            .lock()
+            .map_err(|_| "Timeline mutex poisoned")?;
+        let fence = TimelineFence {
+            at: timeline.anchor(),
+            selection: timeline.selection(),
+        };
+        if fence.selection != turn.timeline {
+            return Err("Timeline selection changed before group retry".into());
+        }
+        let facts = timeline.read_prefix(fence.at).map_err(|e| e.to_string())?;
         let messages = crate::timeline::domain::launcher_messages(&facts);
-        if !messages.iter().rev().find(|m| m.role == MessageRole::User && m.speaker.as_deref() == Some("player"))
-            .is_some_and(|m| m.event_id == turn.input && turn.scope.roster.matches_message(m)) {
+        if !messages
+            .iter()
+            .rev()
+            .find(|m| m.role == MessageRole::User && m.speaker.as_deref() == Some("player"))
+            .is_some_and(|m| m.event_id == turn.input && turn.scope.roster.matches_message(m))
+        {
             return Err("Group input is no longer the latest player message".into());
         }
-        let answered: std::collections::BTreeSet<_> = facts.iter().filter(|fact| {
-            fact.draft.kind == EventKind::CharacterMessage && fact.draft.payload.get("request_id").is_some()
-                && fact.draft.links.iter().any(|link| link.relation == CausalRelation::ReplyTo && link.event_id == turn.input)
-        }).filter_map(|fact| fact.draft.actor.as_deref().and_then(CharacterId::parse)).collect();
-        let remaining: Vec<_> = turn.scope.roster.members().filter(|id| !answered.contains(id)).collect();
-        if remaining.is_empty() { return Err("All participants already answered".into()); }
+        let answered: std::collections::BTreeSet<_> = facts
+            .iter()
+            .filter(|fact| {
+                fact.draft.kind == EventKind::CharacterMessage
+                    && fact.draft.payload.get("request_id").is_some()
+                    && fact.draft.links.iter().any(|link| {
+                        link.relation == CausalRelation::ReplyTo && link.event_id == turn.input
+                    })
+            })
+            .filter_map(|fact| fact.draft.actor.as_deref().and_then(CharacterId::parse))
+            .collect();
+        let remaining: Vec<_> = turn
+            .scope
+            .roster
+            .members()
+            .filter(|id| !answered.contains(id))
+            .collect();
+        if remaining.is_empty() {
+            return Err("All participants already answered".into());
+        }
         Ok((fence, remaining))
     }
 
-    fn launcher_history_at(&self, at: ContextAnchor) -> Result<Arc<LauncherHistory>, ConversationError> {
-        let mut cache = self.launcher_history.lock().map_err(|_| ConversationError::TimelineUnavailable)?;
+    fn launcher_history_at(
+        &self,
+        at: ContextAnchor,
+    ) -> Result<Arc<LauncherHistory>, ConversationError> {
+        let mut cache = self
+            .launcher_history
+            .lock()
+            .map_err(|_| ConversationError::TimelineUnavailable)?;
         if let Some(history) = cache.cached(at) {
             return Ok(history);
         }
-        let timeline = self.timeline.lock().map_err(|_| ConversationError::TimelineUnavailable)?;
+        let timeline = self
+            .timeline
+            .lock()
+            .map_err(|_| ConversationError::TimelineUnavailable)?;
         Ok(cache.read(&timeline, at)?)
     }
 
     fn capture_fence(&self) -> Result<TimelineFence, ConversationError> {
-        let timeline = self.timeline.lock().map_err(|_| ConversationError::TimelineUnavailable)?;
-        Ok(TimelineFence { at: timeline.anchor(), selection: timeline.selection() })
+        let timeline = self
+            .timeline
+            .lock()
+            .map_err(|_| ConversationError::TimelineUnavailable)?;
+        Ok(TimelineFence {
+            at: timeline.anchor(),
+            selection: timeline.selection(),
+        })
     }
 
-    async fn scoped_history_at(&self, scope: super::ChatScope, fence: TimelineFence) -> Result<Arc<ScopedHistory>, ConversationError> {
+    async fn scoped_history_at(
+        &self,
+        scope: super::ChatScope,
+        fence: TimelineFence,
+    ) -> Result<Arc<ScopedHistory>, ConversationError> {
         // Serialize misses; never hold the synchronous Timeline lock across a character RPC.
         let mut cache = self.scoped_history.lock().await;
-        if let Some(history) = cache.projection.as_ref().filter(|h| h.fence == fence && h.scope == scope) {
+        if let Some(history) = cache
+            .projection
+            .as_ref()
+            .filter(|h| h.fence == fence && h.scope == scope)
+        {
             return Ok(Arc::clone(history));
         }
-        let view = self.characters.conversation_view(scope.selection.character, fence.at).await?;
+        let view = self
+            .characters
+            .conversation_view(scope.selection.character, fence.at)
+            .await?;
         let history = self.launcher_history_at(fence.at)?;
         let (actionable_messages, last_group_input) = if scope.roster.is_group() {
             if let Some(roster_history) = history.roster(scope.roster) {
-                let mut inputs = Vec::with_capacity(scope.roster.len()+1);
+                let mut inputs = Vec::with_capacity(scope.roster.len() + 1);
                 inputs.push(roster_history.events.clone());
                 for member in scope.roster.members() {
-                    inputs.push(if member == scope.selection.character { view.visible_messages.clone() }
-                        else { self.characters.conversation_view(member,fence.at).await?.visible_messages });
+                    inputs.push(if member == scope.selection.character {
+                        view.visible_messages.clone()
+                    } else {
+                        self.characters
+                            .conversation_view(member, fence.at)
+                            .await?
+                            .visible_messages
+                    });
                 }
-                (GroupEligibility::reconcile(&mut cache.group, scope.roster, inputs), roster_history.last_input)
+                (
+                    GroupEligibility::reconcile(&mut cache.group, scope.roster, inputs),
+                    roster_history.last_input,
+                )
             } else {
                 cache.group = None;
-                (EventSet::new(),None)
+                (EventSet::new(), None)
             }
         } else {
             cache.group = None;
-            (view.visible_messages,None)
+            (view.visible_messages, None)
         };
         let latest_usage = self.latest_visible_usage(history.messages.iter().map(Arc::as_ref));
-        let projection = Arc::new(ScopedHistory { fence, scope, history, state: view.state, actionable_messages: Arc::new(actionable_messages), last_group_input, latest_usage });
+        let projection = Arc::new(ScopedHistory {
+            fence,
+            scope,
+            history,
+            state: view.state,
+            actionable_messages: Arc::new(actionable_messages),
+            last_group_input,
+            latest_usage,
+        });
         cache.projection = Some(Arc::clone(&projection));
         Ok(projection)
     }
 
     /// Launcher chronology is independent of the selected model's subjective context.
     /// Request ticks do not acquire a CharacterView or clone history at the same fence/scope.
-    pub async fn snapshot_scope(&self, scope: super::ChatScope, turn: Option<super::GroupTurn>) -> Result<ConversationSnapshot, ConversationError> {
+    pub async fn snapshot_scope(
+        &self,
+        scope: super::ChatScope,
+        turn: Option<super::GroupTurn>,
+    ) -> Result<ConversationSnapshot, ConversationError> {
         let requests = self.chat.snapshot();
         let fence = self.capture_fence()?;
         let projection = self.scoped_history_at(scope, fence).await?;
@@ -948,23 +1310,43 @@ impl ConversationPresenter {
         let (settings, preset, preset_name, model) = self.snapshot_metadata(character)?;
         let group = scope.roster.is_group().then(|| GroupConversation {
             roster: scope.roster,
-            turn: turn.filter(|turn| turn.scope == scope && turn.timeline == fence.selection && Some(turn.input) == projection.last_group_input),
+            turn: turn.filter(|turn| {
+                turn.scope == scope
+                    && turn.timeline == fence.selection
+                    && Some(turn.input) == projection.last_group_input
+            }),
         });
         let (read_only, hardcore) = self.history_access_at(fence)?;
         Ok(ConversationSnapshot {
-            group, read_only, hardcore, character, at: fence.at, selection: fence.selection,
+            group,
+            read_only,
+            hardcore,
+            character,
+            at: fence.at,
+            selection: fence.selection,
             state: projection.state.clone(),
             messages: Arc::clone(&projection.history.messages),
             actionable_messages: Arc::clone(&projection.actionable_messages),
             participants: Arc::clone(&projection.history.participants),
             accepted_replies: Arc::clone(&projection.history.accepted_replies),
             latest_usage: projection.latest_usage.clone(),
-            requests, settings, preset, preset_name, preset_setup_required: preset.is_none() || (model.is_err() && !self.presets.has_configured()), model,
+            requests,
+            settings,
+            preset,
+            preset_name,
+            preset_setup_required: preset.is_none()
+                || (model.is_err() && !self.presets.has_configured()),
+            model,
         })
     }
 
-    fn latest_visible_usage<'a>(&self, messages: impl DoubleEndedIterator<Item = &'a ProjectedMessage>) -> Option<crate::request::UsageTrace> {
-        let id = messages.rev().filter(|message| message.role == MessageRole::Assistant)
+    fn latest_visible_usage<'a>(
+        &self,
+        messages: impl DoubleEndedIterator<Item = &'a ProjectedMessage>,
+    ) -> Option<crate::request::UsageTrace> {
+        let id = messages
+            .rev()
+            .filter(|message| message.role == MessageRole::Assistant)
             .find_map(ProjectedMessage::diagnostic_request)?;
         self.chat.diagnostic_view(id).map(|view| view.usage)
     }
@@ -1134,7 +1516,9 @@ impl ConversationPresenter {
     }
 
     pub fn observe_timeline_commits(&self) -> Result<watch::Receiver<()>, ConversationError> {
-        Ok(self.timeline.lock()
+        Ok(self
+            .timeline
+            .lock()
             .map_err(|_| ConversationError::TimelineUnavailable)?
             .observe_commits())
     }
@@ -1151,51 +1535,109 @@ impl ConversationPresenter {
 
     /// Group mutations change the presentation for all current participants in one guarded fact.
     /// A context reset is a personal memory operation, not a group message action.
-    pub async fn preview_scope_change(&self, scope: super::ChatScope, fence: TimelineFence, operation: ConversationChange) -> Result<ConversationChangePreview, ConversationError> {
+    pub async fn preview_scope_change(
+        &self,
+        scope: super::ChatScope,
+        fence: TimelineFence,
+        operation: ConversationChange,
+    ) -> Result<ConversationChangePreview, ConversationError> {
         if !scope.roster.is_group() {
-            return self.preview_history_change(scope.selection.character, fence, operation).await;
+            return self
+                .preview_history_change(scope.selection.character, fence, operation)
+                .await;
         }
         self.require_history_fence(fence)?;
-        if self.read_only_at(fence)? { return Err(crate::timeline::domain::TimelineError::Invalid("game history is read-only").into()); }
-        let projection = self.scoped_history_at(scope,fence).await?;
+        if self.read_only_at(fence)? {
+            return Err(crate::timeline::domain::TimelineError::Invalid(
+                "game history is read-only",
+            )
+            .into());
+        }
+        let projection = self.scoped_history_at(scope, fence).await?;
         let history = &projection.history;
         let eligible = &projection.actionable_messages;
         let targets = match &operation {
             ConversationChange::HideMessage(id) if eligible.contains(id) => vec![*id],
             ConversationChange::ReviseMessage(id, text) if eligible.contains(id) => {
-                let valid = history.messages.iter().any(|m| m.event_id == *id && m.role == MessageRole::User
-                    && m.speaker.as_deref() == Some("player") && m.fields.get("content").is_some_and(serde_json::Value::is_string));
-                if text.trim().is_empty() || !valid { return Err(ConversationError::InvalidMessageEdit); }
+                let valid = history.messages.iter().any(|m| {
+                    m.event_id == *id
+                        && m.role == MessageRole::User
+                        && m.speaker.as_deref() == Some("player")
+                        && m.fields
+                            .get("content")
+                            .is_some_and(serde_json::Value::is_string)
+                });
+                if text.trim().is_empty() || !valid {
+                    return Err(ConversationError::InvalidMessageEdit);
+                }
                 vec![*id]
             }
-            ConversationChange::ClearMessages => history.messages.iter().filter(|m| eligible.contains(&m.event_id)).map(|m|m.event_id).collect(),
+            ConversationChange::ClearMessages => history
+                .messages
+                .iter()
+                .filter(|m| eligible.contains(&m.event_id))
+                .map(|m| m.event_id)
+                .collect(),
             _ => return Err(ConversationError::MessageNotVisible),
         };
         self.require_history_fence(fence)?;
-        Ok(ConversationChangePreview { character: scope.selection.character, at: fence.at, selection: fence.selection, operation, targets, observers: scope.roster })
+        Ok(ConversationChangePreview {
+            character: scope.selection.character,
+            at: fence.at,
+            selection: fence.selection,
+            operation,
+            targets,
+            observers: scope.roster,
+        })
     }
 
     /// Settings mutations must be reviewed against the displayed page, not a newer head.
-    pub async fn preview_history_change(&self, character: CharacterId, fence: TimelineFence, operation: ConversationChange) -> Result<ConversationChangePreview, ConversationError> {
+    pub async fn preview_history_change(
+        &self,
+        character: CharacterId,
+        fence: TimelineFence,
+        operation: ConversationChange,
+    ) -> Result<ConversationChangePreview, ConversationError> {
         let preview = self.preview_change(character, operation).await?;
-        if preview.timeline_fence() != fence { return Err(ConversationError::StalePreview); }
+        if preview.timeline_fence() != fence {
+            return Err(ConversationError::StalePreview);
+        }
         self.require_history_fence(fence)?;
         Ok(preview)
     }
 
     /// One character-scoped inspection snapshot, independent of the selected chat.
-    pub async fn inspect_character_data(&self, character: CharacterId) -> Result<super::character_inspector::InspectorSnapshot, ConversationError> {
+    pub async fn inspect_character_data(
+        &self,
+        character: CharacterId,
+    ) -> Result<super::character_inspector::InspectorSnapshot, ConversationError> {
         let fence = {
-            let timeline = self.timeline.lock().map_err(|_| ConversationError::TimelineUnavailable)?;
-            TimelineFence { at: timeline.anchor(), selection: timeline.selection() }
+            let timeline = self
+                .timeline
+                .lock()
+                .map_err(|_| ConversationError::TimelineUnavailable)?;
+            TimelineFence {
+                at: timeline.anchor(),
+                selection: timeline.selection(),
+            }
         };
         let variables = self.characters.get(character)?.user_variables().await?;
-        if variables.anchor() != fence.at { return Err(ConversationError::StalePreview); }
+        if variables.anchor() != fence.at {
+            return Err(ConversationError::StalePreview);
+        }
         let captured = self.characters.context(character, fence.at).await?;
         let messages = captured.view.messages();
-        let cache = self.knowledge.upgrade().ok_or_else(|| "application is unavailable".to_owned())
-            .and_then(|knowledge| knowledge.preview_cache().ok_or_else(|| "semantic embedding cache is not configured".to_owned()));
-        let mut result = super::character_inspector::InspectorSnapshot::new(variables, fence, &messages, cache);
+        let cache = self
+            .knowledge
+            .upgrade()
+            .ok_or_else(|| "application is unavailable".to_owned())
+            .and_then(|knowledge| {
+                knowledge
+                    .preview_cache()
+                    .ok_or_else(|| "semantic embedding cache is not configured".to_owned())
+            });
+        let mut result =
+            super::character_inspector::InspectorSnapshot::new(variables, fence, &messages, cache);
         result.can_edit_captions = !self.history_access_at(fence)?.0;
         self.require_history_fence(fence)?;
         Ok(result)
@@ -1208,77 +1650,171 @@ impl ConversationPresenter {
         image: super::character_inspector::ImageId,
         manual: Option<&str>,
     ) -> Result<(), String> {
-        self.require_history_fence(fence).map_err(|e| e.to_string())?;
-        let captured = self.characters.context(character, fence.at).await.map_err(|e| e.to_string())?;
-        let message = captured.view.message_by_event(image.event).ok_or("Image no longer visible")?;
+        self.require_history_fence(fence)
+            .map_err(|e| e.to_string())?;
+        let captured = self
+            .characters
+            .context(character, fence.at)
+            .await
+            .map_err(|e| e.to_string())?;
+        let message = captured
+            .view
+            .message_by_event(image.event)
+            .ok_or("Image no longer visible")?;
         let action = super::character_inspector::caption_revision(message, image, manual)?;
-        let mut timeline = self.timeline.lock().map_err(|_| ConversationError::TimelineUnavailable.to_string())?;
+        let mut timeline = self
+            .timeline
+            .lock()
+            .map_err(|_| ConversationError::TimelineUnavailable.to_string())?;
         if timeline.anchor() != fence.at || timeline.selection() != fence.selection {
             return Err(ConversationError::StalePreview.to_string());
         }
-        timeline.change_message_for(fence.selection, [character], crate::identity::EventId(uuid::Uuid::new_v4()), action)
+        timeline
+            .change_message_for(
+                fence.selection,
+                [character],
+                crate::identity::EventId(uuid::Uuid::new_v4()),
+                action,
+            )
             .map_err(|e| e.to_string())?;
         Ok(())
     }
 
     /// Only read an image visible to the inspected character at the displayed prefix.
-    pub async fn read_character_image(&self, character: CharacterId, fence: TimelineFence, image: super::character_inspector::ImageId) -> Result<Vec<u8>, String> {
-        self.require_history_fence(fence).map_err(|e|e.to_string())?;
-        let captured = self.characters.context(character, fence.at).await.map_err(|e|e.to_string())?;
-        self.read_inspected_image(fence, ImageProjection::Character(captured.view.messages()), image.event, image.part).await
+    pub async fn read_character_image(
+        &self,
+        character: CharacterId,
+        fence: TimelineFence,
+        image: super::character_inspector::ImageId,
+    ) -> Result<Vec<u8>, String> {
+        self.require_history_fence(fence)
+            .map_err(|e| e.to_string())?;
+        let captured = self
+            .characters
+            .context(character, fence.at)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.read_inspected_image(
+            fence,
+            ImageProjection::Character(captured.view.messages()),
+            image.event,
+            image.part,
+        )
+        .await
     }
 
     /// Read a specific attachment in the launcher projection, at the exact displayed prefix.
     /// This privileged presenter API is not the character-visible asset read used by generation.
-    pub async fn read_launcher_message_image(&self, fence: TimelineFence, event: crate::identity::EventId, part: usize) -> Result<Vec<u8>, String> {
-        self.require_history_fence(fence).map_err(|e|e.to_string())?;
-        let history = self.launcher_history_at(fence.at).map_err(|e|e.to_string())?;
-        self.read_inspected_image(fence, ImageProjection::Launcher(history), event, part).await
+    pub async fn read_launcher_message_image(
+        &self,
+        fence: TimelineFence,
+        event: crate::identity::EventId,
+        part: usize,
+    ) -> Result<Vec<u8>, String> {
+        self.require_history_fence(fence)
+            .map_err(|e| e.to_string())?;
+        let history = self
+            .launcher_history_at(fence.at)
+            .map_err(|e| e.to_string())?;
+        self.read_inspected_image(fence, ImageProjection::Launcher(history), event, part)
+            .await
     }
 
-
-    async fn read_inspected_image(&self, fence: TimelineFence, messages: ImageProjection, event: crate::identity::EventId, part: usize) -> Result<Vec<u8>, String> {
+    async fn read_inspected_image(
+        &self,
+        fence: TimelineFence,
+        messages: ImageProjection,
+        event: crate::identity::EventId,
+        part: usize,
+    ) -> Result<Vec<u8>, String> {
         use crate::timeline::domain::{TimelineMessagePart, parse_message_content};
-        let reference = messages.message(event)
-            .and_then(|message| message.fields.get("content").and_then(|content|parse_message_content(content).ok()))
-            .and_then(|parts|parts.into_iter().nth(part))
-            .and_then(|part|match part { TimelineMessagePart::Image { asset } => Some(asset), _ => None })
+        let reference = messages
+            .message(event)
+            .and_then(|message| {
+                message
+                    .fields
+                    .get("content")
+                    .and_then(|content| parse_message_content(content).ok())
+            })
+            .and_then(|parts| parts.into_iter().nth(part))
+            .and_then(|part| match part {
+                TimelineMessagePart::Image { asset } => Some(asset),
+                _ => None,
+            })
             .ok_or("Image is not visible in the selected history")?;
-        if reference.size > 16 * 1024 * 1024 || !matches!(reference.media_type.as_str(), "image/jpeg" | "image/png" | "image/webp" | "image/gif") {
+        if reference.size > 16 * 1024 * 1024
+            || !matches!(
+                reference.media_type.as_str(),
+                "image/jpeg" | "image/png" | "image/webp" | "image/gif"
+            )
+        {
             return Err("Unsupported image preview type or image exceeds 16 MiB".into());
         }
-        let assets = self.assets.clone().ok_or("Timeline asset owner is unavailable")?;
+        let assets = self
+            .assets
+            .clone()
+            .ok_or("Timeline asset owner is unavailable")?;
         let bytes = tokio::task::spawn_blocking(move || {
-            let message = messages.message(event).ok_or(crate::timeline::storage::assets::TimelineAssetError::NotVisible)?;
-            assets.read_projected(std::slice::from_ref(message),event,&reference)
+            let message = messages
+                .message(event)
+                .ok_or(crate::timeline::storage::assets::TimelineAssetError::NotVisible)?;
+            assets.read_projected(std::slice::from_ref(message), event, &reference)
         })
-            .await.map_err(|e|e.to_string())?.map_err(|e|e.to_string())?;
-        self.require_history_fence(fence).map_err(|e|e.to_string())?;
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        self.require_history_fence(fence)
+            .map_err(|e| e.to_string())?;
         Ok(bytes)
     }
 
     fn require_history_fence(&self, fence: TimelineFence) -> Result<(), ConversationError> {
-        let timeline = self.timeline.lock().map_err(|_| ConversationError::TimelineUnavailable)?;
-        if timeline.anchor() != fence.at || timeline.selection() != fence.selection { return Err(ConversationError::StalePreview); }
+        let timeline = self
+            .timeline
+            .lock()
+            .map_err(|_| ConversationError::TimelineUnavailable)?;
+        if timeline.anchor() != fence.at || timeline.selection() != fence.selection {
+            return Err(ConversationError::StalePreview);
+        }
         Ok(())
     }
 
     /// A bounded, read-only text projection, deliberately not a restorable SessionArchive.
-    pub async fn export_visible_history(&self, character: CharacterId, fence: TimelineFence) -> Result<Vec<u8>, ConversationError> {
+    pub async fn export_visible_history(
+        &self,
+        character: CharacterId,
+        fence: TimelineFence,
+    ) -> Result<Vec<u8>, ConversationError> {
         self.require_history_fence(fence)?;
         let captured = self.characters.context(character, fence.at).await?;
-        if captured.view.count() > 10_000 { return Err(ConversationError::HistoryExportLimit); }
+        if captured.view.count() > 10_000 {
+            return Err(ConversationError::HistoryExportLimit);
+        }
         let mut bytes = serde_json::to_vec(&serde_json::json!({
             "format":"neuromita-visible-history-text", "version":1, "character":character,
             "anchor":fence.at, "selection_generation":fence.selection.generation,
         }))?;
-        bytes.pop(); bytes.extend_from_slice(b",\"messages\":[");
+        bytes.pop();
+        bytes.extend_from_slice(b",\"messages\":[");
         for (index, m) in captured.view.messages().iter().enumerate() {
-            let role = match m.role { MessageRole::User=>"user", MessageRole::Assistant=>"assistant", MessageRole::System=>"system" };
-            if m.content.len() > 8 * 1024 * 1024 { return Err(ConversationError::HistoryExportLimit); }
-            let record = serde_json::to_vec(&serde_json::json!({"event_id":m.event_id,"sequence":m.sequence,"learned_at":m.learned_at,"role":role,"speaker":m.speaker,"content":m.content}))?;
-            if bytes.len().saturating_add(record.len()).saturating_add(5)>8*1024*1024 { return Err(ConversationError::HistoryExportLimit); }
-            if index>0 {bytes.push(b',');} bytes.extend(record);
+            let role = match m.role {
+                MessageRole::User => "user",
+                MessageRole::Assistant => "assistant",
+                MessageRole::System => "system",
+            };
+            if m.content.len() > 8 * 1024 * 1024 {
+                return Err(ConversationError::HistoryExportLimit);
+            }
+            let record = serde_json::to_vec(
+                &serde_json::json!({"event_id":m.event_id,"sequence":m.sequence,"learned_at":m.learned_at,"role":role,"speaker":m.speaker,"content":m.content}),
+            )?;
+            if bytes.len().saturating_add(record.len()).saturating_add(5) > 8 * 1024 * 1024 {
+                return Err(ConversationError::HistoryExportLimit);
+            }
+            if index > 0 {
+                bytes.push(b',');
+            }
+            bytes.extend(record);
         }
         bytes.extend_from_slice(b"]}\n");
         self.require_history_fence(fence)?;
@@ -1296,7 +1832,10 @@ impl ConversationPresenter {
         let (at, selection) = match fence {
             Some(fence) => fence,
             None => {
-                let timeline = self.timeline.lock().map_err(|_| ConversationError::TimelineUnavailable)?;
+                let timeline = self
+                    .timeline
+                    .lock()
+                    .map_err(|_| ConversationError::TimelineUnavailable)?;
                 (timeline.anchor(), timeline.selection())
             }
         };
@@ -1342,17 +1881,36 @@ impl ConversationPresenter {
     }
 
     pub(crate) fn require_configured_preset(&self) -> Result<(), String> {
-        self.presets.has_configured().then_some(())
+        self.presets
+            .has_configured()
+            .then_some(())
             .ok_or_else(|| crate::request::SubmitError::PresetUnavailable.to_string())
     }
 
-    fn snapshot_metadata(&self, character: CharacterId) -> Result<(Arc<SettingsSnapshot>, Option<PresetId>, Option<String>, Result<String, PresetCatalogError>), ConversationError> {
+    fn snapshot_metadata(
+        &self,
+        character: CharacterId,
+    ) -> Result<
+        (
+            Arc<SettingsSnapshot>,
+            Option<PresetId>,
+            Option<String>,
+            Result<String, PresetCatalogError>,
+        ),
+        ConversationError,
+    > {
         let settings = self.settings.snapshot_all()?;
         let (preset, _, resolved) = self.presets.assigned_model(character, None);
-        let model = resolved.and_then(|model| model.ok_or(PresetCatalogError::NoSelection))
+        let model = resolved
+            .and_then(|model| model.ok_or(PresetCatalogError::NoSelection))
             .map(|resolved| resolved.template().model().to_owned());
         let preset_name = preset.and_then(|id| {
-            self.presets.observe().borrow().entries.get(&id).map(|record| record.name.clone())
+            self.presets
+                .observe()
+                .borrow()
+                .entries
+                .get(&id)
+                .map(|record| record.name.clone())
         });
         Ok((settings, preset, preset_name, model))
     }
@@ -1362,39 +1920,63 @@ impl ConversationPresenter {
     }
 
     fn history_access_at(&self, fence: TimelineFence) -> Result<(bool, bool), ConversationError> {
-        let timeline = self.timeline.lock().map_err(|_| ConversationError::TimelineUnavailable)?;
-        if timeline.selection() != fence.selection { return Err(ConversationError::StalePreview); }
+        let timeline = self
+            .timeline
+            .lock()
+            .map_err(|_| ConversationError::TimelineUnavailable)?;
+        if timeline.selection() != fence.selection {
+            return Err(ConversationError::StalePreview);
+        }
         let read_only = timeline.assert_sandbox_write().is_err();
         Ok((read_only, read_only && timeline.hardcore_selected()?))
     }
 
     /// Project the saved game without activating it.
     pub fn saved_hardcore(&self, character: CharacterId) -> Result<ConversationSnapshot, String> {
-        let saved = self.timeline.lock().map_err(|_| "Timeline unavailable")?
-            .hardcore_view().map_err(|error| error.to_string())?
+        let saved = self
+            .timeline
+            .lock()
+            .map_err(|_| "Timeline unavailable")?
+            .hardcore_view()
+            .map_err(|error| error.to_string())?
             .ok_or("no_hardcore_history")?;
         let at = saved.anchor();
         let selection = saved.selection();
         let state = saved.inspect_context_at(character, at)?.state;
-        let history = LauncherHistoryCache::default().read(&saved, at)
+        let history = LauncherHistoryCache::default()
+            .read(&saved, at)
             .map_err(|error| error.to_string())?;
-        let (settings, preset, preset_name, model) = self.snapshot_metadata(character)
+        let (settings, preset, preset_name, model) = self
+            .snapshot_metadata(character)
             .map_err(|error| error.to_string())?;
         Ok(ConversationSnapshot {
-            group: None, read_only: true, hardcore: true, character, at, selection, state,
+            group: None,
+            read_only: true,
+            hardcore: true,
+            character,
+            at,
+            selection,
+            state,
             messages: Arc::clone(&history.messages),
             actionable_messages: Default::default(),
             participants: Arc::clone(&history.participants),
             accepted_replies: Arc::clone(&history.accepted_replies),
             latest_usage: self.latest_visible_usage(history.messages.iter().map(Arc::as_ref)),
-            requests: self.chat.snapshot(), settings, preset, preset_name,
-            preset_setup_required: false, model,
+            requests: self.chat.snapshot(),
+            settings,
+            preset,
+            preset_name,
+            preset_setup_required: false,
+            model,
         })
     }
 
     /// Returns a fixed-prefix character view and independent request observations.
     /// A terminal request alone does not prove membership in the selected branch.
-    pub async fn snapshot(&self, character: CharacterId) -> Result<ConversationSnapshot, ConversationError> {
+    pub async fn snapshot(
+        &self,
+        character: CharacterId,
+    ) -> Result<ConversationSnapshot, ConversationError> {
         let requests = self.chat.snapshot();
         let fence = self.capture_fence()?;
         let view = self.characters.context(character, fence.at).await?;
@@ -1404,17 +1986,27 @@ impl ConversationPresenter {
         let latest_usage = self.latest_visible_usage(messages.iter());
         let (read_only, hardcore) = self.history_access_at(fence)?;
         Ok(ConversationSnapshot {
-            group: None, read_only, hardcore, character, at: fence.at, selection: fence.selection,
+            group: None,
+            read_only,
+            hardcore,
+            character,
+            at: fence.at,
+            selection: fence.selection,
             state: view.state,
             messages: Arc::new(messages.into_iter().map(Arc::new).collect()),
             actionable_messages: Arc::new(actionable_messages),
             participants: Default::default(),
             accepted_replies: Arc::new(view.accepted_replies.into_iter().collect()),
             latest_usage,
-            requests, settings, preset, preset_name, preset_setup_required: preset.is_none() || (model.is_err() && !self.presets.has_configured()), model,
+            requests,
+            settings,
+            preset,
+            preset_name,
+            preset_setup_required: preset.is_none()
+                || (model.is_err() && !self.presets.has_configured()),
+            model,
         })
     }
-
 }
 
 #[cfg(all(test, feature = "sqlite-system"))]
@@ -1431,49 +2023,146 @@ mod capture_tests {
         use crate::presentation::character_inspector::InspectorKind;
         use crate::timeline::{domain::ImageDescriptionTarget, message_actions::MessageAction};
         let _serial = crate::runtime::CORE_TEST_MUTEX.lock().await;
-        let directory = std::env::temp_dir().join(format!("neuromita-attachment-{}", uuid::Uuid::new_v4()));
+        let directory =
+            std::env::temp_dir().join(format!("neuromita-attachment-{}", uuid::Uuid::new_v4()));
         let provider: Arc<dyn GenerationProvider> = Arc::new(GeminiProvider::new().unwrap());
         let limit = std::num::NonZeroUsize::new(8).unwrap();
         let config = ApplicationConfig::persistent_unconfigured(
             ResponseGenerator::new([provider]).unwrap(),
-            RuntimeLimits { request_queue: limit, discovery_buffer: limit, character_commands: limit, presenter_updates: limit, retained_finished: limit },
-            "127.0.0.1:0".parse().unwrap(), &directory,
-        ).unwrap();
+            RuntimeLimits {
+                request_queue: limit,
+                discovery_buffer: limit,
+                character_commands: limit,
+                presenter_updates: limit,
+                retained_finished: limit,
+            },
+            "127.0.0.1:0".parse().unwrap(),
+            &directory,
+        )
+        .unwrap();
         let app = ApplicationLifecycle::start(config).await.unwrap();
         let presenter = &app.presenter().conversation;
         let character = CharacterId::Kind;
         let path = directory.join("fixture.png");
         let bytes = include_bytes!("../../assets/avatars/kind.png");
         std::fs::write(&path, bytes).unwrap();
-        let event = presenter.attach_file_async(character, "drawing".into(), path,
-            presenter.current_fence().unwrap()).await.unwrap();
+        let event = presenter
+            .attach_file_async(
+                character,
+                "drawing".into(),
+                path,
+                presenter.current_fence().unwrap(),
+            )
+            .await
+            .unwrap();
         let fence = presenter.current_fence().unwrap();
-        let context = presenter.characters.context(character, fence.at).await.unwrap();
-        let target = ImageDescriptionTarget::capture(context.view.message_by_event(event).unwrap()).unwrap();
-        presenter.timeline.lock().unwrap().change_message_for(
-            fence.selection, [character], crate::identity::EventId::new(),
-            MessageAction::Revise { target: event, changes: target.revision("original".into()) },
-        ).unwrap();
+        let context = presenter
+            .characters
+            .context(character, fence.at)
+            .await
+            .unwrap();
+        let target =
+            ImageDescriptionTarget::capture(context.view.message_by_event(event).unwrap()).unwrap();
+        presenter
+            .timeline
+            .lock()
+            .unwrap()
+            .change_message_for(
+                fence.selection,
+                [character],
+                crate::identity::EventId::new(),
+                MessageAction::Revise {
+                    target: event,
+                    changes: target.revision("original".into()),
+                },
+            )
+            .unwrap();
         let before = presenter.inspect_character_data(character).await.unwrap();
         let row = &before.rows(InspectorKind::Images)[0];
         let image = row.image.unwrap();
         assert_eq!(row.record["image_description"], "original");
-        assert!(presenter.set_character_image_caption(CharacterId::Crazy, before.fence, image, Some("foreign")).await.is_err());
-        assert!(presenter.set_character_image_caption(character, before.fence, image, Some(" ")).await.is_err());
-        assert!(presenter.set_character_image_caption(character, before.fence, image, Some(&"x".repeat(2049))).await.is_err());
+        assert!(
+            presenter
+                .set_character_image_caption(
+                    CharacterId::Crazy,
+                    before.fence,
+                    image,
+                    Some("foreign")
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            presenter
+                .set_character_image_caption(character, before.fence, image, Some(" "))
+                .await
+                .is_err()
+        );
+        assert!(
+            presenter
+                .set_character_image_caption(
+                    character,
+                    before.fence,
+                    image,
+                    Some(&"x".repeat(2049))
+                )
+                .await
+                .is_err()
+        );
         let mut wrong = image;
         wrong.part = usize::MAX;
-        assert!(presenter.set_character_image_caption(character, before.fence, wrong, Some("wrong")).await.is_err());
-        presenter.set_character_image_caption(character, before.fence, image, Some(" corrected ")).await.unwrap();
-        assert!(presenter.set_character_image_caption(character, before.fence, image, None).await.is_err());
+        assert!(
+            presenter
+                .set_character_image_caption(character, before.fence, wrong, Some("wrong"))
+                .await
+                .is_err()
+        );
+        presenter
+            .set_character_image_caption(character, before.fence, image, Some(" corrected "))
+            .await
+            .unwrap();
+        assert!(
+            presenter
+                .set_character_image_caption(character, before.fence, image, None)
+                .await
+                .is_err()
+        );
         let edited = presenter.inspect_character_data(character).await.unwrap();
-        assert_eq!(edited.rows(InspectorKind::Images)[0].record["image_description"], "corrected");
-        let context = presenter.characters.context(character, edited.fence.at).await.unwrap();
-        assert_eq!(context.view.message_by_event(event).unwrap().image_description().as_deref(), Some("corrected"));
-        presenter.set_character_image_caption(character, edited.fence, image, None).await.unwrap();
+        assert_eq!(
+            edited.rows(InspectorKind::Images)[0].record["image_description"],
+            "corrected"
+        );
+        let context = presenter
+            .characters
+            .context(character, edited.fence.at)
+            .await
+            .unwrap();
+        assert_eq!(
+            context
+                .view
+                .message_by_event(event)
+                .unwrap()
+                .image_description()
+                .as_deref(),
+            Some("corrected")
+        );
+        presenter
+            .set_character_image_caption(character, edited.fence, image, None)
+            .await
+            .unwrap();
         let restored = presenter.inspect_character_data(character).await.unwrap();
-        assert_eq!(restored.rows(InspectorKind::Images)[0].record["image_description"], "original");
-        assert_eq!(presenter.read_character_image(character, restored.fence, image).await.unwrap().as_slice(), bytes);
+        assert_eq!(
+            restored.rows(InspectorKind::Images)[0].record["image_description"],
+            "original"
+        );
+        assert_eq!(
+            presenter
+                .read_character_image(character, restored.fence, image)
+                .await
+                .unwrap()
+                .as_slice(),
+            bytes
+        );
         app.shutdown().await.unwrap();
         std::fs::remove_dir_all(directory).unwrap();
     }
@@ -1481,27 +2170,68 @@ mod capture_tests {
     #[tokio::test]
     async fn staged_attachment_is_bounded_and_stale_commit_does_not_publish() {
         let _serial = crate::runtime::CORE_TEST_MUTEX.lock().await;
-        let directory = std::env::temp_dir().join(format!("neuromita-attachment-{}", uuid::Uuid::new_v4()));
+        let directory =
+            std::env::temp_dir().join(format!("neuromita-attachment-{}", uuid::Uuid::new_v4()));
         let provider: Arc<dyn GenerationProvider> = Arc::new(GeminiProvider::new().unwrap());
         let limit = std::num::NonZeroUsize::new(8).unwrap();
         let config = ApplicationConfig::persistent_unconfigured(
             ResponseGenerator::new([provider]).unwrap(),
-            RuntimeLimits { request_queue: limit, discovery_buffer: limit, character_commands: limit, presenter_updates: limit, retained_finished: limit },
-            "127.0.0.1:0".parse().unwrap(), &directory,
-        ).unwrap();
+            RuntimeLimits {
+                request_queue: limit,
+                discovery_buffer: limit,
+                character_commands: limit,
+                presenter_updates: limit,
+                retained_finished: limit,
+            },
+            "127.0.0.1:0".parse().unwrap(),
+            &directory,
+        )
+        .unwrap();
         let app = ApplicationLifecycle::start(config).await.unwrap();
         let presenter = &app.presenter().conversation;
         let path = directory.join("fixture.txt");
         std::fs::write(&path, "test attachment").unwrap();
         let roster = super::super::ChatRoster::single(CharacterId::Crazy);
         let fence = presenter.current_fence().unwrap();
-        let slot = presenter.attachment_slot.clone().try_acquire_owned().unwrap();
-        assert!(presenter.prepare_attachment_async(roster, "blocked".into(), AttachmentSource::File(path.clone()), fence).await.is_err());
+        let slot = presenter
+            .attachment_slot
+            .clone()
+            .try_acquire_owned()
+            .unwrap();
+        assert!(
+            presenter
+                .prepare_attachment_async(
+                    roster,
+                    "blocked".into(),
+                    AttachmentSource::File(path.clone()),
+                    fence
+                )
+                .await
+                .is_err()
+        );
         drop(slot);
-        let staged = presenter.prepare_attachment_async(roster, "stale".into(), AttachmentSource::File(path.clone()), fence).await.unwrap();
+        let staged = presenter
+            .prepare_attachment_async(
+                roster,
+                "stale".into(),
+                AttachmentSource::File(path.clone()),
+                fence,
+            )
+            .await
+            .unwrap();
         assert_eq!(presenter.current_fence().unwrap(), fence);
-        assert!(presenter.snapshot(CharacterId::Crazy).await.unwrap().messages.is_empty());
-        let first = presenter.attach_file_async(CharacterId::Crazy, "admitted".into(), path, fence).await.unwrap();
+        assert!(
+            presenter
+                .snapshot(CharacterId::Crazy)
+                .await
+                .unwrap()
+                .messages
+                .is_empty()
+        );
+        let first = presenter
+            .attach_file_async(CharacterId::Crazy, "admitted".into(), path, fence)
+            .await
+            .unwrap();
         assert!(presenter.commit_attachment(staged).is_err());
         let snapshot = presenter.snapshot(CharacterId::Crazy).await.unwrap();
         assert_eq!(snapshot.messages.len(), 1);

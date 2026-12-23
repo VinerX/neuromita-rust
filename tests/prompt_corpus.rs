@@ -233,7 +233,9 @@ fn supplied_custom_params_apply_real_formulas_and_boolean_fields() {
             ("secret_trial".into(), json!(true)),
         ]));
         let vars = BTreeMap::from([("Love".into(), json!(5))]);
-        let result = program.apply(response.segments, response.custom_fields, &vars).unwrap();
+        let result = program
+            .apply(response.segments, response.custom_fields, &vars)
+            .unwrap();
         assert_eq!(result.variables["Love"], json!(7.0));
         assert_eq!(result.variables["secret_trial"], json!(true));
     }
@@ -244,7 +246,10 @@ fn crazy_keeps_private_lore_and_switches_persona_once() {
     use neuromita::prompts::PromptInitializationDeclaration;
     let catalog = PromptCatalog::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Prompts"));
     for preset in ["Default", "Lite"] {
-        let snapshot = catalog.capture(CharacterId::Crazy, Some(preset)).unwrap().unwrap();
+        let snapshot = catalog
+            .capture(CharacterId::Crazy, Some(preset))
+            .unwrap()
+            .unwrap();
         let base = catalog.root().join("Crazy").join(preset);
         let mut variables = BTreeMap::from([
             ("SEED_CHARACTER_MEMORIES".into(), Value::Bool(true)),
@@ -252,18 +257,37 @@ fn crazy_keeps_private_lore_and_switches_persona_once() {
         ]);
         for (exposed, transition) in [(false, false), (true, true), (true, false)] {
             variables.insert("secretExposed".into(), Value::Bool(exposed));
-            let out = snapshot.render(variables.clone(), "main_template.txt").unwrap();
+            let out = snapshot
+                .render(variables.clone(), "main_template.txt")
+                .unwrap();
             let text = out.stable.join("\n");
-            let path = if exposed { "Main/mainCrazy.txt" } else { "Main/main.txt" };
-            let persona = std::fs::read_to_string(base.join(path)).unwrap().replace("\r\n", "\n");
-            let event = std::fs::read_to_string(base.join("Events/SecretExposed.txt")).unwrap()
+            let path = if exposed {
+                "Main/mainCrazy.txt"
+            } else {
+                "Main/main.txt"
+            };
+            let persona = std::fs::read_to_string(base.join(path))
+                .unwrap()
+                .replace("\r\n", "\n");
+            let event = std::fs::read_to_string(base.join("Events/SecretExposed.txt"))
+                .unwrap()
                 .replace("\r\n", "\n");
             assert!(text.contains(persona.trim()), "{preset} {path}");
-            assert_eq!(text.matches(event.trim()).count(), usize::from(transition), "{preset}");
-            let guard = out.initialization.iter().filter(|d| matches!(d,
-                PromptInitializationDeclaration::Memory { content, rag_only: false, .. }
-                    if content.starts_with("Ты помнишь свою жестокость")
-            )).count();
+            assert_eq!(
+                text.matches(event.trim()).count(),
+                usize::from(transition),
+                "{preset}"
+            );
+            let guard = out
+                .initialization
+                .iter()
+                .filter(|d| {
+                    matches!(d,
+                        PromptInitializationDeclaration::Memory { content, rag_only: false, .. }
+                            if content.starts_with("Ты помнишь свою жестокость")
+                    )
+                })
+                .count();
             assert_eq!(guard, 1, "{preset}");
             assert_eq!(out.initialization.iter().filter(|d| matches!(d,
                 PromptInitializationDeclaration::Relation { subject, .. } if subject == "Цифровой игрок"
@@ -278,18 +302,30 @@ fn dated_lore_is_character_scoped_and_opt_in() {
     use neuromita::prompts::PromptInitializationDeclaration;
     let catalog = PromptCatalog::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Prompts"));
     for (character, expected) in [
-        (CharacterId::Crazy, 11), (CharacterId::Kind, 10), (CharacterId::Mila, 4),
-        (CharacterId::Cappie, 3), (CharacterId::Creepy, 2), (CharacterId::ShortHair, 2),
-        (CharacterId::Sleepy, 2), (CharacterId::Ghost, 0),
+        (CharacterId::Crazy, 11),
+        (CharacterId::Kind, 10),
+        (CharacterId::Mila, 4),
+        (CharacterId::Cappie, 3),
+        (CharacterId::Creepy, 2),
+        (CharacterId::ShortHair, 2),
+        (CharacterId::Sleepy, 2),
+        (CharacterId::Ghost, 0),
     ] {
         for set in ["Default", "Lite"] {
             let snapshot = catalog.capture(character, Some(set)).unwrap().unwrap();
             for enabled in [false, true] {
-                let vars = BTreeMap::from([("SEED_CHARACTER_MEMORIES".into(), Value::Bool(enabled))]);
+                let vars =
+                    BTreeMap::from([("SEED_CHARACTER_MEMORIES".into(), Value::Bool(enabled))]);
                 let output = snapshot.render(vars, "main_template.txt").unwrap();
                 let mut count = 0;
                 for item in output.initialization {
-                    if let PromptInitializationDeclaration::Memory { content, days_before_start, rag_only, .. } = item {
+                    if let PromptInitializationDeclaration::Memory {
+                        content,
+                        days_before_start,
+                        rag_only,
+                        ..
+                    } = item
+                    {
                         assert!(!content.contains("AGE_BEFORE_START"));
                         if let Some(days) = days_before_start {
                             assert!(rag_only && days > 0);
@@ -297,7 +333,11 @@ fn dated_lore_is_character_scoped_and_opt_in() {
                         }
                     }
                 }
-                assert_eq!(count, if enabled { expected } else { 0 }, "{character}/{set}");
+                assert_eq!(
+                    count,
+                    if enabled { expected } else { 0 },
+                    "{character}/{set}"
+                );
             }
         }
     }
@@ -317,13 +357,24 @@ fn room_lore_follows_both_switches_and_stays_out_of_visible_memory() {
         for set in ["Default", "Lite"] {
             let snapshot = catalog.capture(actor, Some(set)).unwrap().unwrap();
             for (initial, rooms) in [(false, false), (true, false), (false, true), (true, true)] {
-                let output = snapshot.render(BTreeMap::from([
-                    ("SEED_INITIAL_MEMORIES".into(), Value::Bool(initial)),
-                    ("SEED_ROOMS_LORE".into(), Value::Bool(rooms)),
-                ]), "main_template.txt").unwrap();
+                let output = snapshot
+                    .render(
+                        BTreeMap::from([
+                            ("SEED_INITIAL_MEMORIES".into(), Value::Bool(initial)),
+                            ("SEED_ROOMS_LORE".into(), Value::Bool(rooms)),
+                        ]),
+                        "main_template.txt",
+                    )
+                    .unwrap();
                 let mut found = Vec::new();
                 for item in &output.initialization {
-                    if let PromptInitializationDeclaration::Memory { content, rag_only, priority, .. } = item {
+                    if let PromptInitializationDeclaration::Memory {
+                        content,
+                        rag_only,
+                        priority,
+                        ..
+                    } = item
+                    {
                         assert!(!content.starts_with("A digital wall safe in the Basement"));
                         if expected.contains(&content.as_str()) {
                             assert!(*rag_only && priority.eq_ignore_ascii_case("normal"));
@@ -348,23 +399,45 @@ fn world_facts_require_both_switches_and_stay_out_of_visible_memory() {
     let expected = include_str!("../Prompts/Common/InitialMemories/cartridges_and_exploits.script")
         .lines()
         .filter_map(|line| line.strip_prefix("SEED_RAG_MEMORY "))
-        .map(|line| line.split_once('|').unwrap().1.split(" ENTITIES ").next().unwrap().trim())
+        .map(|line| {
+            line.split_once('|')
+                .unwrap()
+                .1
+                .split(" ENTITIES ")
+                .next()
+                .unwrap()
+                .trim()
+        })
         .collect::<Vec<_>>();
     assert_eq!(expected.len(), 14);
     for actor in [CharacterId::Kind, CharacterId::Crazy] {
         let snapshot = catalog.capture(actor, Some("Default")).unwrap().unwrap();
         for (initial, world) in [(false, false), (true, false), (false, true), (true, true)] {
-            let output = snapshot.render(BTreeMap::from([
-                ("SEED_INITIAL_MEMORIES".into(), Value::Bool(initial)),
-                ("SEED_WORLD_LORE".into(), Value::Bool(world)),
-            ]), "main_template.txt").unwrap();
+            let output = snapshot
+                .render(
+                    BTreeMap::from([
+                        ("SEED_INITIAL_MEMORIES".into(), Value::Bool(initial)),
+                        ("SEED_WORLD_LORE".into(), Value::Bool(world)),
+                    ]),
+                    "main_template.txt",
+                )
+                .unwrap();
             for fact in &expected {
-                let found = output.initialization.iter().filter_map(|item| match item {
-                    PromptInitializationDeclaration::Memory { content, rag_only, .. }
-                        if content.as_str() == *fact => Some(*rag_only),
-                    _ => None,
-                }).collect::<Vec<_>>();
-                assert_eq!(found, vec![true; usize::from(initial && world)], "{actor} {fact}");
+                let found = output
+                    .initialization
+                    .iter()
+                    .filter_map(|item| match item {
+                        PromptInitializationDeclaration::Memory {
+                            content, rag_only, ..
+                        } if content.as_str() == *fact => Some(*rag_only),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    found,
+                    vec![true; usize::from(initial && world)],
+                    "{actor} {fact}"
+                );
             }
         }
     }
@@ -376,30 +449,61 @@ fn personal_knowledge_is_opt_in_and_visible_only_to_its_owner() {
     let catalog = PromptCatalog::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Prompts"));
     let mut facts = Vec::new();
     for (actor, name) in [
-        (CharacterId::Crazy, "Crazy"), (CharacterId::Kind, "Kind"), (CharacterId::Mila, "Mila"),
-        (CharacterId::Cappie, "Cappie"), (CharacterId::ShortHair, "ShortHair"),
+        (CharacterId::Crazy, "Crazy"),
+        (CharacterId::Kind, "Kind"),
+        (CharacterId::Mila, "Mila"),
+        (CharacterId::Cappie, "Cappie"),
+        (CharacterId::ShortHair, "ShortHair"),
     ] {
-        let path = catalog.root().join(format!("Common/CharacterSeeds/{name}.script"));
+        let path = catalog
+            .root()
+            .join(format!("Common/CharacterSeeds/{name}.script"));
         for line in std::fs::read_to_string(path).unwrap().lines() {
             if line.starts_with("SEED_RAG_MEMORY ") && !line.contains("AGE_BEFORE_START") {
-                facts.push((actor, line.split_once('|').unwrap().1.split(" ENTITIES ").next().unwrap().trim().to_owned()));
+                facts.push((
+                    actor,
+                    line.split_once('|')
+                        .unwrap()
+                        .1
+                        .split(" ENTITIES ")
+                        .next()
+                        .unwrap()
+                        .trim()
+                        .to_owned(),
+                ));
             }
         }
     }
     assert_eq!(facts.len(), 54);
-    for actor in [CharacterId::Kind, CharacterId::Mila, CharacterId::Cappie, CharacterId::ShortHair, CharacterId::Crazy] {
+    for actor in [
+        CharacterId::Kind,
+        CharacterId::Mila,
+        CharacterId::Cappie,
+        CharacterId::ShortHair,
+        CharacterId::Crazy,
+    ] {
         for set in ["Default", "Lite"] {
             let snapshot = catalog.capture(actor, Some(set)).unwrap().unwrap();
             for enabled in [false, true] {
-                let vars = BTreeMap::from([("SEED_CHARACTER_MEMORIES".into(), Value::Bool(enabled))]);
+                let vars =
+                    BTreeMap::from([("SEED_CHARACTER_MEMORIES".into(), Value::Bool(enabled))]);
                 let output = snapshot.render(vars, "main_template.txt").unwrap();
                 for (owner, fact) in &facts {
-                    let found = output.initialization.iter().filter_map(|item| match item {
-                        PromptInitializationDeclaration::Memory { content, rag_only, .. }
-                            if content == fact => Some(*rag_only),
-                        _ => None,
-                    }).collect::<Vec<_>>();
-                    assert_eq!(found, vec![true; usize::from(enabled && actor == *owner)], "{actor}/{set} {fact}");
+                    let found = output
+                        .initialization
+                        .iter()
+                        .filter_map(|item| match item {
+                            PromptInitializationDeclaration::Memory {
+                                content, rag_only, ..
+                            } if content == fact => Some(*rag_only),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        found,
+                        vec![true; usize::from(enabled && actor == *owner)],
+                        "{actor}/{set} {fact}"
+                    );
                 }
             }
         }
@@ -413,7 +517,9 @@ fn old_world_include_is_upgraded_in_memory_without_changing_user_files() {
     std::fs::create_dir(&dir).unwrap();
     let catalog = PromptCatalog::open_portable(&dir).unwrap();
     let world = catalog.root().join("Common/world_knowledge.script");
-    let child = catalog.root().join("Common/InitialMemories/cartridges_and_exploits.script");
+    let child = catalog
+        .root()
+        .join("Common/InitialMemories/cartridges_and_exploits.script");
     let original = include_str!("fixtures/world_knowledge_f7d54b486.script");
     assert!(!original.contains("cartridges_and_exploits"));
     std::fs::write(&world, original).unwrap();
@@ -423,7 +529,10 @@ fn old_world_include_is_upgraded_in_memory_without_changing_user_files() {
             ("SEED_INITIAL_MEMORIES".into(), Value::Bool(true)),
             ("SEED_WORLD_LORE".into(), Value::Bool(true)),
         ]);
-        let snapshot = catalog.capture(CharacterId::Kind, Some("Default")).unwrap().unwrap();
+        let snapshot = catalog
+            .capture(CharacterId::Kind, Some("Default"))
+            .unwrap()
+            .unwrap();
         snapshot.render(vars, "main_template.txt").unwrap().initialization.iter().any(|item| {
             matches!(item, PromptInitializationDeclaration::Memory { content, rag_only: true, .. }
                 if content.starts_with("Игроки обычно устойчивее"))
@@ -432,9 +541,15 @@ fn old_world_include_is_upgraded_in_memory_without_changing_user_files() {
     assert!(has_fact());
     assert_eq!(std::fs::read_to_string(&world).unwrap(), original);
     assert!(!child.exists());
-    std::fs::write(&world, format!("{original}
+    std::fs::write(
+        &world,
+        format!(
+            "{original}
 // custom
-")).unwrap();
+"
+        ),
+    )
+    .unwrap();
     assert!(!has_fact());
     std::fs::remove_dir_all(dir).unwrap();
 }

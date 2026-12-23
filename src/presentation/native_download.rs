@@ -116,10 +116,32 @@ mod tests {
     fn cancellation_target_survives_projection_only_in_cancellable_phases() {
         use crate::ai_runtime::native_service::NativeDownloadStatus;
         let id = uuid::Uuid::new_v4();
-        for phase in ["starting", "manifest", "downloading", "publishing", "cancel_requested", "transfer_completed", "transfer_failed", "installed", "failed", "idle"] {
-            let mut status = NativeDownloadStatus { phase, operation_id: Some(id), ..Default::default() };
-            let expected = matches!(phase, "starting" | "manifest" | "downloading" | "publishing").then_some(id);
-            assert_eq!(NativeDownloadPresenter::status(&status).cancel_target, expected);
+        for phase in [
+            "starting",
+            "manifest",
+            "downloading",
+            "publishing",
+            "cancel_requested",
+            "transfer_completed",
+            "transfer_failed",
+            "installed",
+            "failed",
+            "idle",
+        ] {
+            let mut status = NativeDownloadStatus {
+                phase,
+                operation_id: Some(id),
+                ..Default::default()
+            };
+            let expected = matches!(
+                phase,
+                "starting" | "manifest" | "downloading" | "publishing"
+            )
+            .then_some(id);
+            assert_eq!(
+                NativeDownloadPresenter::status(&status).cancel_target,
+                expected
+            );
             status.operation_id = None;
             assert_eq!(NativeDownloadPresenter::status(&status).cancel_target, None);
         }

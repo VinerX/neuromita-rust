@@ -22,7 +22,12 @@ pub(super) struct MemoryNames<'q>(Vec<(&'static Regex, &'q str)>);
 
 impl<'q> MemoryNames<'q> {
     pub fn from_query(query: &'q str) -> Self {
-        Self(NAMES.iter().filter_map(|re| re.find(query).map(|m| (re, m.as_str()))).collect())
+        Self(
+            NAMES
+                .iter()
+                .filter_map(|re| re.find(query).map(|m| (re, m.as_str())))
+                .collect(),
+        )
     }
 
     /// Append the matched spelling to the ranking document only. Never expand a
@@ -51,16 +56,22 @@ mod tests {
     #[test]
     fn russian_cases_and_english_names_are_bidirectional_and_bounded() {
         for (query, canonical) in [
-            ("Безумной Митой", "Crazy Mita"), ("Доброй", "Kind Mita"),
-            ("Кепочкой", "Cappie"), ("Милой", "Mila"),
+            ("Безумной Митой", "Crazy Mita"),
+            ("Доброй", "Kind Mita"),
+            ("Кепочкой", "Cappie"),
+            ("Милой", "Mila"),
             ("Коротковолосой Миты", "Short-Haired Mita"),
-            ("Жуткую", "Creepy Mita"), ("Сонной", "Sleepy Mita"),
+            ("Жуткую", "Creepy Mita"),
+            ("Сонной", "Sleepy Mita"),
         ] {
             for (name, other) in [(query, canonical), (canonical, query)] {
                 let names = MemoryNames::from_query(name);
                 assert!(names.document(other, &[]).ends_with(name));
                 assert!(names.document("fact", &[other.to_owned()]).ends_with(name));
-                assert_eq!(names.document("Милан Milady Mita", &[]), "Милан Milady Mita");
+                assert_eq!(
+                    names.document("Милан Milady Mita", &[]),
+                    "Милан Milady Mita"
+                );
             }
         }
         let names = MemoryNames::from_query("С Милой и Кепочкой");

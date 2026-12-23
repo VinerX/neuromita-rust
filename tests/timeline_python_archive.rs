@@ -2224,7 +2224,11 @@ fn assert_disclosure_history(
                     );
                     assert_eq!(
                         message.fields["image_descriptions"],
-                        if edited { json!({"manual":"Kind only"}) } else { json!(["fixture"]) }
+                        if edited {
+                            json!({"manual":"Kind only"})
+                        } else {
+                            json!(["fixture"])
+                        }
                     );
                     let visible = parse_message_content(&message.fields["content"]).unwrap();
                     if edited {

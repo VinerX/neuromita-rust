@@ -477,8 +477,14 @@ mod tests {
     #[test]
     fn boolean_operators_return_the_selected_operand() {
         let vars = BTreeMap::new();
-        assert_eq!(evaluate("True and 'gesture' or ''", &vars).unwrap(), Value::from("gesture"));
-        assert_eq!(evaluate("False and 'gesture' or ''", &vars).unwrap(), Value::from(""));
+        assert_eq!(
+            evaluate("True and 'gesture' or ''", &vars).unwrap(),
+            Value::from("gesture")
+        );
+        assert_eq!(
+            evaluate("False and 'gesture' or ''", &vars).unwrap(),
+            Value::from("")
+        );
         assert_eq!(evaluate("0 or 7", &vars).unwrap().as_f64(), Some(7.0));
     }
 

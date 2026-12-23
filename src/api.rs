@@ -42,11 +42,18 @@ impl PresetApi {
             .map_err(|_| PresetCatalogError::Unavailable)
     }
 
-    pub fn select_active(expected: Option<u64>, active: Option<PresetId>) -> Result<u64, PresetCatalogError> {
+    pub fn select_active(
+        expected: Option<u64>,
+        active: Option<PresetId>,
+    ) -> Result<u64, PresetCatalogError> {
         Self::catalog()?.select_active(expected, active)
     }
 
-    pub fn save_profile(character: crate::identity::CharacterId, expected: u64, profile: crate::settings::CharacterSettings) -> Result<u64, PresetCatalogError> {
+    pub fn save_profile(
+        character: crate::identity::CharacterId,
+        expected: u64,
+        profile: crate::settings::CharacterSettings,
+    ) -> Result<u64, PresetCatalogError> {
         Self::catalog()?.save_profile(character, Some(expected), profile)
     }
 
@@ -97,9 +104,11 @@ impl HistoricalRecallApi {
         let knowledge = bindings.knowledge.read().await.map_err(|error| {
             crate::knowledge::historical_recall::ExplicitRecallError::Retrieval(error.into())
         })?;
-        crate::knowledge::historical_recall::recall_from_character(&knowledge, &owner, selector, query)
-            .await
-            .map_err(Into::into)
+        crate::knowledge::historical_recall::recall_from_character(
+            &knowledge, &owner, selector, query,
+        )
+        .await
+        .map_err(Into::into)
     }
 }
 
@@ -251,7 +260,10 @@ impl KnowledgeCacheApi {
     -> Result<crate::knowledge::semantic_memory::EmbeddingCachePreview, KnowledgeCacheApiError>
     {
         let bindings = runtime::current().map_err(|_| KnowledgeCacheApiError::Unavailable)?;
-        bindings.knowledge.preview_cache().ok_or(KnowledgeCacheApiError::BackendUnavailable)
+        bindings
+            .knowledge
+            .preview_cache()
+            .ok_or(KnowledgeCacheApiError::BackendUnavailable)
     }
 
     /// Clear only after an explicit confirmation tied to the original preview.
@@ -287,9 +299,13 @@ impl GraphMaintenanceApi {
         ids: &[crate::memory::MemoryId],
         as_of_unix_ms: u64,
         mode: crate::knowledge::maintenance::GraphMaintenanceMode,
-    ) -> Result<crate::knowledge::maintenance::GraphMaintenancePreview, GraphMaintenanceApiError> {
+    ) -> Result<crate::knowledge::maintenance::GraphMaintenancePreview, GraphMaintenanceApiError>
+    {
         let bindings = runtime::current().map_err(|_| GraphMaintenanceApiError::Unavailable)?;
-        bindings.memory.preview_graph(character, ids, as_of_unix_ms, mode).await
+        bindings
+            .memory
+            .preview_graph(character, ids, as_of_unix_ms, mode)
+            .await
     }
 
     pub async fn apply_confirmed(
@@ -299,7 +315,10 @@ impl GraphMaintenanceApi {
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<crate::character::MemoryEditResult, GraphMaintenanceApiError> {
         let bindings = runtime::current().map_err(|_| GraphMaintenanceApiError::Unavailable)?;
-        bindings.memory.apply_graph(character, plan, confirmed, cancel).await
+        bindings
+            .memory
+            .apply_graph(character, plan, confirmed, cancel)
+            .await
     }
 }
 
@@ -316,7 +335,8 @@ impl MemoryTransferApi {
     pub async fn preview_import(
         target: CharacterId,
         bytes: &[u8],
-    ) -> Result<crate::knowledge::memory_transfer::MemoryImportPreview, MemoryTransferApiError> {
+    ) -> Result<crate::knowledge::memory_transfer::MemoryImportPreview, MemoryTransferApiError>
+    {
         let bindings = runtime::current().map_err(|_| MemoryTransferApiError::Unavailable)?;
         bindings.memory.preview_import(target, bytes).await
     }
@@ -328,7 +348,10 @@ impl MemoryTransferApi {
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<crate::character::MemoryEditResult, MemoryTransferApiError> {
         let bindings = runtime::current().map_err(|_| MemoryTransferApiError::Unavailable)?;
-        bindings.memory.apply_import(target, preview, confirmed, cancel).await
+        bindings
+            .memory
+            .apply_import(target, preview, confirmed, cancel)
+            .await
     }
 }
 
@@ -569,7 +592,9 @@ impl SettingsApi {
     pub fn snapshot<T: SettingsSection>() -> Result<SectionSnapshot<T>, SettingsError> {
         Self::owner()?.snapshot()
     }
-    pub fn persistence_for(domain: crate::settings::SettingsDomain) -> Result<crate::settings::PersistenceState, SettingsError> {
+    pub fn persistence_for(
+        domain: crate::settings::SettingsDomain,
+    ) -> Result<crate::settings::PersistenceState, SettingsError> {
         Self::owner()?.persistence_for(domain)
     }
     pub fn snapshot_all() -> Result<Arc<SettingsSnapshot>, SettingsError> {

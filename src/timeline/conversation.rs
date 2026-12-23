@@ -214,7 +214,8 @@ impl ConversationMessage {
             "participants": self.audience.participants.into_iter().map(ConversationSpeaker::identity).collect::<Vec<_>>(),
         }));
         if let Some(provenance) = self.visual_provenance {
-            draft.payload.get_mut("message").expect("message payload")["provenance"] = json!(provenance);
+            draft.payload.get_mut("message").expect("message payload")["provenance"] =
+                json!(provenance);
         }
         if let Some(request_id) = self.request_id {
             draft

@@ -24,9 +24,9 @@ mod maintenance;
 mod native;
 mod views;
 use views::RepositoryView;
-mod unity_sessions;
 #[cfg(test)]
 mod hardcore_instances_tests;
+mod unity_sessions;
 pub use backup::{VerifiedTimelineBackup, VerifiedTimelineRestore};
 pub use maintenance::{DerivedIndexDrift, DerivedIndexPreview};
 use native::Connection;
@@ -280,9 +280,9 @@ impl SqliteTimelineRepository {
                     &[SCHEMA_VERSION],
                 ),
                 [version] if version[0] == SCHEMA_VERSION && had_actors => Ok(()),
-                [version] if version[0] == SCHEMA_VERSION => {
-                    Err(storage("timeline_actors is missing from an actor-aware database"))
-                }
+                [version] if version[0] == SCHEMA_VERSION => Err(storage(
+                    "timeline_actors is missing from an actor-aware database",
+                )),
                 [version] if version[0] == "3" && had_actors => {
                     migrate_twod_primary_actors(&conn)?;
                     conn.write("UPDATE timeline_schema SET version=?", &[SCHEMA_VERSION])
@@ -351,7 +351,9 @@ impl SqliteTimelineRepository {
         result
     }
 
-    pub(crate) fn read_asset_maintenance_snapshot(path: &Path) -> Result<TimelineStore, TimelineError> {
+    pub(crate) fn read_asset_maintenance_snapshot(
+        path: &Path,
+    ) -> Result<TimelineStore, TimelineError> {
         let connection = Connection::open_read_only(path)?;
         connection.exec("BEGIN")?;
         let result = checked_asset_snapshot(&connection);
@@ -378,7 +380,10 @@ impl SqliteTimelineRepository {
         select_if_empty: bool,
     ) -> Result<(), TimelineError> {
         let session = branches.first().map(|branch| branch.info.session_id);
-        let root = branches.iter().find(|branch| branch.info.parent.is_none()).map(|branch| branch.info.id);
+        let root = branches
+            .iter()
+            .find(|branch| branch.info.parent.is_none())
+            .map(|branch| branch.info.id);
         let ids = branches
             .iter()
             .map(|branch| branch.info.id)
@@ -615,7 +620,9 @@ impl SqliteTimelineRepository {
             let branch = BranchId(at.branch_id);
             let info = branch_info(connection, branch)?;
             if info.session_id != session || at.through > info.head_sequence {
-                return Err(TimelineError::Invalid("projection prefix is outside the session"));
+                return Err(TimelineError::Invalid(
+                    "projection prefix is outside the session",
+                ));
             }
             prefix::read_projection_prefix(session, at, previous, |after, through, limit| {
                 read_page(connection, branch, after, Some(through), limit, None)
@@ -628,11 +635,17 @@ impl SqliteTimelineRepository {
         character: CharacterId,
         at: ContextAnchor,
         require_current_epoch: bool,
-        project: impl FnOnce(&IndexedWorld<'_>, ContextReadVersion, SessionId) -> Result<T, TimelineError>,
+        project: impl FnOnce(
+            &IndexedWorld<'_>,
+            ContextReadVersion,
+            SessionId,
+        ) -> Result<T, TimelineError>,
     ) -> Result<Option<T>, TimelineError> {
         self.read_snapshot(|connection| {
             let branch = BranchId(at.branch_id);
-            let selection = self.view_selection(connection)?.ok_or(TimelineError::NotFound)?;
+            let selection = self
+                .view_selection(connection)?
+                .ok_or(TimelineError::NotFound)?;
             if require_current_epoch && selection.branch_id != branch {
                 return Err(TimelineError::ConcurrentWrite);
             }
@@ -669,7 +682,12 @@ impl SqliteTimelineRepository {
     ) -> Result<Option<IndexedContext>, TimelineError> {
         self.read_context_projected(character, at, require_current_epoch, |world, version, _| {
             let summary = cache.get_or_project(version, || {
-                ContextSummary::from_effects(character, at, &world.context_facts(character)?, world.count_replies(character)?)
+                ContextSummary::from_effects(
+                    character,
+                    at,
+                    &world.context_facts(character)?,
+                    world.count_replies(character)?,
+                )
             })?;
             Ok((version, summary, world.view(character)?))
         })
@@ -683,16 +701,24 @@ impl SqliteTimelineRepository {
     ) -> Result<crate::timeline::CharacterConversationView, TimelineError> {
         self.read_context_projected(character, at, false, |world, version, session| {
             let branch = BranchId(at.branch_id);
-            let read = |after, through, limit| read_page(world.connection, branch, after, Some(through), limit, None);
+            let read = |after, through, limit| {
+                read_page(world.connection, branch, after, Some(through), limit, None)
+            };
             let prefix = CommittedPrefix::read(session, at, read)?;
             cache.conversation_view(
                 version,
                 prefix,
                 |prior| prior.certifies_extension(session, at, read),
                 |after| world.view_after(character, after),
-                |after| Ok((world.state_facts_after(character, after)?, world.count_replies_after(character, after)?)),
+                |after| {
+                    Ok((
+                        world.state_facts_after(character, after)?,
+                        world.count_replies_after(character, after)?,
+                    ))
+                },
             )
-        })?.ok_or(TimelineError::ConcurrentWrite)
+        })?
+        .ok_or(TimelineError::ConcurrentWrite)
     }
 
     pub(crate) fn observe_changes(
@@ -700,7 +726,9 @@ impl SqliteTimelineRepository {
         previous: Option<(TimelineSelection, u64)>,
     ) -> Result<Option<PersistentTimelineObservation>, TimelineError> {
         self.read_snapshot(|connection| {
-            let selection = self.view_selection(connection)?.ok_or(TimelineError::NotFound)?;
+            let selection = self
+                .view_selection(connection)?
+                .ok_or(TimelineError::NotFound)?;
             let revision = revision(connection)?;
             if previous == Some((selection, revision)) {
                 return Ok(None);
@@ -828,7 +856,8 @@ fn insert_actor(connection: &Connection, owner: CharacterOwner) -> Result<(), Ti
             Err(TimelineError::Conflict)
         };
     }
-    if owner.is_primary() && read_primary_actor(connection, owner.session(), owner.template())?.is_some()
+    if owner.is_primary()
+        && read_primary_actor(connection, owner.session(), owner.template())?.is_some()
     {
         return Err(TimelineError::Conflict);
     }
@@ -935,7 +964,9 @@ fn branch_info(connection: &Connection, branch: BranchId) -> Result<BranchInfo, 
 }
 
 fn checked_asset_snapshot(connection: &Connection) -> Result<TimelineStore, TimelineError> {
-    if connection.query("SELECT version FROM timeline_schema", &[])? != [vec![SCHEMA_VERSION.to_owned()]] {
+    if connection.query("SELECT version FROM timeline_schema", &[])?
+        != [vec![SCHEMA_VERSION.to_owned()]]
+    {
         return Err(storage("unsupported timeline schema version"));
     }
     backup::verify_sqlite_integrity(connection)?;
@@ -1085,7 +1116,11 @@ impl<'a> IndexedWorld<'a> {
         self.view_after(character, 0)
     }
 
-    fn view_after(&self, character: CharacterId, after: u64) -> Result<Vec<KnownEvent>, TimelineError> {
+    fn view_after(
+        &self,
+        character: CharacterId,
+        after: u64,
+    ) -> Result<Vec<KnownEvent>, TimelineError> {
         let reset = self
             .max_position("timeline_resets", character, None)?
             .unwrap_or(0);
@@ -1120,7 +1155,12 @@ impl<'a> IndexedWorld<'a> {
                   AND kf.sequence>=a.learned_at
              )
              ORDER BY a.learned_at,k.sequence",
-                &[&lineage, &character.to_string(), &reset.to_string(), &after.to_string()],
+                &[
+                    &lineage,
+                    &character.to_string(),
+                    &reset.to_string(),
+                    &after.to_string(),
+                ],
             )?
             .into_iter()
             .map(|row| {
@@ -1175,10 +1215,16 @@ impl<'a> IndexedWorld<'a> {
         Ok(facts)
     }
 
-    fn state_facts_after(&self, character: CharacterId, after: u64) -> Result<Vec<TimelineFact>, TimelineError> {
+    fn state_facts_after(
+        &self,
+        character: CharacterId,
+        after: u64,
+    ) -> Result<Vec<TimelineFact>, TimelineError> {
         let mut facts = Vec::new();
         for (branch, cutoff) in &self.lineage {
-            if *cutoff <= after { continue; }
+            if *cutoff <= after {
+                continue;
+            }
             for row in self.connection.query(
                 "SELECT fact_json FROM timeline_events
                  WHERE branch_id=?1 AND sequence<=?2 AND sequence>?4
@@ -1202,10 +1248,16 @@ impl<'a> IndexedWorld<'a> {
         self.count_replies_after(character, 0)
     }
 
-    fn count_replies_after(&self, character: CharacterId, after: u64) -> Result<u64, TimelineError> {
+    fn count_replies_after(
+        &self,
+        character: CharacterId,
+        after: u64,
+    ) -> Result<u64, TimelineError> {
         let mut count = 0_u64;
         for (branch, cutoff) in &self.lineage {
-            if *cutoff <= after { continue; }
+            if *cutoff <= after {
+                continue;
+            }
             count += self.connection.count_matching_text(
                 "SELECT json_extract(fact_json,'$.draft.payload.request_id')
                  FROM timeline_events
@@ -1301,7 +1353,14 @@ impl WorldLookup for IndexedWorld<'_> {
         character: CharacterId,
     ) -> Result<crate::memory::CharacterMemories, TimelineError> {
         let (branch, through) = self.lineage.first().ok_or(TimelineError::NotFound)?;
-        let facts = read_page(self.connection, *branch, 0, Some(*through), i64::MAX as usize, None)?;
+        let facts = read_page(
+            self.connection,
+            *branch,
+            0,
+            Some(*through),
+            i64::MAX as usize,
+            None,
+        )?;
         crate::timeline::character_projection::character_memories_at(&facts, character)
     }
     fn kind(&self, event: EventId) -> Result<Option<EventKind>, TimelineError> {
@@ -1855,7 +1914,14 @@ impl TimelineRepository for SqliteTimelineRepository {
         drafts: Vec<EventDraft>,
         guard: AppendGuard,
     ) -> Result<Vec<TimelineFact>, TimelineError> {
-        self.append_inner(branch, expected_head, key, command, drafts, Some((guard, WriteScope::Gameplay)))
+        self.append_inner(
+            branch,
+            expected_head,
+            key,
+            command,
+            drafts,
+            Some((guard, WriteScope::Gameplay)),
+        )
     }
     fn append_sandbox(
         &mut self,
@@ -1866,7 +1932,14 @@ impl TimelineRepository for SqliteTimelineRepository {
         drafts: Vec<EventDraft>,
         guard: AppendGuard,
     ) -> Result<Vec<TimelineFact>, TimelineError> {
-        self.append_inner(branch, expected_head, key, command, drafts, Some((guard, WriteScope::Sandbox)))
+        self.append_inner(
+            branch,
+            expected_head,
+            key,
+            command,
+            drafts,
+            Some((guard, WriteScope::Sandbox)),
+        )
     }
     fn context_epoch_at(
         &self,
@@ -2044,24 +2117,44 @@ mod tests {
         updates.borrow_and_update();
         let mark = checkpoint();
         let checkpoint_id = mark.id;
-        owner.append(parent, 0, "mark", json!({}), vec![mark.clone()]).unwrap();
+        owner
+            .append(parent, 0, "mark", json!({}), vec![mark.clone()])
+            .unwrap();
         assert!(updates.has_changed().unwrap());
         updates.borrow_and_update();
-        owner.append(parent, 0, "mark", json!({}), vec![mark]).unwrap();
+        owner
+            .append(parent, 0, "mark", json!({}), vec![mark])
+            .unwrap();
         assert!(!updates.has_changed().unwrap());
-        assert!(owner.append(parent, 0, "stale", json!({}), vec![checkpoint()]).is_err());
+        assert!(
+            owner
+                .append(parent, 0, "stale", json!({}), vec![checkpoint()])
+                .is_err()
+        );
         assert!(!updates.has_changed().unwrap());
         let connection = Connection::open(&db.0).unwrap();
         connection.exec("CREATE TRIGGER deny_observed_commit BEFORE INSERT ON timeline_events BEGIN SELECT RAISE(ABORT, 'injected'); END").unwrap();
-        assert!(owner.append(parent, 1, "fail", json!({}), vec![checkpoint()]).is_err());
+        assert!(
+            owner
+                .append(parent, 1, "fail", json!({}), vec![checkpoint()])
+                .is_err()
+        );
         assert!(!updates.has_changed().unwrap());
-        connection.exec("DROP TRIGGER deny_observed_commit").unwrap();
+        connection
+            .exec("DROP TRIGGER deny_observed_commit")
+            .unwrap();
         let child = BranchId::new();
-        let next = selection_owner.fork_and_select_checkpoint(parent, 1, checkpoint_id, child, selected).unwrap();
+        let next = selection_owner
+            .fork_and_select_checkpoint(parent, 1, checkpoint_id, child, selected)
+            .unwrap();
         assert!(updates.has_changed().unwrap());
         updates.borrow_and_update();
         assert_eq!(owner.selection().unwrap(), Some(next));
-        assert!(selection_owner.select_branch(parent, Some(selected)).is_err());
+        assert!(
+            selection_owner
+                .select_branch(parent, Some(selected))
+                .is_err()
+        );
         assert!(!updates.has_changed().unwrap());
         owner.rebuild_derived_indexes().unwrap();
         assert!(!updates.has_changed().unwrap());
@@ -3242,36 +3335,56 @@ mod tests {
         let mut input = EventDraft::new(EventKind::PlayerMessage);
         input.actor = Some("player".into());
         input.observers.insert(CharacterId::Kind);
-        input.payload.insert("content".into(), json!("Remember this"));
+        input
+            .payload
+            .insert("content".into(), json!("Remember this"));
         input.payload.insert("request_id".into(), json!(request));
         let mut reply = EventDraft::new(EventKind::CharacterMessage);
         reply.actor = Some("Kind".into());
         reply.observers.insert(CharacterId::Kind);
-        reply.payload.insert("content".into(), json!([{"text":"I remember"}]));
+        reply
+            .payload
+            .insert("content".into(), json!([{"text":"I remember"}]));
         reply.payload.insert("request_id".into(), json!(request));
-        reply.links.push(crate::timeline::domain::CausalLink { relation: crate::timeline::domain::CausalRelation::ReplyTo, event_id: input.id });
-        repo.append(source, 0, "turn", json!({}), vec![input, reply]).unwrap();
+        reply.links.push(crate::timeline::domain::CausalLink {
+            relation: crate::timeline::domain::CausalRelation::ReplyTo,
+            event_id: input.id,
+        });
+        repo.append(source, 0, "turn", json!({}), vec![input, reply])
+            .unwrap();
         let operation = Uuid::new_v4();
         let prepared = repo.unity_session_command("prepare", json!({
             "command":"prepare","operation_id":operation,"kind":"new_session",
             "expected_branch_id":source.0,"name":"Copied story",
             "snapshot":{"snapshot_id":Uuid::new_v4(),"version":1,"sha256":"a".repeat(64),"scene":"KindHouse"},
         })).unwrap();
-        let root = BranchId(Uuid::parse_str(prepared["target_branch_id"].as_str().unwrap()).unwrap());
-        let session = SessionId(Uuid::parse_str(prepared["target_session_id"].as_str().unwrap()).unwrap());
+        let root =
+            BranchId(Uuid::parse_str(prepared["target_branch_id"].as_str().unwrap()).unwrap());
+        let session =
+            SessionId(Uuid::parse_str(prepared["target_session_id"].as_str().unwrap()).unwrap());
         let source_facts = repo.world(source).unwrap();
         assert_ne!(session, source_session);
         for command in ["commit", "ack"] {
-            repo.unity_session_command(command, json!({"operation_id":operation})).unwrap();
+            repo.unity_session_command(command, json!({"operation_id":operation}))
+                .unwrap();
         }
         assert_eq!(repo.world(source).unwrap(), source_facts);
         assert!(repo.branch(root).unwrap().parent.is_none());
         let facts = repo.world(root).unwrap();
         assert_eq!(facts[0].draft.payload["content"], "Remember this");
-        assert_eq!(facts[1].draft.payload["content"], json!([{"text":"I remember"}]));
+        assert_eq!(
+            facts[1].draft.payload["content"],
+            json!([{"text":"I remember"}])
+        );
         assert_ne!(facts[0].draft.payload["request_id"], json!(request));
-        assert_eq!(facts[0].draft.payload["request_id"], facts[1].draft.payload["request_id"]);
-        assert_eq!(facts[1].draft.payload["diagnostic_request_id"], json!(request));
+        assert_eq!(
+            facts[0].draft.payload["request_id"],
+            facts[1].draft.payload["request_id"]
+        );
+        assert_eq!(
+            facts[1].draft.payload["diagnostic_request_id"],
+            json!(request)
+        );
         assert_eq!(repo.owners(session).unwrap().len(), CharacterId::ALL.len());
         assert_eq!(repo.selection().unwrap().unwrap().branch_id, root);
         drop(repo);
@@ -3288,31 +3401,67 @@ mod tests {
         let selection = repo.select_branch(branch, None).unwrap();
         let character = CharacterId::Kind;
         let owner = repo.ensure_primary_owner(session, character).unwrap().key();
-        let other = repo.ensure_primary_owner(session, CharacterId::Crazy).unwrap().key();
+        let other = repo
+            .ensure_primary_owner(session, CharacterId::Crazy)
+            .unwrap()
+            .key();
         let turn = TimelineTurn {
-            selection, character, owner, context_epoch: 0, context_head: 0, trigger: None,
+            selection,
+            character,
+            owner,
+            context_epoch: 0,
+            context_head: 0,
+            trigger: None,
         };
         let request = Uuid::new_v4();
         let failed = Uuid::new_v4();
         let attempt = Uuid::new_v4();
         let terminal = json!({"status":"FAILED_ON_GENERATION","uid":failed});
-        repo.unity_player_task(request, character, selection, 0, "wire").unwrap();
+        repo.unity_player_task(request, character, selection, 0, "wire")
+            .unwrap();
         repo.finish_unity_player_task(request, &terminal).unwrap();
-        let at = ContextAnchor { branch_id: branch.0, through: 0 };
+        let at = ContextAnchor {
+            branch_id: branch.0,
+            through: 0,
+        };
         let mut stale = turn;
         stale.selection.generation += 1;
-        for invalid in [stale, TimelineTurn { owner: other, ..turn }, TimelineTurn { context_epoch: 1, ..turn }] {
-            assert!(repo.begin_unity_retry(request, failed, attempt, invalid, at).is_err());
+        for invalid in [
+            stale,
+            TimelineTurn {
+                owner: other,
+                ..turn
+            },
+            TimelineTurn {
+                context_epoch: 1,
+                ..turn
+            },
+        ] {
+            assert!(
+                repo.begin_unity_retry(request, failed, attempt, invalid, at)
+                    .is_err()
+            );
         }
         let mut second = SqliteTimelineRepository::open(&db.0).unwrap();
         let mut input = EventDraft::new(EventKind::PlayerMessage);
         input.actor = Some("player".into());
         input.observers.insert(character);
-        input.payload.insert("content".into(), json!("Later message"));
-        second.append(branch, 0, "later", json!({}), vec![input]).unwrap();
-        assert!(repo.begin_unity_retry(request, failed, attempt, turn, at).is_err());
+        input
+            .payload
+            .insert("content".into(), json!("Later message"));
+        second
+            .append(branch, 0, "later", json!({}), vec![input])
+            .unwrap();
+        assert!(
+            repo.begin_unity_retry(request, failed, attempt, turn, at)
+                .is_err()
+        );
         assert!(repo.interrupted_unity_retries().unwrap().is_empty());
-        assert_eq!(repo.unity_player_task(request, character, selection, 0, "wire").unwrap(), Some(terminal));
+        assert_eq!(
+            repo.unity_player_task(request, character, selection, 0, "wire")
+                .unwrap(),
+            Some(terminal)
+        );
     }
 
     #[test]
@@ -3322,19 +3471,37 @@ mod tests {
         let (_, branch) = repo.open_or_create_session().unwrap();
         let selection = repo.select_branch(branch, None).unwrap();
         let request = Uuid::new_v4();
-        assert_eq!(repo.unity_player_task(request, CharacterId::Kind, selection, 0, "fingerprint").unwrap(), None);
-        assert!(repo.unity_player_task(request, CharacterId::Kind, selection, 0, "different").is_err());
+        assert_eq!(
+            repo.unity_player_task(request, CharacterId::Kind, selection, 0, "fingerprint")
+                .unwrap(),
+            None
+        );
+        assert!(
+            repo.unity_player_task(request, CharacterId::Kind, selection, 0, "different")
+                .is_err()
+        );
         let terminal = json!({"type":"task_update", "status":"SUCCESS"});
         repo.finish_unity_player_task(request, &terminal).unwrap();
         drop(repo);
         let mut repo = SqliteTimelineRepository::open(&db.0).unwrap();
-        assert_eq!(repo.unity_player_task(request, CharacterId::Kind, selection, 0, "fingerprint").unwrap(), Some(terminal));
+        assert_eq!(
+            repo.unity_player_task(request, CharacterId::Kind, selection, 0, "fingerprint")
+                .unwrap(),
+            Some(terminal)
+        );
         let mut reset = EventDraft::new(EventKind::CharacterContextReset);
         reset.observers.insert(CharacterId::Kind);
-        repo.append(branch, 0, "reset", json!({}), vec![reset]).unwrap();
-        assert!(repo.unity_player_task(request, CharacterId::Kind, selection, 0, "fingerprint").is_err());
+        repo.append(branch, 0, "reset", json!({}), vec![reset])
+            .unwrap();
+        assert!(
+            repo.unity_player_task(request, CharacterId::Kind, selection, 0, "fingerprint")
+                .is_err()
+        );
         let epoch = repo.context_epoch(branch, CharacterId::Kind).unwrap();
-        assert!(repo.unity_player_task(request, CharacterId::Kind, selection, epoch, "fingerprint").is_err());
+        assert!(
+            repo.unity_player_task(request, CharacterId::Kind, selection, epoch, "fingerprint")
+                .is_err()
+        );
     }
 
     #[test]
@@ -3345,49 +3512,84 @@ mod tests {
         let (sandbox_session, sandbox) = repo.open_or_create_session().unwrap();
         repo.select_branch(sandbox, None).unwrap();
 
-        let snapshot = |sha: &str| json!({
-            "version":1,"snapshot_id":Uuid::new_v4(),"sha256":sha.repeat(64),"scene":"KindHouse"
-        });
+        let snapshot = |sha: &str| {
+            json!({
+                "version":1,"snapshot_id":Uuid::new_v4(),"sha256":sha.repeat(64),"scene":"KindHouse"
+            })
+        };
         let operation = Uuid::new_v4();
         let prepared = repo.unity_session_command("prepare", json!({
             "command":"prepare","operation_id":operation,"kind":"hardcore_new",
             "expected_branch_id":sandbox.0,"snapshot":snapshot("a"),"initial_world":snapshot("b"),
         })).unwrap();
-        let ironman = BranchId(Uuid::parse_str(prepared["target_branch_id"].as_str().unwrap()).unwrap());
-        let session = SessionId(Uuid::parse_str(prepared["target_session_id"].as_str().unwrap()).unwrap());
+        let ironman =
+            BranchId(Uuid::parse_str(prepared["target_branch_id"].as_str().unwrap()).unwrap());
+        let session =
+            SessionId(Uuid::parse_str(prepared["target_session_id"].as_str().unwrap()).unwrap());
         assert_ne!(session, sandbox_session);
         assert!(repo.unity_gameplay_ready().is_err());
-        let committed = repo.unity_session_command("commit", json!({"operation_id":operation})).unwrap();
-        repo.unity_session_command("ack", json!({"operation_id":operation})).unwrap();
+        let committed = repo
+            .unity_session_command("commit", json!({"operation_id":operation}))
+            .unwrap();
+        repo.unity_session_command("ack", json!({"operation_id":operation}))
+            .unwrap();
         assert_eq!(repo.selection().unwrap().unwrap().branch_id, ironman);
         assert_eq!(repo.owners(session).unwrap().len(), CharacterId::ALL.len());
         let checkpoint = committed["target"]["snapshot"].clone();
 
         let mut scope = HardcoreTurnScope {
-            session_id:session,branch_id:ironman,actor_instance_id:"kind_actor".into(),
-            character_id:CharacterId::Kind,epoch:0,
+            session_id: session,
+            branch_id: ironman,
+            actor_instance_id: "kind_actor".into(),
+            character_id: CharacterId::Kind,
+            epoch: 0,
         };
         let request = json!({
             "session_id":session.0,"expected_branch_id":ironman.0,
             "actor_id":"kind_actor","template_id":"Kind",
         });
-        assert!(repo.unity_admit_game_scope(CharacterId::Kind, Some(&scope)).is_err());
-        repo.unity_session_command("hardcore_actor_bind", request.clone()).unwrap();
-        assert!(repo.unity_admit_game_scope(CharacterId::Kind, None).is_err());
-        assert!(repo.unity_admit_game_scope(CharacterId::Kind, Some(&scope)).is_ok());
+        assert!(
+            repo.unity_admit_game_scope(CharacterId::Kind, Some(&scope))
+                .is_err()
+        );
+        repo.unity_session_command("hardcore_actor_bind", request.clone())
+            .unwrap();
+        assert!(
+            repo.unity_admit_game_scope(CharacterId::Kind, None)
+                .is_err()
+        );
+        assert!(
+            repo.unity_admit_game_scope(CharacterId::Kind, Some(&scope))
+                .is_ok()
+        );
         let mut wrong = request.clone();
         wrong["template_id"] = json!("Cappie");
-        assert!(repo.unity_session_command("hardcore_actor_bind", wrong).is_err());
+        assert!(
+            repo.unity_session_command("hardcore_actor_bind", wrong)
+                .is_err()
+        );
         let mut death = request;
         death["operation_id"] = json!(Uuid::new_v4());
-        let receipt = repo.unity_session_command("hardcore_actor_death", death.clone()).unwrap();
+        let receipt = repo
+            .unity_session_command("hardcore_actor_death", death.clone())
+            .unwrap();
         assert_eq!(receipt["epoch"], 1);
-        assert!(repo.unity_admit_game_scope(CharacterId::Kind, Some(&scope)).is_err());
+        assert!(
+            repo.unity_admit_game_scope(CharacterId::Kind, Some(&scope))
+                .is_err()
+        );
         scope.epoch = 1;
-        assert!(repo.unity_admit_game_scope(CharacterId::Kind, Some(&scope)).is_ok());
+        assert!(
+            repo.unity_admit_game_scope(CharacterId::Kind, Some(&scope))
+                .is_ok()
+        );
         drop(repo);
         let mut repo = SqliteTimelineRepository::open(&db.0).unwrap();
-        assert_eq!(repo.unity_session_command("hardcore_actor_death", death).unwrap(), receipt);
+        assert_eq!(
+            repo.unity_session_command("hardcore_actor_death", death)
+                .unwrap(),
+            receipt
+        );
 
         let before_resume = repo.world(ironman).unwrap();
         let resume = Uuid::new_v4();
@@ -3396,31 +3598,46 @@ mod tests {
             "snapshot":checkpoint.clone(),
         })).unwrap();
         for command in ["commit", "ack"] {
-            repo.unity_session_command(command, json!({"operation_id":resume})).unwrap();
+            repo.unity_session_command(command, json!({"operation_id":resume}))
+                .unwrap();
         }
         assert_eq!(repo.world(ironman).unwrap(), before_resume);
         assert!(repo.unity_sandbox_write().is_err());
 
         let back = Uuid::new_v4();
-        repo.unity_session_command("prepare", json!({
-            "command":"prepare","operation_id":back,"kind":"select_branch",
-            "expected_branch_id":ironman.0,"snapshot":snapshot("c"),
-            "target_branch_id":sandbox.0,"expected_target_session_id":sandbox_session.0,
-        })).unwrap();
+        repo.unity_session_command(
+            "prepare",
+            json!({
+                "command":"prepare","operation_id":back,"kind":"select_branch",
+                "expected_branch_id":ironman.0,"snapshot":snapshot("c"),
+                "target_branch_id":sandbox.0,"expected_target_session_id":sandbox_session.0,
+            }),
+        )
+        .unwrap();
         for command in ["commit", "ack"] {
-            repo.unity_session_command(command, json!({"operation_id":back})).unwrap();
+            repo.unity_session_command(command, json!({"operation_id":back}))
+                .unwrap();
         }
         let sandbox_facts = repo.world(sandbox).unwrap();
         let ironman_facts = repo.world(ironman).unwrap();
         let end_id = Uuid::new_v4().simple().to_string();
-        let ended = json!({"session_id":session.0,"expected_branch_id":ironman.0,"operation_id":end_id});
-        let end_receipt = repo.unity_session_command("hardcore_end", ended.clone()).unwrap();
-        assert_eq!(repo.unity_session_command("hardcore_end", ended).unwrap(), end_receipt);
+        let ended =
+            json!({"session_id":session.0,"expected_branch_id":ironman.0,"operation_id":end_id});
+        let end_receipt = repo
+            .unity_session_command("hardcore_end", ended.clone())
+            .unwrap();
+        assert_eq!(
+            repo.unity_session_command("hardcore_end", ended).unwrap(),
+            end_receipt
+        );
         assert_eq!(repo.world(sandbox).unwrap(), sandbox_facts);
         assert_eq!(repo.world(ironman).unwrap(), ironman_facts);
         assert_eq!(repo.selection().unwrap().unwrap().branch_id, sandbox);
         assert!(repo.unity_admit_game_scope(CharacterId::Kind, None).is_ok());
-        assert!(repo.unity_admit_game_scope(CharacterId::Kind, Some(&scope)).is_err());
+        assert!(
+            repo.unity_admit_game_scope(CharacterId::Kind, Some(&scope))
+                .is_err()
+        );
         assert!(repo.unity_session_command("prepare", json!({
             "command":"prepare","operation_id":Uuid::new_v4(),"kind":"resume",
             "expected_branch_id":sandbox.0,"target_branch_id":ironman.0,"snapshot":checkpoint,
@@ -3434,21 +3651,30 @@ mod tests {
         let (session, root) = repo.open_or_create_session().unwrap();
         repo.select_branch(root, None).unwrap();
         let first = Uuid::new_v4();
-        let snapshot = |label: &str| json!({
-            "version": 1, "snapshot_id": Uuid::new_v4(), "sha256": "a".repeat(64), "scene": label,
-        });
+        let snapshot = |label: &str| {
+            json!({
+                "version": 1, "snapshot_id": Uuid::new_v4(), "sha256": "a".repeat(64), "scene": label,
+            })
+        };
         let sandbox = snapshot("KindHouse");
-        let checkpoint = repo.unity_session_command("prepare", json!({
-            "command":"prepare", "operation_id":first, "kind":"checkpoint",
-            "expected_branch_id":root.0, "snapshot":sandbox,
-        })).unwrap();
+        let checkpoint = repo
+            .unity_session_command(
+                "prepare",
+                json!({
+                    "command":"prepare", "operation_id":first, "kind":"checkpoint",
+                    "expected_branch_id":root.0, "snapshot":sandbox,
+                }),
+            )
+            .unwrap();
         for command in ["commit", "ack"] {
-            repo.unity_session_command(command, json!({"operation_id":first})).unwrap();
+            repo.unity_session_command(command, json!({"operation_id":first}))
+                .unwrap();
         }
         let later = EventDraft::new(EventKind::UnityEvent);
         let later_id = later.id;
         let head = repo.branch(root).unwrap().head_sequence;
-        repo.append(root, head, "future", json!({}), vec![later]).unwrap();
+        repo.append(root, head, "future", json!({}), vec![later])
+            .unwrap();
 
         let fork = Uuid::new_v4();
         let intent = json!({
@@ -3456,15 +3682,23 @@ mod tests {
             "expected_branch_id":root.0, "snapshot":snapshot("KindHouse"),
             "checkpoint_id":checkpoint["target"]["checkpoint_id"],
         });
-        let prepared = repo.unity_session_command("prepare", intent.clone()).unwrap();
-        let child = BranchId(Uuid::parse_str(prepared["target_branch_id"].as_str().unwrap()).unwrap());
+        let prepared = repo
+            .unity_session_command("prepare", intent.clone())
+            .unwrap();
+        let child =
+            BranchId(Uuid::parse_str(prepared["target_branch_id"].as_str().unwrap()).unwrap());
         assert_eq!(repo.branch(root).unwrap().head_sequence, head + 2);
         assert!(repo.unity_gameplay_ready().is_err());
         drop(repo);
 
         let mut repo = SqliteTimelineRepository::open(&db.0).unwrap();
-        assert_eq!(repo.unity_session_command("prepare", intent).unwrap(), prepared);
-        let committed = repo.unity_session_command("commit", json!({"operation_id":fork})).unwrap();
+        assert_eq!(
+            repo.unity_session_command("prepare", intent).unwrap(),
+            prepared
+        );
+        let committed = repo
+            .unity_session_command("commit", json!({"operation_id":fork}))
+            .unwrap();
         assert_eq!(committed["state"], "committed");
         assert_eq!(repo.selection().unwrap().unwrap().branch_id, child);
         assert!(repo.event(child, later_id).is_err());
@@ -3474,22 +3708,37 @@ mod tests {
         drop(repo);
 
         let mut repo = SqliteTimelineRepository::open(&db.0).unwrap();
-        assert_eq!(repo.unity_session_command("status", json!({"operation_id":fork})).unwrap(), committed);
-        assert_eq!(repo.unity_session_command("commit", json!({"operation_id":fork})).unwrap(), committed);
+        assert_eq!(
+            repo.unity_session_command("status", json!({"operation_id":fork}))
+                .unwrap(),
+            committed
+        );
+        assert_eq!(
+            repo.unity_session_command("commit", json!({"operation_id":fork}))
+                .unwrap(),
+            committed
+        );
         assert_eq!(repo.branch(child).unwrap().head_sequence, child_head);
-        repo.unity_session_command("ack", json!({"operation_id":fork})).unwrap();
+        repo.unity_session_command("ack", json!({"operation_id":fork}))
+            .unwrap();
         assert!(repo.unity_gameplay_ready().is_ok());
 
         let select = Uuid::new_v4();
         let parent_head = repo.branch(root).unwrap().head_sequence;
-        let selecting = repo.unity_session_command("prepare", json!({
-            "command":"prepare", "operation_id":select, "kind":"select_branch",
-            "expected_branch_id":child.0, "target_branch_id":root.0,
-            "expected_target_session_id":session.0, "snapshot":snapshot("KindHouse"),
-        })).unwrap();
+        let selecting = repo
+            .unity_session_command(
+                "prepare",
+                json!({
+                    "command":"prepare", "operation_id":select, "kind":"select_branch",
+                    "expected_branch_id":child.0, "target_branch_id":root.0,
+                    "expected_target_session_id":session.0, "snapshot":snapshot("KindHouse"),
+                }),
+            )
+            .unwrap();
         assert_eq!(selecting["unity_world"], "preserve");
         for command in ["commit", "ack"] {
-            repo.unity_session_command(command, json!({"operation_id":select})).unwrap();
+            repo.unity_session_command(command, json!({"operation_id":select}))
+                .unwrap();
         }
         assert_eq!(repo.selection().unwrap().unwrap().branch_id, root);
         assert_eq!(repo.branch(root).unwrap().head_sequence, parent_head);
@@ -3503,20 +3752,31 @@ mod tests {
         let (session, root) = repo.open_or_create_session().unwrap();
         assert_eq!(repo.owners(session).unwrap().len(), CharacterId::ALL.len());
         let selection = repo.select_branch(root, None).unwrap();
-        let facts = repo.append(
-            root, 0, "legacy",
-            json!({}), vec![EventDraft::new(EventKind::UnityEvent)],
-        ).unwrap();
+        let facts = repo
+            .append(
+                root,
+                0,
+                "legacy",
+                json!({}),
+                vec![EventDraft::new(EventKind::UnityEvent)],
+            )
+            .unwrap();
         let previous_revision = revision(&Connection::open(&db.0).unwrap()).unwrap();
         drop(repo);
-        Connection::open(&db.0).unwrap().exec(
-            "BEGIN; DROP TABLE timeline_actors; UPDATE timeline_schema SET version=2; COMMIT;",
-        ).unwrap();
+        Connection::open(&db.0)
+            .unwrap()
+            .exec(
+                "BEGIN; DROP TABLE timeline_actors; UPDATE timeline_schema SET version=2; COMMIT;",
+            )
+            .unwrap();
 
         let repo = SqliteTimelineRepository::open(&db.0).unwrap();
         assert_eq!(repo.world(root).unwrap(), facts);
         assert_eq!(repo.selection().unwrap(), Some(selection));
-        assert_eq!(revision(&Connection::open(&db.0).unwrap()).unwrap(), previous_revision);
+        assert_eq!(
+            revision(&Connection::open(&db.0).unwrap()).unwrap(),
+            previous_revision
+        );
         let owners = repo.owners(session).unwrap();
         assert_eq!(owners.len(), CharacterId::ALL.len());
         assert!(owners.iter().all(|owner| owner.is_primary()));
@@ -3532,9 +3792,21 @@ mod tests {
         let mut repo = SqliteTimelineRepository::open(&db.0).unwrap();
         let (session, root) = repo.open_or_create_session().unwrap();
         let selection = repo.select_branch(root, None).unwrap();
-        let facts = repo.append(root, 0, "legacy", json!({}), vec![EventDraft::new(EventKind::UnityEvent)]).unwrap();
-        let existing: Vec<_> = repo.owners(session).unwrap().into_iter()
-            .filter(|owner| owner.template() != CharacterId::TwoD).collect();
+        let facts = repo
+            .append(
+                root,
+                0,
+                "legacy",
+                json!({}),
+                vec![EventDraft::new(EventKind::UnityEvent)],
+            )
+            .unwrap();
+        let existing: Vec<_> = repo
+            .owners(session)
+            .unwrap()
+            .into_iter()
+            .filter(|owner| owner.template() != CharacterId::TwoD)
+            .collect();
         let previous_revision = revision(&Connection::open(&db.0).unwrap()).unwrap();
         drop(repo);
         Connection::open(&db.0).unwrap().exec(
@@ -3545,12 +3817,25 @@ mod tests {
         let owners = repo.owners(session).unwrap();
         assert_eq!(owners.len(), CharacterId::ALL.len());
         assert!(existing.iter().all(|owner| owners.contains(owner)));
-        assert!(owners.iter().any(|owner| owner.template() == CharacterId::TwoD && owner.is_primary()));
+        assert!(
+            owners
+                .iter()
+                .any(|owner| owner.template() == CharacterId::TwoD && owner.is_primary())
+        );
         assert_eq!(repo.world(root).unwrap(), facts);
         assert_eq!(repo.selection().unwrap(), Some(selection));
-        assert_eq!(revision(&Connection::open(&db.0).unwrap()).unwrap(), previous_revision);
+        assert_eq!(
+            revision(&Connection::open(&db.0).unwrap()).unwrap(),
+            previous_revision
+        );
         drop(repo);
-        assert_eq!(SqliteTimelineRepository::open(&db.0).unwrap().owners(session).unwrap(), owners);
+        assert_eq!(
+            SqliteTimelineRepository::open(&db.0)
+                .unwrap()
+                .owners(session)
+                .unwrap(),
+            owners
+        );
     }
 
     #[test]

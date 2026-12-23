@@ -26,42 +26,95 @@ pub(in crate::desktop) struct ChatMicrophoneRead {
 }
 
 pub(in crate::desktop) enum ChatTranscriptRead<'a> {
-    Review { text: &'a rune::TextEdit, revision: u64, pending: bool, scope: Option<ReviewScope>, confirm_enabled: bool },
-    Partial { text: &'a str, live: &'a rune::LiveText },
+    Review {
+        text: &'a rune::TextEdit,
+        revision: u64,
+        pending: bool,
+        scope: Option<ReviewScope>,
+        confirm_enabled: bool,
+    },
+    Partial {
+        text: &'a str,
+        live: &'a rune::LiveText,
+    },
 }
 
 impl State {
     fn chat_microphone_enabled(&self) -> bool {
-        self.settings.as_ref().is_some_and(|v| !v.closed && v.values.speech.asr.enabled)
+        self.settings
+            .as_ref()
+            .is_some_and(|v| !v.closed && v.values.speech.asr.enabled)
     }
 
     pub(in crate::desktop) fn chat_microphone_read(&self) -> ChatMicrophoneRead {
         let surface = self.chat_surface_stamp();
         let binding = if self.chat_surface_current(surface) && self.sandbox_live() {
-            self.speech.microphone_binding(self.chat_microphone_enabled()).map(|control| ChatMicrophoneBinding { surface, control })
-        } else { None };
-        ChatMicrophoneRead { active: self.speech.microphone_active(), binding }
+            self.speech
+                .microphone_binding(self.chat_microphone_enabled())
+                .map(|control| ChatMicrophoneBinding { surface, control })
+        } else {
+            None
+        };
+        ChatMicrophoneRead {
+            active: self.speech.microphone_active(),
+            binding,
+        }
     }
 
-    pub(in crate::desktop) fn chat_microphone_intent(&mut self, binding: Option<ChatMicrophoneBinding>) -> bool {
-        let Some(binding) = binding.filter(|b| self.chat_microphone_read().binding == Some(*b)) else { return false; };
-        let Some(origin) = self.origin() else { return false; };
+    pub(in crate::desktop) fn chat_microphone_intent(
+        &mut self,
+        binding: Option<ChatMicrophoneBinding>,
+    ) -> bool {
+        let Some(binding) = binding.filter(|b| self.chat_microphone_read().binding == Some(*b))
+        else {
+            return false;
+        };
+        let Some(origin) = self.origin() else {
+            return false;
+        };
         let ticket = uuid::Uuid::new_v4();
         let action = binding.control.action;
-        if self.dispatch(Command::ChatSpeechToggle(ticket, origin, self.speech.session_stamp(), action.start())) {
+        if self.dispatch(Command::ChatSpeechToggle(
+            ticket,
+            origin,
+            self.speech.session_stamp(),
+            action.start(),
+        )) {
             let enabled = self.chat_microphone_enabled();
-            self.speech.microphone_submitted(binding.control, ticket, enabled)
-        } else { true }
+            self.speech
+                .microphone_submitted(binding.control, ticket, enabled)
+        } else {
+            true
+        }
     }
 
     pub(in crate::desktop) fn chat_transcript_read(&self) -> Option<ChatTranscriptRead<'_>> {
-        if self.mount().page() != Some(Page::Sandbox) { return None; }
-        if let Some(review) = self.speech.review() {
-            return Some(ChatTranscriptRead::Review { text: review.text(), revision: review.revision(), pending: review.pending(),
-                scope: self.speech_review_scope(), confirm_enabled: self.can_confirm_speech_review() });
+        if self.mount().page() != Some(Page::Sandbox) {
+            return None;
         }
-        if !self.settings.as_ref()?.values.speech.asr.confirm_streamed_text { return None; }
-        Some(ChatTranscriptRead::Partial { text: self.live_speech_partial()?, live: self.speech.partial_text() })
+        if let Some(review) = self.speech.review() {
+            return Some(ChatTranscriptRead::Review {
+                text: review.text(),
+                revision: review.revision(),
+                pending: review.pending(),
+                scope: self.speech_review_scope(),
+                confirm_enabled: self.can_confirm_speech_review(),
+            });
+        }
+        if !self
+            .settings
+            .as_ref()?
+            .values
+            .speech
+            .asr
+            .confirm_streamed_text
+        {
+            return None;
+        }
+        Some(ChatTranscriptRead::Partial {
+            text: self.live_speech_partial()?,
+            live: self.speech.partial_text(),
+        })
     }
 
     pub(in crate::desktop) fn live_speech_partial(&self) -> Option<&str> {
@@ -135,7 +188,8 @@ impl State {
         let Some(reference) = v.speech.model_for(AiService::Asr) else {
             return false;
         };
-        self.model_catalog().speech_available(AiService::Asr, &reference)
+        self.model_catalog()
+            .speech_available(AiService::Asr, &reference)
     }
 
     pub(in crate::desktop) fn asr_streaming_support(&self) -> Option<bool> {
@@ -148,23 +202,35 @@ impl State {
         SpeechFeature::streaming_support(&selected, self.engine_ui.service(AiService::Asr))
     }
 
-    pub(in crate::desktop) fn speech_model_picker(&self, service: AiService) -> SpeechPickerProjection {
+    pub(in crate::desktop) fn speech_model_picker(
+        &self,
+        service: AiService,
+    ) -> SpeechPickerProjection {
         self.model_catalog().speech_picker(
             service,
-            self.settings.as_ref().and_then(|snapshot| snapshot.values.speech.model_for(service)),
+            self.settings
+                .as_ref()
+                .and_then(|snapshot| snapshot.values.speech.model_for(service)),
             self.settings_ui.pending_speech_model(service).cloned(),
             crate::desktop::settings_kit::worker_choices_loading(self),
         )
     }
 
     fn speech_model_scope(&self, epoch: u64, service: AiService) -> bool {
-        if self.mount().settings().is_none() || self.navigation_epoch() != epoch || self.settings_locked() {
+        if self.mount().settings().is_none()
+            || self.navigation_epoch() != epoch
+            || self.settings_locked()
+        {
             return false;
         }
         match service {
             AiService::Asr => self.settings_ui.tab == Tab::Section(SettingsArea::Asr),
-            AiService::Tts => self.settings_ui.tab == Tab::Section(SettingsArea::Voice)
-                && self.settings.as_ref().is_some_and(|snapshot| snapshot.values.speech.tts.backend == TtsBackend::Local),
+            AiService::Tts => {
+                self.settings_ui.tab == Tab::Section(SettingsArea::Voice)
+                    && self.settings.as_ref().is_some_and(|snapshot| {
+                        snapshot.values.speech.tts.backend == TtsBackend::Local
+                    })
+            }
             _ => false,
         }
     }
@@ -177,25 +243,41 @@ impl State {
     }
 
     fn speech_input_picker_enabled(&self, epoch: u64, picker: InputPicker) -> bool {
-        if !self.asr_settings_scope(epoch) || self.settings_locked() { return false; }
-        let Some(snapshot) = self.settings.as_ref() else { return false; };
+        if !self.asr_settings_scope(epoch) || self.settings_locked() {
+            return false;
+        }
+        let Some(snapshot) = self.settings.as_ref() else {
+            return false;
+        };
         let preferences = &snapshot.values.speech.asr;
         match picker {
-            InputPicker::Device => self.speech.devices().iter().any(|d|
-                preferences.audio_backend.is_empty() || d.backend == preferences.audio_backend),
+            InputPicker::Device => self.speech.devices().iter().any(|d| {
+                preferences.audio_backend.is_empty() || d.backend == preferences.audio_backend
+            }),
             InputPicker::Backend => !self.speech.devices().is_empty(),
             InputPicker::Mode | InputPicker::Recognition => true,
-            InputPicker::Language => self.asr_model_ready(&snapshot.values)
-                && snapshot.values.speech.selected_model_id(AiService::Asr)
-                    .and_then(neuromita::ai_runtime::speech_languages::asr_language_capability)
-                    .is_some_and(|c| !c.choices.is_empty()),
+            InputPicker::Language => {
+                self.asr_model_ready(&snapshot.values)
+                    && snapshot
+                        .values
+                        .speech
+                        .selected_model_id(AiService::Asr)
+                        .and_then(neuromita::ai_runtime::speech_languages::asr_language_capability)
+                        .is_some_and(|c| !c.choices.is_empty())
+            }
         }
     }
 
     pub(in crate::desktop) fn reconcile_speech_picker_scopes(&mut self) {
         let epoch = self.navigation_epoch();
         if self.asr_settings_scope(epoch) {
-            for picker in [InputPicker::Device, InputPicker::Backend, InputPicker::Mode, InputPicker::Recognition, InputPicker::Language] {
+            for picker in [
+                InputPicker::Device,
+                InputPicker::Backend,
+                InputPicker::Mode,
+                InputPicker::Recognition,
+                InputPicker::Language,
+            ] {
                 if !self.speech_input_picker_enabled(epoch, picker) {
                     self.speech.picker_mut(picker).retire();
                 }
@@ -204,24 +286,45 @@ impl State {
         if self.mount().settings().is_some() {
             for service in [AiService::Asr, AiService::Tts] {
                 if !self.speech_model_picker_enabled(epoch, service) {
-                    if let Some(binding) = self.speech.model_picker_mut(service) { binding.retire(); }
+                    if let Some(binding) = self.speech.model_picker_mut(service) {
+                        binding.retire();
+                    }
                 }
             }
         }
     }
 
-    pub(in crate::desktop) fn speech_model_combo_at(&mut self, epoch: u64, service: AiService) -> Option<&mut ScopedComboboxState> {
-        if !self.speech_model_picker_enabled(epoch, service) { return None; }
+    pub(in crate::desktop) fn speech_model_combo_at(
+        &mut self,
+        epoch: u64,
+        service: AiService,
+    ) -> Option<&mut ScopedComboboxState> {
+        if !self.speech_model_picker_enabled(epoch, service) {
+            return None;
+        }
         self.speech.model_picker_mut(service)
     }
 
-    pub(in crate::desktop) fn speech_input_combo_at(&mut self, epoch: u64, picker: InputPicker) -> Option<&mut ScopedComboboxState> {
-        if !self.speech_input_picker_enabled(epoch, picker) { return None; }
+    pub(in crate::desktop) fn speech_input_combo_at(
+        &mut self,
+        epoch: u64,
+        picker: InputPicker,
+    ) -> Option<&mut ScopedComboboxState> {
+        if !self.speech_input_picker_enabled(epoch, picker) {
+            return None;
+        }
         Some(self.speech.picker_mut(picker))
     }
 
-    pub(in crate::desktop) fn choose_speech_model_at(&mut self, epoch: u64, service: AiService, key: &str) {
-        if !self.speech_model_picker_enabled(epoch, service) { return; }
+    pub(in crate::desktop) fn choose_speech_model_at(
+        &mut self,
+        epoch: u64,
+        service: AiService,
+        key: &str,
+    ) {
+        if !self.speech_model_picker_enabled(epoch, service) {
+            return;
+        }
         let picker = self.speech_model_picker(service);
         if let Some(reference) = picker.admitted_reference(key) {
             self.edit_settings(Edit::Model(service, reference.clone()));
@@ -233,7 +336,8 @@ impl State {
             return;
         }
         self.navigate(Page::AiHub);
-        self.hub.show_catalog_category(crate::desktop::hub_state::Category::Asr);
+        self.hub
+            .show_catalog_category(crate::desktop::hub_state::Category::Asr);
     }
 
     pub(in crate::desktop) fn choose_speech_input(
@@ -290,13 +394,22 @@ impl State {
             && self.navigation_epoch() == epoch
     }
 
-    pub(in crate::desktop) fn toggle_asr_at(&mut self, epoch: u64, field: SettingToggle, expected: bool) {
+    pub(in crate::desktop) fn toggle_asr_at(
+        &mut self,
+        epoch: u64,
+        field: SettingToggle,
+        expected: bool,
+    ) {
         if !self.asr_settings_scope(epoch) || self.settings_locked() {
             return;
         }
-        let Some(settings) = self.settings.as_ref() else { return; };
+        let Some(settings) = self.settings.as_ref() else {
+            return;
+        };
         if field.value(&settings.values.speech.asr) != expected
-            || (field == SettingToggle::Enabled && !expected && !self.asr_model_ready(&settings.values))
+            || (field == SettingToggle::Enabled
+                && !expected
+                && !self.asr_model_ready(&settings.values))
         {
             return;
         }
@@ -323,28 +436,47 @@ impl State {
         }
         if self.settings.as_ref().is_some_and(|settings| {
             settings.values.speech.asr.enabled && self.asr_model_ready(&settings.values)
-        }) && self.engine_ui.service(AiService::Asr).phase != RuntimePhase::Starting {
+        }) && self.engine_ui.service(AiService::Asr).phase != RuntimePhase::Starting
+        {
             self.dispatch(Command::RestartAsrWorker);
         }
     }
 
     pub(in crate::desktop) fn microphone_test_at(
-        &mut self, epoch: u64, expected_running: bool, backend: &str, device: &str,
+        &mut self,
+        epoch: u64,
+        expected_running: bool,
+        backend: &str,
+        device: &str,
     ) {
-        if !self.asr_settings_scope(epoch) || self.preview
+        if !self.asr_settings_scope(epoch)
+            || self.preview
             || self.speech.monitor().status.running != expected_running
         {
             return;
         }
-        let Some(settings) = self.settings.as_ref() else { return; };
+        let Some(settings) = self.settings.as_ref() else {
+            return;
+        };
         let preferences = &settings.values.speech.asr;
         if preferences.audio_backend != backend || preferences.device_id != device {
             return;
         }
-        if !expected_running && (self.settings_locked() || !self.speech.devices().iter().any(|d| d.backend == backend && d.id == device)) {
+        if !expected_running
+            && (self.settings_locked()
+                || !self
+                    .speech
+                    .devices()
+                    .iter()
+                    .any(|d| d.backend == backend && d.id == device))
+        {
             return;
         }
-        self.dispatch(Command::MicrophoneTest(!expected_running, backend.into(), device.into()));
+        self.dispatch(Command::MicrophoneTest(
+            !expected_running,
+            backend.into(),
+            device.into(),
+        ));
     }
 
     pub(in crate::desktop) fn asr_number_edit(

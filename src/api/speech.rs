@@ -1,5 +1,9 @@
+use crate::{
+    audio::session::{ChatReplyTarget, SpeechSessionError},
+    identity::CharacterId,
+    request::RequestSource,
+};
 use std::sync::Arc;
-use crate::{identity::CharacterId, request::RequestSource, audio::session::{ChatReplyTarget, SpeechSessionError}};
 
 impl ChatReplyTarget {
     pub fn capture(
@@ -10,5 +14,4 @@ impl ChatReplyTarget {
             .map_err(|_| SpeechSessionError::Conversation("application unavailable".into()))?;
         Ok(Self::bound(Arc::clone(&bindings.chat), character, source))
     }
-
 }

@@ -84,7 +84,9 @@ async fn actual_core_uses_durable_canonical_timeline_after_shutdown_restart() {
             .get_context(second.at())
             .await
             .unwrap()
-            .view.count() == 0
+            .view
+            .count()
+            == 0
     );
     second.shutdown().await.unwrap();
     for suffix in ["", "-shm", "-wal"] {

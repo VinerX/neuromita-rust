@@ -13,13 +13,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::timeline::domain::{Branch, Receipt};
+use crate::identity::CharacterId;
 use crate::timeline::domain::{
     ActorId, ActorKey, ActorRole, BranchId, BranchInfo, CharacterOwner, EventDraft, EventKind,
     SessionId, SessionProvenance, TimelineAssetRef, TimelineError, TimelineFact, TimelineStore,
     canonical_message_content, parse_message_content,
 };
-use crate::identity::CharacterId;
+use crate::timeline::domain::{Branch, Receipt};
 
 #[cfg(feature = "sqlite-system")]
 use super::SqliteTimelineRepository;
@@ -28,7 +28,10 @@ use super::assets::{TimelineAssetError, TimelineAssetInventory, TimelineAssetSto
 #[cfg(feature = "sqlite-system")]
 mod cleanup;
 #[cfg(feature = "sqlite-system")]
-pub use cleanup::{ImageCleanupPlan, ImageCleanupReceipt, PinnedTimelineBackup, inspect_profile_images, cleanup_profile_images};
+pub use cleanup::{
+    ImageCleanupPlan, ImageCleanupReceipt, PinnedTimelineBackup, cleanup_profile_images,
+    inspect_profile_images,
+};
 
 const FORMAT: &str = "neuromita.timeline.session";
 const VERSION: u32 = 3;
@@ -922,16 +925,27 @@ fn import_sqlite_with_selection(
 #[cfg(feature = "sqlite-system")]
 fn offline_profile(
     profile: &Path,
-) -> Result<(crate::settings::SettingsInstanceLease, PathBuf, TimelineAssetStore), SessionArchiveError> {
+) -> Result<
+    (
+        crate::settings::SettingsInstanceLease,
+        PathBuf,
+        TimelineAssetStore,
+    ),
+    SessionArchiveError,
+> {
     if !profile.is_absolute() || !profile.is_dir() {
-        return Err(SessionArchiveError::Invalid("expected an existing absolute profile directory"));
+        return Err(SessionArchiveError::Invalid(
+            "expected an existing absolute profile directory",
+        ));
     }
     let profile = profile.canonicalize()?;
     let lease = crate::settings::SettingsInstanceLease::acquire(&profile)?;
     let database = profile.join("timeline.sqlite3");
     match fs::symlink_metadata(&database) {
         Ok(meta) if !meta.file_type().is_file() => {
-            return Err(SessionArchiveError::Invalid("unsafe Timeline database path"));
+            return Err(SessionArchiveError::Invalid(
+                "unsafe Timeline database path",
+            ));
         }
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -955,7 +969,16 @@ pub fn export_profile_session(
     let store = SqliteTimelineRepository::open(database)?;
     let session = match session {
         Some(id) => id,
-        None => store.branch(store.selection()?.ok_or(SessionArchiveError::Invalid("no selected Timeline session"))?.branch_id)?.session_id,
+        None => {
+            store
+                .branch(
+                    store
+                        .selection()?
+                        .ok_or(SessionArchiveError::Invalid("no selected Timeline session"))?
+                        .branch_id,
+                )?
+                .session_id
+        }
     };
     export_sqlite(&store, session, &assets)
 }
@@ -968,13 +991,22 @@ pub fn import_profile_session(
     archive: &Path,
 ) -> Result<SessionId, SessionArchiveError> {
     if !archive.is_absolute() || !fs::symlink_metadata(archive)?.file_type().is_file() {
-        return Err(SessionArchiveError::Invalid("expected a regular absolute archive file"));
+        return Err(SessionArchiveError::Invalid(
+            "expected a regular absolute archive file",
+        ));
     }
     let mut bytes = Vec::new();
-    File::open(archive)?.take(MAX_ARCHIVE_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+    File::open(archive)?
+        .take(MAX_ARCHIVE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
     if bytes.len() > MAX_ARCHIVE_BYTES {
         return Err(SessionArchiveError::Invalid("archive too large"));
     }
     let (_lease, database, assets) = offline_profile(profile)?;
-    import_sqlite_with_selection(&mut SqliteTimelineRepository::open(database)?, &bytes, &assets, true)
+    import_sqlite_with_selection(
+        &mut SqliteTimelineRepository::open(database)?,
+        &bytes,
+        &assets,
+        true,
+    )
 }

@@ -171,9 +171,11 @@ impl MemoryRecord {
         let content = self.content.trim();
         !content.is_empty()
             && self.origin.is_none_or(|origin| origin.row_id > 0)
-            && self.lore_date.is_none_or(|date| self.kind == MemoryKind::RagOnly
-                && date.world_start_unix_ms > 0
-                && (1..=LoreDate::MAX_DAYS).contains(&date.days_before_start))
+            && self.lore_date.is_none_or(|date| {
+                self.kind == MemoryKind::RagOnly
+                    && date.world_start_unix_ms > 0
+                    && (1..=LoreDate::MAX_DAYS).contains(&date.days_before_start)
+            })
             && content.chars().count() <= MAX_FACT_CHARS
             && self.entities.len() <= 32
             && self
@@ -407,9 +409,10 @@ pub struct CharacterMemories {
 
 impl CharacterMemories {
     pub(crate) fn mark_retrieved(&mut self, id: MemoryId) -> bool {
-        self.records.get(&id).is_some_and(|r| {
-            r.kind == MemoryKind::Fact && r.state == MemoryState::Active
-        }) && self.retrieved.insert(id)
+        self.records
+            .get(&id)
+            .is_some_and(|r| r.kind == MemoryKind::Fact && r.state == MemoryState::Active)
+            && self.retrieved.insert(id)
     }
 
     pub(crate) fn ensure_unique(&self) -> Result<(), &'static str> {
@@ -665,7 +668,11 @@ impl CharacterMemories {
                         .checked_add(1)
                         .ok_or("memory revision overflow")?;
                     self.creation_order.entry(record.id).or_insert_with(|| {
-                        origin::CreationOrder::new(record.origin, occurred_at, self.revision_counter)
+                        origin::CreationOrder::new(
+                            record.origin,
+                            occurred_at,
+                            self.revision_counter,
+                        )
                     });
                     self.revisions.insert(record.id, self.revision_counter);
                     self.extracted.remove(&record.id);
@@ -758,7 +765,12 @@ impl CharacterMemories {
                 let useful = policy.use_retrieval
                     && (self.retrieved.contains(&record.id)
                         || record.origin.is_some_and(|origin| origin.access_count > 0));
-                (record.priority, useful, self.creation_order[&record.id], record.id)
+                (
+                    record.priority,
+                    useful,
+                    self.creation_order[&record.id],
+                    record.id,
+                )
             })
             .collect::<Vec<_>>();
         candidates.sort_unstable();
@@ -901,10 +913,13 @@ impl CharacterMemories {
                 } => {
                     let lore_date = match days_before_start {
                         None => None,
-                        Some(days) if *rag_only && (1..=LoreDate::MAX_DAYS).contains(days) => Some(LoreDate {
-                            world_start_unix_ms: world_start.ok_or("missing lore world start")?,
-                            days_before_start: *days,
-                        }),
+                        Some(days) if *rag_only && (1..=LoreDate::MAX_DAYS).contains(days) => {
+                            Some(LoreDate {
+                                world_start_unix_ms: world_start
+                                    .ok_or("missing lore world start")?,
+                                days_before_start: *days,
+                            })
+                        }
                         _ => return Err("invalid age for seeded memory"),
                     };
                     if content.trim().is_empty()
@@ -1348,7 +1363,10 @@ mod tests {
     }
 
     fn capacity(limit: u16) -> Option<EvictionPolicy> {
-        Some(EvictionPolicy { limit, use_retrieval: true })
+        Some(EvictionPolicy {
+            limit,
+            use_retrieval: true,
+        })
     }
 
     #[test]
@@ -1360,13 +1378,23 @@ mod tests {
             book.apply_committed(&MemoryChange::Upsert(item)).unwrap();
         }
         let victims = |state: &CharacterMemories, use_retrieval| {
-            let add = MemoryCommand::Add { priority: MemoryPriority::Normal, content: "d".into() };
-            let policy = EvictionPolicy { limit: 2, use_retrieval };
-            state.resolve_model(&[add], Some(policy)).unwrap().into_iter()
+            let add = MemoryCommand::Add {
+                priority: MemoryPriority::Normal,
+                content: "d".into(),
+            };
+            let policy = EvictionPolicy {
+                limit: 2,
+                use_retrieval,
+            };
+            state
+                .resolve_model(&[add], Some(policy))
+                .unwrap()
+                .into_iter()
                 .filter_map(|change| match change {
                     MemoryChange::Upsert(r) if r.state == MemoryState::Forgotten => Some(r.content),
                     _ => None,
-                }).collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
         };
         assert_eq!(victims(&book, true), ["a", "b"]);
         for _ in 0..100 {
@@ -1377,7 +1405,9 @@ mod tests {
         let mut lower = book.clone();
         let mut record = lower.get(ids[0]).unwrap().clone();
         record.priority = MemoryPriority::Low;
-        lower.apply_committed(&MemoryChange::Upsert(record)).unwrap();
+        lower
+            .apply_committed(&MemoryChange::Upsert(record))
+            .unwrap();
         assert_eq!(victims(&lower, true), ["a", "b"]);
         for &id in &ids[1..] {
             book.mark_retrieved(id);
@@ -1389,10 +1419,17 @@ mod tests {
     fn model_capacity_is_atomic_and_uses_priority_then_creation_instead_of_uuid() {
         let mut book = CharacterMemories::default();
         for (number, priority) in [
-            (9, MemoryPriority::High), (8, MemoryPriority::Normal),
-            (1, MemoryPriority::Normal), (4, MemoryPriority::Critical), (3, MemoryPriority::Low),
+            (9, MemoryPriority::High),
+            (8, MemoryPriority::Normal),
+            (1, MemoryPriority::Normal),
+            (4, MemoryPriority::Critical),
+            (3, MemoryPriority::Low),
         ] {
-            let mut fact = MemoryRecord::fact(MemoryId(Uuid::from_u128(number)), priority, format!("item {number}"));
+            let mut fact = MemoryRecord::fact(
+                MemoryId(Uuid::from_u128(number)),
+                priority,
+                format!("item {number}"),
+            );
             fact.protected = number == 3;
             book.apply_committed(&MemoryChange::Upsert(fact)).unwrap();
         }
@@ -1400,13 +1437,25 @@ mod tests {
         let mut edited = book.get(old).unwrap().clone();
         edited.content = "edited".into();
         book.apply_committed(&MemoryChange::Upsert(edited)).unwrap();
-        let add = |content: &str| MemoryCommand::Add { priority: MemoryPriority::Normal, content: content.into() };
+        let add = |content: &str| MemoryCommand::Add {
+            priority: MemoryPriority::Normal,
+            content: content.into(),
+        };
         let before = book.clone();
-        assert!(book.resolve_model(&[add("edited")], capacity(3)).unwrap().is_empty());
+        assert!(
+            book.resolve_model(&[add("edited")], capacity(3))
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(book.resolve_model(&[add("new")], None).unwrap().len(), 1);
-        assert!(book.resolve_model(&[add("new"), add("")], capacity(5)).is_err());
+        assert!(
+            book.resolve_model(&[add("new"), add("")], capacity(5))
+                .is_err()
+        );
         assert_eq!(book, before);
-        let changes = book.resolve_model(&[add("first"), add("second")], capacity(5)).unwrap();
+        let changes = book
+            .resolve_model(&[add("first"), add("second")], capacity(5))
+            .unwrap();
         assert_eq!(changes.len(), 4);
         for change in changes {
             book.apply_committed(&change).unwrap();
@@ -1414,7 +1463,10 @@ mod tests {
         assert_eq!(book.list().len(), 5);
         assert_eq!(book.forgotten().len(), 2);
         assert_eq!(book.get(old).unwrap().state, MemoryState::Forgotten);
-        assert_eq!(book.get(MemoryId(Uuid::from_u128(1))).unwrap().state, MemoryState::Forgotten);
+        assert_eq!(
+            book.get(MemoryId(Uuid::from_u128(1))).unwrap().state,
+            MemoryState::Forgotten
+        );
         apply(&mut book, &[MemoryCommand::Restore { id: old }]);
         assert_eq!(book.get(old).unwrap().state, MemoryState::Active);
     }
@@ -1422,12 +1474,22 @@ mod tests {
     #[test]
     fn protected_and_critical_facts_can_exceed_soft_capacity() {
         let mut book = CharacterMemories::default();
-        apply(&mut book, &[MemoryCommand::Add {
-            priority: MemoryPriority::Critical, content: "protected lore".into(),
-        }]);
-        let changes = book.resolve_model(&[MemoryCommand::Add {
-            priority: MemoryPriority::Normal, content: "fresh".into(),
-        }], capacity(1)).unwrap();
+        apply(
+            &mut book,
+            &[MemoryCommand::Add {
+                priority: MemoryPriority::Critical,
+                content: "protected lore".into(),
+            }],
+        );
+        let changes = book
+            .resolve_model(
+                &[MemoryCommand::Add {
+                    priority: MemoryPriority::Normal,
+                    content: "fresh".into(),
+                }],
+                capacity(1),
+            )
+            .unwrap();
         assert_eq!(changes.len(), 1);
         book.apply_committed(&changes[0]).unwrap();
         assert_eq!(book.list().len(), 2);

@@ -43,7 +43,13 @@ impl DatasetAdministration {
         Ok(())
     }
 
-    pub fn page(&self, filters: &SampleFilters, mut offset: usize, limit: usize, review_clear: bool) -> Result<DatasetPage, FineTuneError> {
+    pub fn page(
+        &self,
+        filters: &SampleFilters,
+        mut offset: usize,
+        limit: usize,
+        review_clear: bool,
+    ) -> Result<DatasetPage, FineTuneError> {
         self.live_status()?;
         let store = self.collector.store();
         let mut samples = store.list_page(filters, offset, limit)?;
@@ -59,7 +65,12 @@ impl DatasetAdministration {
             (store.stats()?, None)
         };
         Ok(DatasetPage {
-            offset, enabled: self.collector.enabled(), stats, delivery: self.live_status()?, samples, clear_revision,
+            offset,
+            enabled: self.collector.enabled(),
+            stats,
+            delivery: self.live_status()?,
+            samples,
+            clear_revision,
         })
     }
 
@@ -73,17 +84,32 @@ impl DatasetAdministration {
         self.collector.store().set_rating(id, rating)
     }
 
-    pub fn delete_sample(&self, id: SampleId, confirmation: ClearConfirmation) -> Result<(), FineTuneError> {
+    pub fn delete_sample(
+        &self,
+        id: SampleId,
+        confirmation: ClearConfirmation,
+    ) -> Result<(), FineTuneError> {
         self.require_idle()?;
         self.collector.store().delete_sample(id, confirmation)
     }
 
-    pub fn clear_reviewed(&self, revision: &DatasetRevision, confirmation: ClearConfirmation) -> Result<ClearOutcome, FineTuneError> {
+    pub fn clear_reviewed(
+        &self,
+        revision: &DatasetRevision,
+        confirmation: ClearConfirmation,
+    ) -> Result<ClearOutcome, FineTuneError> {
         self.require_idle()?;
-        self.collector.store().clear_reviewed(revision, confirmation)
+        self.collector
+            .store()
+            .clear_reviewed(revision, confirmation)
     }
 
-    pub fn export(&self, filters: &SampleFilters, format: ExportFormat, path: &Path) -> Result<ExportReport, FineTuneError> {
+    pub fn export(
+        &self,
+        filters: &SampleFilters,
+        format: ExportFormat,
+        path: &Path,
+    ) -> Result<ExportReport, FineTuneError> {
         self.live_status()?;
         self.collector.store().export(filters, format, path)
     }
@@ -97,20 +123,29 @@ mod tests {
     struct Fixture(PathBuf);
     impl Fixture {
         fn new() -> Self {
-            let root = std::env::temp_dir().join(format!("dataset-review-{}", uuid::Uuid::new_v4()));
+            let root =
+                std::env::temp_dir().join(format!("dataset-review-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir(&root).unwrap();
             Self(root)
         }
-        fn store(&self) -> FineTuneStore { FineTuneStore::open(self.0.clone()).unwrap() }
+        fn store(&self) -> FineTuneStore {
+            FineTuneStore::open(self.0.clone()).unwrap()
+        }
     }
     impl Drop for Fixture {
-        fn drop(&mut self) { std::fs::remove_dir_all(&self.0).unwrap(); }
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
     }
     fn sample(text: &str) -> FineTuneSample {
         FineTuneSample::new(UtcTimestamp::now(), "Crazy", None, vec![], text)
     }
     fn append(store: &FineTuneStore, sample: &FineTuneSample) {
-        store.append_sample(sample, Retention::Unlimited).unwrap().retention.unwrap();
+        store
+            .append_sample(sample, Retention::Unlimited)
+            .unwrap()
+            .retention
+            .unwrap();
     }
 
     #[test]
@@ -123,20 +158,34 @@ mod tests {
         append(&store, &reviewed);
         let (stats, revision) = store.clear_snapshot().unwrap();
         assert_eq!(stats.total, 1);
-        writer.delete_sample(reviewed.id, ClearConfirmation::confirmed()).unwrap();
+        writer
+            .delete_sample(reviewed.id, ClearConfirmation::confirmed())
+            .unwrap();
         append(&writer, &unseen);
         assert_eq!(store.stats().unwrap().total, stats.total);
-        assert!(matches!(store.clear_reviewed(&revision, ClearConfirmation::confirmed()), Err(FineTuneError::DatasetChanged)));
+        assert!(matches!(
+            store.clear_reviewed(&revision, ClearConfirmation::confirmed()),
+            Err(FineTuneError::DatasetChanged)
+        ));
         assert!(store.read_sample(unseen.id).is_ok());
 
         let (_, revision) = store.clear_snapshot().unwrap();
         let later = sample("late arrival");
         append(&writer, &later);
-        assert!(matches!(store.clear_reviewed(&revision, ClearConfirmation::confirmed()), Err(FineTuneError::DatasetChanged)));
+        assert!(matches!(
+            store.clear_reviewed(&revision, ClearConfirmation::confirmed()),
+            Err(FineTuneError::DatasetChanged)
+        ));
         assert!(store.read_sample(later.id).is_ok());
         let (stats, revision) = store.clear_snapshot().unwrap();
         assert_eq!(stats.total, 2);
-        assert!(store.clear_reviewed(&revision, ClearConfirmation::confirmed()).unwrap().failures.is_empty());
+        assert!(
+            store
+                .clear_reviewed(&revision, ClearConfirmation::confirmed())
+                .unwrap()
+                .failures
+                .is_empty()
+        );
         assert_eq!(store.stats().unwrap().total, 0);
     }
 
@@ -151,13 +200,33 @@ mod tests {
         append(&store, &sample);
         append(&other, &sample);
         let (_, revision) = store.clear_snapshot().unwrap();
-        assert!(matches!(other.clear_reviewed(&revision, ClearConfirmation::confirmed()), Err(FineTuneError::DatasetChanged)));
-        assert!(matches!(writer.clear_reviewed(&revision, ClearConfirmation::confirmed()), Err(FineTuneError::DatasetChanged)));
+        assert!(matches!(
+            other.clear_reviewed(&revision, ClearConfirmation::confirmed()),
+            Err(FineTuneError::DatasetChanged)
+        ));
+        assert!(matches!(
+            writer.clear_reviewed(&revision, ClearConfirmation::confirmed()),
+            Err(FineTuneError::DatasetChanged)
+        ));
         writer.set_rating(sample.id, Rating::Positive).unwrap();
-        assert!(matches!(store.clear_reviewed(&revision, ClearConfirmation::confirmed()), Err(FineTuneError::DatasetChanged)));
+        assert!(matches!(
+            store.clear_reviewed(&revision, ClearConfirmation::confirmed()),
+            Err(FineTuneError::DatasetChanged)
+        ));
         let (_, revision) = store.clear_snapshot().unwrap();
-        writer.append_outcome(&OutcomeRecord { sample_id: sample.id, request_id: None, accepted_event_id: None, outcome: SampleOutcome::Accepted, recorded_at: UtcTimestamp::now() }).unwrap();
-        assert!(matches!(store.clear_reviewed(&revision, ClearConfirmation::confirmed()), Err(FineTuneError::DatasetChanged)));
+        writer
+            .append_outcome(&OutcomeRecord {
+                sample_id: sample.id,
+                request_id: None,
+                accepted_event_id: None,
+                outcome: SampleOutcome::Accepted,
+                recorded_at: UtcTimestamp::now(),
+            })
+            .unwrap();
+        assert!(matches!(
+            store.clear_reviewed(&revision, ClearConfirmation::confirmed()),
+            Err(FineTuneError::DatasetChanged)
+        ));
         assert_eq!(store.stats().unwrap().accepted, 1);
         assert_eq!(store.stats().unwrap().rated, 1);
     }
@@ -174,15 +243,27 @@ mod tests {
             let (_, revision) = store.clear_snapshot().unwrap();
             let barrier = Barrier::new(2);
             let result = std::thread::scope(|scope| {
-                let clear = scope.spawn(|| { barrier.wait(); store.clear_reviewed(&revision, ClearConfirmation::confirmed()) });
-                let append_task = scope.spawn(|| { barrier.wait(); append(&writer, &later); });
+                let clear = scope.spawn(|| {
+                    barrier.wait();
+                    store.clear_reviewed(&revision, ClearConfirmation::confirmed())
+                });
+                let append_task = scope.spawn(|| {
+                    barrier.wait();
+                    append(&writer, &later);
+                });
                 append_task.join().unwrap();
                 clear.join().unwrap()
             });
             assert!(store.read_sample(later.id).is_ok());
             match result {
-                Ok(outcome) => { assert!(outcome.failures.is_empty()); assert_eq!(store.stats().unwrap().total, 1); }
-                Err(FineTuneError::DatasetChanged) => { assert_eq!(store.stats().unwrap().total, 2); assert!(store.read_sample(reviewed.id).is_ok()); }
+                Ok(outcome) => {
+                    assert!(outcome.failures.is_empty());
+                    assert_eq!(store.stats().unwrap().total, 1);
+                }
+                Err(FineTuneError::DatasetChanged) => {
+                    assert_eq!(store.stats().unwrap().total, 2);
+                    assert!(store.read_sample(reviewed.id).is_ok());
+                }
                 Err(error) => panic!("unexpected clear result: {error}"),
             }
         }
@@ -191,24 +272,62 @@ mod tests {
     #[test]
     fn administration_only_reviews_idle_live_collector() {
         let root = Fixture::new();
-        let enabled = FineTuneCollector::from_settings(&FineTuneSettings::new(root.0.clone(), true, Retention::Unlimited).unwrap()).unwrap();
+        let enabled = FineTuneCollector::from_settings(
+            &FineTuneSettings::new(root.0.clone(), true, Retention::Unlimited).unwrap(),
+        )
+        .unwrap();
         let store = root.store();
         let sample = sample("fixture");
         append(&store, &sample);
         let admin = enabled.administration();
-        assert!(admin.page(&Default::default(), 0, 20, false).unwrap().clear_revision.is_none());
-        assert!(matches!(admin.page(&Default::default(), 0, 20, true), Err(FineTuneError::CollectorActive)));
-        assert!(matches!(admin.delete_sample(sample.id, ClearConfirmation::confirmed()), Err(FineTuneError::CollectorActive)));
+        assert!(
+            admin
+                .page(&Default::default(), 0, 20, false)
+                .unwrap()
+                .clear_revision
+                .is_none()
+        );
+        assert!(matches!(
+            admin.page(&Default::default(), 0, 20, true),
+            Err(FineTuneError::CollectorActive)
+        ));
+        assert!(matches!(
+            admin.delete_sample(sample.id, ClearConfirmation::confirmed()),
+            Err(FineTuneError::CollectorActive)
+        ));
         enabled.stop_delivery();
-        assert!(matches!(admin.inspect(sample.id), Err(FineTuneError::CollectorStopped)));
+        assert!(matches!(
+            admin.inspect(sample.id),
+            Err(FineTuneError::CollectorStopped)
+        ));
         drop(admin);
         drop(enabled);
-        let disabled = FineTuneCollector::from_settings(&FineTuneSettings::new(root.0.clone(), false, Retention::Unlimited).unwrap()).unwrap();
-        assert!(matches!(disabled.enqueue_outcome(sample.id, crate::identity::RequestId(uuid::Uuid::new_v4()), None, SampleOutcome::Accepted), Err(FineTuneError::CollectorDisabled)));
+        let disabled = FineTuneCollector::from_settings(
+            &FineTuneSettings::new(root.0.clone(), false, Retention::Unlimited).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            disabled.enqueue_outcome(
+                sample.id,
+                crate::identity::RequestId(uuid::Uuid::new_v4()),
+                None,
+                SampleOutcome::Accepted
+            ),
+            Err(FineTuneError::CollectorDisabled)
+        ));
         let admin = disabled.administration();
         let reviewed = admin.page(&Default::default(), 0, 20, true).unwrap();
         assert_eq!(reviewed.stats.total, 1);
-        assert!(admin.clear_reviewed(&reviewed.clear_revision.unwrap(), ClearConfirmation::confirmed()).unwrap().failures.is_empty());
+        assert!(
+            admin
+                .clear_reviewed(
+                    &reviewed.clear_revision.unwrap(),
+                    ClearConfirmation::confirmed()
+                )
+                .unwrap()
+                .failures
+                .is_empty()
+        );
         assert_eq!(store.stats().unwrap().total, 0);
     }
 }

@@ -90,27 +90,49 @@ fn completed() -> Value {
 async fn scene_skill_session() -> (ApplicationLifecycle, TcpListener, BufReader<TcpStream>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let template = GeminiTemplate::new(
-        &format!("http://{}/", listener.local_addr().unwrap()), "mock", "test-key",
+        &format!("http://{}/", listener.local_addr().unwrap()),
+        "mock",
+        "test-key",
         GenerationSettings::new(0.2, 256, Duration::from_secs(8)).unwrap(),
-    ).unwrap().with_options(GeminiRequestOptions {
-        stream: false, max_retries: 0, ..GeminiRequestOptions::default()
-    }).unwrap();
+    )
+    .unwrap()
+    .with_options(GeminiRequestOptions {
+        stream: false,
+        max_retries: 0,
+        ..GeminiRequestOptions::default()
+    })
+    .unwrap();
     let provider: Arc<dyn GenerationProvider> = Arc::new(GeminiProvider::new().unwrap());
     let mut config = ApplicationConfig::minimal(
         GenerationPreset::new(ProviderTemplate::Gemini(template)),
-        ResponseGenerator::new([provider]).unwrap(), limits(), "127.0.0.1:0".parse().unwrap(),
+        ResponseGenerator::new([provider]).unwrap(),
+        limits(),
+        "127.0.0.1:0".parse().unwrap(),
     );
-    config.game_link = Some(neuromita::game_link::GameLinkConfig::new("127.0.0.1:0".parse().unwrap()));
+    config.game_link = Some(neuromita::game_link::GameLinkConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+    ));
     let app = ApplicationLifecycle::start(config).await.unwrap();
     SettingsApi::edit::<ToolSettings>(|tools| {
         tools.enabled = true;
         tools.load_skill = true;
         tools.memory_search = false;
-    }).unwrap();
-    let mut game = BufReader::new(TcpStream::connect(app.game_link().unwrap().address()).await.unwrap());
-    game.get_mut().write_all(b"{\"action\":\"hello\",\"client_role\":\"game\"}\n").await.unwrap();
+    })
+    .unwrap();
+    let mut game = BufReader::new(
+        TcpStream::connect(app.game_link().unwrap().address())
+            .await
+            .unwrap(),
+    );
+    game.get_mut()
+        .write_all(b"{\"action\":\"hello\",\"client_role\":\"game\"}\n")
+        .await
+        .unwrap();
 
-    assert_eq!(receive(&mut game, "hello_ack").await["owns_player_input"], true);
+    assert_eq!(
+        receive(&mut game, "hello_ack").await["owns_player_input"],
+        true
+    );
     (app, listener, game)
 }
 
@@ -120,9 +142,13 @@ async fn receive(game: &mut BufReader<TcpStream>, kind: &str) -> Value {
             let mut line = String::new();
             assert_ne!(game.read_line(&mut line).await.unwrap(), 0);
             let frame: Value = serde_json::from_str(&line).unwrap();
-            if frame["type"] == kind { return frame; }
+            if frame["type"] == kind {
+                return frame;
+            }
         }
-    }).await.expect("GameLink response")
+    })
+    .await
+    .expect("GameLink response")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -130,8 +156,13 @@ async fn receive(game: &mut BufReader<TcpStream>, kind: &str) -> Value {
 async fn unity_play_mode_easel_catalog_reaches_the_model() {
     let _guard = SERIAL.lock().await;
     let input = std::fs::read_to_string(std::env::var("NEUROMITA_SCENE_SKILLS").unwrap()).unwrap();
-    let expected = [("SkillStudioA", true), ("SkillStudioB", true), ("SkillStudioB", false),
-                    ("SkillEmpty", false), ("SkillStudioA", true)];
+    let expected = [
+        ("SkillStudioA", true),
+        ("SkillStudioB", true),
+        ("SkillStudioB", false),
+        ("SkillEmpty", false),
+        ("SkillStudioA", true),
+    ];
     assert_eq!(input.lines().count(), expected.len());
     let (app, listener, mut game) = scene_skill_session().await;
     for (wire, (room, available)) in input.lines().zip(expected) {
@@ -142,22 +173,40 @@ async fn unity_play_mode_easel_catalog_reaches_the_model() {
         let catalog = task["context"]["skills_catalog"].as_array().unwrap();
         let easel = catalog.iter().find(|item| item["id"] == "easel");
         assert_eq!(easel.is_some(), available);
-        game.get_mut().write_all(format!("{wire}\n").as_bytes()).await.unwrap();
+        game.get_mut()
+            .write_all(format!("{wire}\n").as_bytes())
+            .await
+            .unwrap();
         let pending = receive(&mut game, "task_update").await;
         assert_eq!(pending["status"], "PENDING", "{pending}");
         for followup in [false, true] {
-            let (socket, _) = timeout(Duration::from_secs(10), listener.accept()).await.unwrap().unwrap();
+            let (socket, _) = timeout(Duration::from_secs(10), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
             let mut client = BufReader::new(socket);
             let request = read_request(&mut client).await;
             let body = request.to_string();
-            assert_eq!(body.contains("Available: easel (skill easel)"), available, "{room}");
+            assert_eq!(
+                body.contains("Available: easel (skill easel)"),
+                available,
+                "{room}"
+            );
             assert_eq!(body.contains("[skill:easel]"), followup, "{room}");
-            assert_eq!(body.contains("When the current scene offers an easel"), followup, "{room}");
+            assert_eq!(
+                body.contains("When the current scene offers an easel"),
+                followup,
+                "{room}"
+            );
             if !available || followup {
                 if let Some(skill) = easel {
-                    let result = request["contents"].as_array().unwrap().iter()
+                    let result = request["contents"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
                         .flat_map(|message| message["parts"].as_array().unwrap())
-                        .find_map(|part| part["functionResponse"]["response"]["result"].as_str()).unwrap();
+                        .find_map(|part| part["functionResponse"]["response"]["result"].as_str())
+                        .unwrap();
                     assert!(result.contains(skill["body"].as_str().unwrap().trim()));
                 }
                 respond(&mut client, &[completed()], false).await;
@@ -207,22 +256,47 @@ async fn unity_scene_skills_are_loaded_only_for_the_current_turn() {
             "character":"Kind","sender":"Player","participants":["Kind"],
             "data":{"message":format!("Check the room {room}")},"context":context
         });
-        game.get_mut().write_all(format!("{task}\n").as_bytes()).await.unwrap();
+        game.get_mut()
+            .write_all(format!("{task}\n").as_bytes())
+            .await
+            .unwrap();
         assert_eq!(receive(&mut game, "task_update").await["status"], "PENDING");
         let allowed = matches!(state, "available" | "legacy");
         for followup in [false, true] {
-            let (socket, _) = timeout(Duration::from_secs(10), listener.accept()).await.unwrap().unwrap();
+            let (socket, _) = timeout(Duration::from_secs(10), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
             let mut client = BufReader::new(socket);
             let request = read_request(&mut client).await;
             let body = request.to_string();
-            assert_eq!(request["tools"].to_string().contains("load_skill"), allowed, "{room}");
+            assert_eq!(
+                request["tools"].to_string().contains("load_skill"),
+                allowed,
+                "{room}"
+            );
             assert_eq!(body.contains("[SKILLS]"), allowed, "{room}");
-            assert_eq!(body.contains("Unity Scene Mechanics"), matches!(state, "available" | "missing"), "{room}");
-            assert_eq!(body.contains("skill tv was not delivered"), state == "missing", "{room}");
-            for instruction in ["studio-only-instructions", "bedroom-only-instructions",
-                                "blocked-instructions", "legacy-only-instructions"] {
-                assert_eq!(body.contains(instruction), followup && marker == instruction,
-                    "{room} followup={followup} instruction={instruction}");
+            assert_eq!(
+                body.contains("Unity Scene Mechanics"),
+                matches!(state, "available" | "missing"),
+                "{room}"
+            );
+            assert_eq!(
+                body.contains("skill tv was not delivered"),
+                state == "missing",
+                "{room}"
+            );
+            for instruction in [
+                "studio-only-instructions",
+                "bedroom-only-instructions",
+                "blocked-instructions",
+                "legacy-only-instructions",
+            ] {
+                assert_eq!(
+                    body.contains(instruction),
+                    followup && marker == instruction,
+                    "{room} followup={followup} instruction={instruction}"
+                );
             }
             if !allowed || followup {
                 assert_eq!(body.contains("functionResponse"), followup);

@@ -1,8 +1,12 @@
 //! Speech presentation owner: local drafts, observed session and scoped review.
+use crate::desktop::components::scoped_combobox::ScopedComboboxState;
 use crate::desktop_common::contracts::ChatOrigin;
+use neuromita::ai_runtime::AiService;
 use neuromita::{
     audio::{
-        controller::{SpeechSessionObservation, SpeechSessionPhase, SpeechSessionSnapshot, SpeechSessionStamp},
+        controller::{
+            SpeechSessionObservation, SpeechSessionPhase, SpeechSessionSnapshot, SpeechSessionStamp,
+        },
         input_catalog::AudioInputDevice,
         monitor::MonitorSnapshot,
         transcript_bridge::RoutedPartial,
@@ -14,11 +18,9 @@ use rune::TextEdit;
 use rune_kit::ComboboxOption;
 #[cfg(test)]
 use rune_kit::ComboboxState;
-use crate::desktop::components::scoped_combobox::ScopedComboboxState;
-use neuromita::ai_runtime::AiService;
 use std::collections::BTreeMap;
-mod monitor;
 pub(in crate::desktop) mod microphone;
+mod monitor;
 pub(in crate::desktop) mod view;
 use monitor::MonitorUi;
 
@@ -222,7 +224,9 @@ impl SpeechFeature {
             return false;
         }
         let identity_changed = next.generation != self.session.generation;
-        if identity_changed || next.snapshot.phase != self.session.snapshot.phase { self.microphone.invalidate(); }
+        if identity_changed || next.snapshot.phase != self.session.snapshot.phase {
+            self.microphone.invalidate();
+        }
         if identity_changed || next.snapshot.phase != SpeechSessionPhase::Listening {
             self.set_partial(None);
         }
@@ -244,15 +248,26 @@ impl SpeechFeature {
     }
 
     pub fn microphone_binding(&self, enabled: bool) -> Option<microphone::Binding> {
-        self.microphone.binding(&self.session.snapshot.phase, enabled)
+        self.microphone
+            .binding(&self.session.snapshot.phase, enabled)
     }
 
-    pub fn microphone_submitted(&mut self, binding: microphone::Binding, ticket: uuid::Uuid, enabled: bool) -> bool {
-        self.microphone.submitted(binding, ticket, &self.session.snapshot.phase, enabled)
+    pub fn microphone_submitted(
+        &mut self,
+        binding: microphone::Binding,
+        ticket: uuid::Uuid,
+        enabled: bool,
+    ) -> bool {
+        self.microphone
+            .submitted(binding, ticket, &self.session.snapshot.phase, enabled)
     }
 
-    pub fn microphone_finished(&mut self, ticket: uuid::Uuid) -> bool { self.microphone.finish(ticket) }
-    pub fn invalidate_microphone(&mut self) { self.microphone.invalidate(); }
+    pub fn microphone_finished(&mut self, ticket: uuid::Uuid) -> bool {
+        self.microphone.finish(ticket)
+    }
+    pub fn invalidate_microphone(&mut self) {
+        self.microphone.invalidate();
+    }
 
     pub fn close_popups(&mut self) {
         self.device_combo.retire();
@@ -396,9 +411,13 @@ impl SpeechFeature {
         &self.session.snapshot
     }
 
-    pub fn session_stamp(&self) -> SpeechSessionStamp { self.session.stamp() }
+    pub fn session_stamp(&self) -> SpeechSessionStamp {
+        self.session.stamp()
+    }
 
-    pub fn manual_hold_available(&self) -> bool { self.session.manual_hold }
+    pub fn manual_hold_available(&self) -> bool {
+        self.session.manual_hold
+    }
     pub fn monitor(&self) -> &MonitorUi {
         &self.monitor
     }
@@ -832,21 +851,30 @@ mod tests {
             selection_revision: current.revision,
             text: " text ".into(),
         };
-        speech.observe_session(neuromita::audio::controller::SpeechSessionObservation { snapshot: SpeechSessionSnapshot {
-            phase: SpeechSessionPhase::Listening,
+        speech.observe_session(neuromita::audio::controller::SpeechSessionObservation {
+            snapshot: SpeechSessionSnapshot {
+                phase: SpeechSessionPhase::Listening,
+                ..Default::default()
+            },
             ..Default::default()
-        }, ..Default::default() });
+        });
         assert!(!speech.observe_partial(Some(selection(8).into()), Some(partial.clone())));
         assert_eq!(speech.live_partial(Some(origin)), None);
         assert!(speech.observe_partial(Some(origin), Some(partial)));
         assert_eq!(speech.live_partial(Some(origin)), Some("text"));
         assert_eq!(speech.live_partial(Some(selection(8).into())), None);
-        speech.observe_session(neuromita::audio::controller::SpeechSessionObservation { snapshot: SpeechSessionSnapshot::default(), ..Default::default() });
-        assert_eq!(speech.live_partial(Some(origin)), None);
-        speech.observe_session(neuromita::audio::controller::SpeechSessionObservation { snapshot: SpeechSessionSnapshot {
-            phase: SpeechSessionPhase::Listening,
+        speech.observe_session(neuromita::audio::controller::SpeechSessionObservation {
+            snapshot: SpeechSessionSnapshot::default(),
             ..Default::default()
-        }, ..Default::default() });
+        });
+        assert_eq!(speech.live_partial(Some(origin)), None);
+        speech.observe_session(neuromita::audio::controller::SpeechSessionObservation {
+            snapshot: SpeechSessionSnapshot {
+                phase: SpeechSessionPhase::Listening,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
         assert_eq!(speech.live_partial(Some(origin)), None);
     }
 

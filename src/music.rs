@@ -196,7 +196,6 @@ pub struct BeatCacheStats {
 }
 
 impl BeatCache {
-
     /// Physical current-format entries, not a certificate of valid contents.
     pub fn stats(&self) -> io::Result<BeatCacheStats> {
         let entries = match fs::read_dir(&self.root) {
@@ -211,12 +210,29 @@ impl BeatCache {
                 return Err(io::Error::other("Beat cache inventory exceeds limit"));
             }
             let entry = entry?;
-            if !entry.file_type()?.is_file() { continue; }
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
             let name = entry.file_name();
-            let Some(digest) = name.to_str().and_then(|n| n.strip_prefix(&prefix)).and_then(|n| n.strip_suffix(".json")) else { continue; };
-            if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) { continue; }
+            let Some(digest) = name
+                .to_str()
+                .and_then(|n| n.strip_prefix(&prefix))
+                .and_then(|n| n.strip_suffix(".json"))
+            else {
+                continue;
+            };
+            if digest.len() != 64
+                || !digest
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            {
+                continue;
+            }
             stats.entries += 1;
-            stats.bytes = stats.bytes.checked_add(entry.metadata()?.len()).ok_or_else(|| io::Error::other("Beat cache size overflow"))?;
+            stats.bytes = stats
+                .bytes
+                .checked_add(entry.metadata()?.len())
+                .ok_or_else(|| io::Error::other("Beat cache size overflow"))?;
         }
         Ok(stats)
     }

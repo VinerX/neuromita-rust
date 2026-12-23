@@ -207,9 +207,7 @@ mod tests {
 
     #[test]
     fn lexical_dedup_updates_same_identity_and_preserves_priority() {
-        use super::super::{
-            CharacterMemories, MemoryChange, MemoryCommand, MemoryPriority,
-        };
+        use super::super::{CharacterMemories, MemoryChange, MemoryCommand, MemoryPriority};
         let id = MemoryId(uuid::Uuid::from_u128(42));
         let mut original = CharacterMemories::default();
         original

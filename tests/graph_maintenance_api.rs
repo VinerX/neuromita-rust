@@ -753,32 +753,76 @@ async fn live_configured_reindex_survives_sqlite_restart_and_default_backend_is_
 #[tokio::test]
 async fn presenter_and_static_graph_operations_share_extractor_and_version_fence() {
     let _single = APPLICATION.lock().await;
-    let app = ApplicationLifecycle::start(config().with_graph_extractor(Arc::new(ConfiguredExtractor { fail_on: None }))).await.unwrap();
+    let app = ApplicationLifecycle::start(
+        config().with_graph_extractor(Arc::new(ConfiguredExtractor { fail_on: None })),
+    )
+    .await
+    .unwrap();
     let memory = app.presenter().memory.clone();
     let review = app.presenter().graph.clone();
     assert!(memory.reindex_available().unwrap());
     assert!(review.reindex_available().unwrap());
     let owner = CharacterApi::get(CharacterId::Crazy).unwrap();
-    let added = owner.edit_memories(owner.memories().await.unwrap(), vec![MemoryCommand::Add {
-        priority: MemoryPriority::High,
-        content: "Mita likes tea".into(),
-    }]).await.unwrap();
+    let added = owner
+        .edit_memories(
+            owner.memories().await.unwrap(),
+            vec![MemoryCommand::Add {
+                priority: MemoryPriority::High,
+                content: "Mita likes tea".into(),
+            }],
+        )
+        .await
+        .unwrap();
     let id = added.snapshot.records()[0].id;
-    let stale = memory.preview_graph(CharacterId::Crazy, &[id], 0, GraphMaintenanceMode::Clear).await.unwrap();
+    let stale = memory
+        .preview_graph(CharacterId::Crazy, &[id], 0, GraphMaintenanceMode::Clear)
+        .await
+        .unwrap();
     let ticket = uuid::Uuid::new_v4();
-    review.preview(ticket, CharacterId::Crazy, id, GraphMaintenanceMode::Reindex).await.unwrap();
-    assert!(review.apply(uuid::Uuid::new_v4(), CharacterId::Crazy).await.is_err());
+    review
+        .preview(
+            ticket,
+            CharacterId::Crazy,
+            id,
+            GraphMaintenanceMode::Reindex,
+        )
+        .await
+        .unwrap();
+    assert!(
+        review
+            .apply(uuid::Uuid::new_v4(), CharacterId::Crazy)
+            .await
+            .is_err()
+    );
     review.apply(ticket, CharacterId::Crazy).await.unwrap();
     assert!(review.apply(ticket, CharacterId::Crazy).await.is_err());
-    assert_eq!(owner.memories().await.unwrap().extracted_relations().len(), 1);
+    assert_eq!(
+        owner.memories().await.unwrap().extracted_relations().len(),
+        1
+    );
     let stop = CancellationToken::new();
-    assert!(matches!(memory.apply_graph(CharacterId::Crazy, stale, true, &stop).await,
-        Err(GraphMaintenanceApiError::Maintenance(GraphMaintenanceError::Write(_)))));
-    let plan = GraphMaintenanceApi::preview(CharacterId::Crazy, &[id], 0, GraphMaintenanceMode::Clear).await.unwrap();
-    let result = memory.apply_graph(CharacterId::Crazy, plan, true, &stop).await.unwrap();
+    assert!(matches!(
+        memory
+            .apply_graph(CharacterId::Crazy, stale, true, &stop)
+            .await,
+        Err(GraphMaintenanceApiError::Maintenance(
+            GraphMaintenanceError::Write(_)
+        ))
+    ));
+    let plan =
+        GraphMaintenanceApi::preview(CharacterId::Crazy, &[id], 0, GraphMaintenanceMode::Clear)
+            .await
+            .unwrap();
+    let result = memory
+        .apply_graph(CharacterId::Crazy, plan, true, &stop)
+        .await
+        .unwrap();
     assert!(result.snapshot.extracted_relations().is_empty());
     assert_eq!(result.snapshot.records()[0].content, "Mita likes tea");
     app.shutdown().await.unwrap();
-    assert!(matches!(memory.reindex_available(), Err(GraphMaintenanceApiError::Unavailable)));
+    assert!(matches!(
+        memory.reindex_available(),
+        Err(GraphMaintenanceApiError::Unavailable)
+    ));
     assert!(review.reindex_available().is_err());
 }

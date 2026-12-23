@@ -10,8 +10,8 @@ use crate::{
 
 use super::GenerationError;
 
-pub use crate::generation_contract::ToolSettings;
 use crate::generation_contract::SkillLoadingMode;
+pub use crate::generation_contract::ToolSettings;
 
 #[derive(Clone, Copy)]
 pub(crate) struct ToolAvailability<'a> {
@@ -52,7 +52,10 @@ impl<'a> ToolAvailability<'a> {
             skill_runtime: runtime.filter(|runtime| {
                 runtime.executor == GameExecutor::Unity
                     && !(runtime.hardcore_scope.is_some()
-                        && runtime.world.get("exact_gameplay_context").is_some_and(Value::is_string))
+                        && runtime
+                            .world
+                            .get("exact_gameplay_context")
+                            .is_some_and(Value::is_string))
             }),
         }
     }
@@ -67,13 +70,17 @@ impl<'a> ToolAvailability<'a> {
     }
 
     pub(crate) fn supports(self, name: &str) -> bool {
-        if self.executor == GameExecutor::Novel { return false; }
+        if self.executor == GameExecutor::Novel {
+            return false;
+        }
         if name == "memory_search" && !self.allows_memory_search {
             return false;
         }
         if name == "load_skill" {
             return self.load_skill_enabled()
-                && self.skill_runtime.is_some_and(|runtime| !runtime.scene_skills().is_empty());
+                && self
+                    .skill_runtime
+                    .is_some_and(|runtime| !runtime.scene_skills().is_empty());
         }
         self.settings.supports(name)
     }
@@ -91,7 +98,9 @@ impl<'a> ToolAvailability<'a> {
         } else if on_demand {
             sections.push(scene.catalog());
         }
-        if let Some(mechanics) = crate::game_context::unity_prompt::scene_mechanics(&scene, on_demand, eager) {
+        if let Some(mechanics) =
+            crate::game_context::unity_prompt::scene_mechanics(&scene, on_demand, eager)
+        {
             sections.push(mechanics);
         }
         sections
@@ -126,7 +135,9 @@ pub(crate) fn response_schema(settings: ToolAvailability<'_>) -> Value {
             "type": "boolean",
             "description": "True only when this reply actually reveals your secret. Otherwise false, including intermediate tool calls."
         });
-        schema["required"].as_array_mut().expect("message schema required fields")
+        schema["required"]
+            .as_array_mut()
+            .expect("message schema required fields")
             .push(Value::String("secret_exposed".into()));
     }
     if settings.image_description {
@@ -144,12 +155,23 @@ pub(crate) fn response_schema(settings: ToolAvailability<'_>) -> Value {
     schema["properties"]["tool_call"]["properties"]["name"]["enum"] = Value::Array(names);
     if settings.executor == GameExecutor::Unity {
         let properties = schema["properties"]["segments"]["items"]["properties"]
-            .as_object_mut().expect("segment schema has properties");
+            .as_object_mut()
+            .expect("segment schema has properties");
         for name in [
-            "animations", "idle_animations", "commands", "movement_modes", "visual_effects",
-            "clothes", "music", "interactions", "face_params",
+            "animations",
+            "idle_animations",
+            "commands",
+            "movement_modes",
+            "visual_effects",
+            "clothes",
+            "music",
+            "interactions",
+            "face_params",
         ] {
-            properties.insert(name.into(), serde_json::json!({"type":"array","items":{"type":"string"}}));
+            properties.insert(
+                name.into(),
+                serde_json::json!({"type":"array","items":{"type":"string"}}),
+            );
         }
         for name in ["start_game", "end_game", "target"] {
             properties.insert(name.into(), serde_json::json!({"type":"string"}));
@@ -245,7 +267,9 @@ pub(crate) fn advertisement(settings: ToolAvailability<'_>) -> Option<String> {
                 "memory_search({query: string, limit?: 1..10}, character-scoped memories); ",
             ),
             "load_skill" => {
-                instructions.push_str("load_skill({id: string} or {ids: [string, string]}, live scene mechanics); ");
+                instructions.push_str(
+                    "load_skill({id: string} or {ids: [string, string]}, live scene mechanics); ",
+                );
             }
             _ => unreachable!("available_names only returns registered tools"),
         }
@@ -268,11 +292,19 @@ pub(crate) async fn execute(
         "load_skill" => {
             let ids = match (args.get("id"), args.get("ids"), args.len()) {
                 (Some(Value::String(id)), None, 1) => vec![id.as_str()],
-                (None, Some(Value::Array(ids)), 1) => ids.iter().map(Value::as_str)
-                    .collect::<Option<Vec<_>>>().ok_or_else(|| invalid("skill ids must be strings"))?,
+                (None, Some(Value::Array(ids)), 1) => ids
+                    .iter()
+                    .map(Value::as_str)
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| invalid("skill ids must be strings"))?,
                 _ => return Err(invalid("expected id or ids")),
             };
-            available.skill_runtime.expect("registered game catalog").scene_skills().load(&ids).map_err(invalid)
+            available
+                .skill_runtime
+                .expect("registered game catalog")
+                .scene_skills()
+                .load(&ids)
+                .map_err(invalid)
         }
         "web_search" | "web_reader" => super::web_tools::execute(&settings.web, name, args).await,
         "calculator" => {
@@ -306,13 +338,12 @@ fn memory_search(
     if query.trim().is_empty() || query.len() > 256 {
         return Err(invalid("query length must be 1-256 bytes"));
     }
-    let limit = args
-        .get("limit")
-        .map(Value::as_u64)
-        .unwrap_or(Some(10))
-        .filter(|limit| (1..=10).contains(limit))
-        .ok_or_else(|| invalid("limit must be an integer between 1 and 10"))?
-        as usize;
+    let limit =
+        args.get("limit")
+            .map(Value::as_u64)
+            .unwrap_or(Some(10))
+            .filter(|limit| (1..=10).contains(limit))
+            .ok_or_else(|| invalid("limit must be an integer between 1 and 10"))? as usize;
 
     let tokens = |text: &str| -> BTreeSet<String> {
         text.split(|ch: char| !ch.is_alphanumeric())
@@ -524,12 +555,18 @@ mod tests {
         };
         let settings: ToolSettings = serde_json::from_value(serde_json::json!({
             "enabled": true
-        })).unwrap();
+        }))
+        .unwrap();
         assert!(settings.memory_search);
         assert!(!settings.load_skill);
 
         let availability = |settings| {
-            ToolAvailability::for_turn(settings, CharacterId::Kind, GameExecutor::Unity, Some(&runtime))
+            ToolAvailability::for_turn(
+                settings,
+                CharacterId::Kind,
+                GameExecutor::Unity,
+                Some(&runtime),
+            )
         };
         let fallback = availability(&settings).skill_sections().join("\n");
         assert!(fallback.contains("Payload tv.power"));
@@ -537,11 +574,18 @@ mod tests {
         assert!(!fallback.contains("Payload piano.play"));
         assert!(!availability(&settings).supports("load_skill"));
 
-        let settings = ToolSettings { load_skill: true, ..settings.clone() };
+        let settings = ToolSettings {
+            load_skill: true,
+            ..settings.clone()
+        };
         assert!(availability(&settings).supports("load_skill"));
         assert!(response_schema(availability(&settings))["properties"]["tool_call"]["properties"]["name"]["enum"]
             .as_array().unwrap().iter().any(|name| name == "load_skill"));
-        assert!(native_definitions(availability(&settings)).iter().any(|spec| spec["name"] == "load_skill"));
+        assert!(
+            native_definitions(availability(&settings))
+                .iter()
+                .any(|spec| spec["name"] == "load_skill")
+        );
         let on_demand = availability(&settings).skill_sections().join("\n");
         assert!(on_demand.starts_with("[SKILLS]"));
         assert!(!on_demand.contains("Payload tv.power"));
@@ -561,17 +605,24 @@ mod tests {
         assert!(eager.starts_with("[LOADED SKILLS]"));
         assert!(!eager.contains("Payload piano.play"));
         assert_eq!(eager.matches("Payload tv.power").count(), 1);
-        assert!(ToolAvailability::for_settings(&settings).skill_sections().is_empty());
+        assert!(
+            ToolAvailability::for_settings(&settings)
+                .skill_sections()
+                .is_empty()
+        );
     }
 
     #[test]
     fn memory_search_defaults_to_ten_active_results_and_respects_explicit_limits() {
         let mut records: Vec<MemoryRecord> = (0..12)
-            .map(|i| serde_json::from_value(serde_json::json!({
-                "id": format!("00000000-0000-0000-0000-{i:012}"),
-                "priority": "high",
-                "content": format!("Cherry tea {i}"),
-            })).unwrap())
+            .map(|i| {
+                serde_json::from_value(serde_json::json!({
+                    "id": format!("00000000-0000-0000-0000-{i:012}"),
+                    "priority": "high",
+                    "content": format!("Cherry tea {i}"),
+                }))
+                .unwrap()
+            })
             .collect();
         records[0].state = MemoryState::Deleted;
         records[1].state = MemoryState::Forgotten;
@@ -598,13 +649,27 @@ mod tests {
             ..Default::default()
         };
         let check = |settings: &ToolSettings, actor, runtime: &GameRuntimeContext, expected| {
-            let tools = ToolAvailability::for_turn(settings, actor, runtime.executor, Some(runtime));
+            let tools =
+                ToolAvailability::for_turn(settings, actor, runtime.executor, Some(runtime));
             assert_eq!(tools.supports("memory_search"), expected);
-            assert_eq!(native_definitions(tools).iter().any(|d| d["name"] == "memory_search"), expected);
-            assert_eq!(advertisement(tools).is_some_and(|s| s.contains("memory_search")), expected);
+            assert_eq!(
+                native_definitions(tools)
+                    .iter()
+                    .any(|d| d["name"] == "memory_search"),
+                expected
+            );
+            assert_eq!(
+                advertisement(tools).is_some_and(|s| s.contains("memory_search")),
+                expected
+            );
             let schema = response_schema(tools);
             let names = &schema["properties"]["tool_call"]["properties"]["name"]["enum"];
-            assert_eq!(names.as_array().is_some_and(|v| v.iter().any(|n| n == "memory_search")), expected);
+            assert_eq!(
+                names
+                    .as_array()
+                    .is_some_and(|v| v.iter().any(|n| n == "memory_search")),
+                expected
+            );
         };
         check(&settings, CharacterId::Kind, &runtime, true);
         check(&settings, CharacterId::GameMaster, &runtime, false);
@@ -628,7 +693,8 @@ mod tests {
     fn enabled_tool_policy_advertises_only_enabled_names() {
         let mut settings = ToolSettings::default();
         assert_eq!(
-            response_schema(ToolAvailability::for_settings(&settings))["properties"]["tool_call"]["properties"]["name"]["enum"],
+            response_schema(ToolAvailability::for_settings(&settings))["properties"]["tool_call"]["properties"]
+                ["name"]["enum"],
             serde_json::json!(["reminder"])
         );
         settings.enabled = true;
@@ -638,7 +704,11 @@ mod tests {
             schema["properties"]["tool_call"]["properties"]["name"]["enum"],
             serde_json::json!(["reminder", "calculator", "memory_search"])
         );
-        assert!(advertisement(ToolAvailability::for_settings(&settings)).unwrap().contains("calculator"));
+        assert!(
+            advertisement(ToolAvailability::for_settings(&settings))
+                .unwrap()
+                .contains("calculator")
+        );
         assert!(settings.supports("calculator"));
         assert!(!settings.supports("web_reader"));
     }
@@ -658,7 +728,11 @@ mod tests {
         settings.validate().unwrap();
         assert!(settings.supports("web_search"));
         assert!(settings.supports("web_reader"));
-        assert!(advertisement(ToolAvailability::for_settings(&settings)).unwrap().contains("web_search"));
+        assert!(
+            advertisement(ToolAvailability::for_settings(&settings))
+                .unwrap()
+                .contains("web_search")
+        );
         assert!(
             native_definitions(ToolAvailability::for_settings(&settings))
                 .iter()

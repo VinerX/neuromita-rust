@@ -1,17 +1,27 @@
 //! Rune-native document projection; no file reading or log admission policy.
-use rune_kit::AnsiLog;
 use super::features::logs::{MAX_LINES, Projection};
+use rune_kit::AnsiLog;
 
-pub(super) struct LogDocument { log: AnsiLog }
+pub(super) struct LogDocument {
+    log: AnsiLog,
+}
 
 impl Default for LogDocument {
-    fn default() -> Self { Self { log: AnsiLog::with_max_lines(MAX_LINES).overwrite_cr(false) } }
+    fn default() -> Self {
+        Self {
+            log: AnsiLog::with_max_lines(MAX_LINES).overwrite_cr(false),
+        }
+    }
 }
 
 impl LogDocument {
-    pub fn view(&self) -> &AnsiLog { &self.log }
+    pub fn view(&self) -> &AnsiLog {
+        &self.log
+    }
 
-    pub fn reset(&mut self) { reset_document(&mut self.log); }
+    pub fn reset(&mut self) {
+        reset_document(&mut self.log);
+    }
 
     pub fn apply(&mut self, change: Projection<'_>) {
         match change {
@@ -51,30 +61,49 @@ fn severity(line: &str) -> Option<&'static str> {
 
 fn append(log: &mut AnsiLog, line: &str) {
     let style = severity(line);
-    if let Some(code) = style { log.push(code); }
+    if let Some(code) = style {
+        log.push(code);
+    }
     // Native log records are plain text; never interpret embedded terminal controls.
     if line.chars().any(|ch| ch.is_control() && ch != '\t') {
-        let safe: String = line.chars().map(|ch| if ch.is_control() && ch != '\t' { '\u{fffd}' } else { ch }).collect();
+        let safe: String = line
+            .chars()
+            .map(|ch| {
+                if ch.is_control() && ch != '\t' {
+                    '\u{fffd}'
+                } else {
+                    ch
+                }
+            })
+            .collect();
         log.push(&safe);
     } else {
         log.push(line);
     }
-    if style.is_some() { log.reset_style(); }
+    if style.is_some() {
+        log.reset_style();
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::features::logs::{LogDelta, Logs, MAX_BYTES};
     use super::*;
     use rune_kit::AnsiColor;
-    use super::super::features::logs::{Logs, LogDelta, MAX_BYTES};
 
     #[derive(Default)]
-    struct Fixture { model: Logs, document: LogDocument }
+    struct Fixture {
+        model: Logs,
+        document: LogDocument,
+    }
     impl Fixture {
         fn observe(&mut self, result: Result<LogDelta, String>) -> bool {
-            self.model.observe(result, |change| self.document.apply(change))
+            self.model
+                .observe(result, |change| self.document.apply(change))
         }
-        fn copy_text(&self) -> String { self.model.copy_text() }
+        fn copy_text(&self) -> String {
+            self.model.copy_text()
+        }
     }
 
     #[test]
@@ -83,7 +112,15 @@ mod tests {
         let text = "2026-12-01T21:00:00Z  WARN native: fixture\n  continuation ERROR text\nINFO event\nplain WARN string\nERROR failed";
         assert!(ui.observe(Ok(LogDelta::fixture(true, text))));
         assert_eq!(ui.copy_text(), text);
-        let style = |ui: &Fixture, i| ui.document.view().line(i).unwrap().runs().first().and_then(|r| r.style.fg);
+        let style = |ui: &Fixture, i| {
+            ui.document
+                .view()
+                .line(i)
+                .unwrap()
+                .runs()
+                .first()
+                .and_then(|r| r.style.fg)
+        };
         assert_eq!(style(&ui, 0), Some(AnsiColor::Indexed(3)));
         assert_eq!(style(&ui, 1), None);
         assert_eq!(style(&ui, 2), Some(AnsiColor::Indexed(2)));
@@ -96,7 +133,10 @@ mod tests {
         assert_eq!(ui.model.epoch(), epoch);
         assert_eq!(ui.document.view().line(4), Some(&old));
         assert_eq!(style(&ui, 5), Some(AnsiColor::Indexed(8)));
-        let added = (0..499).map(|i| format!("INFO {i}")).collect::<Vec<_>>().join("\n");
+        let added = (0..499)
+            .map(|i| format!("INFO {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
         ui.observe(Ok(LogDelta::fixture(false, &added)));
         assert_eq!(ui.document.view().line_count(), MAX_LINES);
         assert_eq!(ui.document.view().line(0).unwrap().seq(), 5);
@@ -115,7 +155,9 @@ mod tests {
     fn log_projection_evicts_by_bytes_without_rekeying_survivors() {
         let mut ui = Fixture::default();
         let line = "x".repeat(8000);
-        for _ in 0..10 { ui.observe(Ok(LogDelta::fixture(false, &line))); }
+        for _ in 0..10 {
+            ui.observe(Ok(LogDelta::fixture(false, &line)));
+        }
         assert!(ui.model.raw_bytes() <= MAX_BYTES);
         assert_eq!(ui.document.view().line_count(), 8);
         assert_eq!(ui.document.view().line(0).unwrap().seq(), 2);

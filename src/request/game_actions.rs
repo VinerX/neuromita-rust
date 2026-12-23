@@ -1,7 +1,9 @@
 use super::{ChatApiState, RequestHandle, RequestSource, SubmitError};
 use crate::{
     character::{CharacterError, CharacterRegistry},
-    games::{GameError, GameExpectation, GameKey, GamePolicy, GamePosition, GameReceipt, UserGameCommand},
+    games::{
+        GameError, GameExpectation, GameKey, GamePolicy, GamePosition, GameReceipt, UserGameCommand,
+    },
     identity::CharacterId,
 };
 use std::sync::Arc;
@@ -69,7 +71,8 @@ impl GameActions {
         expected: GamePosition,
         command: UserGameCommand,
     ) -> Result<GameOutcome, GameError> {
-        self.command_with_expectation(character, command, GameExpectation::Position(expected)).await
+        self.command_with_expectation(character, command, GameExpectation::Position(expected))
+            .await
     }
 
     async fn command_with_expectation(

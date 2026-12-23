@@ -23,7 +23,12 @@ impl PrivateModels<'_> {
         self.models.embedding_provider()
     }
 
-    pub(super) fn reranker(&self) -> Option<(&dyn super::reranking::RerankProvider, super::reranking::RerankPolicy)> {
+    pub(super) fn reranker(
+        &self,
+    ) -> Option<(
+        &dyn super::reranking::RerankProvider,
+        super::reranking::RerankPolicy,
+    )> {
         self.models.reranker()
     }
 }
@@ -59,7 +64,10 @@ impl KnowledgeRuntime {
         })
     }
 
-    pub(crate) fn pending(selection: NativeKnowledgeSelection, authority: Arc<DispatchAuthority>) -> Self {
+    pub(crate) fn pending(
+        selection: NativeKnowledgeSelection,
+        authority: Arc<DispatchAuthority>,
+    ) -> Self {
         Self {
             state: RwLock::new(KnowledgeRuntimeState {
                 current: None,
@@ -125,7 +133,10 @@ impl KnowledgeRuntime {
 
     /// Only a live native selection owns an indexed local worker. An injected
     /// provider (including a remote adapter) never qualifies by model name.
-    pub(super) async fn private_models(&self, waiting: impl FnOnce()) -> Result<Option<PrivateModels<'_>>, EmbeddingError> {
+    pub(super) async fn private_models(
+        &self,
+        waiting: impl FnOnce(),
+    ) -> Result<Option<PrivateModels<'_>>, EmbeddingError> {
         let state = match self.state.try_read() {
             Ok(state) => state,
             Err(_) => {
@@ -143,7 +154,12 @@ impl KnowledgeRuntime {
         };
         let fusion = *fusion;
         let models = RwLockReadGuard::map(state, |state| {
-            match &state.current.as_ref().expect("pinned native selection").mode {
+            match &state
+                .current
+                .as_ref()
+                .expect("pinned native selection")
+                .mode
+            {
                 super::KnowledgeMode::Semantic { retriever, .. } => retriever.as_ref(),
                 super::KnowledgeMode::Lexical => unreachable!("pinned native selection"),
             }
@@ -166,12 +182,17 @@ impl KnowledgeRuntime {
         self.failure_view.borrow().clone()
     }
 
-    pub(crate) fn observe_native_failure(&self) -> watch::Receiver<Option<(NativeKnowledgeSelection, String)>> {
+    pub(crate) fn observe_native_failure(
+        &self,
+    ) -> watch::Receiver<Option<(NativeKnowledgeSelection, String)>> {
         self.failure_view.subscribe()
     }
 
     pub(crate) async fn transition(&self) -> KnowledgeTransition<'_> {
-        KnowledgeTransition { owner: self, state: self.state.write().await }
+        KnowledgeTransition {
+            owner: self,
+            state: self.state.write().await,
+        }
     }
 
     pub(crate) fn bind(
@@ -193,16 +214,25 @@ pub(crate) struct KnowledgeTransition<'a> {
 }
 impl std::ops::Deref for KnowledgeTransition<'_> {
     type Target = KnowledgeRuntimeState;
-    fn deref(&self) -> &Self::Target { &self.state }
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
 }
 impl std::ops::DerefMut for KnowledgeTransition<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.state }
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.state
+    }
 }
 impl Drop for KnowledgeTransition<'_> {
     fn drop(&mut self) {
         let next = self.state.selection.clone().zip(self.state.failure.clone());
         self.owner.failure_view.send_if_modified(|old| {
-            if *old == next { false } else { *old = next; true }
+            if *old == next {
+                false
+            } else {
+                *old = next;
+                true
+            }
         });
     }
 }
@@ -215,18 +245,25 @@ mod tests {
     async fn cold_start_holds_only_retrieval_and_publishes_failure_without_fallback() {
         use crate::{knowledge::retrieval_fusion::FusionMode, settings::InstalledWorkerReference};
         let selected = NativeKnowledgeSelection {
-            embedding: InstalledWorkerReference { model_id: "missing".into(), package_id: "semantic".into() },
+            embedding: InstalledWorkerReference {
+                model_id: "missing".into(),
+                package_id: "semantic".into(),
+            },
             cache_entries: 128,
             fusion: FusionMode::VectorOnly,
             reranker: None,
         };
-        let runtime = Arc::new(KnowledgeRuntime::pending(selected.clone(),
-            Arc::new(|_, _| Box::pin(async { Err(EmbeddingError::StaleKnowledge) }))));
+        let runtime = Arc::new(KnowledgeRuntime::pending(
+            selected.clone(),
+            Arc::new(|_, _| Box::pin(async { Err(EmbeddingError::StaleKnowledge) })),
+        ));
         let (release, wait) = tokio::sync::oneshot::channel();
-        let worker = runtime.start_loading(async {
-            wait.await.unwrap();
-            Err(EmbeddingError::Configuration("cold failure".into()))
-        }).await;
+        let worker = runtime
+            .start_loading(async {
+                wait.await.unwrap();
+                Err(EmbeddingError::Configuration("cold failure".into()))
+            })
+            .await;
         assert!(runtime.native_failure().is_none());
         assert!(runtime.try_read().is_none());
         let readers = runtime.clone();
@@ -234,9 +271,15 @@ mod tests {
         let private = runtime.clone();
         let (waiting, started) = tokio::sync::oneshot::channel();
         let private_read = tokio::spawn(async move {
-            private.private_models(|| waiting.send(()).unwrap()).await.is_err()
+            private
+                .private_models(|| waiting.send(()).unwrap())
+                .await
+                .is_err()
         });
-        tokio::time::timeout(std::time::Duration::from_secs(2), started).await.unwrap().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), started)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(!read.is_finished() && !private_read.is_finished());
         release.send(()).unwrap();
         worker.await.unwrap();
@@ -249,7 +292,13 @@ mod tests {
     #[tokio::test]
     async fn private_models_skip_wait_notification_when_ready() {
         let runtime = KnowledgeRuntime::for_test(Arc::new(KnowledgeRetrieval::lexical()));
-        assert!(runtime.private_models(|| panic!("no model load")).await.unwrap().is_none());
+        assert!(
+            runtime
+                .private_models(|| panic!("no model load"))
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]

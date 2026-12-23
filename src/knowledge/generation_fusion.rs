@@ -19,8 +19,8 @@ use super::{
     },
     history_window::HistoryWindow,
     memory_context::{
-        priority_rank, render_memory_islands, render_ranked_memory_context_scoped,
-        RelationSelection, tokens,
+        RelationSelection, priority_rank, render_memory_islands,
+        render_ranked_memory_context_scoped, tokens,
     },
     retrieval_fusion::{
         FusedHit, FusionConfig, FusionError, FusionMode, RetrievalBucket, RetrievalHit,
@@ -48,7 +48,9 @@ pub enum GenerationFusionError {
     Fts(#[from] ScopedFtsError),
 }
 
-pub(super) fn active_retrieval_facts(memories: &[MemoryRecord]) -> impl Iterator<Item = &MemoryRecord> {
+pub(super) fn active_retrieval_facts(
+    memories: &[MemoryRecord],
+) -> impl Iterator<Item = &MemoryRecord> {
     memories.iter().filter(|record| {
         record.state == MemoryState::Active
             && matches!(record.kind, MemoryKind::Fact | MemoryKind::RagOnly)
@@ -65,7 +67,9 @@ fn keyword_generation_facts<'a>(
     let names = super::memory_names::MemoryNames::from_query(query);
     let mut ranked = active_retrieval_facts(memories)
         .filter_map(|record| {
-            let overlap = tokens(&names.document(&record.content, &record.entities)).intersection(&terms).count();
+            let overlap = tokens(&names.document(&record.content, &record.entities))
+                .intersection(&terms)
+                .count();
             (overlap > 0).then_some((record, overlap))
         })
         .collect::<Vec<_>>();
@@ -129,12 +133,17 @@ pub(crate) async fn select_private_generation(
     use crate::settings::HistoryGenerationMode;
 
     let empty_archive = window.archived_count() == 0;
-    if empty_archive { trace.outcome = Selection::EmptyArchive; }
-    if tokens(query).is_empty() || (empty_archive
-        && context.memory_relations.is_empty()
-        && active_retrieval_facts(&context.memories).next().is_none())
+    if empty_archive {
+        trace.outcome = Selection::EmptyArchive;
+    }
+    if tokens(query).is_empty()
+        || (empty_archive
+            && context.memory_relations.is_empty()
+            && active_retrieval_facts(&context.memories).next().is_none())
     {
-        if !empty_archive { trace.outcome = Selection::EmptyQuery; }
+        if !empty_archive {
+            trace.outcome = Selection::EmptyQuery;
+        }
         return Ok(RenderedSelection {
             reservation: Default::default(),
             text: render_memory_islands(&context.memory_islands),
@@ -159,7 +168,14 @@ pub(crate) async fn select_private_generation(
     };
     let combined = match policy.mode {
         HistoryGenerationMode::Vector | HistoryGenerationMode::Fusion => {
-            private_vectors::select(trace, progress, runtime, retrieval, policy.mode == HistoryGenerationMode::Fusion).await?
+            private_vectors::select(
+                trace,
+                progress,
+                runtime,
+                retrieval,
+                policy.mode == HistoryGenerationMode::Fusion,
+            )
+            .await?
         }
         HistoryGenerationMode::Keyword | HistoryGenerationMode::Fts => {
             let hits = private_lexical(trace, retrieval, policy.mode)?;
@@ -177,11 +193,18 @@ fn private_lexical(
     mode: crate::settings::HistoryGenerationMode,
 ) -> Result<Vec<FusedHit>, GenerationFusionError> {
     use crate::settings::HistoryGenerationMode;
-    let GenerationRetrieval { character, view, window, query, bounds, memories, .. } = retrieval;
+    let GenerationRetrieval {
+        character,
+        view,
+        window,
+        query,
+        bounds,
+        memories,
+        ..
+    } = retrieval;
     if mode == HistoryGenerationMode::Fts
         && (window.archived_count() > super::scoped_fts::MAX_SCOPED_FTS_ROWS
-            || active_retrieval_facts(memories).count()
-                > super::scoped_fts::MAX_SCOPED_FTS_ROWS)
+            || active_retrieval_facts(memories).count() > super::scoped_fts::MAX_SCOPED_FTS_ROWS)
     {
         trace.outcome = Selection::Capacity;
         return Ok(Vec::new());
@@ -250,10 +273,14 @@ fn lexical_candidates(
         RetrievalMethod::Fts => {
             let scoped = active_retrieval_facts(memories).collect::<Vec<_>>();
             let names = super::memory_names::MemoryNames::from_query(query);
-            let indexed = scoped.iter().map(|record| {
-                names.document(&record.content, &record.entities)
-            }).collect::<Vec<_>>();
-            let content = indexed.iter().map(|doc| doc.as_ref()).collect::<Vec<&str>>();
+            let indexed = scoped
+                .iter()
+                .map(|record| names.document(&record.content, &record.entities))
+                .collect::<Vec<_>>();
+            let content = indexed
+                .iter()
+                .map(|doc| doc.as_ref())
+                .collect::<Vec<&str>>();
             rank_scoped_fts(query, &content)?
                 .into_iter()
                 .map(|(index, score)| {
@@ -347,7 +374,9 @@ pub(crate) async fn select_semantic_generation(
         return Err(GenerationFusionError::StaleSelection);
     }
     history_retrieval::validate(character, view, query, config)?;
-    if !crate::settings::HistoryGenerationSettings::valid_limit(config.limit) || config.max_content_chars > 1200 {
+    if !crate::settings::HistoryGenerationSettings::valid_limit(config.limit)
+        || config.max_content_chars > 1200
+    {
         return Err(GenerationFusionError::InvalidEvidence);
     }
     let facts = active_retrieval_facts(memories).collect::<Vec<_>>();
@@ -365,19 +394,31 @@ pub(crate) async fn select_semantic_generation(
         .map(|record| (*record).clone())
         .collect::<Vec<_>>();
     let (space, memory_scores, history_scores, cost) = retriever
-        .score_joint_generation(character, &admitted, &messages, query, turn,
-            &mut super::history_selection::RetrievalMonitor { timing: &mut trace.timing, progress })
+        .score_joint_generation(
+            character,
+            &admitted,
+            &messages,
+            query,
+            turn,
+            &mut super::history_selection::RetrievalMonitor {
+                timing: &mut trace.timing,
+                progress,
+            },
+        )
         .await?;
-    let mut combined = vector_candidates(retrieval, VectorCandidates {
-        admitted: &admitted,
-        messages: &messages,
-        memory_scores,
-        history_scores,
-        memory_mode,
-        history_fusion,
-        minimum_cosine: None,
-        limit: config.limit.max(retriever.rerank_candidate_limit()),
-    })?;
+    let mut combined = vector_candidates(
+        retrieval,
+        VectorCandidates {
+            admitted: &admitted,
+            messages: &messages,
+            memory_scores,
+            history_scores,
+            memory_mode,
+            history_fusion,
+            minimum_cosine: None,
+            limit: config.limit.max(retriever.rerank_candidate_limit()),
+        },
+    )?;
     trace.native_vectors = true;
     trace.capture(&combined);
     let count = combined.len().min(retriever.rerank_candidate_limit());
@@ -409,10 +450,21 @@ fn vector_candidates(
     retrieval: GenerationRetrieval<'_>,
     candidates: VectorCandidates<'_>,
 ) -> Result<Vec<FusedHit>, GenerationFusionError> {
-    let GenerationRetrieval { character, view, query, .. } = retrieval;
+    let GenerationRetrieval {
+        character,
+        view,
+        query,
+        ..
+    } = retrieval;
     let VectorCandidates {
-        admitted, messages, memory_scores, history_scores, memory_mode,
-        history_fusion, minimum_cosine, limit,
+        admitted,
+        messages,
+        memory_scores,
+        history_scores,
+        memory_mode,
+        history_fusion,
+        minimum_cosine,
+        limit,
     } = candidates;
     let mut ranked_facts = admitted.iter().zip(memory_scores).collect::<Vec<_>>();
     ranked_facts.sort_by(|(a, a_score), (b, b_score)| {
@@ -547,7 +599,10 @@ fn render_generation_selection(
     if view.character() != character || !window.matches(view) {
         return Err(GenerationFusionError::StaleSelection);
     }
-    if selected.len() > config.limit || !crate::settings::HistoryGenerationSettings::valid_limit(config.limit) || config.max_content_chars > 1200 {
+    if selected.len() > config.limit
+        || !crate::settings::HistoryGenerationSettings::valid_limit(config.limit)
+        || config.max_content_chars > 1200
+    {
         return Err(GenerationFusionError::InvalidEvidence);
     }
     let mut links = RelationSelection::new(relations, query);
@@ -580,7 +635,8 @@ fn render_generation_selection(
             _ => return Err(GenerationFusionError::InvalidEvidence),
         }
     }
-    let (memory_text, rendered_ids) = render_ranked_memory_context_scoped(chosen_memory.into_iter(), false);
+    let (memory_text, rendered_ids) =
+        render_ranked_memory_context_scoped(chosen_memory.into_iter(), false);
     let (space, cost) = match semantic {
         Some((space, cost)) => (Some(space), Some(cost)),
         None => (None, None),
@@ -605,8 +661,11 @@ fn render_generation_selection(
         config.limit,
         config.max_content_chars,
     )?;
-    if let Some(trace) = trace { trace.finish(&rendered_ids); }
-    let reservation = super::memory_context::MemoryReservation::new(rendered_ids, memory_text.as_deref());
+    if let Some(trace) = trace {
+        trace.finish(&rendered_ids);
+    }
+    let reservation =
+        super::memory_context::MemoryReservation::new(rendered_ids, memory_text.as_deref());
     let sections = [
         render_memory_islands(islands),
         memory_text,

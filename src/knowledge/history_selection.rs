@@ -203,7 +203,9 @@ impl HistorySelection {
     }
 
     pub(super) fn append_retained(&mut self, hits: &[FusedHit]) {
-        if hits.is_empty() { return; }
+        if hits.is_empty() {
+            return;
+        }
         let mut fresh = std::mem::take(&mut self.candidates);
         self.capture(hits);
         for row in &mut self.candidates {

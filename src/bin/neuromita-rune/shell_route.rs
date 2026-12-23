@@ -45,17 +45,29 @@ impl Page {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum NavigationGroup { Application, Resources }
+pub(super) enum NavigationGroup {
+    Application,
+    Resources,
+}
 
-pub(super) fn validate_page_registration(registered: &[Page], required: &[Page]) -> Result<(), String> {
+pub(super) fn validate_page_registration(
+    registered: &[Page],
+    required: &[Page],
+) -> Result<(), String> {
     for (index, current) in registered.iter().enumerate() {
-        if registered[..index].iter().any(|other| other == current || other.key() == current.key()) {
+        if registered[..index]
+            .iter()
+            .any(|other| other == current || other.key() == current.key())
+        {
             return Err(format!("duplicate page registration: {}", current.key()));
         }
     }
     for page in required {
         if !registered.contains(page) {
-            return Err(format!("missing required page registration: {}", page.key()));
+            return Err(format!(
+                "missing required page registration: {}",
+                page.key()
+            ));
         }
     }
     Ok(())
@@ -78,10 +90,15 @@ pub(super) enum Mount {
 }
 impl Mount {
     pub(super) fn project(page: Page, tab: Tab, consent: bool, guide: bool) -> Self {
-        if consent { Self::Consent }
-        else if guide { Self::Guide }
-        else if page == Page::Settings { Self::Settings(tab) }
-        else { Self::Page(page) }
+        if consent {
+            Self::Consent
+        } else if guide {
+            Self::Guide
+        } else if page == Page::Settings {
+            Self::Settings(tab)
+        } else {
+            Self::Page(page)
+        }
     }
 
     pub(super) fn page(self) -> Option<Page> {
@@ -93,11 +110,17 @@ impl Mount {
     }
 
     pub(super) fn settings(self) -> Option<Tab> {
-        match self { Self::Settings(tab) => Some(tab), _ => None }
+        match self {
+            Self::Settings(tab) => Some(tab),
+            _ => None,
+        }
     }
 
     pub(super) fn transition(self, next: Self) -> Option<Transition> {
-        (self != next).then_some(Transition { leaving: self, entering: next })
+        (self != next).then_some(Transition {
+            leaving: self,
+            entering: next,
+        })
     }
 }
 
@@ -116,10 +139,15 @@ pub(super) struct MountLease {
 
 impl MountLease {
     pub(super) fn capture(actual: Mount, expected: Mount, epoch: u64) -> Option<Self> {
-        (actual == expected).then_some(Self { mount: actual, epoch })
+        (actual == expected).then_some(Self {
+            mount: actual,
+            epoch,
+        })
     }
 
-    pub(super) fn epoch(self) -> u64 { self.epoch }
+    pub(super) fn epoch(self) -> u64 {
+        self.epoch
+    }
 
     pub(super) fn admits(self, actual: Mount, epoch: u64) -> bool {
         self.mount == actual && self.epoch == epoch
@@ -136,10 +164,28 @@ pub(super) struct SectionLease {
     pub open: bool,
 }
 impl SectionLease {
-    pub(super) fn new(mount: MountLease, key: &'static str, default_open: bool, generation: u64, open: bool) -> Self {
-        Self { mount, key, default_open, generation, open }
+    pub(super) fn new(
+        mount: MountLease,
+        key: &'static str,
+        default_open: bool,
+        generation: u64,
+        open: bool,
+    ) -> Self {
+        Self {
+            mount,
+            key,
+            default_open,
+            generation,
+            open,
+        }
     }
-    pub(super) fn admits(self, actual: Mount, navigation: u64, generation: u64, open: bool) -> bool {
+    pub(super) fn admits(
+        self,
+        actual: Mount,
+        navigation: u64,
+        generation: u64,
+        open: bool,
+    ) -> bool {
         self.mount.admits(actual, navigation) && self.generation == generation && self.open == open
     }
 }

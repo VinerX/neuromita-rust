@@ -131,7 +131,10 @@ impl InstallationOwner {
         self.inventory_revision.subscribe()
     }
 
-    pub(super) fn inventory_changed(&self) { self.inventory_revision.send_modify(|revision| *revision = revision.wrapping_add(1)); }
+    pub(super) fn inventory_changed(&self) {
+        self.inventory_revision
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
 
     pub fn current(&self) -> Option<InstallationStatus> {
         self.updates.borrow().clone()

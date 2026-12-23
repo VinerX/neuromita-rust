@@ -2,24 +2,33 @@
 #![allow(dead_code)]
 #[path = "../src/bin/neuromita-rune/features/chat/disclosure.rs"]
 mod disclosure;
-use disclosure::{Disclosure, InspectorView, InspectorTab, RosterMenu};
+use disclosure::{Disclosure, InspectorTab, InspectorView, RosterMenu};
 use neuromita::{character::CharacterId, presentation::ChatRoster};
 
 #[test]
 fn inspector_rejects_close_open_and_tab_aba() {
     let mut model = Disclosure::<InspectorView>::default();
     let initial = model.publication();
-    let debug = InspectorView { open: true, tab: InspectorTab::Debug };
+    let debug = InspectorView {
+        open: true,
+        tab: InspectorTab::Debug,
+    };
     assert!(model.set(debug));
     let first = model.publication();
     assert!(!model.admits(initial));
     assert!(!model.set(debug));
     assert!(model.admits(first));
-    model.set(InspectorView { open: false, ..debug });
+    model.set(InspectorView {
+        open: false,
+        ..debug
+    });
     model.set(debug);
     assert!(!model.admits(first));
     let second = model.publication();
-    model.set(InspectorView { tab: InspectorTab::Session, ..debug });
+    model.set(InspectorView {
+        tab: InspectorTab::Session,
+        ..debug
+    });
     model.set(debug);
     assert!(!model.admits(second));
     assert!(model.admits(model.publication()));
@@ -51,7 +60,10 @@ fn roster_rejects_stale_membership_and_finish_preserves_newer_draft() {
     assert!(model.open());
     assert!(!model.toggle_member(model.publication(), CharacterId::Crazy, true));
     assert!(model.toggle_member(model.publication(), CharacterId::Cappie, false));
-    assert_eq!(model.finish(model.publication(), CharacterId::Crazy), Some(ChatRoster::new([CharacterId::Crazy, CharacterId::Cappie]).unwrap()));
+    assert_eq!(
+        model.finish(model.publication(), CharacterId::Crazy),
+        Some(ChatRoster::new([CharacterId::Crazy, CharacterId::Cappie]).unwrap())
+    );
     assert!(!model.open());
     assert!(model.draft().is_none());
 }
@@ -73,5 +85,8 @@ fn roster_reopen_and_mode_changes_retire_old_actions() {
     assert!(!model.begin(closed, single));
     assert!(model.begin(model.publication(), single));
     assert_eq!(model.finish(old_group, CharacterId::Crazy), None);
-    assert_eq!(model.select(model.publication(), CharacterId::Kind), Some(ChatRoster::single(CharacterId::Kind)));
+    assert_eq!(
+        model.select(model.publication(), CharacterId::Kind),
+        Some(ChatRoster::single(CharacterId::Kind))
+    );
 }

@@ -88,13 +88,16 @@ fn embed_windows_icon(root: &std::path::Path, output: &std::path::Path) {
     println!("cargo:rerun-if-changed={}", icon.display());
     let source = output.join("neuromita-icon.rc");
     let resource = output.join("neuromita-icon.res");
-    let icon_path = icon.to_str().expect("Unicode Windows icon path").replace('\\', "/");
+    let icon_path = icon
+        .to_str()
+        .expect("Unicode Windows icon path")
+        .replace('\\', "/");
     std::fs::write(&source, format!("1 ICON \"{icon_path}\"\n"))
         .expect("write Windows icon resource script");
 
     let target = std::env::var("TARGET").expect("Cargo target");
-    let mut compiler = find_msvc_tools::find(&target, "rc.exe")
-        .expect("Windows SDK resource compiler (rc.exe)");
+    let mut compiler =
+        find_msvc_tools::find(&target, "rc.exe").expect("Windows SDK resource compiler (rc.exe)");
     let status = compiler
         .arg("/nologo")
         .arg("/fo")
@@ -102,7 +105,10 @@ fn embed_windows_icon(root: &std::path::Path, output: &std::path::Path) {
         .arg(&source)
         .status()
         .expect("run Windows resource compiler");
-    assert!(status.success(), "compile NeuroMita icon resource: {status}");
+    assert!(
+        status.success(),
+        "compile NeuroMita icon resource: {status}"
+    );
     println!("cargo:rustc-link-arg-bin=neuromita={}", resource.display());
 }
 

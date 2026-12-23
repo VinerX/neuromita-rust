@@ -39,8 +39,13 @@ impl GlobalUi {
 }
 
 impl State {
-    pub(in crate::desktop) fn global_access(&self) -> Option<(neuromita::timeline::selection::TimelineSelection, bool)> {
-        self.chat().conversation().snapshot().map(|view| (view.selection, view.read_only))
+    pub(in crate::desktop) fn global_access(
+        &self,
+    ) -> Option<(neuromita::timeline::selection::TimelineSelection, bool)> {
+        self.chat()
+            .conversation()
+            .snapshot()
+            .map(|view| (view.selection, view.read_only))
     }
 }
 

@@ -114,9 +114,11 @@ pub(super) fn sections(
     }
     let mut parts = Vec::new();
     let mut player_reply = false;
-    let hardcore = context.runtime_context.as_ref().and_then(|r| r.hardcore_scope.as_ref());
-    if hardcore.is_some() && context.character_id != CharacterId::GameMaster
-    {
+    let hardcore = context
+        .runtime_context
+        .as_ref()
+        .and_then(|r| r.hardcore_scope.as_ref());
+    if hardcore.is_some() && context.character_id != CharacterId::GameMaster {
         parts.push("Normally speak to the player in segments[].text, including when giving a task. Reserve an empty string for a deliberate silent reaction with a visible action or emotion. Keep the HUD objective in hint and word the spoken line naturally. Use intents for decisions, including inventory.respond_to_mita_offer for an active item offer. Wait for the game to confirm any transfer.".to_owned());
     }
     if context.character_id != CharacterId::GameMaster {

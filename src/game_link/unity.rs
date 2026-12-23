@@ -14,13 +14,16 @@ use crate::{
         camera_observation::{CameraFrame, CameraMode, CameraObservation},
         conversation::{ConversationAudience, ConversationMessage, ConversationSpeaker},
         domain::{EventKind, RequestEvidence, TimelineError, TimelineMessagePart},
-        tv_observation::TvObservation,
         ingress::{SemanticBatch, SemanticEvent},
+        tv_observation::TvObservation,
     },
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use std::{io, sync::{Arc, Mutex}};
+use std::{
+    io,
+    sync::{Arc, Mutex},
+};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -52,9 +55,15 @@ enum Command {
         client_role: String,
         sandbox_retry: Option<RetryConfirmation>,
     },
-    RetryCartridge { req_id: String, failed: Uuid, insertion: String },
+    RetryCartridge {
+        req_id: String,
+        failed: Uuid,
+        insertion: String,
+    },
     GetSettings {},
-    GetTaskStatus { task_uid: Uuid },
+    GetTaskStatus {
+        task_uid: Uuid,
+    },
     GetMusicBeats(super::unity_music::Request),
     Timeline {
         req_id: String,
@@ -62,9 +71,20 @@ enum Command {
         command: String,
     },
     CreateTask(Task),
-    ActionReceipt { character: CharacterId, data: ActionReceiptData },
-    SpeechState { active: bool, character: String },
-    AsrPttState { active: bool, session_id: String, generation: u64, cancelled: bool },
+    ActionReceipt {
+        character: CharacterId,
+        data: ActionReceiptData,
+    },
+    SpeechState {
+        active: bool,
+        character: String,
+    },
+    AsrPttState {
+        active: bool,
+        session_id: String,
+        generation: u64,
+        cancelled: bool,
+    },
 }
 
 #[derive(Deserialize)]
@@ -149,11 +169,18 @@ impl Connection {
         let hello = wire["action"] == "hello";
         if wire["context"].get("desktop_mode") == Some(&Value::Bool(true))
             || wire.get("client_role").is_some_and(|role| {
-                if hello { !matches!(role.as_str(), Some("game" | "observer")) }
-                else { role != self.role_name() }
+                if hello {
+                    !matches!(role.as_str(), Some("game" | "observer"))
+                } else {
+                    role != self.role_name()
+                }
             })
         {
-            return send(tx, error(None, "invalid_role", "Unity connection role mismatch")).await;
+            return send(
+                tx,
+                error(None, "invalid_role", "Unity connection role mismatch"),
+            )
+            .await;
         }
         let hub = &lease.sessions.2;
         // Cartridge names are dynamic and must never pass through CharacterId.
@@ -161,7 +188,14 @@ impl Connection {
             Ok(None) => {}
             Ok(Some(turn)) => {
                 let mut route = TaskRoute::new(&wire["req_id"], &turn.character, &turn.event);
-                let result = hub.admit(lease, api, config, delivery::Submission::Cartridge(turn), wire, &mut route);
+                let result = hub.admit(
+                    lease,
+                    api,
+                    config,
+                    delivery::Submission::Cartridge(turn),
+                    wire,
+                    &mut route,
+                );
                 return match result {
                     Ok(()) => Ok(()),
                     Err(reason) => send(tx, route.rejected(reason)).await,
@@ -172,8 +206,11 @@ impl Connection {
                     value @ (Value::String(_) | Value::Number(_)) => value,
                     _ => &Value::Null,
                 };
-                let route = TaskRoute::new(id, wire["character"].as_str().unwrap_or_default(),
-                    wire["type"].as_str().unwrap_or_default());
+                let route = TaskRoute::new(
+                    id,
+                    wire["character"].as_str().unwrap_or_default(),
+                    wire["type"].as_str().unwrap_or_default(),
+                );
                 return send(tx, route.rejected(reason)).await;
             }
         }
@@ -190,16 +227,31 @@ impl Connection {
             }
         };
         match command {
-            Command::Hello { client_role, sandbox_retry } => {
+            Command::Hello {
+                client_role,
+                sandbox_retry,
+            } => {
                 let session = match lease.session {
                     Some(session) => session,
                     None => {
-                        let protocol = if client_role == "game" { SessionProtocol::Unity } else { SessionProtocol::Observer };
+                        let protocol = if client_role == "game" {
+                            SessionProtocol::Unity
+                        } else {
+                            SessionProtocol::Observer
+                        };
                         let Ok((session, _)) = lease.sessions.create(
-                            lease.connection, tx.clone(), lease.stop.clone(), config.max_sessions,
-                            config.disconnected_session_ttl, protocol,
+                            lease.connection,
+                            tx.clone(),
+                            lease.stop.clone(),
+                            config.max_sessions,
+                            config.disconnected_session_ttl,
+                            protocol,
                         ) else {
-                            return send(tx, error(None, "ownership_denied", "game session capacity reached")).await;
+                            return send(
+                                tx,
+                                error(None, "ownership_denied", "game session capacity reached"),
+                            )
+                            .await;
                         };
                         self.role = Some(protocol);
                         lease.session = Some(session);
@@ -209,17 +261,23 @@ impl Connection {
                         session
                     }
                 };
-                send(tx, json!({
-                    "type": "hello_ack", "protocol_version": PROTOCOL_VERSION,
-                    "session_id": unity_id(session), "client_role": self.role_name(),
-                    "owns_player_input": hub.owns(lease.connection),
-                    "cartridge_protocol_version": cartridge::CartridgeSession::PROTOCOL_VERSION,
-                    "novel_protocol_version": crate::game_context::novel::VERSION,
-                })).await?;
+                send(
+                    tx,
+                    json!({
+                        "type": "hello_ack", "protocol_version": PROTOCOL_VERSION,
+                        "session_id": unity_id(session), "client_role": self.role_name(),
+                        "owns_player_input": hub.owns(lease.connection),
+                        "cartridge_protocol_version": cartridge::CartridgeSession::PROTOCOL_VERSION,
+                        "novel_protocol_version": crate::game_context::novel::VERSION,
+                    }),
+                )
+                .await?;
                 if self.role == Some(SessionProtocol::Unity) {
                     let snapshot = api.settings.snapshot_all().map_err(io::Error::other)?;
                     send(tx, settings_frame(&snapshot)).await?;
-                    if client_role == "game" && let Some(proof) = sandbox_retry {
+                    if client_role == "game"
+                        && let Some(proof) = sandbox_retry
+                    {
                         hub.resume_retry(lease.connection, api, config, proof);
                     }
                 }
@@ -231,17 +289,29 @@ impl Connection {
             }
             Command::GetMusicBeats(request) => {
                 if lease.session.is_some() && !hub.owns(lease.connection) {
-                    return send(tx, error(None, "ownership_denied", "game input owner required")).await;
+                    return send(
+                        tx,
+                        error(None, "ownership_denied", "game input owner required"),
+                    )
+                    .await;
                 }
                 super::unity_music::handle(request, beats, lease, tx).await
             }
-            Command::RetryCartridge { req_id, failed, insertion } => {
-                match hub.retry_cartridge(lease.connection, api, &req_id, failed, &insertion) {
-                    Ok(()) => Ok(()),
-                    Err(reason) => send(tx, json!({"type":"cartridge_retry_rejected",
-                        "req_id":req_id,"failed":failed,"reason":reason})).await,
+            Command::RetryCartridge {
+                req_id,
+                failed,
+                insertion,
+            } => match hub.retry_cartridge(lease.connection, api, &req_id, failed, &insertion) {
+                Ok(()) => Ok(()),
+                Err(reason) => {
+                    send(
+                        tx,
+                        json!({"type":"cartridge_retry_rejected",
+                        "req_id":req_id,"failed":failed,"reason":reason}),
+                    )
+                    .await
                 }
-            }
+            },
             Command::GetSettings {} => {
                 let snapshot = api.settings.snapshot_all().map_err(io::Error::other)?;
                 send(tx, settings_frame(&snapshot)).await
@@ -277,9 +347,19 @@ impl Connection {
                 send(tx, response).await
             }
             Command::CreateTask(task) => {
-                let mut route = TaskRoute::new(wire["req_id"].as_str().expect("decoded task id"),
-                    task.character.as_str(), &task.kind);
-                let result = hub.admit(lease, api, config, delivery::Submission::Actor(task), wire, &mut route);
+                let mut route = TaskRoute::new(
+                    wire["req_id"].as_str().expect("decoded task id"),
+                    task.character.as_str(),
+                    &task.kind,
+                );
+                let result = hub.admit(
+                    lease,
+                    api,
+                    config,
+                    delivery::Submission::Actor(task),
+                    wire,
+                    &mut route,
+                );
                 match result {
                     Ok(()) => Ok(()),
                     Err(reason) => send(tx, route.rejected(reason)).await,
@@ -287,21 +367,60 @@ impl Connection {
             }
             Command::ActionReceipt { character, data } => {
                 let result = hub.receipt(lease.connection, api, character, data);
-                send(tx, result.unwrap_or_else(|reason| error(None, "action_receipt_rejected", reason))).await
+                send(
+                    tx,
+                    result.unwrap_or_else(|reason| error(None, "action_receipt_rejected", reason)),
+                )
+                .await
             }
-            Command::AsrPttState { active, session_id, generation, cancelled } => {
+            Command::AsrPttState {
+                active,
+                session_id,
+                generation,
+                cancelled,
+            } => {
                 let Some(input) = hub.input(lease.connection) else {
-                    return send(tx, error(None, "ownership_denied", "game input owner required")).await;
+                    return send(
+                        tx,
+                        error(None, "ownership_denied", "game input owner required"),
+                    )
+                    .await;
                 };
-                if !lease.session.is_some_and(|session| unity_id(session) == session_id) || (active && cancelled) {
-                    return send(tx, error(None, "invalid_capture", "invalid Unity speech session or state")).await;
+                if !lease
+                    .session
+                    .is_some_and(|session| unity_id(session) == session_id)
+                    || (active && cancelled)
+                {
+                    return send(
+                        tx,
+                        error(
+                            None,
+                            "invalid_capture",
+                            "invalid Unity speech session or state",
+                        ),
+                    )
+                    .await;
                 }
-                self.speech.command(&api.speech_capture, tx, &input, session_id, generation, active, cancelled).await;
+                self.speech
+                    .command(
+                        &api.speech_capture,
+                        tx,
+                        &input,
+                        session_id,
+                        generation,
+                        active,
+                        cancelled,
+                    )
+                    .await;
                 Ok(())
             }
             Command::SpeechState { active, character } => {
                 if !hub.speaking(lease.connection, active) {
-                    return send(tx, error(None, "ownership_denied", "game input owner required")).await;
+                    return send(
+                        tx,
+                        error(None, "ownership_denied", "game input owner required"),
+                    )
+                    .await;
                 }
                 tracing::trace!(active, %character, "Unity speech state");
                 Ok(())
@@ -318,8 +437,15 @@ impl Connection {
     }
 }
 
-fn record_action_receipts(api: &GameLinkServices, character: CharacterId, data: ActionReceiptData) -> Result<Value, TimelineError> {
-    let mut timeline = api.timeline.lock().map_err(|_| TimelineError::Storage("timeline poisoned".into()))?;
+fn record_action_receipts(
+    api: &GameLinkServices,
+    character: CharacterId,
+    data: ActionReceiptData,
+) -> Result<Value, TimelineError> {
+    let mut timeline = api
+        .timeline
+        .lock()
+        .map_err(|_| TimelineError::Storage("timeline poisoned".into()))?;
     timeline.assert_sandbox_write()?;
     let received = data.receipts.len();
     let mut stored = 0;
@@ -328,18 +454,49 @@ fn record_action_receipts(api: &GameLinkServices, character: CharacterId, data: 
         let segment = item["segment"].as_u64().filter(|value| *value <= 255);
         let index = item["index"].as_u64().filter(|value| *value <= 255);
         let sequence = item["seq"].as_u64();
-        let field = item["field"].as_str().filter(|value| !value.is_empty() && value.len() <= 32 && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'));
-        let status = item["status"].as_str().filter(|value| matches!(*value, "started" | "queued" | "failed" | "rejected" | "cancelled" | "applied" | "completed" | "skipped"));
-        let (Some(segment), Some(index), Some(sequence), Some(field), Some(status)) = (segment, index, sequence, field, status) else {
+        let field = item["field"].as_str().filter(|value| {
+            !value.is_empty()
+                && value.len() <= 32
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        });
+        let status = item["status"].as_str().filter(|value| {
+            matches!(
+                *value,
+                "started"
+                    | "queued"
+                    | "failed"
+                    | "rejected"
+                    | "cancelled"
+                    | "applied"
+                    | "completed"
+                    | "skipped"
+            )
+        });
+        let (Some(segment), Some(index), Some(sequence), Some(field), Some(status)) =
+            (segment, index, sequence, field, status)
+        else {
             invalid += 1;
             continue;
         };
-        let detail = item["detail"].as_str().unwrap_or_default().chars().take(200).collect::<String>();
+        let detail = item["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .chars()
+            .take(200)
+            .collect::<String>();
         let receipt = json!({"segment": segment, "index": index, "seq": sequence, "field": field, "status": status, "detail": detail, "turn_uid": data.turn_uid});
-        stored += usize::from(timeline.record_unity_action_receipt(character, RequestId(data.turn_uid), receipt)?);
+        stored += usize::from(timeline.record_unity_action_receipt(
+            character,
+            RequestId(data.turn_uid),
+            receipt,
+        )?);
     }
-    Ok(json!({"type":"action_receipt_ack", "turn_uid": data.turn_uid, "stored": stored, "received": received,
-        "truncated": received.saturating_sub(64), "invalid": invalid}))
+    Ok(
+        json!({"type":"action_receipt_ack", "turn_uid": data.turn_uid, "stored": stored, "received": received,
+        "truncated": received.saturating_sub(64), "invalid": invalid}),
+    )
 }
 
 enum PlayerRecovery {
@@ -349,27 +506,46 @@ enum PlayerRecovery {
 }
 
 fn finish_player_task(
-    timeline: &Mutex<crate::timeline::SessionTimeline>, id: RequestId, frame: &Value,
+    timeline: &Mutex<crate::timeline::SessionTimeline>,
+    id: RequestId,
+    frame: &Value,
 ) -> Result<(), TimelineError> {
-    timeline.lock().map_err(|_| TimelineError::Storage("timeline poisoned".into()))?
+    timeline
+        .lock()
+        .map_err(|_| TimelineError::Storage("timeline poisoned".into()))?
         .finish_unity_player_task(id, frame)
 }
 
 fn player_fingerprint(wire: &Value) -> Result<String, String> {
-    let fingerprint = ring::digest::digest(&ring::digest::SHA256,
-        &serde_json::to_vec(wire).map_err(|error| error.to_string())?);
-    let fingerprint = fingerprint.as_ref().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    let fingerprint = ring::digest::digest(
+        &ring::digest::SHA256,
+        &serde_json::to_vec(wire).map_err(|error| error.to_string())?,
+    );
+    let fingerprint = fingerprint
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
     Ok(fingerprint)
 }
 
 fn recover_player_task(
-    api: &GameLinkServices, task: &Task, wire: &Value, route: &TaskRoute,
+    api: &GameLinkServices,
+    task: &Task,
+    wire: &Value,
+    route: &TaskRoute,
 ) -> Result<PlayerRecovery, String> {
     let id = RequestId(task.req_id);
     let fingerprint = player_fingerprint(wire)?;
-    let active = api.chat.active_request(id).map_err(|error| error.to_string())?;
+    let active = api
+        .chat
+        .active_request(id)
+        .map_err(|error| error.to_string())?;
     let timeline = api.timeline.lock().map_err(|_| "timeline poisoned")?;
-    if let Some(frame) = timeline.unity_player_task(id, task.character, &fingerprint).map_err(|error| error.to_string())? {
+    if let Some(frame) = timeline
+        .unity_player_task(id, task.character, &fingerprint)
+        .map_err(|error| error.to_string())?
+    {
         let mut frame = frame;
         if let Some(fields) = frame.as_object_mut() {
             fields.remove("_retry_checkpoint");
@@ -378,24 +554,31 @@ fn recover_player_task(
     }
     if let Some(handle) = active {
         if handle.snapshot().metadata.character_id != task.character
-            || handle.snapshot().metadata.intent != crate::interaction::TurnIntent::Reply(EventId(task.req_id))
+            || handle.snapshot().metadata.intent
+                != crate::interaction::TurnIntent::Reply(EventId(task.req_id))
         {
             return Err("task request identity belongs to another character".into());
         }
         return Ok(PlayerRecovery::Running(handle));
     }
-    let evidence = timeline.request_evidence_at(task.character, id, timeline.anchor())
+    let evidence = timeline
+        .request_evidence_at(task.character, id, timeline.anchor())
         .map_err(|error| error.to_string())?;
     match evidence {
-        RequestEvidence::NoRecord => Ok(PlayerRecovery::Submit { input_exists: false }),
+        RequestEvidence::NoRecord => Ok(PlayerRecovery::Submit {
+            input_exists: false,
+        }),
         RequestEvidence::PlayerInput(fact) if fact.draft.id == EventId(task.req_id) => {
             Ok(PlayerRecovery::Submit { input_exists: true })
         }
         RequestEvidence::AcceptedReply(fact) => {
-            let stats = timeline.behaviors_after_replies(&[(task.character, &fact)])
+            let stats = timeline
+                .behaviors_after_replies(&[(task.character, &fact)])
                 .map_err(|error| error.to_string())?;
             let frame = recovered_reply(stats[0], route, id, &fact)?;
-            timeline.finish_unity_player_task(id, &frame).map_err(|error| error.to_string())?;
+            timeline
+                .finish_unity_player_task(id, &frame)
+                .map_err(|error| error.to_string())?;
             Ok(PlayerRecovery::Terminal(frame))
         }
         _ => Err("task request identity belongs to another input".into()),
@@ -410,34 +593,59 @@ fn recovered_reply(
 ) -> Result<Value, String> {
     // The canonical commit can survive an interrupted Unity delivery. Its
     // dialogue is recoverable; commands of uncertain execution are never replayed.
-    let segments = fact.draft.payload.get("content").ok_or("accepted reply has no content")?;
-    let text = crate::timeline::conversation::spoken_text(segments).ok_or("accepted reply has invalid content")?;
-    let uid = fact.draft.payload["request_id"].as_str()
-        .and_then(|value| Uuid::parse_str(value).ok()).unwrap_or(id.0);
-    let mut frame = route.frame(uid, 1, "SUCCESS", json!({
-        "response_protocol_version": crate::generation::RESPONSE_PROTOCOL_VERSION,
-        "response": text, "segments": segments, "message_id": unity_id(fact.draft.id.0),
-    }), None);
+    let segments = fact
+        .draft
+        .payload
+        .get("content")
+        .ok_or("accepted reply has no content")?;
+    let text = crate::timeline::conversation::spoken_text(segments)
+        .ok_or("accepted reply has invalid content")?;
+    let uid = fact.draft.payload["request_id"]
+        .as_str()
+        .and_then(|value| Uuid::parse_str(value).ok())
+        .unwrap_or(id.0);
+    let mut frame = route.frame(
+        uid,
+        1,
+        "SUCCESS",
+        json!({
+            "response_protocol_version": crate::generation::RESPONSE_PROTOCOL_VERSION,
+            "response": text, "segments": segments, "message_id": unity_id(fact.draft.id.0),
+        }),
+        None,
+    );
     frame["body"]["data"]["character_stats"] = json!(stats);
     Ok(frame)
 }
 
 /// Resolve committed replies before session admission is exposed or a pending
 /// world transition can gate normal game requests. Never dispatch a provider.
-pub(crate) fn recover_committed_deliveries(timeline: &crate::timeline::SessionTimeline) -> Result<(), TimelineError> {
+pub(crate) fn recover_committed_deliveries(
+    timeline: &crate::timeline::SessionTimeline,
+) -> Result<(), TimelineError> {
     let pending = timeline.pending_unity_player_replies()?;
-    let targets = pending.iter().map(|(_, actor, fact)| (*actor, fact)).collect::<Vec<_>>();
+    let targets = pending
+        .iter()
+        .map(|(_, actor, fact)| (*actor, fact))
+        .collect::<Vec<_>>();
     let snapshots = timeline.behaviors_after_replies(&targets)?;
     for ((request, character, fact), stats) in pending.into_iter().zip(snapshots) {
         let route = TaskRoute::new(&unity_id(request), character.as_str(), "answer");
-        let frame = recovered_reply(stats, &route, RequestId(request), &fact).map_err(TimelineError::Storage)?;
+        let frame = recovered_reply(stats, &route, RequestId(request), &fact)
+            .map_err(TimelineError::Storage)?;
         timeline.finish_unity_player_task(RequestId(request), &frame)?;
     }
     // Only after committed replies have receipts can a remaining claim be
     // classified as interrupted. A transport duplicate must never spend it again.
     for (request, character, attempt) in timeline.interrupted_unity_retries()? {
         let route = TaskRoute::new(&unity_id(request), character.as_str(), "answer");
-        let frame = route.frame(attempt, 1, "CANCELLED", json!({}), Some("Unity retry interrupted by restart"));
+        let frame = route.frame(
+            attempt,
+            1,
+            "CANCELLED",
+            json!({}),
+            Some("Unity retry interrupted by restart"),
+        );
         timeline.finish_unity_player_task(RequestId(request), &frame)?;
     }
     Ok(())
@@ -489,7 +697,8 @@ fn timeline_command(
     command: &str,
     intent: Value,
 ) -> Result<Value, TimelineError> {
-    let mut result = api.timeline
+    let mut result = api
+        .timeline
         .lock()
         .map_err(|_| TimelineError::Storage("timeline poisoned".into()))?
         .unity_session_command(command, intent)?;
@@ -545,8 +754,13 @@ impl Task {
         }
         let scope = HardcoreTurnScope::deserialize(stamp)
             .map_err(|_| "invalid exact Hardcore actor scope")?;
-        let dialogue = self.context.get("dialogue").ok_or("missing exact Hardcore recipient")?;
-        let participants = dialogue["participants"].as_array().ok_or("missing exact Hardcore participant")?;
+        let dialogue = self
+            .context
+            .get("dialogue")
+            .ok_or("missing exact Hardcore recipient")?;
+        let participants = dialogue["participants"]
+            .as_array()
+            .ok_or("missing exact Hardcore participant")?;
         if !matches!(self.kind.as_str(), "answer" | "react")
             || self.sender != "Player"
             || self.origin_message_id.is_some()
@@ -557,8 +771,14 @@ impl Task {
             || participants[0]["actor_id"].as_str() != Some(&scope.actor_instance_id)
             || participants[0]["character_id"] != scope.character_id.as_str()
             || scope.character_id != self.character
-            || self.context.get("image_base64_list").is_some_and(|images| images.as_array().is_none_or(|images| !images.is_empty()))
-            || self.context.get("exact_gameplay_context").and_then(Value::as_str)
+            || self
+                .context
+                .get("image_base64_list")
+                .is_some_and(|images| images.as_array().is_none_or(|images| !images.is_empty()))
+            || self
+                .context
+                .get("exact_gameplay_context")
+                .and_then(Value::as_str)
                 .is_none_or(|value| value.trim().is_empty() || value.chars().count() > 131_072)
         {
             return Err("Hardcore dialogue does not match the exact recipient".into());
@@ -566,9 +786,13 @@ impl Task {
         Ok(Some(scope))
     }
 
-    fn game_context(&self, scope: Option<HardcoreTurnScope>) -> Result<Arc<GameRuntimeContext>, String> {
+    fn game_context(
+        &self,
+        scope: Option<HardcoreTurnScope>,
+    ) -> Result<Arc<GameRuntimeContext>, String> {
         if self.character.runtime_profile().visual_novel {
-            let novel = crate::game_context::novel::scene_state(self.context.get("novel")).map_err(str::to_owned)?;
+            let novel = crate::game_context::novel::scene_state(self.context.get("novel"))
+                .map_err(str::to_owned)?;
             let context = GameRuntimeContext {
                 revision: 1,
                 scene: Some("TwoDHouse".into()),
@@ -581,10 +805,12 @@ impl Task {
             return Ok(Arc::new(context));
         }
         let mut world = Map::new();
-        if self.kind == "answer" && self.is_player_reply()
+        if self.kind == "answer"
+            && self.is_player_reply()
             && let Some(id) = self.data.get("player_gift_offer_id")
         {
-            let token = id.as_str()
+            let token = id
+                .as_str()
                 .filter(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
                 .ok_or("invalid player gift token")?;
             world.insert("player_gift_offer_id".into(), Value::from(token));
@@ -711,18 +937,25 @@ impl Task {
         api: &GameLinkServices,
         message: &mut ConversationMessage,
     ) -> Result<(), String> {
-        use base64::{Engine as _, engine::general_purpose::STANDARD};
         use crate::{
             timeline::visual_assets,
             vision::{ImageInput, MAX_FILE_BYTES, Perspective, Trigger, VisualSource},
         };
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
 
-        let settings = api.settings.snapshot_all().map_err(|error| error.to_string())?;
-        if settings.values.game_link.ignore_requests || !settings.values.capture.game_images_allowed {
+        let settings = api
+            .settings
+            .snapshot_all()
+            .map_err(|error| error.to_string())?;
+        if settings.values.game_link.ignore_requests || !settings.values.capture.game_images_allowed
+        {
             return Err("Blocked by settings".into());
         }
         if self.context.get("image_source").and_then(Value::as_str) != Some("easel")
-            || self.context.get("image_manifest_path").is_some_and(|path| !path.is_null())
+            || self
+                .context
+                .get("image_manifest_path")
+                .is_some_and(|path| !path.is_null())
         {
             return Err("easel drawings require socket transfer from the in-game easel".into());
         }
@@ -746,28 +979,48 @@ impl Task {
             Ok(image::ImageFormat::Png) => "image/png",
             _ => return Err("easel drawing image bytes must be JPEG or PNG".into()),
         };
-        let store = api.timeline_assets.as_ref().ok_or("Timeline asset owner unavailable")?;
+        let store = api
+            .timeline_assets
+            .as_ref()
+            .ok_or("Timeline asset owner unavailable")?;
         let prepared = visual_assets::prepare(
             store,
             VisualSource::Easel,
             Perspective::Player,
             Trigger::ExplicitSend,
-            &[ImageInput { media_type, bytes: &bytes }],
+            &[ImageInput {
+                media_type,
+                bytes: &bytes,
+            }],
         )
         .map_err(|error| error.to_string())?;
-        if api.settings.snapshot_all().map_err(|error| error.to_string())?.revision != settings.revision {
+        if api
+            .settings
+            .snapshot_all()
+            .map_err(|error| error.to_string())?
+            .revision
+            != settings.revision
+        {
             return Err("settings changed during easel drawing import".into());
         }
 
-        let mut text = "[Easel drawing] The player is showing you their drawing from the in-game easel.".to_owned();
+        let mut text =
+            "[Easel drawing] The player is showing you their drawing from the in-game easel."
+                .to_owned();
         if let Some(prompt) = self.text(&["message"]) {
             text.push('\n');
             text.push_str(prompt);
         }
         let parts = std::iter::once(TimelineMessagePart::Text { text })
-            .chain(prepared.assets.into_iter().map(|asset| TimelineMessagePart::Image { asset }))
+            .chain(
+                prepared
+                    .assets
+                    .into_iter()
+                    .map(|asset| TimelineMessagePart::Image { asset }),
+            )
             .collect::<Vec<_>>();
-        message.content = serde_json::to_value(parts).expect("typed message parts serialize to JSON");
+        message.content =
+            serde_json::to_value(parts).expect("typed message parts serialize to JSON");
         message.visual_provenance = Some(prepared.provenance);
         Ok(())
     }
@@ -793,18 +1046,26 @@ impl Task {
         session: Uuid,
         mode: CameraMode,
     ) -> Result<Option<EventId>, String> {
-        use base64::{Engine as _, engine::general_purpose::STANDARD};
         use crate::{
             timeline::visual_assets,
-            vision::{ImageInput, MAX_CAPTURE_BYTES, MAX_GAME_CAMERA_FRAMES, Perspective, Trigger, VisualSource},
+            vision::{
+                ImageInput, MAX_CAPTURE_BYTES, MAX_GAME_CAMERA_FRAMES, Perspective, Trigger,
+                VisualSource,
+            },
         };
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
 
-        let settings = api.settings.snapshot_all().map_err(|error| error.to_string())?;
+        let settings = api
+            .settings
+            .snapshot_all()
+            .map_err(|error| error.to_string())?;
         let camera = settings.values.capture.effective_game_camera();
-        let enabled = camera.enabled && !settings.values.game_link.ignore_requests && match mode {
-            CameraMode::Continuous => camera.continuous,
-            CameraMode::OnDemand => camera.on_demand,
-        };
+        let enabled = camera.enabled
+            && !settings.values.game_link.ignore_requests
+            && match mode {
+                CameraMode::Continuous => camera.continuous,
+                CameraMode::OnDemand => camera.on_demand,
+            };
         if !enabled {
             return match mode {
                 CameraMode::Continuous => Ok(None),
@@ -814,29 +1075,58 @@ impl Task {
         if self.context.get("image_source").and_then(Value::as_str) != Some("mita_camera") {
             return Err("camera observation requires a Mita camera source".into());
         }
-        if self.context.get("image_manifest_path").is_some_and(|path| !path.is_null()) {
+        if self
+            .context
+            .get("image_manifest_path")
+            .is_some_and(|path| !path.is_null())
+        {
             return Err("in-game camera requires socket transfer".into());
         }
-        let encoded = self.context.get("image_base64_list").and_then(Value::as_array)
+        let encoded = self
+            .context
+            .get("image_base64_list")
+            .and_then(Value::as_array)
             .ok_or("camera observation contains no frames")?;
-        if encoded.is_empty() || encoded.len() > MAX_GAME_CAMERA_FRAMES.min(camera.frames_to_send.min(camera.max_frames).into()) {
+        if encoded.is_empty()
+            || encoded.len()
+                > MAX_GAME_CAMERA_FRAMES.min(camera.frames_to_send.min(camera.max_frames).into())
+        {
             return Err("invalid camera frame count".into());
         }
         let admission = {
             let timeline = api.timeline.lock().map_err(|_| "timeline poisoned")?;
-            timeline.assert_sandbox_write().map_err(|error| error.to_string())?;
-            timeline.admission(self.character, timeline.selection()).map_err(|error| error.to_string())?
+            timeline
+                .assert_sandbox_write()
+                .map_err(|error| error.to_string())?;
+            timeline
+                .admission(self.character, timeline.selection())
+                .map_err(|error| error.to_string())?
         };
         // Unity sends newest first. Timeline and providers present visual sequences chronologically.
-        let bytes = encoded.iter().rev().map(|value| {
-            let encoded = value.as_str().ok_or("camera frame is not base64")?;
-            if encoded.len() > MAX_CAPTURE_BYTES.div_ceil(3) * 4 {
-                return Err("camera frame exceeds its size limit");
-            }
-            STANDARD.decode(encoded).map_err(|_| "invalid camera frame base64")
-        }).collect::<Result<Vec<_>, _>>()?;
-        let assets = api.timeline_assets.as_ref().ok_or("Timeline asset owner unavailable")?;
-        let inputs = bytes.iter().map(|bytes| ImageInput { media_type: "image/jpeg", bytes }).collect::<Vec<_>>();
+        let bytes = encoded
+            .iter()
+            .rev()
+            .map(|value| {
+                let encoded = value.as_str().ok_or("camera frame is not base64")?;
+                if encoded.len() > MAX_CAPTURE_BYTES.div_ceil(3) * 4 {
+                    return Err("camera frame exceeds its size limit");
+                }
+                STANDARD
+                    .decode(encoded)
+                    .map_err(|_| "invalid camera frame base64")
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let assets = api
+            .timeline_assets
+            .as_ref()
+            .ok_or("Timeline asset owner unavailable")?;
+        let inputs = bytes
+            .iter()
+            .map(|bytes| ImageInput {
+                media_type: "image/jpeg",
+                bytes,
+            })
+            .collect::<Vec<_>>();
         let trigger = if mode == CameraMode::OnDemand {
             Trigger::OnDemand
         } else if self.kind == "answer" {
@@ -844,9 +1134,18 @@ impl Task {
         } else {
             Trigger::AutomaticReaction
         };
-        let prepared = visual_assets::prepare(assets, VisualSource::MitaCamera, Perspective::Character, trigger, &inputs)
+        let prepared = visual_assets::prepare(
+            assets,
+            VisualSource::MitaCamera,
+            Perspective::Character,
+            trigger,
+            &inputs,
+        )
+        .map_err(|error| error.to_string())?;
+        let current = api
+            .settings
+            .snapshot_all()
             .map_err(|error| error.to_string())?;
-        let current = api.settings.snapshot_all().map_err(|error| error.to_string())?;
         if current.revision != settings.revision {
             return Err("camera settings changed during capture".into());
         }
@@ -859,7 +1158,8 @@ impl Task {
             id.copy_from_slice(&digest.as_ref()[..16]);
             EventId(Uuid::from_bytes(id))
         };
-        let time = crate::timeline::domain::EventDraft::new(EventKind::CharacterObservation).occurred_at_unix_ms;
+        let time = crate::timeline::domain::EventDraft::new(EventKind::CharacterObservation)
+            .occurred_at_unix_ms;
         let observation = CameraObservation {
             event_id,
             character: self.character,
@@ -867,81 +1167,162 @@ impl Task {
             game_session: (mode == CameraMode::OnDemand).then_some(session),
             mode,
             provenance: prepared.provenance,
-            frames: prepared.assets.into_iter().map(|asset| CameraFrame { captured_at_unix_ms: None, asset }).collect(),
+            frames: prepared
+                .assets
+                .into_iter()
+                .map(|asset| CameraFrame {
+                    captured_at_unix_ms: None,
+                    asset,
+                })
+                .collect(),
         };
-        api.timeline.lock().map_err(|_| "timeline poisoned")?.publish_camera_observation(admission, observation)
+        api.timeline
+            .lock()
+            .map_err(|_| "timeline poisoned")?
+            .publish_camera_observation(admission, observation)
             .map_err(|error| error.to_string())?;
         Ok(Some(event_id))
     }
 
-    fn attach_tv_observation(&self, api: &GameLinkServices, context: &mut Arc<GameRuntimeContext>) -> Result<(), String> {
+    fn attach_tv_observation(
+        &self,
+        api: &GameLinkServices,
+        context: &mut Arc<GameRuntimeContext>,
+    ) -> Result<(), String> {
+        use crate::{
+            timeline::visual_assets,
+            vision::{
+                ImageInput, MAX_CAPTURE_BYTES, MAX_TV_FRAMES, Perspective, Trigger, VisualSource,
+            },
+        };
         use base64::{Engine as _, engine::general_purpose::STANDARD};
-        use crate::{timeline::visual_assets, vision::{ImageInput, Perspective, Trigger, VisualSource, MAX_TV_FRAMES, MAX_CAPTURE_BYTES}};
 
-        let tv_images = self.context.get("image_source").and_then(Value::as_str) == Some("tv_observer");
+        let tv_images =
+            self.context.get("image_source").and_then(Value::as_str) == Some("tv_observer");
         let Some(metadata) = self.context.get("tv_observation") else {
-            return if tv_images { Err("TV frames require observation metadata".into()) } else { Ok(()) };
+            return if tv_images {
+                Err("TV frames require observation metadata".into())
+            } else {
+                Ok(())
+            };
         };
         if context.hardcore_scope.is_some() {
             return Err("TV observations require the Sandbox task route".into());
         }
-        let settings = api.settings.snapshot_all().map_err(|error| error.to_string())?;
+        let settings = api
+            .settings
+            .snapshot_all()
+            .map_err(|error| error.to_string())?;
         if settings.values.game_link.ignore_requests {
             return Err("Blocked by settings".into());
         }
         let automatic = self.kind == "react";
         let admission = {
             let timeline = api.timeline.lock().map_err(|_| "timeline poisoned")?;
-            timeline.assert_sandbox_write().map_err(|error| error.to_string())?;
-            timeline.admission(self.character, timeline.selection()).map_err(|error| error.to_string())?
+            timeline
+                .assert_sandbox_write()
+                .map_err(|error| error.to_string())?;
+            timeline
+                .admission(self.character, timeline.selection())
+                .map_err(|error| error.to_string())?
         };
         let mut frames = Vec::new();
         let observation = if tv_images && settings.values.capture.game_images_allowed {
-            if self.context.get("image_manifest_path").is_some_and(|path| !path.is_null()) {
+            if self
+                .context
+                .get("image_manifest_path")
+                .is_some_and(|path| !path.is_null())
+            {
                 return Err("TV images require socket transfer".into());
             }
             let encoded = match self.context.get("image_base64_list") {
                 None | Some(Value::Null) => &[][..],
                 Some(value) => value.as_array().ok_or("invalid TV frame list")?.as_slice(),
             };
-            if encoded.len() > MAX_TV_FRAMES || metadata["frame_count"].as_u64() != Some(encoded.len() as u64) {
+            if encoded.len() > MAX_TV_FRAMES
+                || metadata["frame_count"].as_u64() != Some(encoded.len() as u64)
+            {
                 return Err("TV observation does not match the attached frames".into());
             }
             let observation = TvObservation::from_wire(metadata, encoded.len(), automatic)?;
-            let bytes = encoded.iter().map(|value| {
-                let frame = value.as_str().ok_or("TV frame is not base64")?;
-                if frame.len() > MAX_CAPTURE_BYTES.div_ceil(3) * 4 {
-                    return Err("TV frame exceeds its size limit");
-                }
-                STANDARD.decode(frame).map_err(|_| "invalid TV frame base64")
-            }).collect::<Result<Vec<_>, _>>()?;
+            let bytes = encoded
+                .iter()
+                .map(|value| {
+                    let frame = value.as_str().ok_or("TV frame is not base64")?;
+                    if frame.len() > MAX_CAPTURE_BYTES.div_ceil(3) * 4 {
+                        return Err("TV frame exceeds its size limit");
+                    }
+                    STANDARD
+                        .decode(frame)
+                        .map_err(|_| "invalid TV frame base64")
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             if !bytes.is_empty() {
-                let assets = api.timeline_assets.as_ref().ok_or("Timeline asset owner unavailable")?;
-                let inputs = bytes.iter().map(|bytes| ImageInput { media_type: "image/jpeg", bytes }).collect::<Vec<_>>();
-                let trigger = if automatic { Trigger::AutomaticReaction } else { Trigger::PlayerTurn };
-                frames = visual_assets::prepare(assets, VisualSource::TvObserver, Perspective::Character, trigger, &inputs)
-                    .map_err(|error| error.to_string())?.assets;
+                let assets = api
+                    .timeline_assets
+                    .as_ref()
+                    .ok_or("Timeline asset owner unavailable")?;
+                let inputs = bytes
+                    .iter()
+                    .map(|bytes| ImageInput {
+                        media_type: "image/jpeg",
+                        bytes,
+                    })
+                    .collect::<Vec<_>>();
+                let trigger = if automatic {
+                    Trigger::AutomaticReaction
+                } else {
+                    Trigger::PlayerTurn
+                };
+                frames = visual_assets::prepare(
+                    assets,
+                    VisualSource::TvObserver,
+                    Perspective::Character,
+                    trigger,
+                    &inputs,
+                )
+                .map_err(|error| error.to_string())?
+                .assets;
             }
             observation
         } else {
             TvObservation::from_wire(metadata, 0, automatic)?
         };
-        if api.settings.snapshot_all().map_err(|error| error.to_string())?.revision != settings.revision {
+        if api
+            .settings
+            .snapshot_all()
+            .map_err(|error| error.to_string())?
+            .revision
+            != settings.revision
+        {
             return Err("settings changed during TV observation".into());
         }
-        let fact = api.timeline.lock().map_err(|_| "timeline poisoned")?
-            .publish_tv_observation(admission, self.character, RequestId(self.req_id), observation, frames)
+        let fact = api
+            .timeline
+            .lock()
+            .map_err(|_| "timeline poisoned")?
+            .publish_tv_observation(
+                admission,
+                self.character,
+                RequestId(self.req_id),
+                observation,
+                frames,
+            )
             .map_err(|error| error.to_string())?;
         Arc::make_mut(context).current_observation = Some(fact.draft.id);
         Ok(())
     }
 
     fn submit(
-        &self, api: &GameLinkServices, session: Uuid, scope: Option<HardcoreTurnScope>,
+        &self,
+        api: &GameLinkServices,
+        session: Uuid,
+        scope: Option<HardcoreTurnScope>,
         durable: Option<(RequestId, bool)>,
         route: &mut TaskRoute,
     ) -> Result<RequestHandle, String> {
-        if self.kind == "answer" && self.context.contains_key("runtime_events")
+        if self.kind == "answer"
+            && self.context.contains_key("runtime_events")
             && !crate::game_context::unity_prompt::visible_to(&self.data, self.character)
         {
             return Err("invalid Unity runtime recipient".into());
@@ -951,14 +1332,23 @@ impl Task {
         let audience = self.response_audience(Some(&self.sender));
         let runtime_turn = {
             let timeline = api.timeline.lock().map_err(|_| "timeline poisoned")?;
-            timeline.for_game_scope(self.character, context.hardcore_scope.as_ref()).map_err(|error| error.to_string())?;
-            timeline.assert_gameplay_ready().map_err(|error| error.to_string())?;
-            if matches!(self.kind.as_str(), "answer" | "react") && context.executor == GameExecutor::Unity
-                && context.hardcore_scope.is_none() && (self.kind == "react" || self.context.contains_key("runtime_events"))
+            timeline
+                .for_game_scope(self.character, context.hardcore_scope.as_ref())
+                .map_err(|error| error.to_string())?;
+            timeline
+                .assert_gameplay_ready()
+                .map_err(|error| error.to_string())?;
+            if matches!(self.kind.as_str(), "answer" | "react")
+                && context.executor == GameExecutor::Unity
+                && context.hardcore_scope.is_none()
+                && (self.kind == "react" || self.context.contains_key("runtime_events"))
                 && !durable.is_some_and(|(_, exists)| exists)
             {
-                Some(timeline.capture_turn(self.character, None, timeline.anchor())
-                    .map_err(|error| error.to_string())?)
+                Some(
+                    timeline
+                        .capture_turn(self.character, None, timeline.anchor())
+                        .map_err(|error| error.to_string())?,
+                )
             } else {
                 None
             }
@@ -1159,7 +1549,10 @@ impl TaskRoute {
                     }
                 }
             }
-            if matches!(snapshot.state, RequestState::Finished(RequestOutcome::TextGenerationFailed(_))) {
+            if matches!(
+                snapshot.state,
+                RequestState::Finished(RequestOutcome::TextGenerationFailed(_))
+            ) {
                 result["hardcore_provider_failure"] = json!(true);
             }
             error = error.map(|_| "Hardcore dialogue could not finish".into());
@@ -1175,7 +1568,7 @@ impl TaskRoute {
             && snapshot.metadata.character_id != CharacterId::GameMaster
             && let RequestState::Finished(
                 RequestOutcome::Success(response)
-                | RequestOutcome::VoiceGenerationFailed { response, .. }
+                | RequestOutcome::VoiceGenerationFailed { response, .. },
             ) = &snapshot.state
         {
             frame["body"]["data"]["character_stats"] = character_stats(&response.state_after);
@@ -1205,22 +1598,37 @@ fn write_voice_file(audio: &crate::voice::AudioArtifact) -> io::Result<std::path
         return Err(io::Error::other("Unity voice artifact exceeds limits"));
     }
     let directory = std::env::temp_dir().join("neuromita-unity-voice");
-    if !directory.is_absolute() || directory.to_string_lossy().starts_with(r"\\") || directory.to_string_lossy().starts_with("//") {
-        return Err(io::Error::other("Unity voice output requires a local directory"));
+    if !directory.is_absolute()
+        || directory.to_string_lossy().starts_with(r"\\")
+        || directory.to_string_lossy().starts_with("//")
+    {
+        return Err(io::Error::other(
+            "Unity voice output requires a local directory",
+        ));
     }
     fs::create_dir_all(&directory)?;
     for entry in fs::read_dir(&directory)?.flatten() {
         let path = entry.path();
         if path.extension().and_then(|value| value.to_str()) == Some("wav")
-            && path.file_stem().and_then(|value| value.to_str()).is_some_and(|stem| Uuid::parse_str(stem).is_ok())
-            && entry.metadata().ok().and_then(|metadata| metadata.modified().ok())
-                .and_then(|modified| modified.elapsed().ok()).is_some_and(|age| age > Duration::from_secs(86_400))
+            && path
+                .file_stem()
+                .and_then(|value| value.to_str())
+                .is_some_and(|stem| Uuid::parse_str(stem).is_ok())
+            && entry
+                .metadata()
+                .ok()
+                .and_then(|metadata| metadata.modified().ok())
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age > Duration::from_secs(86_400))
         {
             let _ = fs::remove_file(path);
         }
     }
     let path = directory.join(format!("{}.wav", Uuid::new_v4()));
-    let mut file = fs::OpenOptions::new().create_new(true).write(true).open(&path)?;
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&path)?;
     if let Err(error) = file.write_all(&audio.bytes).and_then(|_| file.sync_all()) {
         drop(file);
         let _ = fs::remove_file(&path);
@@ -1231,7 +1639,10 @@ fn write_voice_file(audio: &crate::voice::AudioArtifact) -> io::Result<std::path
 
 fn refresh_voice_path(mut frame: Value) -> Value {
     if let Some(result) = frame["body"]["result"].as_object_mut()
-        && result.get("voiceover_path").and_then(Value::as_str).is_some_and(|path| !std::path::Path::new(path).is_file())
+        && result
+            .get("voiceover_path")
+            .and_then(Value::as_str)
+            .is_some_and(|path| !std::path::Path::new(path).is_file())
     {
         result.remove("voiceover_path");
     }
@@ -1270,11 +1681,17 @@ mod tests {
     fn response_targets_the_source_without_granting_any_witness_access() {
         let task = reaction_task(json!({}));
         let incoming = task.audience();
-        assert_eq!(incoming.targets, [ConversationSpeaker::Character(CharacterId::Kind)].into());
+        assert_eq!(
+            incoming.targets,
+            [ConversationSpeaker::Character(CharacterId::Kind)].into()
+        );
         for (actor, target) in [
             ("player", ConversationSpeaker::Player),
             ("Crazy", ConversationSpeaker::Character(CharacterId::Crazy)),
-            ("Cappie", ConversationSpeaker::Character(CharacterId::Cappie)),
+            (
+                "Cappie",
+                ConversationSpeaker::Character(CharacterId::Cappie),
+            ),
         ] {
             let response = task.response_audience(Some(actor));
             assert_eq!(response.targets, [target].into());
@@ -1359,13 +1776,20 @@ mod tests {
             ],
             "skills_catalog": (["audio", "tv", "easel", "travel", "general"].map(|id|
                 json!({"id":id, "title":id, "description":"", "body":format!("body-{id}")})))
-        })).unwrap();
+        }))
+        .unwrap();
         let first = task.game_context(None).unwrap();
         let initial = first.scene_skills();
-        assert!(initial.load(&["audio", "general"]).unwrap().contains("body-audio"));
+        assert!(
+            initial
+                .load(&["audio", "general"])
+                .unwrap()
+                .contains("body-audio")
+        );
         assert!(initial.eager().contains("body-general"));
         let prompt = |runtime: &GameRuntimeContext| {
-            crate::game_context::unity_prompt::dynamic_sections(runtime, CharacterId::Kind).join("\n")
+            crate::game_context::unity_prompt::dynamic_sections(runtime, CharacterId::Kind)
+                .join("\n")
         };
         assert!(first.world.contains_key("scene_mechanics"));
         assert!(!prompt(&first).contains("scene_mechanics"));
@@ -1427,14 +1851,18 @@ mod tests {
             "intents": [{"type": "actor.set_scale", "payload": {"scale": 1.15}}],
             "animations": ["wave"],
             "allow_sleep": true
-        })).unwrap();
+        }))
+        .unwrap();
         let reply = AcceptedResponse {
             text: Arc::from("Of course."),
             segments: vec![segment].into(),
             effects: Vec::new().into(),
             state_after: CharacterState::default(),
             event_id: event,
-            context: ContextAnchor { branch_id: branch, through: 1 },
+            context: ContextAnchor {
+                branch_id: branch,
+                through: 1,
+            },
             audio: None,
             game_invite: None,
         };
@@ -1467,14 +1895,20 @@ mod tests {
         let hardcore = route.update(&snapshot);
         assert!(hardcore["body"]["data"].get("character_stats").is_none());
         assert!(hardcore["body"]["result"].get("character_stats").is_none());
-        assert_eq!(sandbox["body"]["data"]["character_stats"], character_stats(&CharacterState::default()));
+        assert_eq!(
+            sandbox["body"]["data"]["character_stats"],
+            character_stats(&CharacterState::default())
+        );
         let before = &sandbox["body"]["result"]["segments"][0];
         let after = &hardcore["body"]["result"]["segments"][0];
         assert_eq!(before["target"], "Cappie");
         let mut expected = before.as_object().unwrap().clone();
         expected.remove("target");
         assert_eq!(after, &Value::Object(expected));
-        assert_eq!(hardcore["body"]["data"]["hardcore_actor_memory"], route.data["hardcore_actor_memory"]);
+        assert_eq!(
+            hardcore["body"]["data"]["hardcore_actor_memory"],
+            route.data["hardcore_actor_memory"]
+        );
         assert_eq!(hardcore["status"], "SUCCESS");
     }
 }

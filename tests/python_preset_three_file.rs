@@ -1,10 +1,15 @@
 fn assert_selected(active: &std::path::Path) {
-    let catalog: serde_json::Value = serde_json::from_slice(&std::fs::read(active.join("presets.json")).unwrap()).unwrap();
+    let catalog: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(active.join("presets.json")).unwrap()).unwrap();
     assert_eq!(catalog["assignments"]["active"], 18);
-    let settings: serde_json::Value = serde_json::from_slice(&std::fs::read(active.join("settings.json")).unwrap()).unwrap();
+    let settings: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(active.join("settings.json")).unwrap()).unwrap();
     assert!(settings["settings"].get("presets").is_none());
 }
-use neuromita::preset_transfer::{PresetActivation, PresetActivationError, PresetRecovery, PythonPresetStage, PythonSchemaDirectoryReview};
+use neuromita::preset_transfer::{
+    PresetActivation, PresetActivationError, PresetRecovery, PythonPresetStage,
+    PythonSchemaDirectoryReview,
+};
 use neuromita::settings::{AppSettings, PythonUnmappedPolicy, SettingsTransfer, StoredSettings};
 use serde_json::json;
 use std::{
@@ -71,14 +76,18 @@ fn activates_three_documents_and_only_changes_selected_preset_and_revision() {
     let before = SettingsTransfer::decode_store(&old).unwrap().into_stored();
     let python_source = fs::read(review.join("python-source-settings.json")).unwrap();
     PresetActivation::apply_with_preferences(&review, &active).unwrap();
-    let mut after = SettingsTransfer::decode_store(&fs::read(active.join("settings.json")).unwrap())
-        .unwrap()
-        .into_stored();
+    let mut after =
+        SettingsTransfer::decode_store(&fs::read(active.join("settings.json")).unwrap())
+            .unwrap()
+            .into_stored();
     assert_selected(&active);
     assert_eq!(after.revision, before.revision + 1);
     after.revision = before.revision;
     assert_eq!(after, before);
-    let catalog = |dir: &std::path::Path| serde_json::from_slice::<serde_json::Value>(&fs::read(dir.join("presets.json")).unwrap()).unwrap();
+    let catalog = |dir: &std::path::Path| {
+        serde_json::from_slice::<serde_json::Value>(&fs::read(dir.join("presets.json")).unwrap())
+            .unwrap()
+    };
     let mut reviewed = catalog(&review);
     reviewed["assignments"]["active"] = serde_json::json!(18);
     assert_eq!(catalog(&active), reviewed);

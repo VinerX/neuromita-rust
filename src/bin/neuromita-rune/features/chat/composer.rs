@@ -7,25 +7,56 @@ pub(in crate::desktop) struct ComposerUi {
 }
 
 impl Default for ComposerUi {
-    fn default() -> Self { Self { editor: rune::TextEdit::new(""), sync: DraftSync::default(), generation: 0 } }
+    fn default() -> Self {
+        Self {
+            editor: rune::TextEdit::new(""),
+            sync: DraftSync::default(),
+            generation: 0,
+        }
+    }
 }
 
 impl ComposerUi {
-    pub fn editor(&self) -> &rune::TextEdit { &self.editor }
-    pub fn editor_mut(&mut self) -> &mut rune::TextEdit { &mut self.editor }
-    pub(super) fn generation(&self) -> u64 { self.generation }
-    fn advance_generation(&mut self) { self.generation = self.generation.checked_add(1).expect("draft generation exhausted"); }
+    pub fn editor(&self) -> &rune::TextEdit {
+        &self.editor
+    }
+    pub fn editor_mut(&mut self) -> &mut rune::TextEdit {
+        &mut self.editor
+    }
+    pub(super) fn generation(&self) -> u64 {
+        self.generation
+    }
+    fn advance_generation(&mut self) {
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .expect("draft generation exhausted");
+    }
 
     pub fn reset_selection(&mut self) {
         self.sync.reset_selection();
         self.advance_generation();
     }
-    pub fn clear_selection_editor(&mut self) { self.editor.replace_text(""); self.advance_generation(); }
-    pub fn begin(&mut self) -> (u64, String) { self.advance_generation(); (self.sync.begin(), self.editor.text.clone()) }
-    pub fn awaiting(&self, ticket: u64) -> bool { self.sync.awaiting(ticket) }
-    pub fn rejected(&self) -> bool { self.sync.rejected() }
-    pub fn rejected_generation(&self) -> Option<u64> { self.rejected().then_some(self.generation) }
-    pub fn reject(&mut self, ticket: u64) { self.sync.reject(ticket); }
+    pub fn clear_selection_editor(&mut self) {
+        self.editor.replace_text("");
+        self.advance_generation();
+    }
+    pub fn begin(&mut self) -> (u64, String) {
+        self.advance_generation();
+        (self.sync.begin(), self.editor.text.clone())
+    }
+    pub fn awaiting(&self, ticket: u64) -> bool {
+        self.sync.awaiting(ticket)
+    }
+    pub fn rejected(&self) -> bool {
+        self.sync.rejected()
+    }
+    pub fn rejected_generation(&self) -> Option<u64> {
+        self.rejected().then_some(self.generation)
+    }
+    pub fn reject(&mut self, ticket: u64) {
+        self.sync.reject(ticket);
+    }
     pub fn observe(&mut self, snapshot: SpeechDraftSnapshot) -> bool {
         let text = self.sync.observe(snapshot);
         self.replace_observed(text)
@@ -39,10 +70,14 @@ impl ComposerUi {
             self.editor.replace_text(text);
             self.advance_generation();
             true
-        } else { false }
+        } else {
+            false
+        }
     }
     pub(super) fn clear_sent(&mut self, text: &str, generation: u64) -> bool {
-        if self.generation != generation || self.editor.text != text { return false; }
+        if self.generation != generation || self.editor.text != text {
+            return false;
+        }
         self.editor.replace_text("");
         self.advance_generation();
         true
@@ -61,7 +96,10 @@ struct DraftSync {
 impl DraftSync {
     pub fn reset_selection(&mut self) {
         let ticket = self.ticket;
-        *self = Self { ticket, ..Self::default() };
+        *self = Self {
+            ticket,
+            ..Self::default()
+        };
     }
 
     pub fn begin(&mut self) -> u64 {
@@ -75,7 +113,9 @@ impl DraftSync {
         self.pending == Some(ticket)
     }
 
-    pub fn rejected(&self) -> bool { self.rejected }
+    pub fn rejected(&self) -> bool {
+        self.rejected
+    }
 
     pub fn reject(&mut self, ticket: u64) {
         if self.awaiting(ticket) {
@@ -89,7 +129,11 @@ impl DraftSync {
             return None;
         }
         if self.pending.is_some() || self.rejected {
-            if self.deferred.as_ref().is_none_or(|old| snapshot.revision > old.revision) {
+            if self
+                .deferred
+                .as_ref()
+                .is_none_or(|old| snapshot.revision > old.revision)
+            {
                 self.deferred = Some(snapshot);
             }
             return None;
@@ -99,11 +143,19 @@ impl DraftSync {
     }
 
     pub fn acknowledge(&mut self, ticket: u64, receipt: SpeechDraftSnapshot) -> Option<String> {
-        if !self.awaiting(ticket) { return None; }
+        if !self.awaiting(ticket) {
+            return None;
+        }
         self.pending = None;
         self.rejected = false;
-        let latest = self.deferred.take().filter(|v| v.revision > receipt.revision).unwrap_or(receipt);
-        if self.revision.is_some_and(|r| latest.revision < r) { return None; }
+        let latest = self
+            .deferred
+            .take()
+            .filter(|v| v.revision > receipt.revision)
+            .unwrap_or(receipt);
+        if self.revision.is_some_and(|r| latest.revision < r) {
+            return None;
+        }
         self.revision = Some(latest.revision);
         Some(latest.draft)
     }
@@ -115,22 +167,35 @@ mod tests {
     use neuromita::{character::CharacterId, presentation::ChatSelection};
 
     fn draft(revision: u64, text: &str) -> SpeechDraftSnapshot {
-        SpeechDraftSnapshot { selection: ChatSelection { character: CharacterId::Crazy, revision: 1 }, revision, draft: text.into() }
+        SpeechDraftSnapshot {
+            selection: ChatSelection {
+                character: CharacterId::Crazy,
+                revision: 1,
+            },
+            revision,
+            draft: text.into(),
+        }
     }
 
     #[test]
     fn draft_receipts_reconcile_latest_observation_without_replaying_superseded_edits() {
         let mut sync = DraftSync::default();
-        assert_eq!(sync.observe(draft(1,"before")).as_deref(),Some("before"));
+        assert_eq!(sync.observe(draft(1, "before")).as_deref(), Some("before"));
         let first = sync.begin();
         let second = sync.begin();
-        assert_eq!(sync.acknowledge(first,draft(2,"first")),None);
-        assert_eq!(sync.observe(draft(4,"new voice")),None);
-        assert_eq!(sync.observe(draft(3,"second")),None);
-        assert_eq!(sync.acknowledge(second,draft(3,"second")).as_deref(),Some("new voice"));
-        assert_eq!(sync.observe(draft(3,"second")),None);
+        assert_eq!(sync.acknowledge(first, draft(2, "first")), None);
+        assert_eq!(sync.observe(draft(4, "new voice")), None);
+        assert_eq!(sync.observe(draft(3, "second")), None);
+        assert_eq!(
+            sync.acknowledge(second, draft(3, "second")).as_deref(),
+            Some("new voice")
+        );
+        assert_eq!(sync.observe(draft(3, "second")), None);
         let noop = sync.begin();
-        assert_eq!(sync.acknowledge(noop,draft(4,"new voice")).as_deref(),Some("new voice"));
+        assert_eq!(
+            sync.acknowledge(noop, draft(4, "new voice")).as_deref(),
+            Some("new voice")
+        );
     }
 
     #[test]
@@ -162,16 +227,22 @@ mod tests {
         let failed = sync.begin();
         sync.reject(failed);
         assert!(sync.rejected());
-        assert_eq!(sync.observe(draft(2,"older server input")),None);
-        assert_eq!(sync.acknowledge(first,draft(2,"older server input")),None);
+        assert_eq!(sync.observe(draft(2, "older server input")), None);
+        assert_eq!(
+            sync.acknowledge(first, draft(2, "older server input")),
+            None
+        );
         let retry = sync.begin();
         assert!(!sync.rejected());
-        assert_eq!(sync.acknowledge(retry,draft(3,"corrected input")).as_deref(),Some("corrected input"));
+        assert_eq!(
+            sync.acknowledge(retry, draft(3, "corrected input"))
+                .as_deref(),
+            Some("corrected input")
+        );
         let old_selection = sync.begin();
         sync.reset_selection();
         let new_selection = sync.begin();
         assert!(new_selection > old_selection);
-        assert_eq!(sync.acknowledge(old_selection,draft(4,"stale")),None);
+        assert_eq!(sync.acknowledge(old_selection, draft(4, "stale")), None);
     }
-
 }

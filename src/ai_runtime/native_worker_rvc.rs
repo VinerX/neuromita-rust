@@ -71,11 +71,17 @@ impl RvcOwner {
     }
 
     pub async fn lock(&self) -> RvcGuard<'_> {
-        RvcGuard { owner: self, slot: self.slot.lock().await }
+        RvcGuard {
+            owner: self,
+            slot: self.slot.lock().await,
+        }
     }
 
     pub fn try_lock(&self) -> Result<RvcGuard<'_>, tokio::sync::TryLockError> {
-        Ok(RvcGuard { owner: self, slot: self.slot.try_lock()? })
+        Ok(RvcGuard {
+            owner: self,
+            slot: self.slot.try_lock()?,
+        })
     }
 
     pub fn snapshot(&self) -> super::runtime_status::ServiceRuntimeStatus {
@@ -92,23 +98,38 @@ pub(super) struct RvcGuard<'a> {
 }
 impl std::ops::Deref for RvcGuard<'_> {
     type Target = Option<RvcSession>;
-    fn deref(&self) -> &Self::Target { &self.slot }
+    fn deref(&self) -> &Self::Target {
+        &self.slot
+    }
 }
 impl std::ops::DerefMut for RvcGuard<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.slot }
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.slot
+    }
 }
 impl RvcGuard<'_> {
     pub fn publish(&mut self) {
-        let next = self.slot.as_mut().map(RvcSession::runtime_status).unwrap_or_default();
+        let next = self
+            .slot
+            .as_mut()
+            .map(RvcSession::runtime_status)
+            .unwrap_or_default();
         if self.owner.observed.send_if_modified(|old| {
-            if *old == next { false } else { *old = next; true }
+            if *old == next {
+                false
+            } else {
+                *old = next;
+                true
+            }
         }) {
             self.owner.changed.send_replace(());
         }
     }
 }
 impl Drop for RvcGuard<'_> {
-    fn drop(&mut self) { self.publish(); }
+    fn drop(&mut self) {
+        self.publish();
+    }
 }
 
 pub(super) struct RvcSession {
@@ -152,12 +173,17 @@ impl RvcSession {
         AiModelIdentity {
             model_id: self.model.model_id.clone(),
             implementation: WorkerImplementation::Rust,
-            source: Some(super::model_identity::NativeModelSource::from_key(&self.model.package_id)),
+            source: Some(super::model_identity::NativeModelSource::from_key(
+                &self.model.package_id,
+            )),
         }
     }
 
     pub(super) fn runtime_status(&mut self) -> super::runtime_status::ServiceRuntimeStatus {
-        super::runtime_status::ServiceRuntimeStatus::from_native(&self.worker.poll_liveness(), Some(self.model.package_id.clone()))
+        super::runtime_status::ServiceRuntimeStatus::from_native(
+            &self.worker.poll_liveness(),
+            Some(self.model.package_id.clone()),
+        )
     }
 
     pub fn poll_ready(&mut self) -> bool {

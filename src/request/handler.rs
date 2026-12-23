@@ -17,9 +17,11 @@ use crate::{
     },
     interaction::TurnIntent,
     knowledge::{
-        document_generation::select_for_generation as select_document_generation,
         continuity::MailboxTopic,
-        generation_fusion::{GenerationRetrieval, select_lexical_generation, select_private_generation},
+        document_generation::select_for_generation as select_document_generation,
+        generation_fusion::{
+            GenerationRetrieval, select_lexical_generation, select_private_generation,
+        },
         history_generation::render_archived_history_evidence,
         history_retrieval::{
             HistorySearchConfig, SemanticHistorySearchConfig, search_archived_history,
@@ -83,9 +85,9 @@ impl MessageHandler {
             if stop.is_cancelled() {
                 break;
             }
-            let ready = pending.iter().position(|(_, record)| {
-                active.values().all(|scope| scope != &record.exact_scope)
-            });
+            let ready = pending
+                .iter()
+                .position(|(_, record)| active.values().all(|scope| scope != &record.exact_scope));
             let Some(index) = ready else {
                 tokio::select! {
                     biased;
@@ -155,7 +157,10 @@ impl MessageHandler {
         }
         while let Some(result) = jobs.join_next().await {
             if let Err(error) = result {
-                tracing::error!(panicked = error.is_panic(), "generation failed during shutdown");
+                tracing::error!(
+                    panicked = error.is_panic(),
+                    "generation failed during shutdown"
+                );
             }
         }
         while let Some(id) = queue.recv().await {
@@ -176,21 +181,28 @@ impl MessageHandler {
         let id = record.snapshot().metadata.id;
         let exact = record.exact_scope.as_ref();
         let Some(character) = self.characters.for_request(message.character_id(), exact) else {
-            record.finish(RequestOutcome::InternalError(record.failure("active character owner unavailable".into())));
+            record.finish(RequestOutcome::InternalError(
+                record.failure("active character owner unavailable".into()),
+            ));
             return;
         };
         let owner = character.owner();
         let settings = record.admitted_settings();
-        let roleplay = settings.values.dialogue.roleplay_mode.for_speaker(message.character_id());
+        let roleplay = settings
+            .values
+            .dialogue
+            .roleplay_mode
+            .for_speaker(message.character_id());
         let voice_settings = settings.values.voice.clone();
         let profile = message.character_id().runtime_profile();
-        let voice_enabled = profile.voice_enabled && match message.source() {
-            RequestSource::Presenter | RequestSource::Scheduler | RequestSource::GameFollowUp => {
-                voice_settings.in_launcher
-            }
-            RequestSource::Client(_) => voice_settings.in_launcher,
-            RequestSource::Game(_) => voice_settings.in_game,
-        };
+        let voice_enabled = profile.voice_enabled
+            && match message.source() {
+                RequestSource::Presenter
+                | RequestSource::Scheduler
+                | RequestSource::GameFollowUp => voice_settings.in_launcher,
+                RequestSource::Client(_) => voice_settings.in_launcher,
+                RequestSource::Game(_) => voice_settings.in_game,
+            };
         let prepared = tokio::select! {
             biased;
             _ = record.cancellation.cancelled() => { record.finish_cancelled(); return; }
@@ -248,7 +260,8 @@ impl MessageHandler {
             game_guard: context.game_guard,
             memory_capacity: settings.values.memory.eviction_policy(),
             require_exact_timeline_prefix: settings.values.history_generation.mode
-                != HistoryGenerationMode::Off || settings.values.history_generation.limit_without_retrieval,
+                != HistoryGenerationMode::Off
+                || settings.values.history_generation.limit_without_retrieval,
         };
         record.prepared(context.clone());
         let preset = record.admitted_preset();
@@ -278,7 +291,8 @@ impl MessageHandler {
             if let Some(scope) = exact {
                 self.characters.wait_for_actor_change(owner, scope).await;
             } else {
-                context_epoch_changed(self.context_updates.clone(), acceptance.turn.context_epoch).await;
+                context_epoch_changed(self.context_updates.clone(), acceptance.turn.context_epoch)
+                    .await;
             }
         };
         let mut topic = None;
@@ -806,7 +820,10 @@ impl MessageHandler {
         {
             Ok(response) => {
                 let event_id = response.event_id;
-                mailbox.lock().expect("topic mailbox").accept(turn, event_id, topic);
+                mailbox
+                    .lock()
+                    .expect("topic mailbox")
+                    .accept(turn, event_id, topic);
                 self.finish_dataset_outcome(
                     &record,
                     &capture,
@@ -838,7 +855,10 @@ impl MessageHandler {
         if let Some(invite) = accepted.game_invite.clone()
             && let Some(admission) = self.admission.upgrade()
             && let Some(Err(error)) = admission.submit_game_invite(
-                &self.games, message.character_id(), invite, RequestSource::GameFollowUp,
+                &self.games,
+                message.character_id(),
+                invite,
+                RequestSource::GameFollowUp,
             )
         {
             tracing::warn!(%error, "game follow-up reaction was not admitted");
@@ -965,7 +985,9 @@ impl GenerationObserver for RecordObserver<'_> {
                 return None;
             }
             let voice = self.voice.clone();
-            Some(Box::pin(async move { voice.synthesize(spoken, options).await }))
+            Some(Box::pin(
+                async move { voice.synthesize(spoken, options).await },
+            ))
         })
     }
 

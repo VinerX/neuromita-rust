@@ -1,38 +1,42 @@
 //! Settings navigation and typed user intents. Live settings stay owned by the Core.
+use super::{
+    components::scoped_combobox::ScopedComboboxState,
+    shell_route::{Mount, SectionLease},
+};
 use super::{state::State, strings as tr};
 use crate::desktop_common::contracts::{Command, SettingsMutation};
 use neuromita::{
     ai_runtime::{AiService, voice_set::VoiceSetReference},
     localization::LocalizedText,
     settings::{
-        AppSettings, AsrRecognitionMode, PersistenceState, SettingsArea, SettingsSnapshot, SpeechModelReference,
-        StructuredDisplayMode, TtsBackend, Volume,
+        AppSettings, AsrRecognitionMode, PersistenceState, SettingsArea, SettingsSnapshot,
+        SpeechModelReference, StructuredDisplayMode, TtsBackend, Volume,
     },
 };
-use super::{components::scoped_combobox::ScopedComboboxState, shell_route::{Mount, SectionLease}};
 use std::sync::Arc;
 
 pub use super::shell_route::Tab;
 impl Tab {
     pub fn all() -> impl Iterator<Item = Self> {
-        std::iter::once(Self::General).chain(
-            [
-                SettingsArea::Language,
-                SettingsArea::Api,
-                SettingsArea::Characters,
-                SettingsArea::Voice,
-                SettingsArea::Asr,
-                SettingsArea::AiEngine,
-                SettingsArea::Games,
-                SettingsArea::Models,
-                SettingsArea::Images,
-                SettingsArea::Updates,
-                SettingsArea::Datasets,
-            ]
-            .into_iter()
-            .map(Self::Section),
-        )
-        .chain(std::iter::once(Self::Mcp))
+        std::iter::once(Self::General)
+            .chain(
+                [
+                    SettingsArea::Language,
+                    SettingsArea::Api,
+                    SettingsArea::Characters,
+                    SettingsArea::Voice,
+                    SettingsArea::Asr,
+                    SettingsArea::AiEngine,
+                    SettingsArea::Games,
+                    SettingsArea::Models,
+                    SettingsArea::Images,
+                    SettingsArea::Updates,
+                    SettingsArea::Datasets,
+                ]
+                .into_iter()
+                .map(Self::Section),
+            )
+            .chain(std::iter::once(Self::Mcp))
     }
     pub fn key(self) -> &'static str {
         match self {
@@ -155,7 +159,11 @@ impl Edit {
                 }
             }
             Self::AsrLanguage(language) => {
-                let model = v.speech.selected_model_id(AiService::Asr).ok_or("No ASR model selected")?.to_owned();
+                let model = v
+                    .speech
+                    .selected_model_id(AiService::Asr)
+                    .ok_or("No ASR model selected")?
+                    .to_owned();
                 v.speech.asr.model_languages.insert(model, language.clone());
             }
             Self::AsrNumbers(values) => {
@@ -189,8 +197,21 @@ impl Edit {
             Self::VoiceInChat(on) => M::VoiceInLauncher(*on),
             Self::VoiceInGame(on) => M::VoiceInGame(*on),
             Self::Volume(n) => M::Volume(*n),
-            Self::Model(service, reference) => return Command::SpeechSelectAt(ticket, crate::desktop_common::contracts::SpeechSelector::Model(*service, reference.clone())),
-            Self::VoiceSet(reference) => return Command::SpeechSelectAt(ticket, crate::desktop_common::contracts::SpeechSelector::VoiceSet(reference.clone())),
+            Self::Model(service, reference) => {
+                return Command::SpeechSelectAt(
+                    ticket,
+                    crate::desktop_common::contracts::SpeechSelector::Model(
+                        *service,
+                        reference.clone(),
+                    ),
+                );
+            }
+            Self::VoiceSet(reference) => {
+                return Command::SpeechSelectAt(
+                    ticket,
+                    crate::desktop_common::contracts::SpeechSelector::VoiceSet(reference.clone()),
+                );
+            }
             Self::AsrEnabled(on) => M::AsrEnabled(*on),
             Self::InputMode(_)
             | Self::RecognitionMode(_)
@@ -229,33 +250,62 @@ pub struct SettingsUi {
     pub language_combo: ScopedComboboxState,
 }
 impl SettingsUi {
-    pub(super) fn disclosure_epoch(&self, key: &'static str) -> u64 { self.disclosure_epochs.get(key).copied().unwrap_or(0) }
-    pub(super) fn standard_session(&self) -> u64 { self.standard_session }
-    pub(super) fn retire_standard_session(&mut self) { self.standard_session = self.standard_session.wrapping_add(1); }
+    pub(super) fn disclosure_epoch(&self, key: &'static str) -> u64 {
+        self.disclosure_epochs.get(key).copied().unwrap_or(0)
+    }
+    pub(super) fn standard_session(&self) -> u64 {
+        self.standard_session
+    }
+    pub(super) fn retire_standard_session(&mut self) {
+        self.standard_session = self.standard_session.wrapping_add(1);
+    }
 
     pub fn pending_speech_model(&self, service: AiService) -> Option<&SpeechModelReference> {
         use crate::desktop_common::contracts::SpeechSelector;
-        self.pending_selectors.iter().find_map(|(_, selector)| match selector {
-            SpeechSelector::Model(pending, model) if *pending == service => Some(model),
-            _ => None,
-        })
+        self.pending_selectors
+            .iter()
+            .find_map(|(_, selector)| match selector {
+                SpeechSelector::Model(pending, model) if *pending == service => Some(model),
+                _ => None,
+            })
     }
 
     pub fn pending_voice_set(&self) -> Option<&VoiceSetReference> {
         use crate::desktop_common::contracts::SpeechSelector;
-        self.pending_selectors.iter().find_map(|(_, selector)| match selector {
-            SpeechSelector::VoiceSet(reference) => Some(reference),
-            _ => None,
-        })
+        self.pending_selectors
+            .iter()
+            .find_map(|(_, selector)| match selector {
+                SpeechSelector::VoiceSet(reference) => Some(reference),
+                _ => None,
+            })
     }
 
-    pub fn begin_speech_selection(&mut self, ticket: uuid::Uuid, selector: crate::desktop_common::contracts::SpeechSelector) {
-        debug_assert!(!self.pending_selectors.iter().any(|(_, pending)| selector.same_picker(pending)));
+    pub fn begin_speech_selection(
+        &mut self,
+        ticket: uuid::Uuid,
+        selector: crate::desktop_common::contracts::SpeechSelector,
+    ) {
+        debug_assert!(
+            !self
+                .pending_selectors
+                .iter()
+                .any(|(_, pending)| selector.same_picker(pending))
+        );
         self.pending_selectors.push((ticket, selector));
     }
 
-    pub fn finish_speech_selection(&mut self, ticket: uuid::Uuid, selector: &crate::desktop_common::contracts::SpeechSelector) -> bool {
-        let Some(index) = self.pending_selectors.iter().position(|(id, pending)| *id == ticket && pending == selector) else { return false; };
+    pub fn finish_speech_selection(
+        &mut self,
+        ticket: uuid::Uuid,
+        selector: &crate::desktop_common::contracts::SpeechSelector,
+    ) -> bool {
+        let Some(index) = self
+            .pending_selectors
+            .iter()
+            .position(|(id, pending)| *id == ticket && pending == selector)
+        else {
+            return false;
+        };
         self.pending_selectors.swap_remove(index);
         true
     }
@@ -266,11 +316,19 @@ impl SettingsUi {
     pub(super) fn begin(&mut self, ticket: uuid::Uuid) {
         debug_assert!(self.pending.is_none());
         self.language_combo.retire();
-        self.pending = Some(PendingEdit { ticket, accepted_at: None });
+        self.pending = Some(PendingEdit {
+            ticket,
+            accepted_at: None,
+        });
     }
 
     fn finish_observed(&mut self, revision: u64) -> bool {
-        if self.pending.as_ref().and_then(|p| p.accepted_at).is_some_and(|accepted| revision >= accepted) {
+        if self
+            .pending
+            .as_ref()
+            .and_then(|p| p.accepted_at)
+            .is_some_and(|accepted| revision >= accepted)
+        {
             self.pending = None;
             return true;
         }
@@ -305,44 +363,97 @@ pub(super) struct LanguagePickerRead<'a> {
 
 impl State {
     pub(super) fn settings_section_open(&self, key: &'static str, default_open: bool) -> bool {
-        self.settings_ui.expanded.get(key).copied().unwrap_or(default_open)
+        self.settings_ui
+            .expanded
+            .get(key)
+            .copied()
+            .unwrap_or(default_open)
     }
     fn settings_section_ancestor_open(&self, key: &'static str) -> bool {
         key != "beats-cache" || self.settings_section_open("game-beat", false)
     }
-    pub(super) fn settings_section_read(&self, key: &'static str, default_open: bool) -> SectionRead {
+    pub(super) fn settings_section_read(
+        &self,
+        key: &'static str,
+        default_open: bool,
+    ) -> SectionRead {
         let open = self.settings_section_open(key, default_open);
-        let binding = self.mount().settings().filter(|_| self.settings_section_ancestor_open(key)).and_then(|tab| self.mount_lease(Mount::Settings(tab)))
-            .map(|mount| SectionLease::new(mount, key, default_open, self.settings_ui.disclosure_epoch(key), open));
+        let binding = self
+            .mount()
+            .settings()
+            .filter(|_| self.settings_section_ancestor_open(key))
+            .and_then(|tab| self.mount_lease(Mount::Settings(tab)))
+            .map(|mount| {
+                SectionLease::new(
+                    mount,
+                    key,
+                    default_open,
+                    self.settings_ui.disclosure_epoch(key),
+                    open,
+                )
+            });
         SectionRead { open, binding }
     }
     pub(super) fn admits_section(&self, binding: SectionLease) -> bool {
-        self.settings_section_ancestor_open(binding.key) && binding.admits(self.mount(), self.navigation_epoch(), self.settings_ui.disclosure_epoch(binding.key),
-            self.settings_section_open(binding.key, binding.default_open))
+        self.settings_section_ancestor_open(binding.key)
+            && binding.admits(
+                self.mount(),
+                self.navigation_epoch(),
+                self.settings_ui.disclosure_epoch(binding.key),
+                self.settings_section_open(binding.key, binding.default_open),
+            )
     }
     pub(super) fn settings_section_intent(&mut self, binding: SectionLease) {
-        if self.admits_section(binding) { self.set_settings_section_open(binding.key, !binding.open); }
+        if self.admits_section(binding) {
+            self.set_settings_section_open(binding.key, !binding.open);
+        }
     }
     pub(super) fn language_picker_read(&self) -> Option<LanguagePickerRead<'_>> {
-        if self.mount().settings() != Some(Tab::Section(SettingsArea::Language)) { return None; }
+        if self.mount().settings() != Some(Tab::Section(SettingsArea::Language)) {
+            return None;
+        }
         let binding = self.settings_section_read("language", true).binding?;
-        Some(LanguagePickerRead { binding, picker: &self.settings_ui.language_combo, enabled: binding.open && !self.settings_locked() })
+        Some(LanguagePickerRead {
+            binding,
+            picker: &self.settings_ui.language_combo,
+            enabled: binding.open && !self.settings_locked(),
+        })
     }
     fn language_picker_admits(&self, binding: SectionLease) -> bool {
-        self.mount().settings() == Some(Tab::Section(SettingsArea::Language)) && binding.key == "language"
-            && binding.open && self.admits_section(binding) && !self.settings_locked()
+        self.mount().settings() == Some(Tab::Section(SettingsArea::Language))
+            && binding.key == "language"
+            && binding.open
+            && self.admits_section(binding)
+            && !self.settings_locked()
     }
-    pub(super) fn language_picker_at(&mut self, binding: SectionLease) -> Option<&mut ScopedComboboxState> {
-        if !self.language_picker_admits(binding) { return None; }
+    pub(super) fn language_picker_at(
+        &mut self,
+        binding: SectionLease,
+    ) -> Option<&mut ScopedComboboxState> {
+        if !self.language_picker_admits(binding) {
+            return None;
+        }
         Some(&mut self.settings_ui.language_combo)
     }
-    pub(super) fn choose_language_at(&mut self, binding: SectionLease, locale: neuromita::localization::LocaleId) {
-        if self.language_picker_admits(binding) { self.change_language(locale); }
+    pub(super) fn choose_language_at(
+        &mut self,
+        binding: SectionLease,
+        locale: neuromita::localization::LocaleId,
+    ) {
+        if self.language_picker_admits(binding) {
+            self.change_language(locale);
+        }
     }
-    pub(super) fn pending_voice_set(&self) -> Option<&VoiceSetReference> { self.settings_ui.pending_voice_set() }
+    pub(super) fn pending_voice_set(&self) -> Option<&VoiceSetReference> {
+        self.settings_ui.pending_voice_set()
+    }
     pub(super) fn settings_save_pending(&self) -> bool {
-        self.settings_ui.pending.is_some() || self.pending_language.is_some()
-            || self.settings.as_ref().is_some_and(|snapshot| snapshot.persistence == PersistenceState::Pending)
+        self.settings_ui.pending.is_some()
+            || self.pending_language.is_some()
+            || self
+                .settings
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.persistence == PersistenceState::Pending)
     }
     pub(super) fn set_settings_section_open(&mut self, key: &'static str, open: bool) {
         let previous = self.settings_ui.expanded.insert(key, open);
@@ -351,23 +462,36 @@ impl State {
             *epoch = epoch.checked_add(1).expect("section generation exhausted");
             match key {
                 "characters-danger" => self.characters_ui.global.dismiss(),
-                "characters-prompt" | "characters-provider" => self.retire_character_profile_surface(),
+                "characters-prompt" | "characters-provider" => {
+                    self.retire_character_profile_surface()
+                }
                 "models-rag" => self.knowledge_ui.close(),
                 "language" => self.settings_ui.language_combo.retire(),
                 "game-beat" => {
-                    let child = self.settings_ui.disclosure_epochs.entry("beats-cache").or_default();
+                    let child = self
+                        .settings_ui
+                        .disclosure_epochs
+                        .entry("beats-cache")
+                        .or_default();
                     *child = child.checked_add(1).expect("section generation exhausted");
                     self.retire_beat_surface();
                 }
                 "updates-native" => self.retire_updater_surface(),
                 "engine-maintenance" if !open => self.engine_ui.close_confirmation(),
                 "beats-cache" => self.retire_beat_cache_actions(),
-                _ => {},
+                _ => {}
             }
         }
 
-        if key == "characters-history" && previous.unwrap_or(false) != open { self.retire_character_data_entry(); }
-        if previous.unwrap_or(false) != open && matches!(key, "api-reserve-keys" | "api-fallbacks" | "api-routing" | "api-advanced") {
+        if key == "characters-history" && previous.unwrap_or(false) != open {
+            self.retire_character_data_entry();
+        }
+        if previous.unwrap_or(false) != open
+            && matches!(
+                key,
+                "api-reserve-keys" | "api-fallbacks" | "api-routing" | "api-advanced"
+            )
+        {
             let draft = &mut self.api_ui.draft;
             draft.invalidate_bindings();
             if !open {
@@ -382,13 +506,30 @@ impl State {
         self.reconcile_camera_picker_scope();
     }
 
-    pub(super) fn finish_settings_edit(&mut self, ticket: uuid::Uuid, result: Result<u64, String>) -> bool {
-        let Some(pending) = self.settings_ui.pending.as_mut().filter(|p| p.ticket == ticket && p.accepted_at.is_none()) else { return false; };
+    pub(super) fn finish_settings_edit(
+        &mut self,
+        ticket: uuid::Uuid,
+        result: Result<u64, String>,
+    ) -> bool {
+        let Some(pending) = self
+            .settings_ui
+            .pending
+            .as_mut()
+            .filter(|p| p.ticket == ticket && p.accepted_at.is_none())
+        else {
+            return false;
+        };
         match result {
             Ok(revision) => {
                 pending.accepted_at = Some(revision);
-                let settled = self.settings.as_ref().is_some_and(|s| self.settings_ui.finish_observed(s.revision));
-                if settled { self.numeric_ui.finish_if_idle(false); self.clear_voice_volume(); }
+                let settled = self
+                    .settings
+                    .as_ref()
+                    .is_some_and(|s| self.settings_ui.finish_observed(s.revision));
+                if settled {
+                    self.numeric_ui.finish_if_idle(false);
+                    self.clear_voice_volume();
+                }
                 settled
             }
             Err(error) => {
@@ -408,15 +549,22 @@ impl State {
     }
     pub fn edit_settings(&mut self, edit: Edit) {
         use crate::desktop_common::contracts::SpeechSelector;
-        if matches!(edit,Edit::Standard(_))&&!self.standard_editable(){return;}
+        if matches!(edit, Edit::Standard(_)) && !self.standard_editable() {
+            return;
+        }
         let selector = match &edit {
             Edit::Model(service, model) => Some(SpeechSelector::Model(*service, model.clone())),
             Edit::VoiceSet(reference) => Some(SpeechSelector::VoiceSet(reference.clone())),
             _ => None,
         };
-        if self.settings_locked() || selector.as_ref().is_some_and(|selector| {
-            self.settings_ui.pending_selectors.iter().any(|(_, pending)| selector.same_picker(pending))
-        }) {
+        if self.settings_locked()
+            || selector.as_ref().is_some_and(|selector| {
+                self.settings_ui
+                    .pending_selectors
+                    .iter()
+                    .any(|(_, pending)| selector.same_picker(pending))
+            })
+        {
             return;
         }
         let Some(snapshot) = self.settings.as_ref() else {
@@ -438,9 +586,13 @@ impl State {
         if self.preview {
             let revision = snapshot.revision + 1;
             let previous_mount = self.mount();
-            let tts_backend_changed = snapshot.values.speech.tts.backend != values.speech.tts.backend;
-            self.settings_ui.observe(&values,revision);
-            if tts_backend_changed { self.speech.retire_tts_model_picker(); self.cloud_voice_ui.close_popups(); }
+            let tts_backend_changed =
+                snapshot.values.speech.tts.backend != values.speech.tts.backend;
+            self.settings_ui.observe(&values, revision);
+            if tts_backend_changed {
+                self.speech.retire_tts_model_picker();
+                self.cloud_voice_ui.close_popups();
+            }
             self.observe_standard(&values);
             self.observe_telegram_settings(&values.speech.tts);
             self.speech.observe(&values.speech.asr);
@@ -525,17 +677,37 @@ mod tests {
         let (mut state, mut commands) = State::fixture_with_command_channel();
         state.settings = Some(fixture());
         let speech = SpeechModelReference::rust("v5_ru", "silero-tts");
-        let voice = VoiceSetReference { id: "another-set".into(), revision: "a".repeat(64) };
+        let voice = VoiceSetReference {
+            id: "another-set".into(),
+            revision: "a".repeat(64),
+        };
         state.edit_settings(Edit::Model(AiService::Tts, speech.clone()));
         state.edit_settings(Edit::VoiceSet(voice.clone()));
-        assert!(matches!(commands.try_recv().unwrap(), Command::SpeechSelectAt(_, SpeechSelector::Model(AiService::Tts, _))));
-        let Command::SpeechSelectAt(ticket, SpeechSelector::VoiceSet(_)) = commands.try_recv().unwrap() else { panic!("expected VoiceSet selection") };
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            Command::SpeechSelectAt(_, SpeechSelector::Model(AiService::Tts, _))
+        ));
+        let Command::SpeechSelectAt(ticket, SpeechSelector::VoiceSet(_)) =
+            commands.try_recv().unwrap()
+        else {
+            panic!("expected VoiceSet selection")
+        };
         assert!(!state.settings_locked());
-        assert_eq!(state.settings_ui.pending_speech_model(AiService::Tts), Some(&speech));
+        assert_eq!(
+            state.settings_ui.pending_speech_model(AiService::Tts),
+            Some(&speech)
+        );
         assert_eq!(state.settings_ui.pending_voice_set(), Some(&voice));
-        assert!(state.settings_ui.finish_speech_selection(ticket, &SpeechSelector::VoiceSet(voice)));
+        assert!(
+            state
+                .settings_ui
+                .finish_speech_selection(ticket, &SpeechSelector::VoiceSet(voice))
+        );
         assert!(state.settings_ui.pending_voice_set().is_none());
-        assert_eq!(state.settings_ui.pending_speech_model(AiService::Tts), Some(&speech));
+        assert_eq!(
+            state.settings_ui.pending_speech_model(AiService::Tts),
+            Some(&speech)
+        );
     }
     #[test]
     fn edits_preserve_other_settings_and_wait_for_observation() {
@@ -552,12 +724,18 @@ mod tests {
         ui.observe(&initial.values, initial.revision);
         assert!(ui.pending.is_some());
         ui.observe(&next, initial.revision + 1);
-        assert!(ui.pending.is_some(), "value observation is not a command receipt");
+        assert!(
+            ui.pending.is_some(),
+            "value observation is not a command receipt"
+        );
         ui.pending.as_mut().unwrap().accepted_at = Some(initial.revision + 2);
         ui.observe(&next, initial.revision + 1);
         assert!(ui.pending.is_some());
         ui.observe(&initial.values, initial.revision + 2);
-        assert!(ui.pending.is_none(), "superseding external observation must still settle the accepted command");
+        assert!(
+            ui.pending.is_none(),
+            "superseding external observation must still settle the accepted command"
+        );
     }
     #[test]
     fn hiding_a_section_returns_to_general() {
@@ -568,13 +746,18 @@ mod tests {
         let next = Edit::Visibility(SettingsArea::Voice, false)
             .candidate(&fixture().values)
             .unwrap();
-        ui.observe(&next,2);
+        ui.observe(&next, 2);
         assert_eq!(ui.tab, Tab::General);
     }
     #[test]
     fn asr_language_and_numeric_edits_preserve_selection() {
         let initial = fixture();
-        let model = initial.values.speech.selected_model_id(AiService::Asr).unwrap().to_owned();
+        let model = initial
+            .values
+            .speech
+            .selected_model_id(AiService::Asr)
+            .unwrap()
+            .to_owned();
         let next = Edit::AsrLanguage("en".into())
             .candidate(&initial.values)
             .unwrap();

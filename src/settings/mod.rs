@@ -3,18 +3,18 @@ mod mcp;
 mod migration;
 mod model;
 mod roleplay;
-pub use roleplay::RoleplayMode;
 pub use mcp::McpSettings;
-mod speech;
-mod runtime_selection;
+pub use roleplay::RoleplayMode;
 mod persistence;
+mod runtime_selection;
+mod speech;
 pub use persistence::SettingsDomain;
-pub(crate) mod storage;
-mod transfer;
 mod profile;
 pub(crate) mod python_folder;
+pub(crate) mod storage;
+mod transfer;
+pub use profile::{ModelRequirement, ProfileRequirements};
 pub use python_folder::{PythonFolderReview, PythonUndo};
-pub use profile::{ProfileRequirements, ModelRequirement};
 mod worker_inference;
 mod workers;
 pub use worker_inference::{
@@ -79,7 +79,10 @@ pub enum PersistenceState {
     Pending,
     /// Repository acknowledged publication, not hardware power-loss certification.
     Saved(u64),
-    Failed { revision: u64, error: SettingsError },
+    Failed {
+        revision: u64,
+        error: SettingsError,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -129,7 +132,10 @@ impl SettingsOwner {
 
     pub(crate) fn asr_policy(&self) -> (AsrPreferences, u64) {
         let state = self.state.lock().expect("settings mutex poisoned");
-        (state.snapshot.values.speech.asr.clone(), state.asr_policy_epoch)
+        (
+            state.snapshot.values.speech.asr.clone(),
+            state.asr_policy_epoch,
+        )
     }
 
     pub(crate) fn snapshot<T: SettingsSection>(&self) -> Result<SectionSnapshot<T>, SettingsError> {
@@ -176,10 +182,15 @@ impl SettingsOwner {
         expected_revision: u64,
         value: T,
     ) -> Result<SectionSnapshot<T>, SettingsError> {
-        let snapshot = self.try_change_owned(Some(expected_revision), Some(std::any::TypeId::of::<T>()), false, move |settings| {
-            value.replace(settings);
-            Ok(())
-        })?;
+        let snapshot = self.try_change_owned(
+            Some(expected_revision),
+            Some(std::any::TypeId::of::<T>()),
+            false,
+            move |settings| {
+                value.replace(settings);
+                Ok(())
+            },
+        )?;
         Ok(SectionSnapshot {
             revision: snapshot.revision,
             value: T::read(&snapshot.values),
@@ -205,12 +216,17 @@ impl SettingsOwner {
         expected: u64,
         edit: impl FnOnce(&mut T),
     ) -> Result<(), SettingsError> {
-        self.try_change_owned(Some(expected), Some(std::any::TypeId::of::<T>()), false, move |settings| {
-            let mut value = T::read(settings);
-            edit(&mut value);
-            value.replace(settings);
-            Ok(())
-        })?;
+        self.try_change_owned(
+            Some(expected),
+            Some(std::any::TypeId::of::<T>()),
+            false,
+            move |settings| {
+                let mut value = T::read(settings);
+                edit(&mut value);
+                value.replace(settings);
+                Ok(())
+            },
+        )?;
         Ok(())
     }
 
@@ -255,7 +271,6 @@ impl SettingsOwner {
                 .map_err(|_| SettingsError::Stopped)?;
         }
     }
-
 }
 
 impl SettingsOwner {
@@ -275,7 +290,11 @@ impl SettingsOwner {
         self.save.notify_one();
         Ok(())
     }
-    pub(crate) fn apply_memory_profile(&self, revision: u64, profile: MemoryProfile) -> Result<(), SettingsError> {
+    pub(crate) fn apply_memory_profile(
+        &self,
+        revision: u64,
+        profile: MemoryProfile,
+    ) -> Result<(), SettingsError> {
         self.change(Some(revision), |values| profile.apply(values))?;
         Ok(())
     }
@@ -338,10 +357,15 @@ impl SettingsOwner {
             .revision
             .checked_add(1)
             .ok_or_else(|| SettingsError::Validation("revision exhausted".into()))?;
-        let asr_policy_epoch = state.asr_policy_epoch
-            .checked_add(u64::from(values.speech.asr != state.snapshot.values.speech.asr))
+        let asr_policy_epoch = state
+            .asr_policy_epoch
+            .checked_add(u64::from(
+                values.speech.asr != state.snapshot.values.speech.asr,
+            ))
             .ok_or_else(|| SettingsError::Validation("ASR policy epoch exhausted".into()))?;
-        let generation = state.save_generation.checked_add(1)
+        let generation = state
+            .save_generation
+            .checked_add(1)
             .ok_or_else(|| SettingsError::Validation("save generation exhausted".into()))?;
         let snapshot = Arc::new(SettingsSnapshot {
             closed: false,
@@ -354,7 +378,9 @@ impl SettingsOwner {
         if SettingsDomain::spans_domains(&before.values, &snapshot.values) {
             state.atomic_revision = Some(revision);
         }
-        state.sections.record(&before.values, &snapshot.values, revision);
+        state
+            .sections
+            .record(&before.values, &snapshot.values, revision);
         state.save_generation = generation;
         state.asr_policy_epoch = asr_policy_epoch;
         state.snapshot = Arc::clone(&snapshot);
@@ -429,7 +455,6 @@ impl SettingsLifecycle {
     pub(crate) fn owner(&self) -> Arc<SettingsOwner> {
         Arc::clone(&self.owner)
     }
-
 }
 
 impl Lifecycle for SettingsLifecycle {
@@ -457,16 +482,31 @@ mod tests {
         let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
             source: SettingsSource::initial(AppSettings::initial_profile()),
             repository: Arc::new(MemorySettingsRepository::new()),
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         let owner = lifecycle.owner();
         let original = owner.snapshot::<InterfaceSettings>().unwrap();
-        owner.edit::<VoiceSettings>(|voice| voice.volume = Volume::new(31).unwrap()).unwrap();
+        owner
+            .edit::<VoiceSettings>(|voice| voice.volume = Volume::new(31).unwrap())
+            .unwrap();
         let mut draft = original.value.clone();
         draft.font_size += 1;
         let edited = owner.replace(original.revision, draft.clone()).unwrap();
         owner.replace(edited.revision, original.value).unwrap();
-        assert!(matches!(owner.replace(original.revision, draft), Err(SettingsError::Conflict { .. })));
-        assert_eq!(owner.snapshot::<VoiceSettings>().unwrap().value.volume.get(), 31);
+        assert!(matches!(
+            owner.replace(original.revision, draft),
+            Err(SettingsError::Conflict { .. })
+        ));
+        assert_eq!(
+            owner
+                .snapshot::<VoiceSettings>()
+                .unwrap()
+                .value
+                .volume
+                .get(),
+            31
+        );
     }
 
     #[tokio::test]
@@ -477,9 +517,12 @@ mod tests {
         let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
             source: SettingsSource::initial(local.clone()),
             repository: Arc::new(MemorySettingsRepository::new()),
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         let mut incoming = local.clone();
-        let export = String::from_utf8(lifecycle.owner().export().unwrap().encode().unwrap()).unwrap();
+        let export =
+            String::from_utf8(lifecycle.owner().export().unwrap().encode().unwrap()).unwrap();
         assert!(!export.contains("private-camera") && !export.contains("private-microphone"));
         incoming.capture.camera.device_id = Some("foreign".into());
         incoming.speech.asr.device_id = "foreign".into();
@@ -489,11 +532,21 @@ mod tests {
             ..incoming.mcp
         };
         incoming.interface.language = Language::English;
-        let transfer = SettingsTransfer::new(StoredSettings { revision: 99, settings: incoming }).unwrap();
+        let transfer = SettingsTransfer::new(StoredSettings {
+            revision: 99,
+            settings: incoming,
+        })
+        .unwrap();
         let snapshot = lifecycle.owner().import(0, transfer).unwrap();
         assert_eq!(snapshot.values.mcp, local.mcp);
-        assert_eq!(snapshot.values.capture.camera.device_id, local.capture.camera.device_id);
-        assert_eq!(snapshot.values.speech.asr.device_id, local.speech.asr.device_id);
+        assert_eq!(
+            snapshot.values.capture.camera.device_id,
+            local.capture.camera.device_id
+        );
+        assert_eq!(
+            snapshot.values.speech.asr.device_id,
+            local.speech.asr.device_id
+        );
         assert_eq!(snapshot.values.interface.language, Language::English);
         lifecycle.persist().await.unwrap();
         assert_eq!(lifecycle.repository.load().unwrap().settings.mcp, local.mcp);
@@ -503,37 +556,133 @@ mod tests {
     async fn worker_configuration_commits_all_fields_once_or_none() {
         let repository = Arc::new(MemorySettingsRepository::new());
         let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
-            source: SettingsSource::initial(AppSettings::initial_profile()), repository: repository.clone(),
-        }).await.unwrap();
+            source: SettingsSource::initial(AppSettings::initial_profile()),
+            repository: repository.clone(),
+        })
+        .await
+        .unwrap();
         let owner = lifecycle.owner();
         let revision = owner.snapshot_all().unwrap().revision;
-        let preference = WorkerExecutionPreference { backend: crate::ai_contract::NativeBackend::Wgpu, gpu: None };
-        let edits = vec![WorkerInferenceEdit::Parameter(InferenceParameter::Steps, 20), WorkerInferenceEdit::Parameter(InferenceParameter::Seed, 123)];
+        let preference = WorkerExecutionPreference {
+            backend: crate::ai_contract::NativeBackend::Wgpu,
+            gpu: None,
+        };
+        let edits = vec![
+            WorkerInferenceEdit::Parameter(InferenceParameter::Steps, 20),
+            WorkerInferenceEdit::Parameter(InferenceParameter::Seed, 123),
+        ];
         let tts = SpeechModelReference::rust("f5_tts_ru", "f5-tts");
-        let rvc = InstalledWorkerReference { model_id: "rvc_v2".into(), package_id: "rvc-v2".into() };
+        let rvc = InstalledWorkerReference {
+            model_id: "rvc_v2".into(),
+            package_id: "rvc-v2".into(),
+        };
         let conversion = WorkerConversionCommit {
-            edits: vec![WorkerVoiceConversionEdit { model: tts.clone(), enabled: true }],
+            edits: vec![WorkerVoiceConversionEdit {
+                model: tts.clone(),
+                enabled: true,
+            }],
             rvc_selection: Some((rvc.clone(), Some(preference))),
         };
-        owner.commit_worker_configuration(revision,"f5-tts","f5_tts_ru",Some(preference),edits,conversion).unwrap();
+        owner
+            .commit_worker_configuration(
+                revision,
+                "f5-tts",
+                "f5_tts_ru",
+                Some(preference),
+                edits,
+                conversion,
+            )
+            .unwrap();
         let saved = owner.snapshot_all().unwrap();
-        assert_eq!(saved.revision,revision+1);
-        let options = saved.values.worker_inference.options("f5-tts","f5_tts_ru");
-        assert_eq!(options.value(InferenceParameter::Steps),20);
-        assert_eq!(options.value(InferenceParameter::Seed),123);
-        assert_eq!(saved.values.native_workers.for_package("f5-tts").unwrap().get("f5_tts_ru"),Some(&preference));
+        assert_eq!(saved.revision, revision + 1);
+        let options = saved.values.worker_inference.options("f5-tts", "f5_tts_ru");
+        assert_eq!(options.value(InferenceParameter::Steps), 20);
+        assert_eq!(options.value(InferenceParameter::Seed), 123);
+        assert_eq!(
+            saved
+                .values
+                .native_workers
+                .for_package("f5-tts")
+                .unwrap()
+                .get("f5_tts_ru"),
+            Some(&preference)
+        );
         assert!(saved.values.speech.rvc_enabled_for(&tts));
         assert_eq!(saved.values.speech.rvc_model, Some(rvc.clone()));
-        assert_eq!(saved.values.native_workers.for_package("rvc-v2").unwrap().get("rvc_v2"), Some(&preference));
-        assert!(owner.commit_worker_configuration(revision,"f5-tts","f5_tts_ru",None,vec![],WorkerConversionCommit::default()).is_err());
-        assert!(owner.commit_worker_configuration(saved.revision,"f5-tts","f5_tts_ru",None,vec![WorkerInferenceEdit::Parameter(InferenceParameter::Steps,25),WorkerInferenceEdit::Parameter(InferenceParameter::Seed,-1)],WorkerConversionCommit::default()).is_err());
-        let foreign = WorkerConversionCommit { edits: vec![WorkerVoiceConversionEdit { model: SpeechModelReference::rust("other", "c".repeat(64)), enabled: true }], rvc_selection: None };
-        assert!(owner.commit_worker_configuration(saved.revision,"f5-tts","f5_tts_ru",None,vec![WorkerInferenceEdit::Parameter(InferenceParameter::Steps,25)],foreign).is_err());
-        assert_eq!(owner.snapshot_all().unwrap().revision,saved.revision);
-        assert_eq!(owner.snapshot_all().unwrap().values.worker_inference.options("f5-tts","f5_tts_ru"),options);
+        assert_eq!(
+            saved
+                .values
+                .native_workers
+                .for_package("rvc-v2")
+                .unwrap()
+                .get("rvc_v2"),
+            Some(&preference)
+        );
+        assert!(
+            owner
+                .commit_worker_configuration(
+                    revision,
+                    "f5-tts",
+                    "f5_tts_ru",
+                    None,
+                    vec![],
+                    WorkerConversionCommit::default()
+                )
+                .is_err()
+        );
+        assert!(
+            owner
+                .commit_worker_configuration(
+                    saved.revision,
+                    "f5-tts",
+                    "f5_tts_ru",
+                    None,
+                    vec![
+                        WorkerInferenceEdit::Parameter(InferenceParameter::Steps, 25),
+                        WorkerInferenceEdit::Parameter(InferenceParameter::Seed, -1)
+                    ],
+                    WorkerConversionCommit::default()
+                )
+                .is_err()
+        );
+        let foreign = WorkerConversionCommit {
+            edits: vec![WorkerVoiceConversionEdit {
+                model: SpeechModelReference::rust("other", "c".repeat(64)),
+                enabled: true,
+            }],
+            rvc_selection: None,
+        };
+        assert!(
+            owner
+                .commit_worker_configuration(
+                    saved.revision,
+                    "f5-tts",
+                    "f5_tts_ru",
+                    None,
+                    vec![WorkerInferenceEdit::Parameter(
+                        InferenceParameter::Steps,
+                        25
+                    )],
+                    foreign
+                )
+                .is_err()
+        );
+        assert_eq!(owner.snapshot_all().unwrap().revision, saved.revision);
+        assert_eq!(
+            owner
+                .snapshot_all()
+                .unwrap()
+                .values
+                .worker_inference
+                .options("f5-tts", "f5_tts_ru"),
+            options
+        );
         lifecycle.persist().await.unwrap();
         let persisted = repository.load().unwrap().settings;
-        assert_eq!(persisted.worker_inference.options("f5-tts","f5_tts_ru"),options);
+        assert_eq!(
+            persisted.worker_inference.options("f5-tts", "f5_tts_ru"),
+            options
+        );
         assert!(persisted.speech.rvc_enabled_for(&tts));
         assert_eq!(persisted.speech.rvc_model, Some(rvc));
     }
@@ -654,7 +803,10 @@ mod tests {
             Ok(())
         }
 
-        fn save_report(&self, snapshot: &StoredSettings) -> Result<crate::portable::PublicationDurability, SettingsError> {
+        fn save_report(
+            &self,
+            snapshot: &StoredSettings,
+        ) -> Result<crate::portable::PublicationDurability, SettingsError> {
             self.save(snapshot)?;
             Ok(crate::portable::PublicationDurability::Durable)
         }

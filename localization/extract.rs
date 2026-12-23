@@ -21,10 +21,7 @@ fn visit(path: &Path, messages: &mut BTreeMap<String, String>) -> Result<(), Str
         for entry in fs::read_dir(path).map_err(|e| format!("{}: {e}", path.display()))? {
             visit(&entry.map_err(|e| e.to_string())?.path(), messages)?;
         }
-    } else if matches!(
-        path.extension().and_then(|e| e.to_str()),
-        Some("rs")
-    ) {
+    } else if matches!(path.extension().and_then(|e| e.to_str()), Some("rs")) {
         let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
         extract_text(&text, messages).map_err(|e| format!("{}: {e}", path.display()))?;
     }
@@ -94,7 +91,9 @@ fn tokens(text: &str) -> Result<Vec<Token>, String> {
             if depth != 0 {
                 return Err("unterminated block comment".into());
             }
-        } else if bytes[pos] == b'\'' && let Some(end) = char_literal_end(text, pos) {
+        } else if bytes[pos] == b'\''
+            && let Some(end) = char_literal_end(text, pos)
+        {
             result.push(Token::Punct('\''));
             pos = end;
         } else if bytes[pos] == b'r' && raw_string_end(bytes, pos).is_some() {

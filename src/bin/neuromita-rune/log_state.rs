@@ -1,9 +1,14 @@
 //! Bounded projection of the native session log; Rune owns virtual rows and styling.
-use rune_kit::{AnsiLog, AnsiPalette, Kit};
 use super::log_document::LogDocument;
 use super::theme::{self, c};
+use rune_kit::{AnsiLog, AnsiPalette, Kit};
 
-use super::{file_work::FileWork, log_reader::LogCursor, state::State, features::logs::{Logs, LogDelta, ReadPlan}};
+use super::{
+    features::logs::{LogDelta, Logs, ReadPlan},
+    file_work::FileWork,
+    log_reader::LogCursor,
+    state::State,
+};
 use std::{path::PathBuf, time::Duration};
 use uuid::Uuid;
 
@@ -16,19 +21,36 @@ pub(super) struct LogUi {
 
 impl Default for LogUi {
     fn default() -> Self {
-        Self { model: Default::default(), cursor: Default::default(), work: None, document: Default::default() }
+        Self {
+            model: Default::default(),
+            cursor: Default::default(),
+            work: None,
+            document: Default::default(),
+        }
     }
 }
 
 impl LogUi {
-    pub fn model(&self) -> &Logs { &self.model }
-    pub fn set_folder_error(&mut self, error: Option<String>) -> bool { self.model.set_folder_error(error) }
-    pub fn document(&self) -> &AnsiLog { self.document.view() }
-    pub fn is_empty(&self) -> bool { self.model.is_empty() }
-    pub fn copy_text(&self) -> String { self.model.copy_text() }
+    pub fn model(&self) -> &Logs {
+        &self.model
+    }
+    pub fn set_folder_error(&mut self, error: Option<String>) -> bool {
+        self.model.set_folder_error(error)
+    }
+    pub fn document(&self) -> &AnsiLog {
+        self.document.view()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.model.is_empty()
+    }
+    pub fn copy_text(&self) -> String {
+        self.model.copy_text()
+    }
 
     pub fn bind(&mut self, path: PathBuf) {
-        if !self.model.bind(path) { return; }
+        if !self.model.bind(path) {
+            return;
+        }
         self.work = None;
         self.cursor = LogCursor::default();
         self.document.reset();
@@ -43,7 +65,10 @@ impl LogUi {
         };
         let cursor = self.cursor.clone();
         match FileWork::spawn("neuromita-log-read", wake, move || cursor.read(&path)) {
-            Ok(work) => { self.work = Some((ticket, work)); interactive }
+            Ok(work) => {
+                self.work = Some((ticket, work));
+                interactive
+            }
             Err(error) => {
                 let loading = self.model.finish_read(ticket).unwrap_or_default();
                 self.observe(Err(error)) || loading
@@ -52,19 +77,36 @@ impl LogUi {
     }
 
     pub fn poll_read(&mut self) -> bool {
-        let Some((ticket, result)) = self.work.as_ref().and_then(|(ticket, work)| work.poll().map(|result| (*ticket, result))) else { return false; };
+        let Some((ticket, result)) = self
+            .work
+            .as_ref()
+            .and_then(|(ticket, work)| work.poll().map(|result| (*ticket, result)))
+        else {
+            return false;
+        };
         self.work = None;
-        let Some(loading) = self.model.finish_read(ticket) else { return false; };
-        let delta = result.map(|(cursor, delta)| { self.cursor = cursor; delta });
+        let Some(loading) = self.model.finish_read(ticket) else {
+            return false;
+        };
+        let delta = result.map(|(cursor, delta)| {
+            self.cursor = cursor;
+            delta
+        });
         self.observe(delta) || loading
     }
 
-    pub fn tick(&mut self, active: bool, now: f64) -> (bool, Option<Duration>) { self.model.tick(active, now) }
+    pub fn tick(&mut self, active: bool, now: f64) -> (bool, Option<Duration>) {
+        self.model.tick(active, now)
+    }
 
     #[cfg(test)]
-    pub(super) fn reading(&self) -> bool { self.model.reading() }
+    pub(super) fn reading(&self) -> bool {
+        self.model.reading()
+    }
     #[cfg(test)]
-    pub(super) fn scheduled(&self) -> bool { self.model.scheduled() }
+    pub(super) fn scheduled(&self) -> bool {
+        self.model.scheduled()
+    }
 
     pub fn observe(&mut self, result: Result<LogDelta, String>) -> bool {
         let document = &mut self.document;

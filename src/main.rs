@@ -6,11 +6,11 @@ static CORE_TEST_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new((
 
 mod cli_tools;
 #[cfg(feature = "rune-ui")]
-#[path = "bin/desktop-common/mod.rs"]
-mod desktop_common;
-#[cfg(feature = "rune-ui")]
 #[path = "bin/neuromita-rune/mod.rs"]
 mod desktop;
+#[cfg(feature = "rune-ui")]
+#[path = "bin/desktop-common/mod.rs"]
+mod desktop_common;
 mod documents_cli;
 mod documents_operator;
 #[cfg(feature = "sqlite-system")]
@@ -482,12 +482,14 @@ fn timeline_archive_command(arguments: Vec<std::ffi::OsString>) -> Result<(), Bo
     let root = Path::new(root);
     let path = Path::new(path);
     if action == "export" && rest.len() <= 1 {
-        let session = rest.first().map(|id| {
-            uuid::Uuid::parse_str(id.to_str().unwrap_or_default()).map(SessionId)
-        }).transpose()?;
+        let session = rest
+            .first()
+            .map(|id| uuid::Uuid::parse_str(id.to_str().unwrap_or_default()).map(SessionId))
+            .transpose()?;
         let bytes = archive::export_profile_session(root, session)?;
-        if let neuromita::export_publication::ExportPublication::PublishedDurabilityUnconfirmed(warning) =
-            neuromita::export_publication::publish(path, &bytes, 96 * 1024 * 1024)?
+        if let neuromita::export_publication::ExportPublication::PublishedDurabilityUnconfirmed(
+            warning,
+        ) = neuromita::export_publication::publish(path, &bytes, 96 * 1024 * 1024)?
         {
             eprintln!("{warning}");
         }

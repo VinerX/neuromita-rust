@@ -8,8 +8,8 @@ use std::{
 
 use neuromita::{
     api::{
-        ChatApi, GameApi, GraphMaintenanceApi, HistoricalRecallApi, HistorySearchApi, KnowledgeCacheApi,
-        MemoryTransferApi, PortableTransferApi, VariableTransferApi,
+        ChatApi, GameApi, GraphMaintenanceApi, HistoricalRecallApi, HistorySearchApi,
+        KnowledgeCacheApi, MemoryTransferApi, PortableTransferApi, VariableTransferApi,
     },
     app::ApplicationLifecycle,
     character::CharacterId,
@@ -825,7 +825,12 @@ fn write_no_clobber_export_with_preflight(
     bytes: &[u8],
     before_publish: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<ExportPublication> {
-    neuromita::export_publication::publish_with_preflight(path, bytes, MAX_PORTABLE_ARCHIVE_BYTES, before_publish)
+    neuromita::export_publication::publish_with_preflight(
+        path,
+        bytes,
+        MAX_PORTABLE_ARCHIVE_BYTES,
+        before_publish,
+    )
 }
 
 #[derive(Debug, PartialEq, Eq)]

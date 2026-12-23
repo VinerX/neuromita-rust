@@ -1,8 +1,14 @@
-use std::{collections::{HashMap, HashSet}, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use serde_json::{Map, Value};
 
-use crate::{identity::{CharacterId, EventId, RequestId}, timeline::EventSet};
+use crate::{
+    identity::{CharacterId, EventId, RequestId},
+    timeline::EventSet,
+};
 
 use super::{
     TimelineMessagePart, character_view,
@@ -41,19 +47,33 @@ impl ProjectedMessage {
         self.kind == EventKind::CharacterObservation
             && self.fields.get("provenance").is_some_and(|origin| {
                 origin["representation"] == "sequence"
-                    && matches!(origin["source"].as_str(), Some("mita_camera" | "tv_observer"))
+                    && matches!(
+                        origin["source"].as_str(),
+                        Some("mita_camera" | "tv_observer")
+                    )
             })
     }
 
     pub(crate) fn image_description(&self) -> Option<String> {
         let clean = |value: &Value| {
-            let text = value.as_str()?.split_whitespace().collect::<Vec<_>>().join(" ");
+            let text = value
+                .as_str()?
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
             (!text.is_empty()).then_some(text)
         };
-        if let Some(map) = self.fields.get("image_descriptions").and_then(Value::as_object) {
+        if let Some(map) = self
+            .fields
+            .get("image_descriptions")
+            .and_then(Value::as_object)
+        {
             let preferred = ["manual", "detailed", "normal", "brief"];
-            if let Some(text) = preferred.iter().filter_map(|key| map.get(*key))
-                .chain(map.values()).find_map(clean)
+            if let Some(text) = preferred
+                .iter()
+                .filter_map(|key| map.get(*key))
+                .chain(map.values())
+                .find_map(clean)
             {
                 return Some(text);
             }
@@ -88,18 +108,26 @@ impl ImageDescriptionTarget {
     }
 
     pub(crate) fn for_edit(message: &ProjectedMessage) -> Option<Self> {
-        if !matches!(message.kind, EventKind::PlayerMessage | EventKind::CharacterObservation) {
+        if !matches!(
+            message.kind,
+            EventKind::PlayerMessage | EventKind::CharacterObservation
+        ) {
             return None;
         }
         let content = message.fields.get("content")?;
         let parts = parse_message_content(content).ok()?;
         let mut media = parts.iter().filter(|part| part.asset().is_some());
         if !matches!(media.next(), Some(TimelineMessagePart::Image { .. }))
-            || media.any(|part| !message.is_frame_sequence() || !matches!(part, TimelineMessagePart::Image { .. }))
+            || media.any(|part| {
+                !message.is_frame_sequence() || !matches!(part, TimelineMessagePart::Image { .. })
+            })
         {
             return None;
         }
-        Some(Self { event: message.event_id, content: content.clone() })
+        Some(Self {
+            event: message.event_id,
+            content: content.clone(),
+        })
     }
 
     pub(crate) fn revision(&self, description: String) -> Map<String, Value> {
@@ -228,7 +256,9 @@ impl MessagePayload for ProjectedMessage {
                 .and_then(Value::as_str)
                 .and_then(|id| uuid::Uuid::parse_str(id).ok())
                 .map(RequestId),
-            diagnostic_request_id: draft.payload.get("diagnostic_request_id")
+            diagnostic_request_id: draft
+                .payload
+                .get("diagnostic_request_id")
                 .and_then(Value::as_str)
                 .and_then(|id| uuid::Uuid::parse_str(id).ok())
                 .map(RequestId),
@@ -291,38 +321,72 @@ trait Visibility: Default {
     fn remove(&mut self, id: &EventId) -> bool;
 }
 impl Visibility for HashSet<EventId> {
-    fn clear(&mut self) { HashSet::clear(self); }
-    fn contains(&self, id: &EventId) -> bool { HashSet::contains(self,id) }
-    fn insert(&mut self, id: EventId) -> bool { HashSet::insert(self,id) }
-    fn remove(&mut self, id: &EventId) -> bool { HashSet::remove(self,id) }
+    fn clear(&mut self) {
+        HashSet::clear(self);
+    }
+    fn contains(&self, id: &EventId) -> bool {
+        HashSet::contains(self, id)
+    }
+    fn insert(&mut self, id: EventId) -> bool {
+        HashSet::insert(self, id)
+    }
+    fn remove(&mut self, id: &EventId) -> bool {
+        HashSet::remove(self, id)
+    }
 }
 impl Visibility for EventSet {
-    fn clear(&mut self) { EventSet::clear(self); }
-    fn contains(&self, id: &EventId) -> bool { EventSet::contains(self,id) }
-    fn insert(&mut self, id: EventId) -> bool { EventSet::insert(self,id) }
-    fn remove(&mut self, id: &EventId) -> bool { EventSet::remove(self,id) }
+    fn clear(&mut self) {
+        EventSet::clear(self);
+    }
+    fn contains(&self, id: &EventId) -> bool {
+        EventSet::contains(self, id)
+    }
+    fn insert(&mut self, id: EventId) -> bool {
+        EventSet::insert(self, id)
+    }
+    fn remove(&mut self, id: &EventId) -> bool {
+        EventSet::remove(self, id)
+    }
 }
 
-impl<P: MessagePayload, S: Visibility> MessageFold<P,S> {
-    fn observe(&mut self, fact: &TimelineFact, learned_at: u64, observer: Option<CharacterId>) -> bool {
-        self.observe_changes(fact,learned_at,observer,|_,_,_| {})
+impl<P: MessagePayload, S: Visibility> MessageFold<P, S> {
+    fn observe(
+        &mut self,
+        fact: &TimelineFact,
+        learned_at: u64,
+        observer: Option<CharacterId>,
+    ) -> bool {
+        self.observe_changes(fact, learned_at, observer, |_, _, _| {})
     }
 
     // Each visible row removal is emitted before its payload changes; insertion
     // is emitted after reconciliation. Context reset is observer-only and its
     // identity projection consumes the set itself, not these notifications.
-    fn observe_changes(&mut self, fact: &TimelineFact, learned_at: u64, observer: Option<CharacterId>, mut changed: impl FnMut(EventId, &P, bool)) -> bool {
+    fn observe_changes(
+        &mut self,
+        fact: &TimelineFact,
+        learned_at: u64,
+        observer: Option<CharacterId>,
+        mut changed: impl FnMut(EventId, &P, bool),
+    ) -> bool {
         let draft = &fact.draft;
         let direct = observer.is_none_or(|character| {
             draft.observers.contains(&character) && learned_at == fact.sequence
         });
         let global_reset = draft.kind == EventKind::CharacterContextReset
             && draft.payload.get("all_characters").and_then(Value::as_bool) == Some(true)
-            && CharacterId::ALL.iter().all(|id| draft.observers.contains(id));
-        if direct && draft.kind == EventKind::CharacterContextReset && (observer.is_some() || global_reset) {
+            && CharacterId::ALL
+                .iter()
+                .all(|id| draft.observers.contains(id));
+        if direct
+            && draft.kind == EventKind::CharacterContextReset
+            && (observer.is_some() || global_reset)
+        {
             if observer.is_none() {
                 for (id, message) in &self.known {
-                    if self.visible.contains(id) { changed(*id, message, false); }
+                    if self.visible.contains(id) {
+                        changed(*id, message, false);
+                    }
                 }
             }
             self.seen.clear();
@@ -374,7 +438,9 @@ impl<P: MessagePayload, S: Visibility> MessageFold<P,S> {
             {
                 merge_revision(self.revisions.entry(target).or_default(), changes);
                 if let Some(original) = self.known.get_mut(&target) {
-                    if self.visible.contains(&target) { changed(target, original, false); }
+                    if self.visible.contains(&target) {
+                        changed(target, original, false);
+                    }
                     original.revise(changes);
                     revised = true;
                 }
@@ -441,17 +507,28 @@ impl CharacterMessageProjection {
     }
 
     pub fn message_by_event(&self, id: EventId) -> Option<&ProjectedMessage> {
-        self.fold.visible.contains(&id).then(|| &self.fold.known[&id])
+        self.fold
+            .visible
+            .contains(&id)
+            .then(|| &self.fold.known[&id])
     }
 
     pub(crate) fn restrict_images(&mut self, allowed: impl Fn(&ProjectedMessage) -> bool) {
         for id in &self.fold.visible {
-            let Some(message) = self.fold.known.get_mut(id) else { continue };
-            let Some(parts) = message.fields.get("content").and_then(Value::as_array) else { continue };
+            let Some(message) = self.fold.known.get_mut(id) else {
+                continue;
+            };
+            let Some(parts) = message.fields.get("content").and_then(Value::as_array) else {
+                continue;
+            };
             if !parts.iter().any(|part| part["type"] == "image") || allowed(message) {
                 continue;
             }
-            let mut filtered: Vec<_> = parts.iter().filter(|part| part["type"] != "image").cloned().collect();
+            let mut filtered: Vec<_> = parts
+                .iter()
+                .filter(|part| part["type"] != "image")
+                .cloned()
+                .collect();
             filtered.push(serde_json::json!({"type": "text", "text": "[Image withheld by source permissions]"}));
             let content = Value::Array(filtered);
             message.content = projected_text(&content);
@@ -478,12 +555,13 @@ impl CharacterMessageProjection {
 /// must admit knowledge in exactly the canonical learned order.
 #[derive(Default)]
 pub(crate) struct MessageIdentityProjection {
-    fold: MessageFold<(),EventSet>,
+    fold: MessageFold<(), EventSet>,
 }
 
 impl MessageIdentityProjection {
     pub(crate) fn observe(&mut self, character: CharacterId, item: &KnownEvent) {
-        self.fold.observe(&item.fact, item.learned_at, Some(character));
+        self.fold
+            .observe(&item.fact, item.learned_at, Some(character));
     }
 
     pub(crate) fn visible(&self) -> &EventSet {
@@ -517,20 +595,30 @@ fn launcher_displays(fact: &TimelineFact) -> bool {
 }
 
 impl LauncherMessageProjection {
-    pub(crate) fn observe(&mut self, fact: &TimelineFact, changed: impl FnMut(EventId, &Arc<ProjectedMessage>, bool)) {
+    pub(crate) fn observe(
+        &mut self,
+        fact: &TimelineFact,
+        changed: impl FnMut(EventId, &Arc<ProjectedMessage>, bool),
+    ) {
         if !launcher_displays(fact) {
             return;
         }
-        let mut changed=changed;
-        let chronological=&mut self.chronological;
-        self.fold.observe_changes(fact,fact.sequence,None,|event,message,added| {
-            if added { chronological.insert_visible(Arc::clone(message)); }
-            else { chronological.remove_visible(message); }
-            changed(event,message,added);
-        });
+        let mut changed = changed;
+        let chronological = &mut self.chronological;
+        self.fold
+            .observe_changes(fact, fact.sequence, None, |event, message, added| {
+                if added {
+                    chronological.insert_visible(Arc::clone(message));
+                } else {
+                    chronological.remove_visible(message);
+                }
+                changed(event, message, added);
+            });
     }
 
-    pub(crate) fn is_visible(&self, event: &EventId) -> bool { self.fold.visible.contains(event) }
+    pub(crate) fn is_visible(&self, event: &EventId) -> bool {
+        self.fold.visible.contains(event)
+    }
 
     pub(crate) fn messages(&self) -> crate::timeline::MessageHistory {
         self.chronological.clone()
@@ -558,7 +646,11 @@ pub fn character_messages(facts: &[TimelineFact], character: CharacterId) -> Vec
 #[cfg(test)]
 mod launcher_tests {
     use super::*;
-    use crate::timeline::{conversation::{ConversationAudience, ConversationMessage, ConversationSpeaker}, domain::{BranchId, SessionId, EventDraft}, message_actions::MessageAction};
+    use crate::timeline::{
+        conversation::{ConversationAudience, ConversationMessage, ConversationSpeaker},
+        domain::{BranchId, EventDraft, SessionId},
+        message_actions::MessageAction,
+    };
 
     #[test]
     fn unity_receipt_stays_in_character_context_without_a_chat_bubble() {
@@ -569,14 +661,21 @@ mod launcher_tests {
             let mut draft = EventDraft::new(EventKind::CharacterObservation);
             draft.actor = Some(character.to_string());
             draft.observers.insert(character);
-            draft.payload.insert("content".into(), serde_json::json!(content));
+            draft
+                .payload
+                .insert("content".into(), serde_json::json!(content));
             if receipt {
                 draft.payload.insert(
                     "unity_action_receipt".into(),
                     serde_json::json!({"field": "animations", "status": "completed"}),
                 );
             }
-            TimelineFact { session_id, branch_id, sequence, draft }
+            TimelineFact {
+                session_id,
+                branch_id,
+                sequence,
+                draft,
+            }
         };
         let facts = [
             observation(1, "The player rang the doorbell.", false),
@@ -585,40 +684,105 @@ mod launcher_tests {
         let ordinary = facts[0].draft.id;
         let receipt = facts[1].draft.id;
 
-        assert_eq!(launcher_messages(&facts).iter().map(|message| message.event_id).collect::<Vec<_>>(), [ordinary]);
+        assert_eq!(
+            launcher_messages(&facts)
+                .iter()
+                .map(|message| message.event_id)
+                .collect::<Vec<_>>(),
+            [ordinary]
+        );
         let mut chronological = LauncherMessageProjection::default();
         let mut added = Vec::new();
         for fact in &facts {
             chronological.observe(fact, |event, _, visible| {
-                if visible { added.push(event); }
+                if visible {
+                    added.push(event);
+                }
             });
         }
         assert_eq!(added, [ordinary]);
         assert!(!chronological.is_visible(&receipt));
-        assert!(character_messages(&facts, character).iter().any(|message| message.event_id == receipt));
+        assert!(
+            character_messages(&facts, character)
+                .iter()
+                .any(|message| message.event_id == receipt)
+        );
     }
 
     #[test]
     fn launcher_chronology_does_not_change_character_knowledge() {
-        let a=CharacterId::Crazy;let b=CharacterId::Kind;
-        let branch=BranchId::new();let session=SessionId::new();
-        let mut facts=Vec::new();
-        let mut push=|draft:EventDraft| {let id=draft.id;facts.push(TimelineFact{session_id:session,branch_id:branch,sequence:facts.len() as u64+1,draft});id};
-        let mut first=ConversationMessage::new("private-a",ConversationSpeaker::Player,serde_json::json!("First"),[a]);first.audience=ConversationAudience::player_to(a);
-        let first=push(first.into_draft().unwrap());
-        let mut second=ConversationMessage::new("private-b",ConversationSpeaker::Player,serde_json::json!("Second"),[b]);second.audience=ConversationAudience::player_to(b);
-        let second=push(second.into_draft().unwrap());
-        let mut reply=ConversationMessage::new("reply-b",ConversationSpeaker::Character(b),serde_json::json!("Response"),[b]);reply.reply_to=Some(second);
-        let reply=push(reply.into_draft().unwrap());
-        let mut reset=EventDraft::new(EventKind::CharacterContextReset);reset.observers.insert(a);push(reset);
-        let hide=MessageAction::Hide{targets:vec![second]}.into_draft(EventId::new(),b);push(hide);
-        assert!(character_messages(&facts,a).is_empty());
-        assert!(character_messages(&facts,b).iter().all(|m|m.event_id!=first&&m.event_id!=second));
-        let messages=launcher_messages(&facts);
-        assert_eq!(messages.iter().map(|m|m.event_id).collect::<Vec<_>>(),vec![first,reply]);
-        assert_eq!(messages[1].role,MessageRole::Assistant);
-        let last=MessageAction::Restore{target:second}.into_draft(EventId::new(),b);
-        facts.push(TimelineFact{session_id:session,branch_id:branch,sequence:facts.len() as u64+1,draft:last});
-        assert_eq!(launcher_messages(&facts).iter().map(|m|m.event_id).collect::<Vec<_>>(),vec![first,second,reply]);
+        let a = CharacterId::Crazy;
+        let b = CharacterId::Kind;
+        let branch = BranchId::new();
+        let session = SessionId::new();
+        let mut facts = Vec::new();
+        let mut push = |draft: EventDraft| {
+            let id = draft.id;
+            facts.push(TimelineFact {
+                session_id: session,
+                branch_id: branch,
+                sequence: facts.len() as u64 + 1,
+                draft,
+            });
+            id
+        };
+        let mut first = ConversationMessage::new(
+            "private-a",
+            ConversationSpeaker::Player,
+            serde_json::json!("First"),
+            [a],
+        );
+        first.audience = ConversationAudience::player_to(a);
+        let first = push(first.into_draft().unwrap());
+        let mut second = ConversationMessage::new(
+            "private-b",
+            ConversationSpeaker::Player,
+            serde_json::json!("Second"),
+            [b],
+        );
+        second.audience = ConversationAudience::player_to(b);
+        let second = push(second.into_draft().unwrap());
+        let mut reply = ConversationMessage::new(
+            "reply-b",
+            ConversationSpeaker::Character(b),
+            serde_json::json!("Response"),
+            [b],
+        );
+        reply.reply_to = Some(second);
+        let reply = push(reply.into_draft().unwrap());
+        let mut reset = EventDraft::new(EventKind::CharacterContextReset);
+        reset.observers.insert(a);
+        push(reset);
+        let hide = MessageAction::Hide {
+            targets: vec![second],
+        }
+        .into_draft(EventId::new(), b);
+        push(hide);
+        assert!(character_messages(&facts, a).is_empty());
+        assert!(
+            character_messages(&facts, b)
+                .iter()
+                .all(|m| m.event_id != first && m.event_id != second)
+        );
+        let messages = launcher_messages(&facts);
+        assert_eq!(
+            messages.iter().map(|m| m.event_id).collect::<Vec<_>>(),
+            vec![first, reply]
+        );
+        assert_eq!(messages[1].role, MessageRole::Assistant);
+        let last = MessageAction::Restore { target: second }.into_draft(EventId::new(), b);
+        facts.push(TimelineFact {
+            session_id: session,
+            branch_id: branch,
+            sequence: facts.len() as u64 + 1,
+            draft: last,
+        });
+        assert_eq!(
+            launcher_messages(&facts)
+                .iter()
+                .map(|m| m.event_id)
+                .collect::<Vec<_>>(),
+            vec![first, second, reply]
+        );
     }
 }

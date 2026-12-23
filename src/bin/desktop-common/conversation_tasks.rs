@@ -289,7 +289,12 @@ impl<'a> ConversationTasks<'a> {
     }
 
     #[cfg(feature = "rune-ui")]
-    pub(super) async fn cancel_group(&mut self, origin: ChatOrigin, attempt: neuromita::presentation::GroupAttemptId, publish: &impl Fn(Update)) {
+    pub(super) async fn cancel_group(
+        &mut self,
+        origin: ChatOrigin,
+        attempt: neuromita::presentation::GroupAttemptId,
+        publish: &impl Fn(Update),
+    ) {
         let expected = origin.selection();
         if let Err(error) = self.api.speech_chat.cancel_group(expected, attempt).await {
             publish(Update::GroupActionError(origin, attempt, error));
@@ -392,7 +397,12 @@ impl<'a> ConversationTasks<'a> {
     }
 
     #[cfg(feature = "rune-ui")]
-    pub(super) async fn retry_group(&mut self, origin: ChatOrigin, attempt: neuromita::presentation::GroupAttemptId, publish: &impl Fn(Update)) {
+    pub(super) async fn retry_group(
+        &mut self,
+        origin: ChatOrigin,
+        attempt: neuromita::presentation::GroupAttemptId,
+        publish: &impl Fn(Update),
+    ) {
         let expected = origin.selection();
         if let Err(error) = self.api.speech_chat.retry_group(expected, attempt).await {
             publish(Update::GroupActionError(origin, attempt, error));

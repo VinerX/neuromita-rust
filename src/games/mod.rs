@@ -14,8 +14,8 @@ use std::sync::Arc;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use crate::identity::EventId;
 use crate::identity::BranchId;
+use crate::identity::EventId;
 use seabattle::{Coordinate, Orientation, Phase, ShotResult, Side};
 
 pub use session::{GameError, GameReceipt, GameReply, GameSlot, InviteCause, PendingInvite};

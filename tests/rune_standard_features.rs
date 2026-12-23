@@ -1,22 +1,30 @@
 //! Tests of the actual standard settings Features without native UI codegen.
 #[allow(dead_code)]
-#[path = "../src/bin/neuromita-rune/features/mcp.rs"]
-mod mcp;
-#[allow(dead_code)]
-#[path = "../src/bin/neuromita-rune/features/web.rs"]
-mod web;
-#[allow(dead_code)]
 #[path = "../src/bin/neuromita-rune/features/knowledge.rs"]
 mod knowledge;
 #[allow(dead_code)]
+#[path = "../src/bin/neuromita-rune/features/mcp.rs"]
+mod mcp;
+#[allow(dead_code)]
 #[path = "../src/bin/neuromita-rune/features/reminders.rs"]
 mod reminders;
+#[allow(dead_code)]
+#[path = "../src/bin/neuromita-rune/features/web.rs"]
+mod web;
 
-use neuromita::{ai_runtime::AiService, generation::ToolSettings, mcp::McpStatus, reminders::{AmbiguousPolicy, NonexistentPolicy, TimeZoneId}, settings::{McpSettings, RemindersSettings, HistoryGenerationMode as Mode, HistoryGenerationSettings}};
-use mcp::{McpFeature, Field};
-use web::{WebFeature, ToolToggle};
-use reminders::{ReminderFeature, PolicyEdit};
 use knowledge::KnowledgeFeature;
+use mcp::{Field, McpFeature};
+use neuromita::{
+    ai_runtime::AiService,
+    generation::ToolSettings,
+    mcp::McpStatus,
+    reminders::{AmbiguousPolicy, NonexistentPolicy, TimeZoneId},
+    settings::{
+        HistoryGenerationMode as Mode, HistoryGenerationSettings, McpSettings, RemindersSettings,
+    },
+};
+use reminders::{PolicyEdit, ReminderFeature};
+use web::{ToolToggle, WebFeature};
 
 #[test]
 fn mcp_exact_baseline_validation_and_ack() {
@@ -26,7 +34,11 @@ fn mcp_exact_baseline_validation_and_ack() {
     let epoch = feature.epoch();
     assert!(feature.toggle(epoch, Field::Enabled, false));
     assert!(!feature.toggle(epoch, Field::Enabled, false));
-    assert!(feature.candidate(epoch, "http://0.0.0.0:8766/mcp", &base).is_none());
+    assert!(
+        feature
+            .candidate(epoch, "http://0.0.0.0:8766/mcp", &base)
+            .is_none()
+    );
     let next = feature.candidate(epoch, &base.endpoint, &base).unwrap();
     assert!(next.enabled);
     assert!(feature.observe(&next, &base.endpoint));
@@ -40,7 +52,10 @@ fn mcp_conflict_preserves_draft_and_retires_actions() {
     let base = McpSettings::default();
     feature.load(&base);
     let old = feature.epoch();
-    let external = McpSettings { allow_write: true, ..base.clone() };
+    let external = McpSettings {
+        allow_write: true,
+        ..base.clone()
+    };
     let draft = "http://127.0.0.1:8767/mcp";
     assert!(feature.candidate(old, draft, &external).is_none());
     assert!(!feature.observe(&external, draft));
@@ -60,10 +75,17 @@ fn mcp_conflict_preserves_draft_and_retires_actions() {
 #[test]
 fn mcp_status_dedup_and_interrupt() {
     let mut f = McpFeature::default();
-    let status = McpStatus { active: true, endpoint: "local".into(), error: None };
+    let status = McpStatus {
+        active: true,
+        endpoint: "local".into(),
+        error: None,
+    };
     assert!(f.observe_status(status.clone()));
     assert!(!f.observe_status(status.clone()));
-    assert!(f.observe_status(McpStatus { error: Some("failed".into()), ..status }));
+    assert!(f.observe_status(McpStatus {
+        error: Some("failed".into()),
+        ..status
+    }));
     let old = f.epoch();
     f.interrupt();
     assert!(f.status().is_none());
@@ -71,7 +93,12 @@ fn mcp_status_dedup_and_interrupt() {
 }
 
 fn tools() -> ToolSettings {
-    let mut t = ToolSettings { enabled: true, calculator: true, max_depth: 4, ..Default::default() };
+    let mut t = ToolSettings {
+        enabled: true,
+        calculator: true,
+        max_depth: 4,
+        ..Default::default()
+    };
     t.web.search_endpoint = Some("https://search.example.com/api".into());
     t.web.reader_allowed_hosts = vec!["docs.example.com".into()];
     t.web.enabled = true;
@@ -86,11 +113,26 @@ fn web_config_validation_normalization_and_field_preservation() {
     let base = tools();
     f.load(&base.web);
     let epoch = f.epoch();
-    assert!(f.candidate(epoch, &base, "http://search.example.com/api", "docs.example.com").is_err());
+    assert!(
+        f.candidate(
+            epoch,
+            &base,
+            "http://search.example.com/api",
+            "docs.example.com"
+        )
+        .is_err()
+    );
     assert!(f.candidate(epoch, &base, "", "localhost").is_err());
-    let current = ToolSettings { max_depth: 3, calculator: false, ..base.clone() };
+    let current = ToolSettings {
+        max_depth: 3,
+        calculator: false,
+        ..base.clone()
+    };
     assert!(!f.observe(&current.web, "", "DOCS.EXAMPLE.COM"));
-    let next = f.candidate(epoch, &current, "  ", " DOCS.EXAMPLE.COM ").unwrap().unwrap();
+    let next = f
+        .candidate(epoch, &current, "  ", " DOCS.EXAMPLE.COM ")
+        .unwrap()
+        .unwrap();
     assert!(!next.web.search_enabled);
     assert!(next.web.enabled && next.web.reader_enabled);
     assert_eq!(next.web.reader_allowed_hosts, ["docs.example.com"]);
@@ -98,7 +140,11 @@ fn web_config_validation_normalization_and_field_preservation() {
     assert!(!next.calculator);
     assert!(f.observe(&next.web, "", "DOCS.EXAMPLE.COM"));
     assert!(!f.dirty("", "docs.example.com"));
-    assert!(f.candidate(epoch, &next, "https://new.example.com/api", "").unwrap().is_none());
+    assert!(
+        f.candidate(epoch, &next, "https://new.example.com/api", "")
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -109,7 +155,11 @@ fn web_configuration_conflict_is_sticky_and_reset_retires() {
     let epoch = f.epoch();
     base.web.reader_allowed_hosts = vec!["new.example.com".into()];
     let draft = "https://other.example.com/api";
-    assert!(f.candidate(epoch, &base, draft, "docs.example.com").unwrap().is_none());
+    assert!(
+        f.candidate(epoch, &base, draft, "docs.example.com")
+            .unwrap()
+            .is_none()
+    );
     assert!(!f.observe(&base.web, draft, "docs.example.com"));
     assert!(f.conflict());
     let conflict = f.epoch();
@@ -117,7 +167,11 @@ fn web_configuration_conflict_is_sticky_and_reset_retires() {
     assert_eq!(f.epoch(), conflict);
     f.load(&base.web);
     assert!(!f.conflict());
-    assert!(f.candidate(conflict, &base, draft, "docs.example.com").unwrap().is_none());
+    assert!(
+        f.candidate(conflict, &base, draft, "docs.example.com")
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -130,8 +184,22 @@ fn typed_tool_toggles_preserve_unrelated_values() {
     assert!(ToolToggle::WebSearch.candidate(&next, true).is_none());
     let next = ToolToggle::WebReader.candidate(&next, true).unwrap();
     assert!(!next.web.enabled);
-    assert!(ToolToggle::WebSearch.candidate(&ToolSettings { enabled: true, ..Default::default() }, false).is_none());
-    assert!(ToolToggle::Calculator.candidate(&ToolSettings::default(), false).is_none());
+    assert!(
+        ToolToggle::WebSearch
+            .candidate(
+                &ToolSettings {
+                    enabled: true,
+                    ..Default::default()
+                },
+                false
+            )
+            .is_none()
+    );
+    assert!(
+        ToolToggle::Calculator
+            .candidate(&ToolSettings::default(), false)
+            .is_none()
+    );
 }
 
 #[test]
@@ -161,17 +229,28 @@ fn reminder_save_and_policy_delta_preserve_latest_other_fields() {
     f.load(&current.timezone);
     current.enabled = false;
     current.policy.nonexistent = NonexistentPolicy::Reject;
-    let next = f.candidate(f.epoch(), &current, "Europe/Moscow").unwrap().unwrap();
+    let next = f
+        .candidate(f.epoch(), &current, "Europe/Moscow")
+        .unwrap()
+        .unwrap();
     assert!(!next.enabled);
     assert_eq!(next.policy, current.policy);
     assert!(f.observe(&next.timezone, "Europe/Moscow"));
     assert!(!f.dirty("Europe/Moscow"));
-    let edit = PolicyEdit::Ambiguous { observed: AmbiguousPolicy::Earliest, desired: AmbiguousPolicy::Latest };
+    let edit = PolicyEdit::Ambiguous {
+        observed: AmbiguousPolicy::Earliest,
+        desired: AmbiguousPolicy::Latest,
+    };
     let edited = edit.candidate(&next).unwrap();
     assert_eq!(edited.timezone, next.timezone);
     assert_eq!(edited.policy.nonexistent, NonexistentPolicy::Reject);
     assert!(edit.candidate(&edited).is_none());
-    assert!(PolicyEdit::Enabled { observed: false }.candidate(&edited).unwrap().enabled);
+    assert!(
+        PolicyEdit::Enabled { observed: false }
+            .candidate(&edited)
+            .unwrap()
+            .enabled
+    );
 }
 
 #[test]
@@ -181,15 +260,28 @@ fn knowledge_restore_and_service_admission() {
     f.observe(Mode::Fusion);
     f.observe(Mode::Off);
     assert_eq!(f.restore(), Mode::Fusion);
-    let current = HistoryGenerationSettings { max_results: 7, active_messages: 23, ..Default::default() };
+    let current = HistoryGenerationSettings {
+        max_results: 7,
+        active_messages: 23,
+        ..Default::default()
+    };
     assert!(KnowledgeFeature::change_mode(current, Mode::Fusion, false).is_none());
     let next = KnowledgeFeature::change_mode(current, Mode::Fusion, true).unwrap();
     assert_eq!(next.max_results, 7);
     assert_eq!(next.active_messages, 23);
     assert!(KnowledgeFeature::change_mode(next, Mode::Off, false).is_some());
-    assert!(KnowledgeFeature::service_available(AiService::Embedding, false));
-    assert!(!KnowledgeFeature::service_available(AiService::Reranker, false));
-    assert!(KnowledgeFeature::service_available(AiService::Reranker, true));
+    assert!(KnowledgeFeature::service_available(
+        AiService::Embedding,
+        false
+    ));
+    assert!(!KnowledgeFeature::service_available(
+        AiService::Reranker,
+        false
+    ));
+    assert!(KnowledgeFeature::service_available(
+        AiService::Reranker,
+        true
+    ));
     f.interrupt();
     assert_eq!(f.restore(), Mode::Keyword);
 }
@@ -206,8 +298,14 @@ fn minigame_delta_preserves_current_unrelated_fields_and_checks_availability() {
     current.minigames.enabled = true;
     current.minigames.chess = true;
     current.minigames.sea_battle = false;
-    let edit = ControlEdit::Minigame { field: MinigameField::Chess, observed: true };
-    let Some(Candidate::Standard(StandardSettingsEdit::Minigames(next))) = edit.candidate(&current) else { panic!("expected minigame delta") };
+    let edit = ControlEdit::Minigame {
+        field: MinigameField::Chess,
+        observed: true,
+    };
+    let Some(Candidate::Standard(StandardSettingsEdit::Minigames(next))) = edit.candidate(&current)
+    else {
+        panic!("expected minigame delta")
+    };
     assert!(!next.chess);
     assert_eq!(next.sea_battle, current.minigames.sea_battle);
     assert_eq!(next.allow_with_unity, current.minigames.allow_with_unity);
@@ -266,16 +364,25 @@ fn camera_delta_preserves_modes_and_checks_availability() {
     current.capture.game_camera.continuous = true;
     current.capture.game_camera.frames_to_send = 7;
 
-    let master = ControlEdit::GameCamera { field: GameCameraField::Enabled, observed: true };
-    let Some(Candidate::Standard(StandardSettingsEdit::Capture(next))) = master.candidate(&current) else {
+    let master = ControlEdit::GameCamera {
+        field: GameCameraField::Enabled,
+        observed: true,
+    };
+    let Some(Candidate::Standard(StandardSettingsEdit::Capture(next))) = master.candidate(&current)
+    else {
         panic!("expected capture delta");
     };
     let mut expected = current.capture.clone();
     expected.game_camera.enabled = false;
     assert_eq!(next, expected);
 
-    let on_demand = ControlEdit::GameCamera { field: GameCameraField::OnDemand, observed: true };
-    let Some(Candidate::Standard(StandardSettingsEdit::Capture(next))) = on_demand.candidate(&current) else {
+    let on_demand = ControlEdit::GameCamera {
+        field: GameCameraField::OnDemand,
+        observed: true,
+    };
+    let Some(Candidate::Standard(StandardSettingsEdit::Capture(next))) =
+        on_demand.candidate(&current)
+    else {
         panic!("expected capture delta");
     };
     let mut expected = current.capture.clone();
@@ -290,21 +397,42 @@ fn camera_delta_preserves_modes_and_checks_availability() {
 
 #[test]
 fn chat_presentation_delta_preserves_width_and_timestamp_preference() {
-    use neuromita::{presentation::StandardSettingsEdit, settings::{AppSettings, StructuredDisplayMode}};
+    use neuromita::{
+        presentation::StandardSettingsEdit,
+        settings::{AppSettings, StructuredDisplayMode},
+    };
     use standard_controls::{Candidate, ControlEdit};
     let mut current = AppSettings::initial_profile();
     current.interface.chat_presentation.max_bubble_width = 777;
     current.interface.chat_presentation.show_timestamps = false;
     current.interface.chat_presentation.show_system_messages = true;
     let edit = ControlEdit::ChatSystem { observed: true };
-    let Some(Candidate::Standard(StandardSettingsEdit::ChatPresentation(next))) = edit.candidate(&current) else { panic!("expected chat delta") };
+    let Some(Candidate::Standard(StandardSettingsEdit::ChatPresentation(next))) =
+        edit.candidate(&current)
+    else {
+        panic!("expected chat delta")
+    };
     assert_eq!(next.max_bubble_width, 777);
     assert!(!next.show_timestamps && !next.show_system_messages);
     current.interface.chat_presentation = next;
     assert!(edit.candidate(&current).is_none());
     current.interface.structured_display = StructuredDisplayMode::Brief;
-    assert!(ControlEdit::Structured { observed: StructuredDisplayMode::Off, desired: StructuredDisplayMode::Json }.candidate(&current).is_none());
-    assert!(matches!(ControlEdit::Structured { observed: StructuredDisplayMode::Brief, desired: StructuredDisplayMode::Json }.candidate(&current), Some(Candidate::Structured(StructuredDisplayMode::Json))));
+    assert!(
+        ControlEdit::Structured {
+            observed: StructuredDisplayMode::Off,
+            desired: StructuredDisplayMode::Json
+        }
+        .candidate(&current)
+        .is_none()
+    );
+    assert!(matches!(
+        ControlEdit::Structured {
+            observed: StructuredDisplayMode::Brief,
+            desired: StructuredDisplayMode::Json
+        }
+        .candidate(&current),
+        Some(Candidate::Structured(StructuredDisplayMode::Json))
+    ));
 }
 
 #[test]
@@ -314,20 +442,40 @@ fn sandbox_game_and_capture_deltas_use_latest_settings() {
     let mut current = AppSettings::initial_profile();
     current.game_link.enabled = false;
     current.game_link.ignore_requests = true;
-    let Some(Candidate::Standard(StandardSettingsEdit::GameLink(next))) = (ControlEdit::GameLink { observed: false }).candidate(&current) else { panic!("expected game link delta") };
+    let Some(Candidate::Standard(StandardSettingsEdit::GameLink(next))) =
+        (ControlEdit::GameLink { observed: false }).candidate(&current)
+    else {
+        panic!("expected game link delta")
+    };
     assert!(next.enabled && next.ignore_requests);
     current.game_link = next;
-    assert!((ControlEdit::GameLink { observed: false }).candidate(&current).is_none());
+    assert!(
+        (ControlEdit::GameLink { observed: false })
+            .candidate(&current)
+            .is_none()
+    );
     current.capture.screen_allowed = false;
     current.capture.webcam_allowed = true;
     current.capture.game_camera.frames_to_send = 7;
-    let Some(Candidate::Standard(StandardSettingsEdit::Capture(next))) = (ControlEdit::Screen { observed: false }).candidate(&current) else { panic!("expected screen delta") };
+    let Some(Candidate::Standard(StandardSettingsEdit::Capture(next))) =
+        (ControlEdit::Screen { observed: false }).candidate(&current)
+    else {
+        panic!("expected screen delta")
+    };
     let mut expected = current.capture.clone();
     expected.screen_allowed = true;
     assert_eq!(next, expected);
     current.capture = next;
-    assert!((ControlEdit::Screen { observed: false }).candidate(&current).is_none());
-    let Some(Candidate::Standard(StandardSettingsEdit::Capture(next))) = (ControlEdit::Webcam { observed: true }).candidate(&current) else { panic!("expected webcam delta") };
+    assert!(
+        (ControlEdit::Screen { observed: false })
+            .candidate(&current)
+            .is_none()
+    );
+    let Some(Candidate::Standard(StandardSettingsEdit::Capture(next))) =
+        (ControlEdit::Webcam { observed: true }).candidate(&current)
+    else {
+        panic!("expected webcam delta")
+    };
     expected.webcam_allowed = false;
     assert_eq!(next, expected);
 }
@@ -339,10 +487,24 @@ fn sandbox_speech_toggles_require_exact_observed_field() {
     let mut current = AppSettings::initial_profile();
     current.speech.asr.enabled = false;
     current.voice.in_launcher = true;
-    assert!(matches!((ControlEdit::Asr { observed: false }).candidate(&current), Some(Candidate::AsrEnabled(true))));
-    assert!(matches!((ControlEdit::ChatVoice { observed: true }).candidate(&current), Some(Candidate::VoiceInChat(false))));
+    assert!(matches!(
+        (ControlEdit::Asr { observed: false }).candidate(&current),
+        Some(Candidate::AsrEnabled(true))
+    ));
+    assert!(matches!(
+        (ControlEdit::ChatVoice { observed: true }).candidate(&current),
+        Some(Candidate::VoiceInChat(false))
+    ));
     current.speech.asr.enabled = true;
     current.voice.in_launcher = false;
-    assert!((ControlEdit::Asr { observed: false }).candidate(&current).is_none());
-    assert!((ControlEdit::ChatVoice { observed: true }).candidate(&current).is_none());
+    assert!(
+        (ControlEdit::Asr { observed: false })
+            .candidate(&current)
+            .is_none()
+    );
+    assert!(
+        (ControlEdit::ChatVoice { observed: true })
+            .candidate(&current)
+            .is_none()
+    );
 }

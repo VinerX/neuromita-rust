@@ -1,10 +1,6 @@
+use super::contracts::Update;
 #[cfg(feature = "rune-ui")]
 use super::contracts::game::{Action, Completion, Observation, Request, Scope, WatchLease};
-#[cfg(feature = "rune-ui")]
-use neuromita::{games::{GameId, UserGameCommand}, presentation::GameSnapshot};
-#[cfg(feature = "rune-ui")]
-use std::sync::Arc;
-use super::contracts::Update;
 #[cfg(not(feature = "rune-ui"))]
 use neuromita::character::CharacterId;
 use neuromita::{
@@ -12,6 +8,13 @@ use neuromita::{
     presentation::{CharactersPresenter, ChessAction, GuiPresenter},
     request::GameActions,
 };
+#[cfg(feature = "rune-ui")]
+use neuromita::{
+    games::{GameId, UserGameCommand},
+    presentation::GameSnapshot,
+};
+#[cfg(feature = "rune-ui")]
+use std::sync::Arc;
 
 pub(super) struct GameTasks<'a> {
     characters: &'a CharactersPresenter,
@@ -39,7 +42,10 @@ struct GameWatch {
 
 #[cfg(feature = "rune-ui")]
 fn index(kind: GameId) -> usize {
-    match kind { GameId::Chess => 0, GameId::SeaBattle => 1 }
+    match kind {
+        GameId::Chess => 0,
+        GameId::SeaBattle => 1,
+    }
 }
 
 impl<'a> GameTasks<'a> {
@@ -104,33 +110,69 @@ impl<'a> GameTasks<'a> {
     }
     #[cfg(feature = "rune-ui")]
     pub(super) async fn execute(&mut self, request: Request, publish: &impl Fn(Update)) {
-        let Request { scope, ticket, action } = request;
+        let Request {
+            scope,
+            ticket,
+            action,
+        } = request;
         let slot = &mut self.watches[index(scope.kind)];
         let result = match action {
             Action::Inspect(lease) => {
-                if !lease.live() { return; }
-                *slot = Some(GameWatch { scope, lease, last: None });
-                self.actions.view(scope.character).await.map(|receipt| (receipt, None)).map_err(|error| error.to_string())
+                if !lease.live() {
+                    return;
+                }
+                *slot = Some(GameWatch {
+                    scope,
+                    lease,
+                    last: None,
+                });
+                self.actions
+                    .view(scope.character)
+                    .await
+                    .map(|receipt| (receipt, None))
+                    .map_err(|error| error.to_string())
             }
             _ if slot.as_ref().is_none_or(|watch| watch.scope != scope) => {
-                publish(Update::Game(scope, Observation::Completed {
-                    ticket, result: Completion::Failed { error: "Game window binding changed".into(), current: None },
-                }));
+                publish(Update::Game(
+                    scope,
+                    Observation::Completed {
+                        ticket,
+                        result: Completion::Failed {
+                            error: "Game window binding changed".into(),
+                            current: None,
+                        },
+                    },
+                ));
                 return;
             }
-            Action::Chess { at, action } if scope.kind == GameId::Chess
-                && !matches!(&action, ChessAction::Inspect) => self.characters
-                    .chess_action_at(scope.character, action, at).await
-                    .map(|receipt| (receipt, None)).map_err(|error| error.to_string()),
-            Action::SeaBattle { at, action } if scope.kind == GameId::SeaBattle
-                && !matches!(&action, UserGameCommand::Chess(_)) => self.actions
-                    .command_at_position(scope.character, at, action).await
+            Action::Chess { at, action }
+                if scope.kind == GameId::Chess && !matches!(&action, ChessAction::Inspect) =>
+            {
+                self.characters
+                    .chess_action_at(scope.character, action, at)
+                    .await
+                    .map(|receipt| (receipt, None))
+                    .map_err(|error| error.to_string())
+            }
+            Action::SeaBattle { at, action }
+                if scope.kind == GameId::SeaBattle
+                    && !matches!(&action, UserGameCommand::Chess(_)) =>
+            {
+                self.actions
+                    .command_at_position(scope.character, at, action)
+                    .await
                     .map(|outcome| {
-                        let warning = outcome.reaction.and_then(Result::err).map(|error| error.to_string());
+                        let warning = outcome
+                            .reaction
+                            .and_then(Result::err)
+                            .map(|error| error.to_string());
                         (outcome.receipt, warning)
-                    }).map_err(|error| error.to_string()),
+                    })
+                    .map_err(|error| error.to_string())
+            }
             _ => Err("Game action does not match window kind".into()),
-        }.map(|(receipt, warning)| (Arc::new(GameSnapshot::from(receipt)), warning));
+        }
+        .map(|(receipt, warning)| (Arc::new(GameSnapshot::from(receipt)), warning));
         let watch = slot.as_mut().expect("admitted game binding");
         let result = match result {
             Ok((snapshot, warning)) => {
@@ -140,20 +182,41 @@ impl<'a> GameTasks<'a> {
             Err(error) => {
                 // A failed command may follow an external or partially committed owner change.
                 // Re-read before publishing the terminal receipt, not as a second UI operation.
-                let current = self.actions.view(scope.character).await.ok()
+                let current = self
+                    .actions
+                    .view(scope.character)
+                    .await
+                    .ok()
                     .map(|receipt| Arc::new(GameSnapshot::from(receipt)));
-                watch.last = if watch.lease.live() { current.clone() } else { None };
+                watch.last = if watch.lease.live() {
+                    current.clone()
+                } else {
+                    None
+                };
                 Completion::Failed { error, current }
             }
         };
-        publish(Update::Game(scope, Observation::Completed { ticket, result }));
+        publish(Update::Game(
+            scope,
+            Observation::Completed { ticket, result },
+        ));
     }
 
     #[cfg(feature = "rune-ui")]
-    async fn refresh_watch(actions: &GameActions, watch: &mut GameWatch, publish: &impl Fn(Update)) {
-        if !watch.lease.live() { watch.last = None; return; }
+    async fn refresh_watch(
+        actions: &GameActions,
+        watch: &mut GameWatch,
+        publish: &impl Fn(Update),
+    ) {
+        if !watch.lease.live() {
+            watch.last = None;
+            return;
+        }
         if let Ok(receipt) = actions.view(watch.scope.character).await {
-            if !watch.lease.live() { watch.last = None; return; }
+            if !watch.lease.live() {
+                watch.last = None;
+                return;
+            }
             let snapshot = Arc::new(GameSnapshot::from(receipt));
             if watch.last.as_ref() != Some(&snapshot) {
                 watch.last = Some(snapshot.clone());

@@ -102,7 +102,13 @@ impl GameLinkHandle {
     }
 
     pub fn connected_sessions(&self) -> usize {
-        self.sessions.0.lock().expect("game sessions poisoned").values().filter(|session| session.connection.is_some()).count()
+        self.sessions
+            .0
+            .lock()
+            .expect("game sessions poisoned")
+            .values()
+            .filter(|session| session.connection.is_some())
+            .count()
     }
 
     /// Local session and attempt eligible for a manual retry, if any.
@@ -112,19 +118,36 @@ impl GameLinkHandle {
 
     /// Retry a failed Sandbox turn from the local UI. Requires the application's Tokio runtime.
     pub fn retry_unity_reply(&self, session: Uuid, failed: Uuid) -> Result<Uuid, String> {
-        if self.lifetime.is_cancelled() { return Err("GameLink stopped".into()); }
+        if self.lifetime.is_cancelled() {
+            return Err("GameLink stopped".into());
+        }
         self.sessions.2.retry_reply(session, failed)
     }
 
     pub fn beat_cache_view(&self) -> Result<BeatCacheView, String> {
-        if self.lifetime.is_cancelled() { return Err("GameLink stopped".into()); }
-        self.beats.as_ref().ok_or("Beat Sync is not configured")?.view().map_err(|e| e.to_string())
+        if self.lifetime.is_cancelled() {
+            return Err("GameLink stopped".into());
+        }
+        self.beats
+            .as_ref()
+            .ok_or("Beat Sync is not configured")?
+            .view()
+            .map_err(|e| e.to_string())
     }
 
     /// Blocking indexing operation. Desktop callers run it on a blocking worker.
-    pub fn index_beats(&self, cancel: &CancellationToken, progress: impl FnMut(crate::music::batch::BatchSummary)) -> Result<crate::music::batch::BatchSummary, String> {
-        if self.lifetime.is_cancelled() { return Err("GameLink stopped".into()); }
-        self.beats.as_ref().ok_or("Beat Sync is not configured")?.index(cancel, &self.lifetime, progress)
+    pub fn index_beats(
+        &self,
+        cancel: &CancellationToken,
+        progress: impl FnMut(crate::music::batch::BatchSummary),
+    ) -> Result<crate::music::batch::BatchSummary, String> {
+        if self.lifetime.is_cancelled() {
+            return Err("GameLink stopped".into());
+        }
+        self.beats
+            .as_ref()
+            .ok_or("Beat Sync is not configured")?
+            .index(cancel, &self.lifetime, progress)
     }
 
     /// Inspect request and playback state owned by the GameLink session.
@@ -198,7 +221,11 @@ impl GameLinkHandle {
 
 impl crate::character::UnityConnectionPresence for GameLinkHandle {
     fn is_connected(&self) -> bool {
-        self.sessions.0.lock().expect("game sessions poisoned").values()
+        self.sessions
+            .0
+            .lock()
+            .expect("game sessions poisoned")
+            .values()
             .any(|s| s.protocol != SessionProtocol::Observer && s.connection.is_some())
     }
 }
@@ -253,10 +280,18 @@ struct PttReport {
     cancelled: bool,
 }
 
-struct Sessions(Mutex<HashMap<Uuid, Session>>, watch::Sender<()>, Arc<unity::Hub>);
+struct Sessions(
+    Mutex<HashMap<Uuid, Session>>,
+    watch::Sender<()>,
+    Arc<unity::Hub>,
+);
 impl Default for Sessions {
     fn default() -> Self {
-        Self(Mutex::new(HashMap::new()), watch::channel(()).0, Arc::default())
+        Self(
+            Mutex::new(HashMap::new()),
+            watch::channel(()).0,
+            Arc::default(),
+        )
     }
 }
 impl Sessions {
@@ -335,7 +370,9 @@ impl Sessions {
         session.connection = Some((connection, outbound, disconnect));
         session.disconnected_at = None;
         session.resume_count = session.resume_count.saturating_add(1);
-        if reconnecting { self.1.send_replace(()); }
+        if reconnecting {
+            self.1.send_replace(());
+        }
         Ok(session
             .receipts
             .values()
@@ -371,12 +408,20 @@ impl Sessions {
     fn clear(&self, id: Uuid, connection: Uuid) {
         self.2.disconnect(connection);
         let mut sessions = self.0.lock().expect("game sessions poisoned");
-        let Some(session) = sessions.get_mut(&id) else { return };
-        if session.connection.as_ref().is_none_or(|(active, _, _)| *active != connection) {
+        let Some(session) = sessions.get_mut(&id) else {
+            return;
+        };
+        if session
+            .connection
+            .as_ref()
+            .is_none_or(|(active, _, _)| *active != connection)
+        {
             return;
         }
         match session.protocol {
-            SessionProtocol::Unity | SessionProtocol::Observer => { sessions.remove(&id); }
+            SessionProtocol::Unity | SessionProtocol::Observer => {
+                sessions.remove(&id);
+            }
             SessionProtocol::GameLink => {
                 session.connection = None;
                 session.disconnected_at = Some(Instant::now());
@@ -396,7 +441,9 @@ impl Sessions {
                 changed = true;
             }
         }
-        if changed { self.1.send_replace(()); }
+        if changed {
+            self.1.send_replace(());
+        }
     }
     fn context(&self, id: Uuid) -> Result<Arc<GameRuntimeContext>, &'static str> {
         self.0
@@ -509,11 +556,15 @@ impl Sessions {
             .lock()
             .expect("game sessions poisoned")
             .iter()
-            .filter_map(|(id, session)| session.connection.as_ref().map(|_| (*id, session.protocol)))
+            .filter_map(|(id, session)| {
+                session.connection.as_ref().map(|_| (*id, session.protocol))
+            })
             .collect();
         for (session, protocol) in sessions {
             let frame = match protocol {
-                SessionProtocol::GameLink => game_settings_frame(settings, None, "game_settings_updated"),
+                SessionProtocol::GameLink => {
+                    game_settings_frame(settings, None, "game_settings_updated")
+                }
                 SessionProtocol::Unity => unity::settings_frame(settings),
                 SessionProtocol::Observer => continue,
             };
@@ -593,10 +644,21 @@ enum GameCommand {
     },
     Ping {},
     GetGameSettings {},
-    BeginCameraObservation { descriptor: camera::CameraDescriptor },
-    CameraObservationChunk { upload_id: Uuid, frame_index: usize, offset: usize, data_base64: String },
-    CommitCameraObservation { upload_id: Uuid },
-    AbortCameraObservation { upload_id: Uuid },
+    BeginCameraObservation {
+        descriptor: camera::CameraDescriptor,
+    },
+    CameraObservationChunk {
+        upload_id: Uuid,
+        frame_index: usize,
+        offset: usize,
+        data_base64: String,
+    },
+    CommitCameraObservation {
+        upload_id: Uuid,
+    },
+    AbortCameraObservation {
+        upload_id: Uuid,
+    },
     GetMusicBeatStatus {},
     GetMusicBeats {
         request_id: Uuid,
@@ -763,43 +825,74 @@ struct GameBeatService {
 impl GameBeatService {
     fn new(config: GameBeatConfig) -> io::Result<Self> {
         let root = Self::canonical_root(&config.media_root)?;
-        Ok(Self::with_scope(BeatScope::Fixed(crate::settings::BeatSettings {
-            media_root: Some(root), enabled: config.enabled,
-        }), config.cache_root))
+        Ok(Self::with_scope(
+            BeatScope::Fixed(crate::settings::BeatSettings {
+                media_root: Some(root),
+                enabled: config.enabled,
+            }),
+            config.cache_root,
+        ))
     }
 
     fn with_scope(scope: BeatScope, cache_root: PathBuf) -> Self {
-        Self { scope, runtime: BeatRuntime::new(BeatCache::new(cache_root)), native: None, permits: Arc::new(Semaphore::new(2)), indexing: Mutex::new(()) }
+        Self {
+            scope,
+            runtime: BeatRuntime::new(BeatCache::new(cache_root)),
+            native: None,
+            permits: Arc::new(Semaphore::new(2)),
+            indexing: Mutex::new(()),
+        }
     }
 
     fn settings(&self) -> io::Result<crate::settings::BeatSettings> {
         match &self.scope {
             BeatScope::Fixed(value) => Ok(value.clone()),
-            BeatScope::Profile(owner) => owner.snapshot::<crate::settings::BeatSettings>().map(|v| v.value).map_err(io::Error::other),
+            BeatScope::Profile(owner) => owner
+                .snapshot::<crate::settings::BeatSettings>()
+                .map(|v| v.value)
+                .map_err(io::Error::other),
         }
     }
 
     fn canonical_root(path: &Path) -> io::Result<PathBuf> {
         let root = std::fs::canonicalize(path)?;
-        if !root.is_dir() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "music root is not a directory")); }
+        if !root.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "music root is not a directory",
+            ));
+        }
         Ok(root)
     }
 
     fn root(settings: &crate::settings::BeatSettings) -> io::Result<PathBuf> {
-        if !settings.enabled { return Err(io::Error::other("Beat Sync is disabled")); }
-        Self::canonical_root(settings.media_root.as_deref().ok_or_else(|| io::Error::other("music directory is not configured"))?)
+        if !settings.enabled {
+            return Err(io::Error::other("Beat Sync is disabled"));
+        }
+        Self::canonical_root(
+            settings
+                .media_root
+                .as_deref()
+                .ok_or_else(|| io::Error::other("music directory is not configured"))?,
+        )
     }
 
     fn backend(&self, requested: BeatBackend) -> BeatBackend {
         if matches!(&self.scope, BeatScope::Profile(_)) && requested == BeatBackend::Auto {
-            if self.beat_this_installed() { BeatBackend::BeatThis } else { BeatBackend::Dsp }
+            if self.beat_this_installed() {
+                BeatBackend::BeatThis
+            } else {
+                BeatBackend::Dsp
+            }
         } else {
             requested
         }
     }
 
     fn beat_this_installed(&self) -> bool {
-        self.native.as_ref().is_some_and(|native| native.beat_worker_installed())
+        self.native
+            .as_ref()
+            .is_some_and(|native| native.beat_worker_installed())
     }
 
     async fn analyze_beat_this(
@@ -809,11 +902,17 @@ impl GameBeatService {
         stop: &CancellationToken,
         settings: &crate::settings::BeatSettings,
     ) -> Result<crate::music::BeatTimeline, String> {
-        let native = self.native.as_ref().ok_or("Beat This backend is unavailable")?;
+        let native = self
+            .native
+            .as_ref()
+            .ok_or("Beat This backend is unavailable")?;
         if self.changed(settings) {
             return Err("Beat analysis cancelled".into());
         }
-        let result = self.runtime.analyze_beat_this(native, media, confidence, stop).await;
+        let result = self
+            .runtime
+            .analyze_beat_this(native, media, confidence, stop)
+            .await;
         if self.changed(settings) {
             return Err("Beat analysis cancelled".into());
         }
@@ -826,26 +925,69 @@ impl GameBeatService {
 
     fn view(&self) -> io::Result<BeatCacheView> {
         let settings = self.settings()?;
-        Ok(BeatCacheView { cache_root: self.runtime.cache.root().to_owned(), ready: Self::root(&settings).is_ok(), enabled: settings.enabled, media_root: settings.media_root, stats: self.runtime.cache.stats()? })
+        Ok(BeatCacheView {
+            cache_root: self.runtime.cache.root().to_owned(),
+            ready: Self::root(&settings).is_ok(),
+            enabled: settings.enabled,
+            media_root: settings.media_root,
+            stats: self.runtime.cache.stats()?,
+        })
     }
 
-    fn index(&self, cancel: &CancellationToken, lifetime: &CancellationToken, progress: impl FnMut(crate::music::batch::BatchSummary)) -> Result<crate::music::batch::BatchSummary, String> {
-        let _index = self.indexing.try_lock().map_err(|_| "Beat indexing already in progress")?;
-        let _permit = self.permits.clone().try_acquire_owned().map_err(|_| "Beat Sync is busy")?;
+    fn index(
+        &self,
+        cancel: &CancellationToken,
+        lifetime: &CancellationToken,
+        progress: impl FnMut(crate::music::batch::BatchSummary),
+    ) -> Result<crate::music::batch::BatchSummary, String> {
+        let _index = self
+            .indexing
+            .try_lock()
+            .map_err(|_| "Beat indexing already in progress")?;
+        let _permit = self
+            .permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| "Beat Sync is busy")?;
         let settings = self.settings().map_err(|e| e.to_string())?;
         let root = Self::root(&settings).map_err(|e| e.to_string())?;
-        let job = MusicJob { request_id: "index", track_name: "", audio_path: "", stream: false, min_confidence: 0.0, backend: BeatBackend::Dsp, enabled: true };
-        self.runtime.index_wav_directory(&root, &job, &|| cancel.is_cancelled() || lifetime.is_cancelled() || self.changed(&settings), progress).map_err(|e| e.to_string())
+        let job = MusicJob {
+            request_id: "index",
+            track_name: "",
+            audio_path: "",
+            stream: false,
+            min_confidence: 0.0,
+            backend: BeatBackend::Dsp,
+            enabled: true,
+        };
+        self.runtime
+            .index_wav_directory(
+                &root,
+                &job,
+                &|| cancel.is_cancelled() || lifetime.is_cancelled() || self.changed(&settings),
+                progress,
+            )
+            .map_err(|e| e.to_string())
     }
 
     fn resolve_source(root: &Path, source: &str) -> io::Result<PathBuf> {
         let path = Path::new(source);
-        let candidate = if path.is_absolute() { path.to_path_buf() } else { root.join(path) };
+        let candidate = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            root.join(path)
+        };
         let resolved = std::fs::canonicalize(candidate)?;
-        if !resolved.starts_with(root) || !resolved.is_file()
-            || resolved.extension().is_none_or(|ext| !ext.eq_ignore_ascii_case("wav"))
+        if !resolved.starts_with(root)
+            || !resolved.is_file()
+            || resolved
+                .extension()
+                .is_none_or(|ext| !ext.eq_ignore_ascii_case("wav"))
         {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "music source is not an allowed WAV"));
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "music source is not an allowed WAV",
+            ));
         }
         Ok(resolved)
     }
@@ -898,7 +1040,10 @@ impl GameLinkLifecycle {
         Self::bind_service(config, Some(Arc::new(service))).await
     }
 
-    async fn bind_service(config: GameLinkConfig, beats: Option<Arc<GameBeatService>>) -> io::Result<(Self, GameLinkHandle)> {
+    async fn bind_service(
+        config: GameLinkConfig,
+        beats: Option<Arc<GameBeatService>>,
+    ) -> io::Result<(Self, GameLinkHandle)> {
         if !config.bind.ip().is_loopback() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -917,7 +1062,12 @@ impl GameLinkLifecycle {
                 beats: beats.clone(),
                 lifetime: lifetime.clone(),
             },
-            GameLinkHandle { address, sessions, beats, lifetime },
+            GameLinkHandle {
+                address,
+                sessions,
+                beats,
+                lifetime,
+            },
         ))
     }
     pub(crate) async fn run_with_api(
@@ -929,7 +1079,9 @@ impl GameLinkLifecycle {
         let mut connection_epoch = self.lifetime.child_token();
         let mut settings_revision = {
             let initial = settings_updates.borrow_and_update();
-            if !initial.values.game_link.enabled { connection_epoch.cancel(); }
+            if !initial.values.game_link.enabled {
+                connection_epoch.cancel();
+            }
             initial.revision
         };
         let mut connections = JoinSet::new();
@@ -1057,12 +1209,23 @@ async fn client(
     let (read, write) = stream.into_split();
     let (tx, rx) = mpsc::channel::<Value>(config.outbound_capacity.max(1));
     let connection_stop = stop.child_token();
-    let mut lease = ConnectionLease { sessions: Arc::clone(&sessions), connection, session: None, stop: connection_stop.clone() };
+    let mut lease = ConnectionLease {
+        sessions: Arc::clone(&sessions),
+        connection,
+        session: None,
+        stop: connection_stop.clone(),
+    };
     let writer_stop = connection_stop.clone();
     let finish = CancellationToken::new();
     let writer_finish = finish.clone();
     let output_guard = unity::OutputGuard::new(connection, &sessions.2, &api);
-    let mut writer = tokio::spawn(write_connection(write, rx, writer_stop, writer_finish, Some(output_guard.clone())));
+    let mut writer = tokio::spawn(write_connection(
+        write,
+        rx,
+        writer_stop,
+        writer_finish,
+        Some(output_guard.clone()),
+    ));
     let mut reader = BufReader::new(read);
     let mut camera_upload: Option<camera::Upload> = None;
     let mut unity = None;
@@ -1570,7 +1733,10 @@ async fn client(
     // Normal protocol closure drains queued terminal frames, but never waits
     // indefinitely for a non-reading peer or for detached producer clones.
     finish.cancel();
-    if tokio::time::timeout(Duration::from_secs(2), &mut writer).await.is_err() {
+    if tokio::time::timeout(Duration::from_secs(2), &mut writer)
+        .await
+        .is_err()
+    {
         connection_stop.cancel();
         let _ = writer.await;
     }
@@ -1672,12 +1838,25 @@ mod ownership_linearization_tests {
         let (tx, rx) = mpsc::channel(2);
         let listener = CancellationToken::new();
         let connection = listener.child_token();
-        let task = tokio::spawn(write_connection(writer, rx, connection.clone(), CancellationToken::new(), None));
+        let task = tokio::spawn(write_connection(
+            writer,
+            rx,
+            connection.clone(),
+            CancellationToken::new(),
+            None,
+        ));
         tx.send(json!({"payload": "x".repeat(4096)})).await.unwrap();
         let mut bytes = [0; 8];
-        tokio::time::timeout(Duration::from_secs(2), reader.read_exact(&mut bytes)).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), reader.read_exact(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
         connection.cancel();
-        tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
         assert!(!listener.is_cancelled());
         assert!(tx.is_closed());
     }
@@ -1690,9 +1869,19 @@ mod ownership_linearization_tests {
         let finish = CancellationToken::new();
         let frame = json!({"type": "terminal"});
         tx.send(frame.clone()).await.unwrap();
-        let task = tokio::spawn(write_connection(writer, rx, connection.clone(), finish.clone(), None));
+        let task = tokio::spawn(write_connection(
+            writer,
+            rx,
+            connection.clone(),
+            finish.clone(),
+            None,
+        ));
         finish.cancel();
-        tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes).await.unwrap();
         assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), frame);
@@ -1700,18 +1889,36 @@ mod ownership_linearization_tests {
         assert!(connection.is_cancelled());
     }
 
-
     #[tokio::test]
     async fn interrupted_read_preserves_partial_command() {
         let (mut writer, reader) = tokio::io::duplex(128);
         let mut reader = BufReader::new(reader);
         let mut line = Vec::new();
         writer.write_all(b"partial").await.unwrap();
-        assert!(tokio::time::timeout(Duration::from_millis(20), read_bounded_line(&mut reader, &mut line, 64)).await.is_err());
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(20),
+                read_bounded_line(&mut reader, &mut line, 64)
+            )
+            .await
+            .is_err()
+        );
         assert_eq!(line, b"partial");
         writer.write_all(b" command\nnext\n").await.unwrap();
-        assert_eq!(read_bounded_line(&mut reader, &mut line, 64).await.unwrap().as_deref(), Some("partial command"));
-        assert_eq!(read_bounded_line(&mut reader, &mut line, 64).await.unwrap().as_deref(), Some("next"));
+        assert_eq!(
+            read_bounded_line(&mut reader, &mut line, 64)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("partial command")
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, &mut line, 64)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("next")
+        );
     }
 
     #[tokio::test]
@@ -1722,11 +1929,23 @@ mod ownership_linearization_tests {
         let next = Uuid::new_v4();
         let ttl = Duration::from_secs(60);
         let (old_tx, _old_rx) = mpsc::channel(4);
-        let (id, token) = sessions.create(first, old_tx, CancellationToken::new(), 2, ttl, SessionProtocol::GameLink).unwrap();
+        let (id, token) = sessions
+            .create(
+                first,
+                old_tx,
+                CancellationToken::new(),
+                2,
+                ttl,
+                SessionProtocol::GameLink,
+            )
+            .unwrap();
         assert!(updates.has_changed().unwrap());
         updates.borrow_and_update();
         let (new_tx, _new_rx) = mpsc::channel(4);
-        sessions.resume(id, token, next, new_tx, CancellationToken::new(), ttl).await.unwrap();
+        sessions
+            .resume(id, token, next, new_tx, CancellationToken::new(), ttl)
+            .await
+            .unwrap();
         assert!(!updates.has_changed().unwrap());
         sessions.clear(id, first);
         assert!(!updates.has_changed().unwrap());
@@ -1734,7 +1953,17 @@ mod ownership_linearization_tests {
         assert!(updates.has_changed().unwrap());
         updates.borrow_and_update();
         let (reconnect_tx, _reconnect_rx) = mpsc::channel(4);
-        sessions.resume(id, token, first, reconnect_tx, CancellationToken::new(), ttl).await.unwrap();
+        sessions
+            .resume(
+                id,
+                token,
+                first,
+                reconnect_tx,
+                CancellationToken::new(),
+                ttl,
+            )
+            .await
+            .unwrap();
         assert!(updates.has_changed().unwrap());
         updates.borrow_and_update();
         sessions.disconnect_all();

@@ -26,11 +26,18 @@ pub struct CaptureSize {
     pub height: u16,
 }
 impl Default for CaptureSize {
-    fn default() -> Self { Self { width: 1280, height: 1280 } }
+    fn default() -> Self {
+        Self {
+            width: 1280,
+            height: 1280,
+        }
+    }
 }
 impl CaptureSize {
     fn valid(self) -> bool {
-        [self.width, self.height].into_iter().all(|n| (2..=4096).contains(&n))
+        [self.width, self.height]
+            .into_iter()
+            .all(|n| (2..=4096).contains(&n))
     }
 }
 
@@ -44,7 +51,15 @@ pub struct CameraCaptureSettings {
 }
 impl Default for CameraCaptureSettings {
     fn default() -> Self {
-        Self { device_id: None, interval_ms: 1000, jpeg_quality: 80, size: CaptureSize { width: 640, height: 480 } }
+        Self {
+            device_id: None,
+            interval_ms: 1000,
+            jpeg_quality: 80,
+            size: CaptureSize {
+                width: 640,
+                height: 480,
+            },
+        }
     }
 }
 
@@ -54,7 +69,12 @@ pub struct GameCameraSettings {
     pub enabled: bool,
     #[serde(rename = "continuous_opt_in")]
     pub continuous: bool,
-    #[serde(default, rename = "continuous", skip_serializing, deserialize_with = "discard_retired_capture_flag")]
+    #[serde(
+        default,
+        rename = "continuous",
+        skip_serializing,
+        deserialize_with = "discard_retired_capture_flag"
+    )]
     retired_continuous: (),
     pub on_demand: bool,
     pub interval_ms: u32,
@@ -96,9 +116,19 @@ pub struct CaptureSettings {
     #[serde(default)]
     pub screen_on_send: bool,
     // Legacy values are readable without retaining any automatic behavior.
-    #[serde(default, rename = "enabled", skip_serializing, deserialize_with = "discard_retired_capture_flag")]
+    #[serde(
+        default,
+        rename = "enabled",
+        skip_serializing,
+        deserialize_with = "discard_retired_capture_flag"
+    )]
     retired_enabled: (),
-    #[serde(default, rename = "auto_attach_screen", skip_serializing, deserialize_with = "discard_retired_capture_flag")]
+    #[serde(
+        default,
+        rename = "auto_attach_screen",
+        skip_serializing,
+        deserialize_with = "discard_retired_capture_flag"
+    )]
     retired_auto_attach: (),
     pub interval_ms: u32,
     pub jpeg_quality: u8,
@@ -109,7 +139,9 @@ pub struct CaptureSettings {
     #[serde(default)]
     pub game_camera: GameCameraSettings,
 }
-fn discard_retired_capture_flag<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
+fn discard_retired_capture_flag<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<(), D::Error> {
     serde::de::IgnoredAny::deserialize(deserializer).map(|_| ())
 }
 
@@ -122,12 +154,19 @@ impl CaptureSettings {
     }
 
     pub fn validate(&self) -> Result<(), SettingsError> {
-        if !(100..=60_000).contains(&self.interval_ms) || !(100..=60_000).contains(&self.camera.interval_ms)
-            || !(1..=100).contains(&self.jpeg_quality) || !(1..=100).contains(&self.camera.jpeg_quality)
-            || !self.screen_size.valid() || !self.camera.size.valid()
-            || self.camera.device_id.as_ref().is_some_and(|id| id.trim().is_empty() || id.len() > 4096 || id.chars().any(char::is_control))
+        if !(100..=60_000).contains(&self.interval_ms)
+            || !(100..=60_000).contains(&self.camera.interval_ms)
+            || !(1..=100).contains(&self.jpeg_quality)
+            || !(1..=100).contains(&self.camera.jpeg_quality)
+            || !self.screen_size.valid()
+            || !self.camera.size.valid()
+            || self.camera.device_id.as_ref().is_some_and(|id| {
+                id.trim().is_empty() || id.len() > 4096 || id.chars().any(char::is_control)
+            })
         {
-            return Err(SettingsError::Validation("invalid capture interval, JPEG quality, dimensions or camera device".into()));
+            return Err(SettingsError::Validation(
+                "invalid capture interval, JPEG quality, dimensions or camera device".into(),
+            ));
         }
         let game = self.game_camera;
         if !GameCameraSettings::INTERVAL_MS.contains(&game.interval_ms)
@@ -135,7 +174,9 @@ impl CaptureSettings {
             || !(1..=GameCameraSettings::MAX_BUFFER_FRAMES).contains(&game.max_frames)
             || !(1..=GameCameraSettings::MAX_FRAMES).contains(&game.frames_to_send)
         {
-            return Err(SettingsError::Validation("invalid in-game camera capture settings".into()));
+            return Err(SettingsError::Validation(
+                "invalid in-game camera capture settings".into(),
+            ));
         }
         Ok(())
     }
@@ -196,7 +237,11 @@ impl Default for ChatPresentationSettings {
 }
 impl ChatPresentationSettings {
     pub fn validate(self) -> Result<(), SettingsError> {
-        if self.max_bubble_width > 8192 { return Err(SettingsError::Validation("message bubble width must be 0..8192".into())); }
+        if self.max_bubble_width > 8192 {
+            return Err(SettingsError::Validation(
+                "message bubble width must be 0..8192".into(),
+            ));
+        }
         Ok(())
     }
 }
@@ -320,13 +365,18 @@ impl MemoryProfile {
 
     pub fn detect(values: &AppSettings) -> Option<Self> {
         let history = values.history_generation;
-        [Self::Optimized, Self::Balanced, Self::Large].into_iter().find(|profile| {
-            let (messages, capacity, results) = profile.limits();
-            history.limit_without_retrieval && history.active_messages == messages
-                && history.max_results == results && values.memory.active_capacity == u16::from(capacity)
-                && values.memory.prompt_fact_limit == u16::from(capacity)
-                && values.memory.prompt_char_limit == MemorySettings::profile_chars(capacity.into())
-        })
+        [Self::Optimized, Self::Balanced, Self::Large]
+            .into_iter()
+            .find(|profile| {
+                let (messages, capacity, results) = profile.limits();
+                history.limit_without_retrieval
+                    && history.active_messages == messages
+                    && history.max_results == results
+                    && values.memory.active_capacity == u16::from(capacity)
+                    && values.memory.prompt_fact_limit == u16::from(capacity)
+                    && values.memory.prompt_char_limit
+                        == MemorySettings::profile_chars(capacity.into())
+            })
     }
 }
 
@@ -358,7 +408,8 @@ impl Default for MemorySettings {
 }
 
 impl MemorySettings {
-    pub const CAPACITY_RANGE: std::ops::RangeInclusive<u16> = 1..=crate::memory::MAX_ACTIVE_FACTS as u16;
+    pub const CAPACITY_RANGE: std::ops::RangeInclusive<u16> =
+        1..=crate::memory::MAX_ACTIVE_FACTS as u16;
     pub(crate) fn eviction_policy(self) -> Option<crate::memory::EvictionPolicy> {
         self.auto_forget.then_some(crate::memory::EvictionPolicy {
             limit: self.active_capacity,
@@ -384,13 +435,19 @@ impl MemorySettings {
 
     pub fn validate(self) -> Result<(), SettingsError> {
         if !Self::CAPACITY_RANGE.contains(&self.active_capacity) {
-            return Err(SettingsError::Validation("invalid active memory capacity".into()));
+            return Err(SettingsError::Validation(
+                "invalid active memory capacity".into(),
+            ));
         }
         if !(Self::SHORTLIST_CHARS..=Self::MAX_PROMPT_CHARS).contains(&self.prompt_char_limit) {
-            return Err(SettingsError::Validation("invalid memory prompt character limit".into()));
+            return Err(SettingsError::Validation(
+                "invalid memory prompt character limit".into(),
+            ));
         }
         if !(Self::SHORTLIST..=Self::MAX_PROMPT_FACTS).contains(&self.prompt_fact_limit) {
-            return Err(SettingsError::Validation("invalid prompt fact limit".into()));
+            return Err(SettingsError::Validation(
+                "invalid prompt fact limit".into(),
+            ));
         }
         if !(500..=1000).contains(&self.threshold_per_mille) {
             return Err(SettingsError::Validation(
@@ -433,7 +490,12 @@ pub struct HistoryContinuity {
 
 impl Default for HistoryContinuity {
     fn default() -> Self {
-        Self { enabled: true, turns: 4, max_records: 4, decay_percent: 70 }
+        Self {
+            enabled: true,
+            turns: 4,
+            max_records: 4,
+            decay_percent: 70,
+        }
     }
 }
 
@@ -538,9 +600,10 @@ impl HistoryGenerationSettings {
             || !Self::CONTENT_RANGE.contains(&self.max_content_chars)
             || !Self::ACTIVE_RANGE.contains(&self.active_messages)
         {
-            return Err(SettingsError::Validation(
-                format!("history generation requires 1..={} results, 64..=1200 characters and 1..=64 active messages", Self::MAX_RESULTS),
-            ));
+            return Err(SettingsError::Validation(format!(
+                "history generation requires 1..={} results, 64..=1200 characters and 1..=64 active messages",
+                Self::MAX_RESULTS
+            )));
         }
         self.continuity.validate()?;
         if let Some(tail) = self.query_tail
@@ -689,7 +752,12 @@ pub struct GameLinkSettings {
 
 impl Default for GameLinkSettings {
     fn default() -> Self {
-        Self { enabled: true, ignore_requests: false, desktop_allowed: true, desktop_watch_allowed: false }
+        Self {
+            enabled: true,
+            ignore_requests: false,
+            desktop_allowed: true,
+            desktop_watch_allowed: false,
+        }
     }
 }
 
@@ -703,12 +771,18 @@ pub struct DialogueTiming {
 
 impl Default for DialogueTiming {
     fn default() -> Self {
-        Self { current_gap: true, history_markers: true, minimum_minutes: 60 }
+        Self {
+            current_gap: true,
+            history_markers: true,
+            minimum_minutes: 60,
+        }
     }
 }
 
 impl DialogueTiming {
-    fn is_default(&self) -> bool { *self == Self::default() }
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -723,12 +797,19 @@ pub struct DialogueRetries {
 
 impl Default for DialogueRetries {
     fn default() -> Self {
-        Self { attempts: 0, fixed_delay: false, delay_ms: 200, max_delay_ms: 120_000 }
+        Self {
+            attempts: 0,
+            fixed_delay: false,
+            delay_ms: 200,
+            max_delay_ms: 120_000,
+        }
     }
 }
 
 impl DialogueRetries {
-    fn is_default(&self) -> bool { *self == Self::default() }
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -744,7 +825,14 @@ pub struct HistoryImageQuality {
 
 impl Default for HistoryImageQuality {
     fn default() -> Self {
-        Self { enabled: false, percentage: false, start: 25, initial: 75, minimum: 30, step: 5 }
+        Self {
+            enabled: false,
+            percentage: false,
+            start: 25,
+            initial: 75,
+            minimum: 30,
+            step: 5,
+        }
     }
 }
 
@@ -767,7 +855,11 @@ impl HistoryImageQuality {
             self.start as usize
         };
         let delta = index.checked_sub(start)?.saturating_mul(self.step as usize);
-        Some(self.initial.saturating_sub(delta.min(255) as u8).max(self.minimum))
+        Some(
+            self.initial
+                .saturating_sub(delta.min(255) as u8)
+                .max(self.minimum),
+        )
     }
 }
 
@@ -829,7 +921,8 @@ impl Default for DialogueSettings {
 }
 
 impl DialogueSettings {
-    pub const HISTORY_IMAGE_KEEP_RECENT: std::ops::RangeInclusive<u8> = 0..=crate::generation_contract::HISTORY_IMAGE_LIMIT;
+    pub const HISTORY_IMAGE_KEEP_RECENT: std::ops::RangeInclusive<u8> =
+        0..=crate::generation_contract::HISTORY_IMAGE_LIMIT;
     pub const GAME_MASTER_REPEAT: std::ops::RangeInclusive<u8> = 1..=100;
     pub const ROUNDS: std::ops::RangeInclusive<u8> = 1..=24;
     pub const CHAIN_TURNS: std::ops::RangeInclusive<u8> = 1..=200;
@@ -850,7 +943,9 @@ impl DialogueSettings {
     }
 }
 
-fn allow_existing_capability() -> bool { true }
+fn allow_existing_capability() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -863,16 +958,23 @@ pub struct MinigameSettings {
 
 impl Default for MinigameSettings {
     fn default() -> Self {
-        Self { enabled: true, allow_with_unity: true, chess: true, sea_battle: true }
+        Self {
+            enabled: true,
+            allow_with_unity: true,
+            chess: true,
+            sea_battle: true,
+        }
     }
 }
 
 impl MinigameSettings {
     pub fn permits_start(self, game: crate::identity::GameId, unity_connected: bool) -> bool {
-        self.enabled && (!unity_connected || self.allow_with_unity) && match game {
-            crate::identity::GameId::Chess => self.chess,
-            crate::identity::GameId::SeaBattle => self.sea_battle,
-        }
+        self.enabled
+            && (!unity_connected || self.allow_with_unity)
+            && match game {
+                crate::identity::GameId::Chess => self.chess,
+                crate::identity::GameId::SeaBattle => self.sea_battle,
+            }
     }
 }
 
@@ -888,7 +990,9 @@ impl BeatSettings {
         if self.media_root.as_ref().is_some_and(|p| !p.is_absolute())
             || (self.enabled && self.media_root.is_none())
         {
-            return Err(SettingsError::Validation("Beat Sync requires an explicit absolute music directory".into()));
+            return Err(SettingsError::Validation(
+                "Beat Sync requires an explicit absolute music directory".into(),
+            ));
         }
         Ok(())
     }
@@ -994,18 +1098,36 @@ impl AppSettings {
                 })+
             };
         }
-        validate!(beats, dialogue, mcp, speech, native_workers, worker_inference, native_knowledge,
-            tensorrt, memory, history_generation, document_generation, capture);
+        validate!(
+            beats,
+            dialogue,
+            mcp,
+            speech,
+            native_workers,
+            worker_inference,
+            native_knowledge,
+            tensorrt,
+            memory,
+            history_generation,
+            document_generation,
+            capture
+        );
         if before.is_none_or(|old| old.tools != self.tools) {
-            self.tools.validate().map_err(|error| SettingsError::Validation(error.to_string()))?;
+            self.tools
+                .validate()
+                .map_err(|error| SettingsError::Validation(error.to_string()))?;
         }
         if before.is_none_or(|old| old.voice != self.voice) && self.voice.voice.trim().is_empty() {
-            return Err(SettingsError::Validation("voice identifier must not be empty".into()));
+            return Err(SettingsError::Validation(
+                "voice identifier must not be empty".into(),
+            ));
         }
         if before.is_none_or(|old| old.interface != self.interface) {
             self.interface.chat_presentation.validate()?;
             if !(6..=96).contains(&self.interface.font_size) {
-                return Err(SettingsError::Validation("font size must be between 6 and 96".into()));
+                return Err(SettingsError::Validation(
+                    "font size must be between 6 and 96".into(),
+                ));
             }
         }
         Ok(())
@@ -1102,20 +1224,27 @@ mod structured_display_tests {
         assert!(!old.image_inline_description);
         assert_eq!(old.history_image_keep_recent, 1);
         for n in [0, 1, 4, 5] {
-            let settings = DialogueSettings { history_image_keep_recent: n, ..old };
+            let settings = DialogueSettings {
+                history_image_keep_recent: n,
+                ..old
+            };
             assert_eq!(settings.validate().is_ok(), n <= 4);
         }
     }
 
     #[test]
     fn capture_profiles_are_validated_and_old_settings_get_source_defaults() {
-        let initial=AppSettings::initial_profile();
-        let mut serialized=serde_json::to_value(&initial).unwrap();
-        let capture=serialized["capture"].as_object_mut().unwrap();
+        let initial = AppSettings::initial_profile();
+        let mut serialized = serde_json::to_value(&initial).unwrap();
+        let capture = serialized["capture"].as_object_mut().unwrap();
         capture.insert("enabled".into(), serde_json::json!(true));
         capture.insert("auto_attach_screen".into(), serde_json::json!(true));
         capture.remove("screen_on_send");
-        let camera = capture.get_mut("game_camera").unwrap().as_object_mut().unwrap();
+        let camera = capture
+            .get_mut("game_camera")
+            .unwrap()
+            .as_object_mut()
+            .unwrap();
         camera.remove("continuous_opt_in");
         camera.insert("continuous".into(), serde_json::json!(true));
         let compat: AppSettings = serde_json::from_value(serialized.clone()).unwrap();
@@ -1125,29 +1254,54 @@ mod structured_display_tests {
         assert!(!compat.capture.screen_on_send);
         assert!(!compat.capture.game_camera.continuous);
         assert!(compat.capture.game_camera.on_demand);
-        assert!(rewritten["capture"]["game_camera"].get("continuous").is_none());
-        assert_eq!(rewritten["capture"]["game_camera"]["continuous_opt_in"], false);
-        let capture=serialized["capture"].as_object_mut().unwrap();
-        capture.remove("screen_size"); capture.remove("camera"); capture.remove("game_camera"); capture.remove("game_images_allowed");
-        let mut restored:AppSettings=serde_json::from_value(serialized).unwrap();
-        assert_eq!(restored.capture,initial.capture);
-        restored.capture.camera.device_id=Some("@device_pnp_second".into());
-        restored.capture.camera.interval_ms=5500;
-        restored.capture.camera.size=CaptureSize{width:320,height:240};
+        assert!(
+            rewritten["capture"]["game_camera"]
+                .get("continuous")
+                .is_none()
+        );
+        assert_eq!(
+            rewritten["capture"]["game_camera"]["continuous_opt_in"],
+            false
+        );
+        let capture = serialized["capture"].as_object_mut().unwrap();
+        capture.remove("screen_size");
+        capture.remove("camera");
+        capture.remove("game_camera");
+        capture.remove("game_images_allowed");
+        let mut restored: AppSettings = serde_json::from_value(serialized).unwrap();
+        assert_eq!(restored.capture, initial.capture);
+        restored.capture.camera.device_id = Some("@device_pnp_second".into());
+        restored.capture.camera.interval_ms = 5500;
+        restored.capture.camera.size = CaptureSize {
+            width: 320,
+            height: 240,
+        };
         restored.capture.screen_on_send = true;
-        restored.capture.game_camera.enabled=true;
-        restored.capture.game_camera.continuous=true;
-        restored.capture.game_camera.frames_to_send=2;
+        restored.capture.game_camera.enabled = true;
+        restored.capture.game_camera.continuous = true;
+        restored.capture.game_camera.frames_to_send = 2;
         restored.capture.validate().unwrap();
         for invalid in [0, GameCameraSettings::MAX_FRAMES + 1] {
-            let mut value=restored.capture.clone();value.game_camera.frames_to_send=invalid;assert!(value.validate().is_err());
+            let mut value = restored.capture.clone();
+            value.game_camera.frames_to_send = invalid;
+            assert!(value.validate().is_err());
         }
-        assert_eq!(serde_json::from_value::<AppSettings>(serde_json::to_value(&restored).unwrap()).unwrap(),restored);
-        for invalid in [0,1,4097] {
-            let mut value=restored.capture.clone();value.camera.size.width=invalid;assert!(value.validate().is_err());
+        assert_eq!(
+            serde_json::from_value::<AppSettings>(serde_json::to_value(&restored).unwrap())
+                .unwrap(),
+            restored
+        );
+        for invalid in [0, 1, 4097] {
+            let mut value = restored.capture.clone();
+            value.camera.size.width = invalid;
+            assert!(value.validate().is_err());
         }
-        let mut value=restored.capture.clone();value.camera.device_id=Some("bad\nvalue".into());assert!(value.validate().is_err());
-        let mut value=restored.capture.clone();value.interval_ms=60_001;assert!(value.validate().is_err());
+        let mut value = restored.capture.clone();
+        value.camera.device_id = Some("bad\nvalue".into());
+        assert!(value.validate().is_err());
+        let mut value = restored.capture.clone();
+        value.interval_ms = 60_001;
+        assert!(value.validate().is_err());
     }
 
     #[test]
@@ -1204,9 +1358,15 @@ mod structured_display_tests {
     #[test]
     fn chat_presentation_defaults_and_validation() {
         let mut value = serde_json::to_value(AppSettings::initial_profile()).unwrap();
-        value["interface"].as_object_mut().unwrap().remove("chat_presentation");
+        value["interface"]
+            .as_object_mut()
+            .unwrap()
+            .remove("chat_presentation");
         let mut decoded: AppSettings = serde_json::from_value(value).unwrap();
-        assert_eq!(decoded.interface.chat_presentation, ChatPresentationSettings::default());
+        assert_eq!(
+            decoded.interface.chat_presentation,
+            ChatPresentationSettings::default()
+        );
         decoded.interface.chat_presentation = ChatPresentationSettings {
             max_bubble_width: 0,
             show_timestamps: false,
@@ -1214,7 +1374,10 @@ mod structured_display_tests {
             structured_expanded_by_default: true,
         };
         decoded.validate().unwrap();
-        assert_eq!(serde_json::from_value::<AppSettings>(serde_json::to_value(&decoded).unwrap()).unwrap(),decoded);
+        assert_eq!(
+            serde_json::from_value::<AppSettings>(serde_json::to_value(&decoded).unwrap()).unwrap(),
+            decoded
+        );
         decoded.interface.chat_presentation.max_bubble_width = 8193;
         assert!(decoded.validate().is_err());
     }

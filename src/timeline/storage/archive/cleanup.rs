@@ -1,9 +1,16 @@
 //! Explicit offline maintenance. The operator supplies the complete set of
 //! external retention roots; this is not a live or automatic garbage collector.
-use std::{collections::BTreeMap, fs, path::{Path, PathBuf}};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
 
-use super::{PinnedExternalArchive, SessionArchiveError, TimelineAssetRef, TimelineAssetStore,
-    SqliteTimelineRepository, ArchivedBranch, archive_sha256, collect_references, prepare_import, validate_receipts};
+use super::{
+    ArchivedBranch, PinnedExternalArchive, SessionArchiveError, SqliteTimelineRepository,
+    TimelineAssetRef, TimelineAssetStore, archive_sha256, collect_references, prepare_import,
+    validate_receipts,
+};
 use crate::settings::SettingsInstanceLease;
 use crate::timeline::domain::TimelineError;
 
@@ -34,25 +41,43 @@ pub struct ImageCleanupReceipt {
     pub failure: Option<String>,
 }
 
-fn invalid(reason: &'static str) -> SessionArchiveError { SessionArchiveError::Invalid(reason) }
+fn invalid(reason: &'static str) -> SessionArchiveError {
+    SessionArchiveError::Invalid(reason)
+}
 
 fn check_regular(path: &Path) -> Result<(), SessionArchiveError> {
     if !path.is_absolute() || !fs::symlink_metadata(path)?.is_file() {
-        return Err(invalid("maintenance requires an existing absolute regular file"));
+        return Err(invalid(
+            "maintenance requires an existing absolute regular file",
+        ));
     }
     Ok(())
 }
 
-fn merge(roots: &mut BTreeMap<String, TimelineAssetRef>, reference: TimelineAssetRef) -> Result<(), SessionArchiveError> {
-    if roots.insert(reference.digest.clone(), reference.clone()).is_some_and(|old| old != reference) {
+fn merge(
+    roots: &mut BTreeMap<String, TimelineAssetRef>,
+    reference: TimelineAssetRef,
+) -> Result<(), SessionArchiveError> {
+    if roots
+        .insert(reference.digest.clone(), reference.clone())
+        .is_some_and(|old| old != reference)
+    {
         return Err(invalid("inconsistent retained asset identity"));
     }
     Ok(())
 }
 
-fn retained_refs(store: &crate::timeline::domain::TimelineStore) -> Result<BTreeMap<String, TimelineAssetRef>, SessionArchiveError> {
-    let branches = store.persisted_branches().into_iter().map(ArchivedBranch::from_branch).collect::<Vec<_>>();
-    for branch in &branches { validate_receipts(branch)?; }
+fn retained_refs(
+    store: &crate::timeline::domain::TimelineStore,
+) -> Result<BTreeMap<String, TimelineAssetRef>, SessionArchiveError> {
+    let branches = store
+        .persisted_branches()
+        .into_iter()
+        .map(ArchivedBranch::from_branch)
+        .collect::<Vec<_>>();
+    for branch in &branches {
+        validate_receipts(branch)?;
+    }
     collect_references(&branches)
 }
 
@@ -63,7 +88,9 @@ fn with_plan<T>(
     action: impl FnOnce(&TimelineAssetStore, ImageCleanupPlan) -> Result<T, SessionArchiveError>,
 ) -> Result<T, SessionArchiveError> {
     if !profile.is_absolute() || !profile.is_dir() {
-        return Err(invalid("maintenance requires an existing absolute profile directory"));
+        return Err(invalid(
+            "maintenance requires an existing absolute profile directory",
+        ));
     }
     let profile = profile.canonicalize()?;
     // Same OS lease held by the persistent ApplicationLifecycle. Standalone
@@ -73,7 +100,9 @@ fn with_plan<T>(
     check_regular(&database)?;
     let directory = profile.join("TimelineAssets");
     if !fs::symlink_metadata(&directory)?.is_dir() {
-        return Err(invalid("maintenance requires the existing TimelineAssets directory"));
+        return Err(invalid(
+            "maintenance requires the existing TimelineAssets directory",
+        ));
     }
     let assets = TimelineAssetStore::new(&directory, 8 * 1024 * 1024)?;
     SqliteTimelineRepository::with_asset_maintenance_snapshot(&database, |store, revision| {
@@ -82,15 +111,28 @@ fn with_plan<T>(
         for backup in backups {
             check_regular(&backup.path)?;
             let path = backup.path.canonicalize()?;
-            if path == database || path.starts_with(&directory) || backup_pins.insert(path.clone(), backup.fingerprint.clone()).is_some() {
-                return Err(invalid("duplicate backup root or root inside active database/asset storage"));
+            if path == database
+                || path.starts_with(&directory)
+                || backup_pins
+                    .insert(path.clone(), backup.fingerprint.clone())
+                    .is_some()
+            {
+                return Err(invalid(
+                    "duplicate backup root or root inside active database/asset storage",
+                ));
             }
             let before = SqliteTimelineRepository::inspect_verified_snapshot(&path)?;
-            if before.source_fingerprint != backup.fingerprint { return Err(TimelineError::ConcurrentWrite.into()); }
+            if before.source_fingerprint != backup.fingerprint {
+                return Err(TimelineError::ConcurrentWrite.into());
+            }
             let snapshot = SqliteTimelineRepository::read_asset_maintenance_snapshot(&path)?;
-            for reference in retained_refs(&snapshot)?.into_values() { merge(&mut required, reference)?; }
+            for reference in retained_refs(&snapshot)?.into_values() {
+                merge(&mut required, reference)?;
+            }
             let after = SqliteTimelineRepository::inspect_verified_snapshot(&path)?;
-            if before != after { return Err(TimelineError::ConcurrentWrite.into()); }
+            if before != after {
+                return Err(TimelineError::ConcurrentWrite.into());
+            }
         }
         // SQLite snapshots do not contain binary bytes; all their references
         // must be present in this store. Native SessionArchives are self-contained.
@@ -100,8 +142,16 @@ fn with_plan<T>(
             let bytes = pin.read_checked()?;
             let binaries = prepare_import(&bytes)?.binaries;
             let path = pin.path.canonicalize()?;
-            if path.starts_with(&directory) || archive_pins.insert(path, pin.sha256.clone()).is_some() { return Err(invalid("duplicate external archive root or root inside asset storage")); }
-            for (reference, _) in binaries { merge(&mut required, reference)?; }
+            if path.starts_with(&directory)
+                || archive_pins.insert(path, pin.sha256.clone()).is_some()
+            {
+                return Err(invalid(
+                    "duplicate external archive root or root inside asset storage",
+                ));
+            }
+            for (reference, _) in binaries {
+                merge(&mut required, reference)?;
+            }
         }
         let mut images = Vec::new();
         let mut skipped = 0;
@@ -118,19 +168,38 @@ fn with_plan<T>(
         }
         // The confirmation binds profile, revision, exact roots/pins and every
         // proposed image (digest includes MIME and bytes), not merely a count.
-        let confirmation = archive_sha256(&serde_json::to_vec(&(
-            "timeline-image-cleanup-v1", &profile, revision, &required,
-            &archive_pins, &backup_pins, &images,
-        )).map_err(|error| SessionArchiveError::Encoding(error.to_string()))?);
+        let confirmation = archive_sha256(
+            &serde_json::to_vec(&(
+                "timeline-image-cleanup-v1",
+                &profile,
+                revision,
+                &required,
+                &archive_pins,
+                &backup_pins,
+                &images,
+            ))
+            .map_err(|error| SessionArchiveError::Encoding(error.to_string()))?,
+        );
         let plan = ImageCleanupPlan {
-            revision, retained_objects: required.len(), archive_count: archive_pins.len(),
-            backup_count: backup_pins.len(), skipped_objects: skipped,
-            bytes: images.iter().map(|reference| u128::from(reference.size)).sum(),
-            images, confirmation,
+            revision,
+            retained_objects: required.len(),
+            archive_count: archive_pins.len(),
+            backup_count: backup_pins.len(),
+            skipped_objects: skipped,
+            bytes: images
+                .iter()
+                .map(|reference| u128::from(reference.size))
+                .sum(),
+            images,
+            confirmation,
         };
-        for pin in archives { pin.read_checked()?; }
+        for pin in archives {
+            pin.read_checked()?;
+        }
         for (path, fingerprint) in &backup_pins {
-            if SqliteTimelineRepository::inspect_verified_snapshot(path)?.source_fingerprint != *fingerprint {
+            if SqliteTimelineRepository::inspect_verified_snapshot(path)?.source_fingerprint
+                != *fingerprint
+            {
                 return Err(TimelineError::ConcurrentWrite.into());
             }
         }
@@ -142,29 +211,50 @@ fn with_plan<T>(
 /// explicitly account for every retained external archive/backup, including
 /// any incomplete legacy recovery roots; unsupported roots must block cleanup.
 /// No binary objects are modified by inspection.
-pub fn inspect_profile_images(profile: &Path, archives: &[PinnedExternalArchive], backups: &[PinnedTimelineBackup]) -> Result<ImageCleanupPlan, SessionArchiveError> {
+pub fn inspect_profile_images(
+    profile: &Path,
+    archives: &[PinnedExternalArchive],
+    backups: &[PinnedTimelineBackup],
+) -> Result<ImageCleanupPlan, SessionArchiveError> {
     with_plan(profile, archives, backups, |_, plan| Ok(plan))
 }
 
 /// Apply a previously reviewed plan only if recomputation under the same
 /// exclusive profile and SQLite writer lease yields exactly the same token.
 /// This assumes a trusted offline operator and no uncoordinated filesystem writers.
-pub fn cleanup_profile_images(profile: &Path, archives: &[PinnedExternalArchive], backups: &[PinnedTimelineBackup], confirmation: &str) -> Result<ImageCleanupReceipt, SessionArchiveError> {
+pub fn cleanup_profile_images(
+    profile: &Path,
+    archives: &[PinnedExternalArchive],
+    backups: &[PinnedTimelineBackup],
+    confirmation: &str,
+) -> Result<ImageCleanupReceipt, SessionArchiveError> {
     with_plan(profile, archives, backups, |assets, plan| {
-        if plan.confirmation != confirmation { return Err(TimelineError::ConcurrentWrite.into()); }
-        let mut receipt = ImageCleanupReceipt { removed: 0, bytes: 0, failure: None };
+        if plan.confirmation != confirmation {
+            return Err(TimelineError::ConcurrentWrite.into());
+        }
+        let mut receipt = ImageCleanupReceipt {
+            removed: 0,
+            bytes: 0,
+            failure: None,
+        };
         for image in &plan.images {
             match assets.remove_confirmed_image(image) {
                 Ok(sync_failure) => {
                     receipt.removed += 1;
                     receipt.bytes += u128::from(image.size);
                     if let Some(error) = sync_failure {
-                        receipt.failure = Some(format!("{} was unlinked, but directory sync failed: {error}; inspect again before retrying", image.digest));
+                        receipt.failure = Some(format!(
+                            "{} was unlinked, but directory sync failed: {error}; inspect again before retrying",
+                            image.digest
+                        ));
                         break;
                     }
                 }
                 Err(error) => {
-                    receipt.failure = Some(format!("{}: {error}; inspect again before retrying", image.digest));
+                    receipt.failure = Some(format!(
+                        "{}: {error}; inspect again before retrying",
+                        image.digest
+                    ));
                     break;
                 }
             }
@@ -176,7 +266,12 @@ pub fn cleanup_profile_images(profile: &Path, archives: &[PinnedExternalArchive]
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{identity::CharacterId, timeline::domain::{BranchId, EventDraft, EventKind, SessionId, TimelineRepository, TimelineStore}};
+    use crate::{
+        identity::CharacterId,
+        timeline::domain::{
+            BranchId, EventDraft, EventKind, SessionId, TimelineRepository, TimelineStore,
+        },
+    };
     use serde_json::json;
     use uuid::Uuid;
 
@@ -195,7 +290,9 @@ mod tests {
         }
     }
     impl Drop for Fixture {
-        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 
     fn image(assets: &TimelineAssetStore, name: &str) -> TimelineAssetRef {
@@ -203,16 +300,28 @@ mod tests {
     }
     fn append(repo: &mut dyn TimelineRepository, branch: BranchId, draft: EventDraft) {
         let head = repo.branch(branch).unwrap().head_sequence;
-        repo.append(branch, head, &format!("cleanup:{head}"), json!({}), vec![draft]).unwrap();
+        repo.append(
+            branch,
+            head,
+            &format!("cleanup:{head}"),
+            json!({}),
+            vec![draft],
+        )
+        .unwrap();
     }
     fn message(asset: &TimelineAssetRef) -> EventDraft {
         let mut draft = EventDraft::new(EventKind::PlayerMessage);
         draft.actor = Some("player".into());
         draft.observers.insert(CharacterId::Crazy);
-        draft.payload.insert("content".into(), json!([{"type":"image","asset":asset}]));
+        draft
+            .payload
+            .insert("content".into(), json!([{"type":"image","asset":asset}]));
         draft
     }
-    fn session(repo: &mut dyn TimelineRepository, asset: &TimelineAssetRef) -> (SessionId, BranchId, EventDraft) {
+    fn session(
+        repo: &mut dyn TimelineRepository,
+        asset: &TimelineAssetRef,
+    ) -> (SessionId, BranchId, EventDraft) {
         let sid = SessionId::new();
         let root = BranchId::new();
         repo.create_session(sid, root).unwrap();
@@ -221,7 +330,11 @@ mod tests {
         (sid, root, first)
     }
     fn path_for(profile: &Fixture, reference: &TimelineAssetRef) -> PathBuf {
-        profile.0.join("TimelineAssets/objects").join(&reference.digest[..2]).join(&reference.digest)
+        profile
+            .0
+            .join("TimelineAssets/objects")
+            .join(&reference.digest[..2])
+            .join(&reference.digest)
     }
 
     #[test]
@@ -242,20 +355,34 @@ mod tests {
         let revised = image(&assets, "revised");
         let mut edit = EventDraft::new(EventKind::MessageRevised);
         edit.observers.insert(CharacterId::Crazy);
-        edit.payload.insert("event_id".into(), json!(original.id.0.to_string()));
-        edit.payload.insert("message".into(), json!({"content":[{"type":"image","asset":revised}]}));
+        edit.payload
+            .insert("event_id".into(), json!(original.id.0.to_string()));
+        edit.payload.insert(
+            "message".into(),
+            json!({"content":[{"type":"image","asset":revised}]}),
+        );
         append(&mut repo, root, edit);
         let mut hidden = EventDraft::new(EventKind::MessageHidden);
         hidden.observers.insert(CharacterId::Crazy);
-        hidden.payload.insert("event_ids".into(), json!([original.id.0.to_string()]));
+        hidden
+            .payload
+            .insert("event_ids".into(), json!([original.id.0.to_string()]));
         append(&mut repo, root, hidden);
 
         let backup_only = image(&assets, "backup-only");
-        let mut backup_source = SqliteTimelineRepository::open(profile.0.join("old.sqlite")).unwrap();
+        let mut backup_source =
+            SqliteTimelineRepository::open(profile.0.join("old.sqlite")).unwrap();
         session(&mut backup_source, &backup_only);
         let backup_path = profile.0.join("old-backup.sqlite");
-        let proof = SqliteTimelineRepository::create_verified_backup(profile.0.join("old.sqlite"), &backup_path).unwrap();
-        let backup = PinnedTimelineBackup { path: backup_path, fingerprint: proof.source_fingerprint };
+        let proof = SqliteTimelineRepository::create_verified_backup(
+            profile.0.join("old.sqlite"),
+            &backup_path,
+        )
+        .unwrap();
+        let backup = PinnedTimelineBackup {
+            path: backup_path,
+            fingerprint: proof.source_fingerprint,
+        };
         let external = image(&assets, "archive-only");
         let external_only = image(&assets, "self-contained archive without local copy");
         let mut external_repo = TimelineStore::new();
@@ -267,9 +394,15 @@ mod tests {
         let archive = PinnedExternalArchive::for_export(&archive_path, &bytes).unwrap();
         fs::remove_file(path_for(&profile, &external_only)).unwrap();
         let orphan = image(&assets, "orphan");
-        let png = assets.import("image/png", b"orphan png".as_slice()).unwrap();
-        let text = assets.import("text/plain", b"not an image".as_slice()).unwrap();
-        let unknown = assets.import("image/tiff", b"unknown image format".as_slice()).unwrap();
+        let png = assets
+            .import("image/png", b"orphan png".as_slice())
+            .unwrap();
+        let text = assets
+            .import("text/plain", b"not an image".as_slice())
+            .unwrap();
+        let unknown = assets
+            .import("image/tiff", b"unknown image format".as_slice())
+            .unwrap();
         let corrupt = image(&assets, "corrupt bytes");
         fs::write(path_for(&profile, &corrupt), b"corrupt bytEs").unwrap();
         let roots = [archive];
@@ -282,16 +415,38 @@ mod tests {
         let plan = inspect_profile_images(&profile.0, &roots, &backups).unwrap();
         assert_eq!(plan.images.len(), 2);
         assert!(plan.images.contains(&orphan) && plan.images.contains(&png));
-        assert_eq!((plan.retained_objects, plan.archive_count, plan.backup_count, plan.skipped_objects), (6, 1, 1, 3));
+        assert_eq!(
+            (
+                plan.retained_objects,
+                plan.archive_count,
+                plan.backup_count,
+                plan.skipped_objects
+            ),
+            (6, 1, 1, 3)
+        );
         assert!(cleanup_profile_images(&profile.0, &[], &backups, &plan.confirmation).is_err());
         assert!(cleanup_profile_images(&profile.0, &roots, &[], &plan.confirmation).is_err());
         assert!(assets.verify(&orphan).is_ok());
-        let receipt = cleanup_profile_images(&profile.0, &roots, &backups, &plan.confirmation).unwrap();
-        assert_eq!((receipt.removed, receipt.bytes, receipt.failure), (2, plan.bytes, None));
-        for retained in [&first, &branch_image, &revised, &backup_only, &external, &text, &unknown] {
+        let receipt =
+            cleanup_profile_images(&profile.0, &roots, &backups, &plan.confirmation).unwrap();
+        assert_eq!(
+            (receipt.removed, receipt.bytes, receipt.failure),
+            (2, plan.bytes, None)
+        );
+        for retained in [
+            &first,
+            &branch_image,
+            &revised,
+            &backup_only,
+            &external,
+            &text,
+            &unknown,
+        ] {
             assets.verify(retained).unwrap();
         }
-        for removed in [&orphan, &png] { assert!(!path_for(&profile, removed).exists()); }
+        for removed in [&orphan, &png] {
+            assert!(!path_for(&profile, removed).exists());
+        }
         assert!(path_for(&profile, &corrupt).exists());
         assert!(cleanup_profile_images(&profile.0, &roots, &backups, &plan.confirmation).is_err());
         let empty = inspect_profile_images(&profile.0, &roots, &backups).unwrap();
@@ -301,9 +456,17 @@ mod tests {
         let rebuilt = profile.repository();
         assert_eq!(rebuilt.branch(root).unwrap().head_sequence, 4);
         let restored_path = profile.0.join("old-restored.sqlite");
-        SqliteTimelineRepository::restore_verified_backup_into_new_database(&backups[0].path, &restored_path, &backups[0].fingerprint).unwrap();
+        SqliteTimelineRepository::restore_verified_backup_into_new_database(
+            &backups[0].path,
+            &restored_path,
+            &backups[0].fingerprint,
+        )
+        .unwrap();
         let restored = SqliteTimelineRepository::open(&restored_path).unwrap();
-        assert_eq!(super::super::retention_manifest_sqlite(&restored, &[]).unwrap(), vec![backup_only]);
+        assert_eq!(
+            super::super::retention_manifest_sqlite(&restored, &[]).unwrap(),
+            vec![backup_only]
+        );
         let mut restored_archive = TimelineStore::new();
         super::super::import_memory(&mut restored_archive, &bytes, &assets).unwrap();
         assets.verify(&external_only).unwrap();
@@ -326,14 +489,18 @@ mod tests {
         assets.verify(&orphan).unwrap();
         let candidate = image(&assets, "still candidate");
         let plan = inspect_profile_images(&profile.0, &[], &[]).unwrap();
-        let missing = PinnedExternalArchive::new(profile.0.join("missing.json"), "0".repeat(64)).unwrap();
+        let missing =
+            PinnedExternalArchive::new(profile.0.join("missing.json"), "0".repeat(64)).unwrap();
         assert!(inspect_profile_images(&profile.0, &[missing], &[]).is_err());
         let archive = profile.0.join("malformed.json");
         fs::write(&archive, b"not an archive").unwrap();
         let pinned = PinnedExternalArchive::for_export(&archive, b"not an archive").unwrap();
         assert!(inspect_profile_images(&profile.0, &[pinned.clone()], &[]).is_err());
         fs::write(&archive, b"changed archive").unwrap();
-        assert!(matches!(inspect_profile_images(&profile.0, &[pinned], &[]), Err(SessionArchiveError::PinnedArchiveChanged)));
+        assert!(matches!(
+            inspect_profile_images(&profile.0, &[pinned], &[]),
+            Err(SessionArchiveError::PinnedArchiveChanged)
+        ));
         fs::remove_file(path_for(&profile, &referenced)).unwrap();
         assert!(cleanup_profile_images(&profile.0, &[], &[], &plan.confirmation).is_err());
         assets.verify(&candidate).unwrap();

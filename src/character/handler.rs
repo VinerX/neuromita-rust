@@ -30,15 +30,15 @@ use crate::{
         CharacterVariablesSnapshot, edit_variables_snapshot, read_variables_snapshot,
     },
     games::{
-        GameError, GameExpectation, GameId, GamePolicy, GameReceipt, GameReply, GameSlot, InviteCause, PendingInvite,
-        ReactionInvite, UserGameCommand, seabattle::Side as GameSide,
+        GameError, GameExpectation, GameId, GamePolicy, GameReceipt, GameReply, GameSlot,
+        InviteCause, PendingInvite, ReactionInvite, UserGameCommand, seabattle::Side as GameSide,
     },
     identity::{RequestId, SessionId},
     interaction::{TurnIntent, UserInput},
     memory::MemoryCommand,
-    timeline::reminder::{ReminderProjection, resolve_requests, prompt_reminders_at},
     settings::{RemindersSettings, SettingsOwner},
     timeline::domain::{AppliedEffect, CharacterBehavior, CharacterOwner},
+    timeline::reminder::{ReminderProjection, prompt_reminders_at, resolve_requests},
     timeline::{
         ContextAnchor, ContextCaptureError, ContextPosition, EventId, GeneratedReply,
         SessionTimeline,
@@ -62,12 +62,22 @@ pub(crate) struct GameStartGate {
 
 impl GameStartGate {
     pub(crate) fn check(&self, game: GameId) -> Result<(), GameError> {
-        let permissions = self.settings.snapshot::<crate::settings::MinigameSettings>()
-            .map_err(|_| GameError::Unavailable)?.value;
-        let connected = self.unity_presence.as_ref().is_some_and(|presence| presence.is_connected());
-        if permissions.permits_start(game, connected) { Ok(()) }
-        else if permissions.permits_start(game, false) && connected { Err(GameError::UnityConnected) }
-        else { Err(GameError::Disabled) }
+        let permissions = self
+            .settings
+            .snapshot::<crate::settings::MinigameSettings>()
+            .map_err(|_| GameError::Unavailable)?
+            .value;
+        let connected = self
+            .unity_presence
+            .as_ref()
+            .is_some_and(|presence| presence.is_connected());
+        if permissions.permits_start(game, connected) {
+            Ok(())
+        } else if permissions.permits_start(game, false) && connected {
+            Err(GameError::UnityConnected)
+        } else {
+            Err(GameError::Disabled)
+        }
     }
 }
 
@@ -286,7 +296,8 @@ impl CharacterHandle {
         expected: CharacterMemorySnapshot,
         commands: Vec<MemoryCommand>,
     ) -> Result<MemoryEditResult, CharacterError> {
-        self.edit_memories_with_capacity(expected, commands, None).await
+        self.edit_memories_with_capacity(expected, commands, None)
+            .await
     }
 
     pub(crate) async fn edit_memories_with_capacity(
@@ -365,9 +376,14 @@ impl CharacterHandle {
             .map_err(|_| CharacterError::Unavailable)?;
         receive.await.map_err(|_| CharacterError::Unavailable)?
     }
-    pub(crate) async fn conversation_view(&self, at: ContextAnchor) -> Result<CharacterConversationView, CharacterError> {
+    pub(crate) async fn conversation_view(
+        &self,
+        at: ContextAnchor,
+    ) -> Result<CharacterConversationView, CharacterError> {
         let (reply, receive) = oneshot::channel();
-        self.commands.send(Command::ConversationView { at, reply }).await
+        self.commands
+            .send(Command::ConversationView { at, reply })
+            .await
             .map_err(|_| CharacterError::Unavailable)?;
         receive.await.map_err(|_| CharacterError::Unavailable)?
     }
@@ -382,15 +398,22 @@ impl CharacterHandle {
 
     /// Typed owner command for the character's own mini-game.
     pub async fn game(&self, command: UserGameCommand) -> Result<GameReply, CharacterError> {
-        self.game_with_expectation(command, GameExpectation::Any).await
+        self.game_with_expectation(command, GameExpectation::Any)
+            .await
     }
 
     pub(crate) async fn game_with_expectation(
-        &self, command: UserGameCommand, expected: GameExpectation,
+        &self,
+        command: UserGameCommand,
+        expected: GameExpectation,
     ) -> Result<GameReply, CharacterError> {
         let (reply, receive) = oneshot::channel();
         self.commands
-            .send(Command::Game { command, expected, reply })
+            .send(Command::Game {
+                command,
+                expected,
+                reply,
+            })
             .await
             .map_err(|_| CharacterError::Unavailable)?;
         receive.await.map_err(|_| CharacterError::Unavailable)?
@@ -480,7 +503,15 @@ impl CharacterRegistry {
         stop: CancellationToken,
         capacity: usize,
     ) -> (Self, Vec<JoinHandle<()>>) {
-        Self::spawn_inner(timeline, stop, capacity, Duration::from_secs(60), None, GamePolicy::default(), None)
+        Self::spawn_inner(
+            timeline,
+            stop,
+            capacity,
+            Duration::from_secs(60),
+            None,
+            GamePolicy::default(),
+            None,
+        )
     }
 
     pub(crate) fn spawn_personal(
@@ -489,7 +520,15 @@ impl CharacterRegistry {
         capacity: usize,
         policy: GamePolicy,
     ) -> (Self, Vec<JoinHandle<()>>) {
-        Self::spawn_inner(timeline, stop, capacity, Duration::from_secs(60), None, policy, None)
+        Self::spawn_inner(
+            timeline,
+            stop,
+            capacity,
+            Duration::from_secs(60),
+            None,
+            policy,
+            None,
+        )
     }
 
     pub(crate) fn spawn_with_reminders(
@@ -542,7 +581,15 @@ impl CharacterRegistry {
         capacity: usize,
         interval: Duration,
     ) -> (Self, Vec<JoinHandle<()>>) {
-        Self::spawn_inner(timeline, stop, capacity, interval, None, GamePolicy::default(), None)
+        Self::spawn_inner(
+            timeline,
+            stop,
+            capacity,
+            interval,
+            None,
+            GamePolicy::default(),
+            None,
+        )
     }
 
     fn spawn_inner(
@@ -574,7 +621,11 @@ impl CharacterRegistry {
             policy,
             game_start,
         };
-        drop(registry.refresh().expect("the active session must have primary actors"));
+        drop(
+            registry
+                .refresh()
+                .expect("the active session must have primary actors"),
+        );
         let character_tasks = registry.tasks.clone();
         let maintenance = tokio::spawn(async move {
             let mut timer = tokio::time::interval(interval);
@@ -602,30 +653,57 @@ impl CharacterRegistry {
     }
 
     fn refresh(&self) -> Result<std::sync::MutexGuard<'_, PrimaryHandles>, CharacterError> {
-        let timeline = self.timeline.lock().map_err(|_| CharacterError::Unavailable)?;
-        let mut active = self.active.lock().map_err(|_| CharacterError::Unavailable)?;
+        let timeline = self
+            .timeline
+            .lock()
+            .map_err(|_| CharacterError::Unavailable)?;
+        let mut active = self
+            .active
+            .lock()
+            .map_err(|_| CharacterError::Unavailable)?;
         if self.stop.is_cancelled() {
             return Err(CharacterError::Unavailable);
         }
         let session = timeline.session();
         if active.session != Some(session) {
-            let owners = timeline.owners().map_err(|error| CharacterError::Internal(error.to_string()))?;
+            let owners = timeline
+                .owners()
+                .map_err(|error| CharacterError::Internal(error.to_string()))?;
             let mut by_template = HashMap::new();
             for id in CharacterId::ALL {
-                let owner = owners.iter().find(|owner| owner.is_primary() && owner.template() == id)
-                    .copied().ok_or(CharacterError::OwnerMismatch)?;
+                let owner = owners
+                    .iter()
+                    .find(|owner| owner.is_primary() && owner.template() == id)
+                    .copied()
+                    .ok_or(CharacterError::OwnerMismatch)?;
                 let (commands, receive) = mpsc::channel(self.capacity);
                 let mut character = Character::create(id);
                 character.state = state_at(&timeline, id, timeline.anchor())?;
                 let handler = CharacterHandler::new(
-                    owner, character, Arc::clone(&self.timeline), self.policy,
-                    self.game_start.clone(), self.reminders.clone(),
+                    owner,
+                    character,
+                    Arc::clone(&self.timeline),
+                    self.policy,
+                    self.game_start.clone(),
+                    self.reminders.clone(),
                 );
                 let memory_updates = timeline.observe_memory_changes(id);
-                by_template.insert(id, CharacterHandle { owner, commands, memory_updates, exact_scope: None });
-                self.tasks.spawn_on(handler.run(receive, self.stop.clone()), &self.runtime);
+                by_template.insert(
+                    id,
+                    CharacterHandle {
+                        owner,
+                        commands,
+                        memory_updates,
+                        exact_scope: None,
+                    },
+                );
+                self.tasks
+                    .spawn_on(handler.run(receive, self.stop.clone()), &self.runtime);
             }
-            *active = PrimaryHandles { session: Some(session), by_template };
+            *active = PrimaryHandles {
+                session: Some(session),
+                by_template,
+            };
         }
         Ok(active)
     }
@@ -638,7 +716,12 @@ impl CharacterRegistry {
         let Some(scope) = scope else {
             return self.get(id);
         };
-        let instance = self.timeline.lock().ok()?.for_game_scope(id, Some(scope)).ok()?;
+        let instance = self
+            .timeline
+            .lock()
+            .ok()?
+            .for_game_scope(id, Some(scope))
+            .ok()?;
         let Some((owner, timeline)) = instance else {
             let mut handle = self.get(id)?;
             handle.exact_scope = Some(scope.clone());
@@ -651,12 +734,22 @@ impl CharacterRegistry {
         character.state = state_at(&timeline, id, timeline.anchor()).ok()?;
         let memory_updates = timeline.observe_memory_changes(id);
         let handler = CharacterHandler::new(
-            owner, character, Arc::new(Mutex::new(timeline)), self.policy,
-            self.game_start.clone(), None,
+            owner,
+            character,
+            Arc::new(Mutex::new(timeline)),
+            self.policy,
+            self.game_start.clone(),
+            None,
         );
         let (commands, receive) = mpsc::channel(self.capacity);
-        self.tasks.spawn_on(handler.run(receive, self.stop.clone()), &self.runtime);
-        Some(CharacterHandle { owner, commands, memory_updates, exact_scope: Some(scope.clone()) })
+        self.tasks
+            .spawn_on(handler.run(receive, self.stop.clone()), &self.runtime);
+        Some(CharacterHandle {
+            owner,
+            commands,
+            memory_updates,
+            exact_scope: Some(scope.clone()),
+        })
     }
 
     pub(crate) fn exact_owner_current(
@@ -664,7 +757,9 @@ impl CharacterRegistry {
         owner: CharacterOwner,
         scope: &crate::game_context::HardcoreTurnScope,
     ) -> bool {
-        let Ok(timeline) = self.timeline.lock() else { return false };
+        let Ok(timeline) = self.timeline.lock() else {
+            return false;
+        };
         if timeline.session() != owner.session() || scope.character_id != owner.template() {
             return false;
         }
@@ -685,7 +780,9 @@ impl CharacterRegistry {
             Err(_) => return,
         };
         while self.exact_owner_current(owner, scope) {
-            if changes.changed().await.is_err() { break; }
+            if changes.changed().await.is_err() {
+                break;
+            }
         }
     }
 
@@ -696,8 +793,16 @@ impl CharacterRegistry {
     }
 
     #[cfg(test)]
-    pub(crate) fn get_by_key(&self, key: crate::timeline::domain::ActorKey) -> Option<CharacterHandle> {
-        self.refresh().ok()?.by_template.values().find(|handle| handle.owner().key() == key).cloned()
+    pub(crate) fn get_by_key(
+        &self,
+        key: crate::timeline::domain::ActorKey,
+    ) -> Option<CharacterHandle> {
+        self.refresh()
+            .ok()?
+            .by_template
+            .values()
+            .find(|handle| handle.owner().key() == key)
+            .cloned()
     }
 }
 
@@ -886,7 +991,9 @@ impl CharacterHandler {
                         .map_err(|_| CharacterError::Internal("timeline lock poisoned".into()))
                         .and_then(|mut timeline| {
                             self.assert_owner(&timeline)?;
-                            timeline.assert_sandbox_write().map_err(|error| CharacterError::Internal(error.to_string()))?;
+                            timeline
+                                .assert_sandbox_write()
+                                .map_err(|error| CharacterError::Internal(error.to_string()))?;
                             edit_variables_snapshot(
                                 &mut timeline,
                                 self.character.id,
@@ -917,7 +1024,9 @@ impl CharacterHandler {
                         .map_err(|_| CharacterError::Internal("timeline lock poisoned".into()))
                         .and_then(|mut timeline| {
                             self.assert_owner(&timeline)?;
-                            timeline.assert_sandbox_write().map_err(|error| CharacterError::Internal(error.to_string()))?;
+                            timeline
+                                .assert_sandbox_write()
+                                .map_err(|error| CharacterError::Internal(error.to_string()))?;
                             edit_memory_with_capacity(
                                 &mut timeline,
                                 self.character.id,
@@ -948,7 +1057,13 @@ impl CharacterHandler {
                     reply,
                 } => {
                     let result = self.initialize_and_prepare(
-                        request, guidance, intent, at, admission, &commands, scope.as_ref(),
+                        request,
+                        guidance,
+                        intent,
+                        at,
+                        admission,
+                        &commands,
+                        scope.as_ref(),
                     );
                     let _ = reply.send(result);
                 }
@@ -983,11 +1098,15 @@ impl CharacterHandler {
                     let _ = reply.send(self.view(at));
                 }
                 Command::ConversationView { at, reply } => {
-                    let result = self.timeline.lock()
+                    let result = self
+                        .timeline
+                        .lock()
                         .map_err(|_| CharacterError::Internal("timeline lock poisoned".into()))
                         .and_then(|timeline| {
                             self.assert_owner(&timeline)?;
-                            timeline.inspect_conversation_at(self.character.id, at).map_err(CharacterError::Internal)
+                            timeline
+                                .inspect_conversation_at(self.character.id, at)
+                                .map_err(CharacterError::Internal)
                         });
                     let _ = reply.send(result);
                 }
@@ -1008,7 +1127,11 @@ impl CharacterHandler {
                         });
                     let _ = reply.send(result);
                 }
-                Command::Game { command, expected, reply } => {
+                Command::Game {
+                    command,
+                    expected,
+                    reply,
+                } => {
                     let _ = reply.send(self.game_command_at(command, expected));
                 }
                 Command::GameView { reply } => {
@@ -1044,16 +1167,22 @@ impl CharacterHandler {
             }
             let expected = read_memory_snapshot(&timeline, self.character.id)
                 .map_err(|error| CharacterError::Internal(error.to_string()))?;
-            let edit = super::memory_access::initialize_prompt_memory(&mut timeline, self.character.id, &expected, commands, scope)
-                .map_err(|error| match error {
-                    crate::timeline::domain::TimelineError::ConcurrentWrite => {
-                        CharacterError::StaleState
-                    }
-                    crate::timeline::domain::TimelineError::Invalid(reason) => {
-                        CharacterError::InvalidMemory(reason)
-                    }
-                    other => CharacterError::Internal(other.to_string()),
-                })?;
+            let edit = super::memory_access::initialize_prompt_memory(
+                &mut timeline,
+                self.character.id,
+                &expected,
+                commands,
+                scope,
+            )
+            .map_err(|error| match error {
+                crate::timeline::domain::TimelineError::ConcurrentWrite => {
+                    CharacterError::StaleState
+                }
+                crate::timeline::domain::TimelineError::Invalid(reason) => {
+                    CharacterError::InvalidMemory(reason)
+                }
+                other => CharacterError::Internal(other.to_string()),
+            })?;
             let updated = timeline
                 .admission(self.character.id, admission.selection)
                 .map_err(|_| CharacterError::StaleState)?;
@@ -1119,12 +1248,8 @@ impl CharacterHandler {
         let memory_relations = captured.memories.relations_at(now);
         let memory_islands = captured.memories.islands_at(now);
         let reminders = match &self.reminders {
-            Some(_) => prompt_reminders_at(
-                &timeline,
-                anchor,
-                self.character.id,
-            )
-            .map_err(|error| CharacterError::Internal(error.to_string()))?,
+            Some(_) => prompt_reminders_at(&timeline, anchor, self.character.id)
+                .map_err(|error| CharacterError::Internal(error.to_string()))?,
             None => Vec::new(),
         };
         let reaction = match intent {
@@ -1285,13 +1410,18 @@ impl CharacterHandler {
         };
         let mut effects = Vec::with_capacity(proposed.effects().len());
         let mut current_memories = current.memories;
-        let first_hits: Vec<_> = context.retrieved_facts.iter().copied()
+        let first_hits: Vec<_> = context
+            .retrieved_facts
+            .iter()
+            .copied()
             .filter(|id| current_memories.mark_retrieved(*id))
             .collect();
         for effect in proposed.effects().iter() {
             match effect {
                 ResponseEffect::DescribeImage(target, text) => {
-                    let visible = current.view.message_by_event(target.event)
+                    let visible = current
+                        .view
+                        .message_by_event(target.event)
                         .and_then(crate::timeline::domain::ImageDescriptionTarget::capture);
                     if visible.as_ref() == Some(target) {
                         effects.push(AppliedEffect::ImageDescribed(target.clone(), text.clone()));
@@ -1468,7 +1598,11 @@ impl CharacterHandler {
         self.game_command_at(command, GameExpectation::Any)
     }
 
-    fn game_command_at(&mut self, command: UserGameCommand, expected: GameExpectation) -> Result<GameReply, CharacterError> {
+    fn game_command_at(
+        &mut self,
+        command: UserGameCommand,
+        expected: GameExpectation,
+    ) -> Result<GameReply, CharacterError> {
         let mut timeline = self
             .timeline
             .lock()
@@ -1550,8 +1684,12 @@ impl CharacterHandler {
         Ok(CharacterView {
             read_version: captured.read_version,
             accepted_replies: super::accepted_reply::project_accepted_replies(
-                self.character.id, &captured.known, &captured.view.messages(), &captured.accepted_state_changes,
-            ).map_err(|error| CharacterError::Internal(error.to_string()))?,
+                self.character.id,
+                &captured.known,
+                &captured.view.messages(),
+                &captured.accepted_state_changes,
+            )
+            .map_err(|error| CharacterError::Internal(error.to_string()))?,
             character_id: self.character.id,
             description: Arc::clone(&self.character.description),
             prompt: Arc::clone(&self.character.prompt),
@@ -1849,29 +1987,47 @@ mod turn_tests {
             let mut frame = EventDraft::new(EventKind::PlayerMessage);
             let id = frame.id;
             frame.actor = Some("player".into());
-            frame.observers.extend([CharacterId::Crazy, CharacterId::Kind]);
+            frame
+                .observers
+                .extend([CharacterId::Crazy, CharacterId::Kind]);
             frame.payload.insert("content".into(), json!([
                 {"type":"text","text":"look"},
                 {"type":"image","asset":{"digest":"a".repeat(64),"size":42,"media_type":"image/png"}}
             ]));
-            handler.timeline.lock().unwrap().append_test_fact("frame", frame).unwrap();
-            let context = handler.context(request, Arc::from(""), TurnIntent::Reply(id), ContextPosition::Latest).unwrap();
-            let target = ImageDescriptionTarget::capture(context.view.message_by_event(id).unwrap()).unwrap();
+            handler
+                .timeline
+                .lock()
+                .unwrap()
+                .append_test_fact("frame", frame)
+                .unwrap();
+            let context = handler
+                .context(
+                    request,
+                    Arc::from(""),
+                    TurnIntent::Reply(id),
+                    ContextPosition::Latest,
+                )
+                .unwrap();
+            let target =
+                ImageDescriptionTarget::capture(context.view.message_by_event(id).unwrap())
+                    .unwrap();
             let mut proposal = TurnProposal::validated(
                 Arc::from("answer"),
                 vec![crate::turn::ResponseSegment::spoken("answer")],
                 vec![ResponseEffect::DescribeImage(target, "blue cup".into())],
             );
             if scenario == "rejected" {
-                proposal = proposal.with_character_variables(
-                    std::collections::BTreeMap::from([("CURRENT_INPUT".into(), json!("forged"))])
-                );
+                proposal = proposal.with_character_variables(std::collections::BTreeMap::from([(
+                    "CURRENT_INPUT".into(),
+                    json!("forged"),
+                )]));
             }
             if scenario == "edited" || scenario == "hidden" {
                 let mut change = if scenario == "edited" {
                     let mut edit = EventDraft::new(EventKind::MessageRevised);
                     edit.payload.insert("event_id".into(), json!(id.0));
-                    edit.payload.insert("message".into(), json!({"content":"new text"}));
+                    edit.payload
+                        .insert("message".into(), json!({"content":"new text"}));
                     edit
                 } else {
                     let mut hide = EventDraft::new(EventKind::MessageHidden);
@@ -1879,11 +2035,21 @@ mod turn_tests {
                     hide
                 };
                 change.observers.insert(CharacterId::Crazy);
-                handler.timeline.lock().unwrap().append_test_fact("change", change).unwrap();
+                handler
+                    .timeline
+                    .lock()
+                    .unwrap()
+                    .append_test_fact("change", change)
+                    .unwrap();
             }
             let before = handler.timeline.lock().unwrap().anchor();
-            let result = handler.accept(request, acceptance(&context), proposal, None,
-                ConversationAudience::private_to(CharacterId::Crazy));
+            let result = handler.accept(
+                request,
+                acceptance(&context),
+                proposal,
+                None,
+                ConversationAudience::private_to(CharacterId::Crazy),
+            );
             let timeline = handler.timeline.lock().unwrap();
             let after = timeline.anchor();
             if scenario == "rejected" {
@@ -1892,15 +2058,36 @@ mod turn_tests {
             } else {
                 result.unwrap();
             }
-            let crazy = timeline.inspect_context_at(CharacterId::Crazy, after).unwrap();
-            let kind = timeline.inspect_context_at(CharacterId::Kind, after).unwrap();
+            let crazy = timeline
+                .inspect_context_at(CharacterId::Crazy, after)
+                .unwrap();
+            let kind = timeline
+                .inspect_context_at(CharacterId::Kind, after)
+                .unwrap();
             let visible = crazy.view.message_by_event(id);
             assert_eq!(visible.is_none(), scenario == "hidden");
-            assert_eq!(visible.and_then(|m| m.image_description()).as_deref(),
-                (scenario == "accepted").then_some("blue cup"));
-            if scenario == "edited" { assert_eq!(visible.unwrap().content, "new text"); }
-            assert!(kind.view.message_by_event(id).unwrap().image_description().is_none());
-            assert!(context.view.message_by_event(id).unwrap().image_description().is_none());
+            assert_eq!(
+                visible.and_then(|m| m.image_description()).as_deref(),
+                (scenario == "accepted").then_some("blue cup")
+            );
+            if scenario == "edited" {
+                assert_eq!(visible.unwrap().content, "new text");
+            }
+            assert!(
+                kind.view
+                    .message_by_event(id)
+                    .unwrap()
+                    .image_description()
+                    .is_none()
+            );
+            assert!(
+                context
+                    .view
+                    .message_by_event(id)
+                    .unwrap()
+                    .image_description()
+                    .is_none()
+            );
         }
     }
 
@@ -2560,10 +2747,7 @@ mod turn_tests {
         let (request, context) = prepare(&mut handler);
         let before = handler.timeline.lock().unwrap().anchor();
         let mut token = acceptance(&context);
-        token.turn.owner = ActorKey::new(
-            handler.owner.session(),
-            crate::identity::ActorId::new(),
-        );
+        token.turn.owner = ActorKey::new(handler.owner.session(), crate::identity::ActorId::new());
         assert!(matches!(
             accept(&mut handler, request, token),
             Err(CharacterError::OwnerMismatch)

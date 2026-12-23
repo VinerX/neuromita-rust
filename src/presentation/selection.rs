@@ -1,11 +1,14 @@
 //! Application-owned, revision-fenced chat selection. All GUI and MCP clients
 //! observe and change this state only through the same Presenter API.
-use std::{path::PathBuf};
+use std::path::PathBuf;
 
 use tokio::sync::{Mutex, watch};
 
 use super::speech_capture::SharedSpeechCapture;
-use crate::{audio::controller::{SpeechSessionPhase, SpeechSessionStamp}, identity::CharacterId};
+use crate::{
+    audio::controller::{SpeechSessionPhase, SpeechSessionStamp},
+    identity::CharacterId,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct ChatSelection {
@@ -18,25 +21,57 @@ pub struct ChatSelection {
 pub struct ChatRoster(u16);
 
 impl ChatRoster {
-    pub fn single(character: CharacterId) -> Self { Self(1 << character.index()) }
-    pub fn new(characters: impl IntoIterator<Item=CharacterId>) -> Result<Self,String> {
-        let bits=characters.into_iter().fold(0u16,|bits,id|bits | (1 << id.index()));
-        if bits==0 { return Err("Select at least one character".into()); }
+    pub fn single(character: CharacterId) -> Self {
+        Self(1 << character.index())
+    }
+    pub fn new(characters: impl IntoIterator<Item = CharacterId>) -> Result<Self, String> {
+        let bits = characters
+            .into_iter()
+            .fold(0u16, |bits, id| bits | (1 << id.index()));
+        if bits == 0 {
+            return Err("Select at least one character".into());
+        }
         Ok(Self(bits))
     }
-    pub fn contains(self, character:CharacterId)->bool { self.0 & (1 << character.index()) != 0 }
-    pub fn len(self)->usize { self.0.count_ones() as usize }
-    pub fn is_group(self)->bool { self.len()>1 }
-    pub fn members(self)->impl Iterator<Item=CharacterId> { CharacterId::ALL.into_iter().filter(move|id|self.contains(*id)) }
-    pub fn audience(self, speaker: crate::timeline::conversation::ConversationSpeaker) -> crate::timeline::conversation::ConversationAudience {
-        use crate::timeline::conversation::{ConversationAudience, ConversationSpeaker};
-        let participants:std::collections::BTreeSet<_>=std::iter::once(ConversationSpeaker::Player).chain(self.members().map(ConversationSpeaker::Character)).collect();
-        ConversationAudience { targets:participants.iter().copied().filter(|id|*id!=speaker).collect(), participants, seen_by:self.members().collect() }
+    pub fn contains(self, character: CharacterId) -> bool {
+        self.0 & (1 << character.index()) != 0
     }
-    pub fn matches_message(self,message:&crate::timeline::domain::ProjectedMessage)->bool {
+    pub fn len(self) -> usize {
+        self.0.count_ones() as usize
+    }
+    pub fn is_group(self) -> bool {
+        self.len() > 1
+    }
+    pub fn members(self) -> impl Iterator<Item = CharacterId> {
+        CharacterId::ALL
+            .into_iter()
+            .filter(move |id| self.contains(*id))
+    }
+    pub fn audience(
+        self,
+        speaker: crate::timeline::conversation::ConversationSpeaker,
+    ) -> crate::timeline::conversation::ConversationAudience {
+        use crate::timeline::conversation::{ConversationAudience, ConversationSpeaker};
+        let participants: std::collections::BTreeSet<_> =
+            std::iter::once(ConversationSpeaker::Player)
+                .chain(self.members().map(ConversationSpeaker::Character))
+                .collect();
+        ConversationAudience {
+            targets: participants
+                .iter()
+                .copied()
+                .filter(|id| *id != speaker)
+                .collect(),
+            participants,
+            seen_by: self.members().collect(),
+        }
+    }
+    pub fn matches_message(self, message: &crate::timeline::domain::ProjectedMessage) -> bool {
         Self::from_message(message) == Some(self)
     }
-    pub(super) fn from_message(message: &crate::timeline::domain::ProjectedMessage) -> Option<Self> {
+    pub(super) fn from_message(
+        message: &crate::timeline::domain::ProjectedMessage,
+    ) -> Option<Self> {
         let values = message.fields.get("participants")?.as_array()?;
         let mut player = false;
         let mut bits = 0u16;
@@ -48,7 +83,6 @@ impl ChatRoster {
         }
         (player && bits != 0).then_some(Self(bits))
     }
-
 }
 
 /// The roster and its CAS token are published atomically by the same owner.
@@ -75,7 +109,10 @@ impl ChatSelectionPresenter {
             character: CharacterId::Crazy,
             revision: 0,
         };
-        let (value, _) = watch::channel(ChatScope{selection:selected,roster:ChatRoster::single(selected.character)});
+        let (value, _) = watch::channel(ChatScope {
+            selection: selected,
+            roster: ChatRoster::single(selected.character),
+        });
         Self {
             value,
             mutation: Mutex::new(()),
@@ -87,7 +124,9 @@ impl ChatSelectionPresenter {
         self.scope().selection
     }
 
-    pub fn scope(&self)->ChatScope { *self.value.borrow() }
+    pub fn scope(&self) -> ChatScope {
+        *self.value.borrow()
+    }
 
     pub fn observe(&self) -> watch::Receiver<ChatScope> {
         self.value.subscribe()
@@ -134,31 +173,82 @@ impl ChatSelectionPresenter {
         enabled: bool,
     ) -> Result<(), String> {
         let _mutation = self.mutation.lock().await;
-        if self.snapshot() != expected { return Err("chat selection revision conflict".into()); }
-        if !matches!((session.phase, enabled), (SpeechSessionPhase::Stopped | SpeechSessionPhase::Failed, true) | (SpeechSessionPhase::Listening, false)) {
+        if self.snapshot() != expected {
+            return Err("chat selection revision conflict".into());
+        }
+        if !matches!(
+            (session.phase, enabled),
+            (
+                SpeechSessionPhase::Stopped | SpeechSessionPhase::Failed,
+                true
+            ) | (SpeechSessionPhase::Listening, false)
+        ) {
             return Err("speech session phase conflict".into());
         }
-        if self.speech_capture.controller.lock().await.observation().stamp() != session {
+        if self
+            .speech_capture
+            .controller
+            .lock()
+            .await
+            .observation()
+            .stamp()
+            != session
+        {
             return Err("speech session identity conflict".into());
         }
         if enabled {
-            self.speech_capture.start(expected.character, expected.revision, PathBuf::new(), PathBuf::new(), true, Some(session), None).await
+            self.speech_capture
+                .start(
+                    expected.character,
+                    expected.revision,
+                    PathBuf::new(),
+                    PathBuf::new(),
+                    true,
+                    Some(session),
+                    None,
+                )
+                .await
         } else {
             self.speech_capture.stop_at(session).await
         }
     }
 
-    pub async fn begin_speech_hold(&self, expected: ChatSelection, session: SpeechSessionStamp, hold: uuid::Uuid) -> Result<(), String> {
+    pub async fn begin_speech_hold(
+        &self,
+        expected: ChatSelection,
+        session: SpeechSessionStamp,
+        hold: uuid::Uuid,
+    ) -> Result<(), String> {
         let _mutation = self.mutation.lock().await;
-        if self.snapshot() != expected { return Err("chat selection revision conflict".into()); }
-        if self.speech_capture.controller.lock().await.observation().stamp() != session {
+        if self.snapshot() != expected {
+            return Err("chat selection revision conflict".into());
+        }
+        if self
+            .speech_capture
+            .controller
+            .lock()
+            .await
+            .observation()
+            .stamp()
+            != session
+        {
             return Err("speech session identity conflict".into());
         }
         match session.phase {
             SpeechSessionPhase::Listening => self.speech_capture.begin_hold(session, hold).await,
-            SpeechSessionPhase::Stopped | SpeechSessionPhase::Failed => self.speech_capture.start(
-                expected.character, expected.revision, PathBuf::new(), PathBuf::new(), false, Some(session), Some(hold),
-            ).await,
+            SpeechSessionPhase::Stopped | SpeechSessionPhase::Failed => {
+                self.speech_capture
+                    .start(
+                        expected.character,
+                        expected.revision,
+                        PathBuf::new(),
+                        PathBuf::new(),
+                        false,
+                        Some(session),
+                        Some(hold),
+                    )
+                    .await
+            }
             _ => Err("speech session phase conflict".into()),
         }
     }
@@ -195,10 +285,17 @@ impl ChatSelectionPresenter {
         if self.snapshot() != expected {
             return Err("chat selection revision conflict".into());
         }
-        self.start_capture_admitted(expected, ffmpeg, ffplay, trigger).await
+        self.start_capture_admitted(expected, ffmpeg, ffplay, trigger)
+            .await
     }
 
-    async fn start_capture_admitted(&self, expected: ChatSelection, ffmpeg: PathBuf, ffplay: PathBuf, trigger: CaptureTrigger) -> Result<(), String> {
+    async fn start_capture_admitted(
+        &self,
+        expected: ChatSelection,
+        ffmpeg: PathBuf,
+        ffplay: PathBuf,
+        trigger: CaptureTrigger,
+    ) -> Result<(), String> {
         self.speech_capture
             .start(
                 expected.character,
@@ -246,21 +343,47 @@ impl ChatSelectionPresenter {
         action()
     }
 
-    pub async fn select(&self, expected: ChatSelection, character:CharacterId)->Result<ChatSelection,String> {
-        self.select_roster(expected,ChatRoster::single(character)).await.map(|scope|scope.selection)
+    pub async fn select(
+        &self,
+        expected: ChatSelection,
+        character: CharacterId,
+    ) -> Result<ChatSelection, String> {
+        self.select_roster(expected, ChatRoster::single(character))
+            .await
+            .map(|scope| scope.selection)
     }
 
-    pub async fn select_roster(&self, expected:ChatSelection, roster:ChatRoster)->Result<ChatScope,String> {
-        let _mutation=self.mutation.lock().await;
-        let previous=self.scope();
-        if previous.selection!=expected { return Err("chat selection revision conflict".into()); }
-        if previous.roster==roster {return Ok(previous);}
-        let character=if roster.contains(expected.character){expected.character}else{roster.members().next().expect("nonempty roster")};
-        let revision=expected.revision.checked_add(1).ok_or("chat selection revision exhausted")?;
+    pub async fn select_roster(
+        &self,
+        expected: ChatSelection,
+        roster: ChatRoster,
+    ) -> Result<ChatScope, String> {
+        let _mutation = self.mutation.lock().await;
+        let previous = self.scope();
+        if previous.selection != expected {
+            return Err("chat selection revision conflict".into());
+        }
+        if previous.roster == roster {
+            return Ok(previous);
+        }
+        let character = if roster.contains(expected.character) {
+            expected.character
+        } else {
+            roster.members().next().expect("nonempty roster")
+        };
+        let revision = expected
+            .revision
+            .checked_add(1)
+            .ok_or("chat selection revision exhausted")?;
         self.speech_capture.stop().await;
-        let updated=ChatScope{selection:ChatSelection{character,revision},roster};
+        let updated = ChatScope {
+            selection: ChatSelection {
+                character,
+                revision,
+            },
+            roster,
+        };
         self.value.send_replace(updated);
         Ok(updated)
     }
-
 }

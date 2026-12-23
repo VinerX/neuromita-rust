@@ -44,9 +44,12 @@ impl CoreTestLock {
     async fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
         let guard = self.0.lock().await;
         // A panic drops the test guard before asynchronous Core shutdown completes.
-        timeout(Duration::from_secs(10), ApplicationLifecycle::wait_stopped())
-            .await
-            .expect("previous test did not release Core");
+        timeout(
+            Duration::from_secs(10),
+            ApplicationLifecycle::wait_stopped(),
+        )
+        .await
+        .expect("previous test did not release Core");
         guard
     }
 }
@@ -58,7 +61,9 @@ async fn interrupted_fixture_releases_core_before_next_test() {
     let (sent, _calls) = mpsc::unbounded_channel();
     {
         let _lock = TEST_LOCK.lock().await;
-        let app = ApplicationLifecycle::start(config(sent.clone())).await.unwrap();
+        let app = ApplicationLifecycle::start(config(sent.clone()))
+            .await
+            .unwrap();
         drop(app);
     }
     let _lock = TEST_LOCK.lock().await;
@@ -84,11 +89,16 @@ impl ControlledReply {
     }
 
     fn structured(self, response: neuromita::generation::StructuredResponse) {
-        self.0.send(response).expect("generation request still pending");
+        self.0
+            .send(response)
+            .expect("generation request still pending");
     }
 
     fn send(self, text: Arc<str>) -> Result<(), Arc<str>> {
-        self.0.send(neuromita::generation::StructuredResponse::spoken(text.to_string()))
+        self.0
+            .send(neuromita::generation::StructuredResponse::spoken(
+                text.to_string(),
+            ))
             .map_err(|_| text)
     }
 }
@@ -108,7 +118,10 @@ impl GenerationProvider for ControlledProvider {
         Box::pin(async move {
             let (reply, receive) = oneshot::channel();
             self.0
-                .send(LlmCall { context, reply: ControlledReply(reply) })
+                .send(LlmCall {
+                    context,
+                    reply: ControlledReply(reply),
+                })
                 .map_err(|_| GenerationError::Transport("test provider stopped".into()))?;
             receive
                 .await
@@ -607,9 +620,25 @@ async fn receive_unity(
             let mut line = String::new();
             assert!(reader.read_line(&mut line).await.unwrap() > 0);
             let frame: serde_json::Value = serde_json::from_str(&line).unwrap();
-            if frame["type"] == wanted && (!terminal || matches!(frame["status"].as_str(), Some("SUCCESS" | "FAILED_ON_VOICEOVER" | "FAILED_ON_GENERATION" | "ABORTED" | "CANCELLED"))) { return frame; }
+            if frame["type"] == wanted
+                && (!terminal
+                    || matches!(
+                        frame["status"].as_str(),
+                        Some(
+                            "SUCCESS"
+                                | "FAILED_ON_VOICEOVER"
+                                | "FAILED_ON_GENERATION"
+                                | "ABORTED"
+                                | "CANCELLED"
+                        )
+                    ))
+            {
+                return frame;
+            }
         }
-    }).await.expect("Unity response timeout")
+    })
+    .await
+    .expect("Unity response timeout")
 }
 
 async fn receive_settings_revision(
@@ -619,13 +648,17 @@ async fn receive_settings_revision(
     timeout(Duration::from_secs(10), async {
         loop {
             let frame = receive_unity(reader, "loaded_settings", false).await;
-            let actual = frame["body"]["settings_revision"].as_u64().expect("settings revision");
+            let actual = frame["body"]["settings_revision"]
+                .as_u64()
+                .expect("settings revision");
             if actual >= revision {
                 assert_eq!(actual, revision, "missing settings update");
                 return frame;
             }
         }
-    }).await.expect("Unity settings revision timeout")
+    })
+    .await
+    .expect("Unity settings revision timeout")
 }
 
 async fn local_gemini_payload(input: neuromita::generation::GenerationInput) -> serde_json::Value {
@@ -665,32 +698,65 @@ async fn dialogue_timing_reaches_the_provider_only_from_the_visible_branch() {
         SettingsApi::edit::<DialogueSettings>(|s| {
             s.timing.current_gap = enabled;
             s.timing.history_markers = enabled;
-        }).unwrap();
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        })
+        .unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
         for (text, hours, listener) in [
             ("Earlier", 11u64, CharacterId::Kind),
             ("I am going to sleep", 7, CharacterId::Kind),
             ("PrivateMarker", 1, CharacterId::Crazy),
         ] {
-            let mut item = ConversationMessage::new(text, ConversationSpeaker::Player, json!(text), [listener]);
+            let mut item = ConversationMessage::new(
+                text,
+                ConversationSpeaker::Player,
+                json!(text),
+                [listener],
+            );
             item.occurred_at_unix_ms = now - hours * 3_600_000;
-            app.publish_conversation_message(app.timeline_selection(), item).unwrap();
+            app.publish_conversation_message(app.timeline_selection(), item)
+                .unwrap();
         }
-        let target = ChatApi::publish_message(CharacterId::Kind, UserInput::new("Back".into()).unwrap()).unwrap();
-        let handle = ChatApi::reply(ReplyRequest::new(CharacterId::Kind, target, RequestSource::Presenter)).unwrap();
-        let call = timeout(Duration::from_secs(5), calls.recv()).await.unwrap().unwrap();
+        let target =
+            ChatApi::publish_message(CharacterId::Kind, UserInput::new("Back".into()).unwrap())
+                .unwrap();
+        let handle = ChatApi::reply(ReplyRequest::new(
+            CharacterId::Kind,
+            target,
+            RequestSource::Presenter,
+        ))
+        .unwrap();
+        let call = timeout(Duration::from_secs(5), calls.recv())
+            .await
+            .unwrap()
+            .unwrap();
         let payload = local_gemini_payload(call.context).await;
         let system = payload["systemInstruction"].to_string();
         let body = payload["contents"].to_string();
         assert!(!payload.to_string().contains("PrivateMarker"));
-        assert_eq!(system.contains("Time since last message: 7 hours"), enabled, "{system}");
-        assert_eq!(system.contains("Return behavior: this was a long absence"), enabled);
+        assert_eq!(
+            system.contains("Time since last message: 7 hours"),
+            enabled,
+            "{system}"
+        );
+        assert_eq!(
+            system.contains("Return behavior: this was a long absence"),
+            enabled
+        );
         assert_eq!(body.matches("[Gap: 4 hours]").count(), usize::from(enabled));
         assert!(!body.contains("[Gap: 7 hours]"));
         assert!(!body.contains("Return behavior:"));
         call.reply.send(Arc::from("Welcome back")).unwrap();
-        let finished = timeout(Duration::from_secs(5), handle.wait()).await.unwrap().unwrap();
-        assert!(matches!(finished.state, RequestState::Finished(RequestOutcome::Success(_))));
+        let finished = timeout(Duration::from_secs(5), handle.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            finished.state,
+            RequestState::Finished(RequestOutcome::Success(_))
+        ));
         app.shutdown().await.unwrap();
     }
 }
@@ -759,7 +825,10 @@ async fn unity_turn_context_is_private_and_expires_at_the_provider_boundary() {
         let body = payload["contents"].to_string();
         let wire = payload.to_string();
         assert!(!wire.contains("SECRET"));
-        assert_eq!(system.matches("Time since last message:").count(), usize::from(turn > 0));
+        assert_eq!(
+            system.matches("Time since last message:").count(),
+            usize::from(turn > 0)
+        );
         assert!(!system.contains("Return behavior:"));
         for marker in ["RulesMarker", "EffectMarker", "AfterMarker", "LoreMarker"] {
             assert_eq!(
@@ -770,7 +839,12 @@ async fn unity_turn_context_is_private_and_expires_at_the_provider_boundary() {
             assert!(!body.contains(marker));
         }
         assert!(!wire.contains("ObjectMarker"));
-        for marker in ["KitchenMarker", "HitMarker", "ChangeMarker", "Player room id: -1"] {
+        for marker in [
+            "KitchenMarker",
+            "HitMarker",
+            "ChangeMarker",
+            "Player room id: -1",
+        ] {
             assert!(!system.contains(marker));
             assert_eq!(
                 body.matches(marker).count(),
@@ -850,7 +924,10 @@ async fn unity_tv_observation_routes_socket_frames_and_subtitles() {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use neuromita::settings::{CaptureSettings, SettingsApi};
     use neuromita::timeline::{domain::parse_message_content, storage::assets::TimelineAssetStore};
-    use tokio::{io::{AsyncWriteExt, BufReader}, net::TcpStream};
+    use tokio::{
+        io::{AsyncWriteExt, BufReader},
+        net::TcpStream,
+    };
 
     let _lock = TEST_LOCK.lock().await;
     let (sent, mut calls) = mpsc::unbounded_channel();
@@ -858,11 +935,19 @@ async fn unity_tv_observation_routes_socket_frames_and_subtitles() {
     let assets = Arc::new(TimelineAssetStore::new(root.join("assets"), 2 * 1024 * 1024).unwrap());
     let mut config = config(sent);
     config.timeline_assets = Some(assets);
-    config.game_link = Some(neuromita::game_link::GameLinkConfig::new("127.0.0.1:0".parse().unwrap()));
+    config.game_link = Some(neuromita::game_link::GameLinkConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+    ));
     let app = ApplicationLifecycle::start(config).await.unwrap();
-    let (read, mut write) = TcpStream::connect(app.game_link().unwrap().address()).await.unwrap().into_split();
+    let (read, mut write) = TcpStream::connect(app.game_link().unwrap().address())
+        .await
+        .unwrap()
+        .into_split();
     let mut reader = BufReader::new(read);
-    write.write_all(b"{\"action\":\"hello\",\"client_role\":\"game\"}\n").await.unwrap();
+    write
+        .write_all(b"{\"action\":\"hello\",\"client_role\":\"game\"}\n")
+        .await
+        .unwrap();
     receive_unity(&mut reader, "hello_ack", false).await;
     let settings = receive_unity(&mut reader, "loaded_settings", false).await;
     assert_eq!(settings["body"]["ENABLE_IMAGE_ANALYSIS"], true);
@@ -880,38 +965,97 @@ async fn unity_tv_observation_routes_socket_frames_and_subtitles() {
                 "frame_times_seconds":[11,12,13,14,15,16,17,18],"subtitles":"Dialogue on television"}
         }
     });
-    write.write_all(format!("{task}\n").as_bytes()).await.unwrap();
-    let call = timeout(Duration::from_secs(10), calls.recv()).await.unwrap().unwrap();
-    let observation = call.context.view.messages().into_iter().find(|m| m.kind == EventKind::CharacterObservation).unwrap();
-    assert_eq!(call.context.runtime_context.as_ref().unwrap().current_observation, Some(observation.event_id));
+    write
+        .write_all(format!("{task}\n").as_bytes())
+        .await
+        .unwrap();
+    let call = timeout(Duration::from_secs(10), calls.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let observation = call
+        .context
+        .view
+        .messages()
+        .into_iter()
+        .find(|m| m.kind == EventKind::CharacterObservation)
+        .unwrap();
+    assert_eq!(
+        call.context
+            .runtime_context
+            .as_ref()
+            .unwrap()
+            .current_observation,
+        Some(observation.event_id)
+    );
     let parts = parse_message_content(&observation.fields["content"]).unwrap();
-    assert_eq!(parts.iter().filter(|part| part.asset().is_some()).count(), 8);
+    assert_eq!(
+        parts.iter().filter(|part| part.asset().is_some()).count(),
+        8
+    );
     assert!(observation.content.contains("Dialogue on television"));
     assert_eq!(observation.fields["tv_observation"]["frame_count"], 8);
     call.reply.send(Arc::from("I liked the video.")).unwrap();
-    assert_eq!(receive_unity(&mut reader, "task_update", true).await["status"], "SUCCESS");
+    assert_eq!(
+        receive_unity(&mut reader, "task_update", true).await["status"],
+        "SUCCESS"
+    );
     let head = app.at().through;
-    write.write_all(format!("{task}\n").as_bytes()).await.unwrap();
-    assert_eq!(receive_unity(&mut reader, "task_update", true).await["status"], "SUCCESS");
+    write
+        .write_all(format!("{task}\n").as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(
+        receive_unity(&mut reader, "task_update", true).await["status"],
+        "SUCCESS"
+    );
     assert_eq!(app.at().through, head);
     assert!(calls.try_recv().is_err());
 
-    let edited = SettingsApi::edit::<CaptureSettings>(|settings| settings.game_images_allowed = false).unwrap();
+    let edited =
+        SettingsApi::edit::<CaptureSettings>(|settings| settings.game_images_allowed = false)
+            .unwrap();
     let updated = receive_settings_revision(&mut reader, edited.revision).await;
     assert_eq!(updated["body"]["ENABLE_IMAGE_ANALYSIS"], false);
     task["req_id"] = json!(Uuid::new_v4());
     task["type"] = json!("react");
     task["data"] = json!({"reason":"React to the TV"});
     task["context"]["tv_observation"]["subtitles"] = json!("Another line");
-    write.write_all(format!("{task}\n").as_bytes()).await.unwrap();
-    let call = timeout(Duration::from_secs(10), calls.recv()).await.unwrap().unwrap();
-    let current = call.context.runtime_context.as_ref().unwrap().current_observation.unwrap();
-    let observation = call.context.view.messages().into_iter().find(|m| m.event_id == current).unwrap();
+    write
+        .write_all(format!("{task}\n").as_bytes())
+        .await
+        .unwrap();
+    let call = timeout(Duration::from_secs(10), calls.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let current = call
+        .context
+        .runtime_context
+        .as_ref()
+        .unwrap()
+        .current_observation
+        .unwrap();
+    let observation = call
+        .context
+        .view
+        .messages()
+        .into_iter()
+        .find(|m| m.event_id == current)
+        .unwrap();
     assert_eq!(observation.fields["tv_observation"]["frame_count"], 0);
     assert!(observation.content.contains("Another line"));
-    assert!(parse_message_content(&observation.fields["content"]).unwrap().iter().all(|part| part.asset().is_none()));
+    assert!(
+        parse_message_content(&observation.fields["content"])
+            .unwrap()
+            .iter()
+            .all(|part| part.asset().is_none())
+    );
     call.reply.send(Arc::from("I heard that.")).unwrap();
-    assert_eq!(receive_unity(&mut reader, "task_update", true).await["status"], "SUCCESS");
+    assert_eq!(
+        receive_unity(&mut reader, "task_update", true).await["status"],
+        "SUCCESS"
+    );
     app.shutdown().await.unwrap();
     std::fs::remove_dir_all(root).ok();
 }
@@ -921,7 +1065,10 @@ async fn unity_easel_drawing_is_a_player_attachment() {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use neuromita::settings::{CaptureSettings, SettingsApi};
     use neuromita::timeline::{domain::parse_message_content, storage::assets::TimelineAssetStore};
-    use tokio::{io::{AsyncWriteExt, BufReader}, net::TcpStream};
+    use tokio::{
+        io::{AsyncWriteExt, BufReader},
+        net::TcpStream,
+    };
 
     let _lock = TEST_LOCK.lock().await;
     let (sent, mut calls) = mpsc::unbounded_channel();
@@ -930,11 +1077,19 @@ async fn unity_easel_drawing_is_a_player_attachment() {
     config.timeline_assets = Some(Arc::new(
         TimelineAssetStore::new(root.join("assets"), 2 * 1024 * 1024).unwrap(),
     ));
-    config.game_link = Some(neuromita::game_link::GameLinkConfig::new("127.0.0.1:0".parse().unwrap()));
+    config.game_link = Some(neuromita::game_link::GameLinkConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+    ));
     let app = ApplicationLifecycle::start(config).await.unwrap();
-    let (read, mut write) = TcpStream::connect(app.game_link().unwrap().address()).await.unwrap().into_split();
+    let (read, mut write) = TcpStream::connect(app.game_link().unwrap().address())
+        .await
+        .unwrap()
+        .into_split();
     let mut reader = BufReader::new(read);
-    write.write_all(b"{\"action\":\"hello\",\"client_role\":\"game\"}\n").await.unwrap();
+    write
+        .write_all(b"{\"action\":\"hello\",\"client_role\":\"game\"}\n")
+        .await
+        .unwrap();
     receive_unity(&mut reader, "loaded_settings", false).await;
 
     let jpeg = include_bytes!("../assets/launcher_ui/bg.jpg");
@@ -944,10 +1099,19 @@ async fn unity_easel_drawing_is_a_player_attachment() {
         "participants":["Kind"],"data":{"message":"What did I draw?"},
         "context":{"image_source":"easel","image_base64_list":[STANDARD.encode(jpeg)]}
     });
-    write.write_all(format!("{task}\n").as_bytes()).await.unwrap();
-    let call = timeout(Duration::from_secs(10), calls.recv()).await.unwrap().unwrap();
+    write
+        .write_all(format!("{task}\n").as_bytes())
+        .await
+        .unwrap();
+    let call = timeout(Duration::from_secs(10), calls.recv())
+        .await
+        .unwrap()
+        .unwrap();
     let messages = call.context.view.messages();
-    let drawing = messages.iter().find(|message| message.event_id.0 == request).unwrap();
+    let drawing = messages
+        .iter()
+        .find(|message| message.event_id.0 == request)
+        .unwrap();
     assert_eq!(drawing.kind, EventKind::PlayerMessage);
     assert_eq!(drawing.fields["provenance"]["source"], "easel");
     assert!(drawing.content.contains("[Easel drawing]"));
@@ -962,7 +1126,10 @@ async fn unity_easel_drawing_is_a_player_attachment() {
     assert_eq!(reply["body"]["data"]["event_type"], "easel_drawing");
     let head = app.at().through;
 
-    write.write_all(format!("{task}\n").as_bytes()).await.unwrap();
+    write
+        .write_all(format!("{task}\n").as_bytes())
+        .await
+        .unwrap();
     let replay = receive_unity(&mut reader, "task_update", true).await;
     assert_eq!(replay["status"], "SUCCESS");
     assert_eq!(replay["body"]["data"], reply["body"]["data"]);
@@ -973,16 +1140,29 @@ async fn unity_easel_drawing_is_a_player_attachment() {
     task["req_id"] = json!(Uuid::new_v4());
     let invalid = json!([STANDARD.encode(b"not an image")]);
     let valid = std::mem::replace(&mut task["context"]["image_base64_list"], invalid);
-    write.write_all(format!("{task}\n").as_bytes()).await.unwrap();
+    write
+        .write_all(format!("{task}\n").as_bytes())
+        .await
+        .unwrap();
     let rejected = receive_unity(&mut reader, "task_update", true).await;
     assert_eq!(rejected["status"], "ABORTED");
-    assert!(rejected["body"]["error"].as_str().unwrap().contains("image bytes"));
+    assert!(
+        rejected["body"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("image bytes")
+    );
 
-    let edited = SettingsApi::edit::<CaptureSettings>(|settings| settings.game_images_allowed = false).unwrap();
+    let edited =
+        SettingsApi::edit::<CaptureSettings>(|settings| settings.game_images_allowed = false)
+            .unwrap();
     receive_settings_revision(&mut reader, edited.revision).await;
     task["req_id"] = json!(Uuid::new_v4());
     task["context"]["image_base64_list"] = valid;
-    write.write_all(format!("{task}\n").as_bytes()).await.unwrap();
+    write
+        .write_all(format!("{task}\n").as_bytes())
+        .await
+        .unwrap();
     let rejected = receive_unity(&mut reader, "task_update", true).await;
     assert_eq!(rejected["body"]["error"], "Blocked by settings");
     assert_eq!(app.at().through, head);
@@ -997,7 +1177,10 @@ async fn unity_continuous_camera_frames_follow_the_recipient_and_turn() {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use neuromita::settings::{CaptureSettings, SettingsApi};
     use neuromita::timeline::{domain::parse_message_content, storage::assets::TimelineAssetStore};
-    use tokio::{io::{AsyncWriteExt, BufReader}, net::TcpStream};
+    use tokio::{
+        io::{AsyncWriteExt, BufReader},
+        net::TcpStream,
+    };
 
     let _lock = TEST_LOCK.lock().await;
     let (sent, mut calls) = mpsc::unbounded_channel();
@@ -1005,11 +1188,19 @@ async fn unity_continuous_camera_frames_follow_the_recipient_and_turn() {
     let store = Arc::new(TimelineAssetStore::new(root.join("assets"), 2 * 1024 * 1024).unwrap());
     let mut config = config(sent);
     config.timeline_assets = Some(store.clone());
-    config.game_link = Some(neuromita::game_link::GameLinkConfig::new("127.0.0.1:0".parse().unwrap()));
+    config.game_link = Some(neuromita::game_link::GameLinkConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+    ));
     let app = ApplicationLifecycle::start(config).await.unwrap();
-    let (read, mut write) = TcpStream::connect(app.game_link().unwrap().address()).await.unwrap().into_split();
+    let (read, mut write) = TcpStream::connect(app.game_link().unwrap().address())
+        .await
+        .unwrap()
+        .into_split();
     let mut reader = BufReader::new(read);
-    write.write_all(b"{\"action\":\"hello\",\"client_role\":\"game\"}\n").await.unwrap();
+    write
+        .write_all(b"{\"action\":\"hello\",\"client_role\":\"game\"}\n")
+        .await
+        .unwrap();
     receive_unity(&mut reader, "loaded_settings", false).await;
 
     let edited = SettingsApi::edit::<CaptureSettings>(|settings| {
@@ -1020,7 +1211,8 @@ async fn unity_continuous_camera_frames_follow_the_recipient_and_turn() {
         settings.game_camera.max_frames = 3;
         settings.game_camera.frames_to_send = 2;
         settings.game_camera.jpeg_quality = 65;
-    }).unwrap();
+    })
+    .unwrap();
     let settings = receive_settings_revision(&mut reader, edited.revision).await;
     let wire = &settings["body"];
     assert_eq!(wire["MITA_CAMERA_ENABLED"], true);
@@ -1041,69 +1233,174 @@ async fn unity_continuous_camera_frames_follow_the_recipient_and_turn() {
         "participants":["Kind","Crazy"],"data":{"message":"What do you see?"},
         "context":{"image_source":"mita_camera","image_base64_list":[STANDARD.encode(new), STANDARD.encode(old)]}
     });
-    write.write_all(format!("{task}\n").as_bytes()).await.unwrap();
+    write
+        .write_all(format!("{task}\n").as_bytes())
+        .await
+        .unwrap();
     let call = tokio::select! {
         call = timeout(Duration::from_secs(10), calls.recv()) => call.unwrap().unwrap(),
         reply = receive_unity(&mut reader, "task_update", true) => panic!("camera turn finished before generation: {reply}"),
     };
-    let event = call.context.runtime_context.as_ref().unwrap().current_observation.unwrap();
-    let message = call.context.view.messages().into_iter().find(|row| row.event_id == event).unwrap();
+    let event = call
+        .context
+        .runtime_context
+        .as_ref()
+        .unwrap()
+        .current_observation
+        .unwrap();
+    let message = call
+        .context
+        .view
+        .messages()
+        .into_iter()
+        .find(|row| row.event_id == event)
+        .unwrap();
     assert_eq!(message.kind, EventKind::CharacterObservation);
     assert_eq!(message.fields["provenance"]["mode"], "continuous");
     assert_eq!(message.fields["provenance"]["source"], "mita_camera");
     assert_eq!(message.fields["provenance"]["trigger"], "player_turn");
-    assert!(message.fields["provenance"].get("captured_at_unix_ms").is_none());
+    assert!(
+        message.fields["provenance"]
+            .get("captured_at_unix_ms")
+            .is_none()
+    );
     let parts = parse_message_content(&message.fields["content"]).unwrap();
-    let images = parts.iter().filter_map(|part| part.asset()).map(|asset| {
-        store.read_visible(&call.context.view, event, asset).unwrap()
-    }).collect::<Vec<_>>();
+    let images = parts
+        .iter()
+        .filter_map(|part| part.asset())
+        .map(|asset| {
+            store
+                .read_visible(&call.context.view, event, asset)
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
     assert_eq!(images, vec![old, new]);
-    let other = app.character(CharacterId::Crazy).unwrap().get_context(app.at()).await.unwrap();
-    assert!(other.view.messages().iter().all(|message| message.event_id != event));
+    let other = app
+        .character(CharacterId::Crazy)
+        .unwrap()
+        .get_context(app.at())
+        .await
+        .unwrap();
+    assert!(
+        other
+            .view
+            .messages()
+            .iter()
+            .all(|message| message.event_id != event)
+    );
     call.reply.send(Arc::from("I see the room.")).unwrap();
-    assert_eq!(receive_unity(&mut reader, "task_update", true).await["status"], "SUCCESS");
+    assert_eq!(
+        receive_unity(&mut reader, "task_update", true).await["status"],
+        "SUCCESS"
+    );
     let head = app.at().through;
-    write.write_all(format!("{task}\n").as_bytes()).await.unwrap();
-    assert_eq!(receive_unity(&mut reader, "task_update", true).await["status"], "SUCCESS");
+    write
+        .write_all(format!("{task}\n").as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(
+        receive_unity(&mut reader, "task_update", true).await["status"],
+        "SUCCESS"
+    );
     assert_eq!(app.at().through, head);
     assert!(calls.try_recv().is_err());
 
     for (kind, data) in [
         ("react", json!({"reason":"React to the room"})),
-        ("idle_timeout", json!({"instruction":"Describe the room after the pause"})),
+        (
+            "idle_timeout",
+            json!({"instruction":"Describe the room after the pause"}),
+        ),
     ] {
         task["req_id"] = json!(Uuid::new_v4());
         task["type"] = json!(kind);
         task["data"] = data;
-        write.write_all(format!("{task}\n").as_bytes()).await.unwrap();
-        let call = timeout(Duration::from_secs(10), calls.recv()).await.unwrap().unwrap();
-        let id = call.context.runtime_context.as_ref().unwrap().current_observation.unwrap();
+        write
+            .write_all(format!("{task}\n").as_bytes())
+            .await
+            .unwrap();
+        let call = timeout(Duration::from_secs(10), calls.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let id = call
+            .context
+            .runtime_context
+            .as_ref()
+            .unwrap()
+            .current_observation
+            .unwrap();
         assert_ne!(id, event);
-        let observation = call.context.view.messages().into_iter().find(|row| row.event_id == id).unwrap();
-        assert_eq!(observation.fields["provenance"]["trigger"], "automatic_reaction");
+        let observation = call
+            .context
+            .view
+            .messages()
+            .into_iter()
+            .find(|row| row.event_id == id)
+            .unwrap();
+        assert_eq!(
+            observation.fields["provenance"]["trigger"],
+            "automatic_reaction"
+        );
         call.reply.send(Arc::from("I am looking around.")).unwrap();
-        assert_eq!(receive_unity(&mut reader, "task_update", true).await["status"], "SUCCESS");
+        assert_eq!(
+            receive_unity(&mut reader, "task_update", true).await["status"],
+            "SUCCESS"
+        );
     }
 
-    let edited = SettingsApi::edit::<CaptureSettings>(|settings| settings.game_images_allowed = false).unwrap();
+    let edited =
+        SettingsApi::edit::<CaptureSettings>(|settings| settings.game_images_allowed = false)
+            .unwrap();
     let settings = receive_settings_revision(&mut reader, edited.revision).await;
     assert_eq!(settings["body"]["MITA_CAMERA_CONTINUOUS"], false);
     task["req_id"] = json!(Uuid::new_v4());
     task["type"] = json!("answer");
     task["data"] = json!({"message":"Can you hear me?"});
-    write.write_all(format!("{task}\n").as_bytes()).await.unwrap();
-    let call = timeout(Duration::from_secs(10), calls.recv()).await.unwrap().unwrap();
-    assert!(call.context.runtime_context.as_ref().unwrap().current_observation.is_none());
+    write
+        .write_all(format!("{task}\n").as_bytes())
+        .await
+        .unwrap();
+    let call = timeout(Duration::from_secs(10), calls.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        call.context
+            .runtime_context
+            .as_ref()
+            .unwrap()
+            .current_observation
+            .is_none()
+    );
     let retained = call.context.view.message_by_event(event).unwrap();
     assert!(retained.content.contains("Image withheld"));
-    assert!(parse_message_content(&retained.fields["content"]).unwrap()
-        .iter().all(|part| part.asset().is_none()));
-    let archived = app.character(CharacterId::Kind).unwrap().get_context(app.at()).await.unwrap();
+    assert!(
+        parse_message_content(&retained.fields["content"])
+            .unwrap()
+            .iter()
+            .all(|part| part.asset().is_none())
+    );
+    let archived = app
+        .character(CharacterId::Kind)
+        .unwrap()
+        .get_context(app.at())
+        .await
+        .unwrap();
     let original = archived.view.message_by_event(event).unwrap();
-    assert_eq!(parse_message_content(&original.fields["content"]).unwrap()
-        .iter().filter(|part| part.asset().is_some()).count(), 2);
+    assert_eq!(
+        parse_message_content(&original.fields["content"])
+            .unwrap()
+            .iter()
+            .filter(|part| part.asset().is_some())
+            .count(),
+        2
+    );
     call.reply.send(Arc::from("Yes.")).unwrap();
-    assert_eq!(receive_unity(&mut reader, "task_update", true).await["status"], "SUCCESS");
+    assert_eq!(
+        receive_unity(&mut reader, "task_update", true).await["status"],
+        "SUCCESS"
+    );
 
     task["type"] = json!("camera_snapshot_result");
     task["data"] = json!({"message":"Camera snapshot taken"});
@@ -1111,40 +1408,86 @@ async fn unity_continuous_camera_frames_follow_the_recipient_and_turn() {
     let head = app.at().through;
     for (disabled, sources) in [
         (true, vec![json!("mita_camera")]),
-        (false, vec![json!("tv_observer"), json!("easel"), json!(null)]),
+        (
+            false,
+            vec![json!("tv_observer"), json!("easel"), json!(null)],
+        ),
     ] {
         if !disabled {
             let edited = SettingsApi::edit::<CaptureSettings>(|settings| {
                 settings.game_images_allowed = true;
                 settings.game_camera.continuous = false;
                 settings.game_camera.on_demand = true;
-            }).unwrap();
+            })
+            .unwrap();
             let wire = receive_settings_revision(&mut reader, edited.revision).await;
             assert_eq!(wire["body"]["MITA_CAMERA_ON_DEMAND"], true);
         }
         for source in sources {
             task["req_id"] = json!(Uuid::new_v4());
             task["context"]["image_source"] = source;
-            write.write_all(format!("{task}\n").as_bytes()).await.unwrap();
+            write
+                .write_all(format!("{task}\n").as_bytes())
+                .await
+                .unwrap();
             let reply = receive_unity(&mut reader, "task_update", true).await;
             assert_eq!(reply["status"], "ABORTED", "{reply}");
-            let reason = if disabled { "snapshots are disabled" } else { "Mita camera source" };
-            assert!(reply["body"]["error"].as_str().unwrap().contains(reason), "{reply}");
+            let reason = if disabled {
+                "snapshots are disabled"
+            } else {
+                "Mita camera source"
+            };
+            assert!(
+                reply["body"]["error"].as_str().unwrap().contains(reason),
+                "{reply}"
+            );
             assert_eq!(app.at().through, head);
             assert!(calls.try_recv().is_err());
         }
     }
     task["req_id"] = json!(Uuid::new_v4());
     task["context"]["image_source"] = json!("mita_camera");
-    write.write_all(format!("{task}\n").as_bytes()).await.unwrap();
-    let call = timeout(Duration::from_secs(10), calls.recv()).await.unwrap().unwrap();
-    let id = call.context.runtime_context.as_ref().unwrap().current_observation.unwrap();
-    let observation = call.context.view.messages().into_iter().find(|row| row.event_id == id).unwrap();
+    write
+        .write_all(format!("{task}\n").as_bytes())
+        .await
+        .unwrap();
+    let call = timeout(Duration::from_secs(10), calls.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let id = call
+        .context
+        .runtime_context
+        .as_ref()
+        .unwrap()
+        .current_observation
+        .unwrap();
+    let observation = call
+        .context
+        .view
+        .messages()
+        .into_iter()
+        .find(|row| row.event_id == id)
+        .unwrap();
     assert_eq!(observation.fields["provenance"]["mode"], "on_demand");
-    let other = app.character(CharacterId::Crazy).unwrap().get_context(app.at()).await.unwrap();
-    assert!(other.view.messages().iter().all(|message| message.event_id != id));
+    let other = app
+        .character(CharacterId::Crazy)
+        .unwrap()
+        .get_context(app.at())
+        .await
+        .unwrap();
+    assert!(
+        other
+            .view
+            .messages()
+            .iter()
+            .all(|message| message.event_id != id)
+    );
     call.reply.send(Arc::from("I see the room again.")).unwrap();
-    assert_eq!(receive_unity(&mut reader, "task_update", true).await["status"], "SUCCESS");
+    assert_eq!(
+        receive_unity(&mut reader, "task_update", true).await["status"],
+        "SUCCESS"
+    );
 
     app.shutdown().await.unwrap();
     std::fs::remove_dir_all(root).ok();
@@ -1153,49 +1496,94 @@ async fn unity_continuous_camera_frames_follow_the_recipient_and_turn() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unity_settings_persistence_does_not_repeat_the_same_revision() {
     use neuromita::settings::{DialogueSettings, SettingsApi};
-    use tokio::{io::{AsyncWriteExt, BufReader}, net::TcpStream};
+    use tokio::{
+        io::{AsyncWriteExt, BufReader},
+        net::TcpStream,
+    };
 
     let _lock = TEST_LOCK.lock().await;
     let (sent, _calls) = mpsc::unbounded_channel();
     let mut config = config(sent);
-    config.game_link = Some(neuromita::game_link::GameLinkConfig::new("127.0.0.1:0".parse().unwrap()));
+    config.game_link = Some(neuromita::game_link::GameLinkConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+    ));
     let app = ApplicationLifecycle::start(config).await.unwrap();
     SettingsApi::flush().await.unwrap();
-    let (read, mut write) = TcpStream::connect(app.game_link().unwrap().address()).await.unwrap().into_split();
+    let (read, mut write) = TcpStream::connect(app.game_link().unwrap().address())
+        .await
+        .unwrap()
+        .into_split();
     let mut reader = BufReader::new(read);
-    write.write_all(b"{\"action\":\"hello\",\"client_role\":\"game\"}\n").await.unwrap();
+    write
+        .write_all(b"{\"action\":\"hello\",\"client_role\":\"game\"}\n")
+        .await
+        .unwrap();
     receive_unity(&mut reader, "hello_ack", false).await;
     let initial = receive_unity(&mut reader, "loaded_settings", false).await;
     SettingsApi::retry_save().unwrap();
     SettingsApi::flush().await.unwrap();
-    assert!(timeout(Duration::from_millis(250), receive_unity(&mut reader, "loaded_settings", false)).await.is_err(),
-        "persistence-only changes must not replay Unity settings");
+    assert!(
+        timeout(
+            Duration::from_millis(250),
+            receive_unity(&mut reader, "loaded_settings", false)
+        )
+        .await
+        .is_err(),
+        "persistence-only changes must not replay Unity settings"
+    );
 
     let edited = SettingsApi::edit::<DialogueSettings>(|s| s.game_master_enabled = true).unwrap();
     let next = receive_unity(&mut reader, "loaded_settings", false).await;
-    assert_ne!(initial["body"]["settings_revision"], next["body"]["settings_revision"]);
+    assert_ne!(
+        initial["body"]["settings_revision"],
+        next["body"]["settings_revision"]
+    );
     assert_eq!(next["body"]["settings_revision"], edited.revision);
     assert_eq!(next["body"]["GM_ON"], true);
     SettingsApi::flush().await.unwrap();
-    assert!(timeout(Duration::from_millis(250), receive_unity(&mut reader, "loaded_settings", false)).await.is_err());
-    write.write_all(b"{\"action\":\"get_settings\"}\n").await.unwrap();
-    assert_eq!(receive_unity(&mut reader, "loaded_settings", false).await, next);
+    assert!(
+        timeout(
+            Duration::from_millis(250),
+            receive_unity(&mut reader, "loaded_settings", false)
+        )
+        .await
+        .is_err()
+    );
+    write
+        .write_all(b"{\"action\":\"get_settings\"}\n")
+        .await
+        .unwrap();
+    assert_eq!(
+        receive_unity(&mut reader, "loaded_settings", false).await,
+        next
+    );
     app.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unity_dialogue_settings_reach_the_game_and_preserve_direct_replies() {
     use neuromita::settings::{DialogueSettings, SettingsApi};
-    use tokio::{io::{AsyncWriteExt, BufReader}, net::TcpStream};
+    use tokio::{
+        io::{AsyncWriteExt, BufReader},
+        net::TcpStream,
+    };
 
     let _lock = TEST_LOCK.lock().await;
     let (sent, mut calls) = mpsc::unbounded_channel();
     let mut config = config(sent);
-    config.game_link = Some(neuromita::game_link::GameLinkConfig::new("127.0.0.1:0".parse().unwrap()));
+    config.game_link = Some(neuromita::game_link::GameLinkConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+    ));
     let app = ApplicationLifecycle::start(config).await.unwrap();
-    let (read, mut write) = TcpStream::connect(app.game_link().unwrap().address()).await.unwrap().into_split();
+    let (read, mut write) = TcpStream::connect(app.game_link().unwrap().address())
+        .await
+        .unwrap()
+        .into_split();
     let mut reader = BufReader::new(read);
-    write.write_all(b"{\"action\":\"hello\",\"client_role\":\"game\"}\n").await.unwrap();
+    write
+        .write_all(b"{\"action\":\"hello\",\"client_role\":\"game\"}\n")
+        .await
+        .unwrap();
     receive_unity(&mut reader, "hello_ack", false).await;
     let initial = receive_unity(&mut reader, "loaded_settings", false).await;
     assert_eq!(initial["body"]["GM_ON"], false);
@@ -1212,34 +1600,50 @@ async fn unity_dialogue_settings_reach_the_game_and_preserve_direct_replies() {
         settings.minimum_rounds = 2;
         settings.maximum_chain_turns = 5;
         settings.maximum_continuations = 0;
-    }).unwrap();
+    })
+    .unwrap();
     let changed = receive_settings_revision(&mut reader, edited.revision).await;
     assert_eq!(changed["body"]["GM_ON"], true);
     assert_eq!(changed["body"]["GM_REPEAT"], 100);
     for invalid in [0, 101] {
-        assert!(SettingsApi::edit::<DialogueSettings>(|settings| settings.game_master_repeat = invalid).is_err());
+        assert!(
+            SettingsApi::edit::<DialogueSettings>(|settings| settings.game_master_repeat = invalid)
+                .is_err()
+        );
     }
     assert_eq!(changed["body"]["MITA_DIALOGUE_AUTO"], false);
     assert_eq!(changed["body"]["DIALOGUE_AUTO_ROUNDS"], 2);
     assert_eq!(changed["body"]["DIALOGUE_MAX_CHAIN_TURNS"], 5);
     assert_eq!(changed["body"]["DIALOGUE_MAX_CONTINUES"], 0);
-    assert!(SettingsApi::edit::<DialogueSettings>(|settings| settings.maximum_continuations = 13).is_err());
+    assert!(
+        SettingsApi::edit::<DialogueSettings>(|settings| settings.maximum_continuations = 13)
+            .is_err()
+    );
 
     let task = json!({
         "action":"create_task","req_id":Uuid::new_v4(),"type":"answer","character":"Kind","sender":"Player",
         "participants":["Kind"],"data":{"message":"Can you hear me?", "unity_retry_message_id":"forged"},"context":{}
     });
-    write.write_all(format!("{task}\n").as_bytes()).await.unwrap();
+    write
+        .write_all(format!("{task}\n").as_bytes())
+        .await
+        .unwrap();
     let key = format!("in:{}", task["req_id"].as_str().unwrap());
     let pending = receive_unity(&mut reader, "task_update", false).await;
     assert_eq!(pending["status"], "PENDING");
     assert_eq!(pending["body"]["data"]["unity_retry_message_id"], key);
-    let call = timeout(Duration::from_secs(10), calls.recv()).await.unwrap().unwrap();
+    let call = timeout(Duration::from_secs(10), calls.recv())
+        .await
+        .unwrap()
+        .unwrap();
     call.reply.send(Arc::from("Yes.")).unwrap();
     let reply = receive_unity(&mut reader, "task_update", true).await;
     assert_eq!(reply["status"], "SUCCESS");
     assert_eq!(reply["body"]["data"]["unity_retry_message_id"], key);
-    write.write_all(format!("{task}\n").as_bytes()).await.unwrap();
+    write
+        .write_all(format!("{task}\n").as_bytes())
+        .await
+        .unwrap();
     let repeat = receive_unity(&mut reader, "task_update", true).await;
     assert_eq!(repeat["uid"], reply["uid"]);
     assert_eq!(repeat["body"]["data"]["unity_retry_message_id"], key);
@@ -1247,18 +1651,30 @@ async fn unity_dialogue_settings_reach_the_game_and_preserve_direct_replies() {
     app.shutdown().await.unwrap();
 }
 
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unity_novel_negotiates_protocol_and_preserves_visual_dialogue() {
-    use neuromita::settings::{HistoryGenerationMode, HistoryGenerationSettings, SettingsApi, VoiceSettings};
-    use tokio::{io::{AsyncWriteExt, BufReader}, net::TcpStream};
+    use neuromita::settings::{
+        HistoryGenerationMode, HistoryGenerationSettings, SettingsApi, VoiceSettings,
+    };
+    use tokio::{
+        io::{AsyncWriteExt, BufReader},
+        net::TcpStream,
+    };
 
     struct NovelProvider(mpsc::UnboundedSender<neuromita::generation::GenerationInput>);
     impl GenerationProvider for NovelProvider {
-        fn kind(&self) -> ProviderKind { ProviderKind::Gemini }
-        fn generate(&self, context: neuromita::generation::GenerationInput, _template: ProviderTemplate) -> ProviderFuture<'_> {
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::Gemini
+        }
+        fn generate(
+            &self,
+            context: neuromita::generation::GenerationInput,
+            _template: ProviderTemplate,
+        ) -> ProviderFuture<'_> {
             Box::pin(async move {
-                self.0.send(context).map_err(|_| GenerationError::Transport("test receiver stopped".into()))?;
+                self.0
+                    .send(context)
+                    .map_err(|_| GenerationError::Transport("test receiver stopped".into()))?;
                 neuromita::generation::StructuredResponse::parse(&json!({"segments":[{
                     "text":"Look at my ring!", "emotions":["happy"], "animations":["patting"],
                     "intents":[{"type":"novel.pose","payload":{"pose":"ring"}},{"type":"novel.move","payload":{"room":"kitchen"}},{"type":"inventory.collect","payload":{"item":"ring"}}]
@@ -1271,58 +1687,125 @@ async fn unity_novel_negotiates_protocol_and_preserves_visual_dialogue() {
     let (unused, _) = mpsc::unbounded_channel();
     let (sent, mut calls) = mpsc::unbounded_channel();
     let mut config = config(unused);
-    config.generator = ResponseGenerator::new([Arc::new(NovelProvider(sent)) as Arc<dyn GenerationProvider>]).unwrap();
-    config.game_link = Some(neuromita::game_link::GameLinkConfig::new("127.0.0.1:0".parse().unwrap()));
-    config.prompts = Some(Arc::new(neuromita::prompts::PromptCatalog::new(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Prompts"))));
+    config.generator =
+        ResponseGenerator::new([Arc::new(NovelProvider(sent)) as Arc<dyn GenerationProvider>])
+            .unwrap();
+    config.game_link = Some(neuromita::game_link::GameLinkConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+    ));
+    config.prompts = Some(Arc::new(neuromita::prompts::PromptCatalog::new(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Prompts"),
+    )));
     let app = ApplicationLifecycle::start(config).await.unwrap();
-    SettingsApi::edit::<HistoryGenerationSettings>(|settings| settings.mode = HistoryGenerationMode::Keyword).unwrap();
+    SettingsApi::edit::<HistoryGenerationSettings>(|settings| {
+        settings.mode = HistoryGenerationMode::Keyword
+    })
+    .unwrap();
     SettingsApi::edit::<VoiceSettings>(|settings| settings.in_game = true).unwrap();
 
     let mut old = None;
     for index in 0..44 {
-        let msg = ConversationMessage::new(format!("novel-history-{index}"), ConversationSpeaker::Player, json!(format!("Line {index}")), [CharacterId::TwoD]);
-        if old.is_none() { old = Some(msg.id); }
-        app.publish_conversation_message(app.timeline_selection(), msg).unwrap();
+        let msg = ConversationMessage::new(
+            format!("novel-history-{index}"),
+            ConversationSpeaker::Player,
+            json!(format!("Line {index}")),
+            [CharacterId::TwoD],
+        );
+        if old.is_none() {
+            old = Some(msg.id);
+        }
+        app.publish_conversation_message(app.timeline_selection(), msg)
+            .unwrap();
     }
-    let (read, mut write) = TcpStream::connect(app.game_link().unwrap().address()).await.unwrap().into_split();
+    let (read, mut write) = TcpStream::connect(app.game_link().unwrap().address())
+        .await
+        .unwrap()
+        .into_split();
     let mut reader = BufReader::new(read);
-    write.write_all(b"{\"action\":\"hello\",\"client_role\":\"game\"}\n").await.unwrap();
-    assert_eq!(receive_unity(&mut reader, "hello_ack", false).await["novel_protocol_version"], 1);
+    write
+        .write_all(b"{\"action\":\"hello\",\"client_role\":\"game\"}\n")
+        .await
+        .unwrap();
+    assert_eq!(
+        receive_unity(&mut reader, "hello_ack", false).await["novel_protocol_version"],
+        1
+    );
     receive_unity(&mut reader, "loaded_settings", false).await;
     let mut task = json!({"action":"create_task","req_id":Uuid::new_v4(),"type":"answer","character":"TwoD","sender":"Player",
         "participants":["Player","TwoD"],"data":{"message":"Show me your ring"},"context":{"novel":{"version":2,"session":"test","player_room":"hall","mita_room":"hall","pose":"neutral"}}});
-    write.write_all(format!("{task}\n").as_bytes()).await.unwrap();
-    assert_eq!(receive_unity(&mut reader, "task_update", true).await["status"], "ABORTED");
+    write
+        .write_all(format!("{task}\n").as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(
+        receive_unity(&mut reader, "task_update", true).await["status"],
+        "ABORTED"
+    );
     assert!(calls.try_recv().is_err());
 
     task["req_id"] = json!(Uuid::new_v4());
     task["context"]["novel"]["version"] = json!(1);
-    write.write_all(format!("{task}\n").as_bytes()).await.unwrap();
-    let call = timeout(Duration::from_secs(10),calls.recv()).await.unwrap().unwrap();
+    write
+        .write_all(format!("{task}\n").as_bytes())
+        .await
+        .unwrap();
+    let call = timeout(Duration::from_secs(10), calls.recv())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(call.character_id, CharacterId::TwoD);
     let runtime = call.runtime_context.as_ref().unwrap();
-    assert_eq!(runtime.executor,neuromita::game_context::GameExecutor::Novel);
+    assert_eq!(
+        runtime.executor,
+        neuromita::game_context::GameExecutor::Novel
+    );
     assert!(runtime.render().contains("hall"));
     assert!(!runtime.render().contains("session"));
     assert!(call.prepared_knowledge.is_none());
     assert!(!call.tool_settings.enabled);
-    assert_eq!(call.tool_settings.max_depth,0);
-    assert!(call.history_window.as_ref().unwrap().is_archived(old.unwrap()));
-    assert_eq!(call.history_window.as_ref().unwrap().archived_count(),5);
+    assert_eq!(call.tool_settings.max_depth, 0);
+    assert!(
+        call.history_window
+            .as_ref()
+            .unwrap()
+            .is_archived(old.unwrap())
+    );
+    assert_eq!(call.history_window.as_ref().unwrap().archived_count(), 5);
     let prompt = call.prompt.as_ref().unwrap();
-    assert!(prompt.stable.iter().chain(prompt.dynamic.iter()).any(|segment| segment.contains("novel.transform")));
-    let frame = receive_unity(&mut reader,"task_update",true).await;
+    assert!(
+        prompt
+            .stable
+            .iter()
+            .chain(prompt.dynamic.iter())
+            .any(|segment| segment.contains("novel.transform"))
+    );
+    let frame = receive_unity(&mut reader, "task_update", true).await;
     assert_eq!(frame["status"], "SUCCESS", "{frame}");
     let result = &frame["body"]["result"];
     assert!(result.get("voiceover_path").is_none());
     let segment = &result["segments"][0];
-    assert_eq!(segment["intents"].as_array().unwrap().len(),2);
-    assert_eq!(segment["intents"][0]["type"],"novel.pose");
-    assert_eq!(segment["intents"][1]["type"],"novel.move");
+    assert_eq!(segment["intents"].as_array().unwrap().len(), 2);
+    assert_eq!(segment["intents"][0]["type"], "novel.pose");
+    assert_eq!(segment["intents"][1]["type"], "novel.move");
     assert!(segment.get("animations").is_none());
-    let view = app.character(CharacterId::TwoD).unwrap().get_context(app.at()).await.unwrap();
-    assert_eq!(view.view.messages().len(),46);
-    assert_eq!(app.character(CharacterId::Kind).unwrap().get_context(app.at()).await.unwrap().view.messages().len(),0);
+    let view = app
+        .character(CharacterId::TwoD)
+        .unwrap()
+        .get_context(app.at())
+        .await
+        .unwrap();
+    assert_eq!(view.view.messages().len(), 46);
+    assert_eq!(
+        app.character(CharacterId::Kind)
+            .unwrap()
+            .get_context(app.at())
+            .await
+            .unwrap()
+            .view
+            .messages()
+            .len(),
+        0
+    );
     app.shutdown().await.unwrap();
 }
 
@@ -1347,7 +1830,14 @@ async fn stalled_tool_opener_voice_yields_to_final_answer() {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum OpenerVoice { Off, FailSecond, StallSecond, Silero, ImportedSilero, Unity }
+enum OpenerVoice {
+    Off,
+    FailSecond,
+    StallSecond,
+    Silero,
+    ImportedSilero,
+    Unity,
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[cfg(feature = "sqlite-system")]
@@ -1355,26 +1845,40 @@ enum OpenerVoice { Off, FailSecond, StallSecond, Silero, ImportedSilero, Unity }
 async fn unity_silero_retry_play_mode() {
     let _lock = TEST_LOCK.lock().await;
     let root = std::path::PathBuf::from(std::env::var_os("NEUROMITA_TEST_SILERO_ROOT").unwrap());
-    assert!(root.join("AIData/WorkerPackages/silero-tts/package.json").is_file());
+    assert!(
+        root.join("AIData/WorkerPackages/silero-tts/package.json")
+            .is_file()
+    );
     let (sent, mut calls) = mpsc::unbounded_channel();
     let mut cfg = config(sent).with_ai_hub_install_root(root.clone());
     cfg.timeline = TimelineConfig::Persistent {
         database: root.join(format!("unity-retry-{}.sqlite3", Uuid::new_v4())),
     };
-    cfg.game_link = Some(neuromita::game_link::GameLinkConfig::new("127.0.0.1:0".parse().unwrap()));
+    cfg.game_link = Some(neuromita::game_link::GameLinkConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+    ));
     let app = ApplicationLifecycle::start(cfg).await.unwrap();
     neuromita::settings::SettingsApi::edit::<neuromita::settings::VoiceSettings>(|s| {
         s.in_game = true;
         s.in_launcher = false;
-    }).unwrap();
+    })
+    .unwrap();
     prepare_silero(&app).await;
-    paired_player_retry(app, &mut calls, "UNITY_SILERO_RETRY_PORT", false, None, |_| {
-        let mut answer = neuromita::generation::StructuredResponse::spoken("Сейчас проверю.");
-        let mut last = neuromita::turn::ResponseSegment::spoken("Пять.");
-        last.hint = Some("Проверь результат".into());
-        answer.segments.push(last);
-        answer
-    }).await;
+    paired_player_retry(
+        app,
+        &mut calls,
+        "UNITY_SILERO_RETRY_PORT",
+        false,
+        None,
+        |_| {
+            let mut answer = neuromita::generation::StructuredResponse::spoken("Сейчас проверю.");
+            let mut last = neuromita::turn::ResponseSegment::spoken("Пять.");
+            last.hint = Some("Проверь результат".into());
+            answer.segments.push(last);
+            answer
+        },
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1404,17 +1908,32 @@ async fn check_gift_retry(reconnect: bool, restart: bool) {
     let (sent, mut calls) = mpsc::unbounded_channel();
     let mut cfg = config(sent);
     let root = hardcore::Database::new();
-    cfg.timeline = TimelineConfig::Persistent { database: root.path() };
-    cfg.game_link = Some(neuromita::game_link::GameLinkConfig::new("127.0.0.1:0".parse().unwrap()));
+    cfg.timeline = TimelineConfig::Persistent {
+        database: root.path(),
+    };
+    cfg.game_link = Some(neuromita::game_link::GameLinkConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+    ));
     let app = ApplicationLifecycle::start(cfg).await.unwrap();
-    let attempt = paired_player_retry(app, &mut calls, "UNITY_GIFT_RETRY_PORT", reconnect, restart.then(|| root.path()), |token| {
-        let mut answer = neuromita::generation::StructuredResponse::spoken("Спасибо!");
-        answer.segments[0].intents.push(serde_json::from_value(json!({
-            "type":"inventory.respond_to_mita_offer",
-            "payload":{"offer_id":token.expect("Unity gift token"),"accept":true}
-        })).unwrap());
-        answer
-    }).await;
+    let attempt = paired_player_retry(
+        app,
+        &mut calls,
+        "UNITY_GIFT_RETRY_PORT",
+        reconnect,
+        restart.then(|| root.path()),
+        |token| {
+            let mut answer = neuromita::generation::StructuredResponse::spoken("Спасибо!");
+            answer.segments[0].intents.push(
+                serde_json::from_value(json!({
+                    "type":"inventory.respond_to_mita_offer",
+                    "payload":{"offer_id":token.expect("Unity gift token"),"accept":true}
+                }))
+                .unwrap(),
+            );
+            answer
+        },
+    )
+    .await;
     let database = rusqlite::Connection::open(root.path()).unwrap();
     let receipts: Vec<String> = database.prepare(
         "SELECT json_extract(fact_json, '$.draft.payload.unity_action_receipt')
@@ -1437,12 +1956,20 @@ async fn paired_player_retry(
     respond: impl FnOnce(Option<&str>) -> neuromita::generation::StructuredResponse,
 ) -> Uuid {
     fn offer(call: &LlmCall) -> Option<&str> {
-        call.context.runtime_context.as_ref()?.world.get("player_gift_offer_id")?.as_str()
+        call.context
+            .runtime_context
+            .as_ref()?
+            .world
+            .get("player_gift_offer_id")?
+            .as_str()
     }
     let link = app.game_link().unwrap();
     let mut retry = link.observe_unity_retry();
     eprintln!("{port_label}={}", link.address().port());
-    let first = timeout(Duration::from_secs(180), calls.recv()).await.unwrap().unwrap();
+    let first = timeout(Duration::from_secs(180), calls.recv())
+        .await
+        .unwrap()
+        .unwrap();
     let token = offer(&first).map(str::to_owned);
     drop(first);
     let app = if let Some(database) = restart {
@@ -1455,7 +1982,9 @@ async fn paired_player_retry(
                     call = calls.recv() => drop(call.unwrap()),
                 }
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         app.shutdown().await.unwrap();
         let (sent, incoming) = mpsc::unbounded_channel();
         *calls = incoming;
@@ -1465,7 +1994,8 @@ async fn paired_player_retry(
         let next = ApplicationLifecycle::start(cfg).await.unwrap();
         retry = next.game_link().unwrap().observe_unity_retry();
         assert!(retry.borrow().is_none());
-        let root = std::path::PathBuf::from(std::env::var_os("NEUROMITA_EDITOR_SAVE_ROOT").unwrap());
+        let root =
+            std::path::PathBuf::from(std::env::var_os("NEUROMITA_EDITOR_SAVE_ROOT").unwrap());
         let gift = token.as_deref().unwrap();
         assert!(gift.len() == 32 && gift.bytes().all(|b| b.is_ascii_hexdigit()));
         std::fs::File::create_new(root.join(format!("gift-restart-{gift}"))).unwrap();
@@ -1488,23 +2018,49 @@ async fn paired_player_retry(
                 call = calls.recv() => drop(call.unwrap()),
             }
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     let attempt = link.retry_unity_reply(session, failed).unwrap();
     assert_ne!(attempt, failed);
     assert!(link.retry_unity_reply(session, failed).is_err());
-    let call = timeout(Duration::from_secs(10), calls.recv()).await.unwrap().unwrap();
+    let call = timeout(Duration::from_secs(10), calls.recv())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(offer(&call), token.as_deref());
     call.reply.structured(respond(token.as_deref()));
     let mut connections = link.observe_connections();
     timeout(Duration::from_secs(35), async {
-        while link.connected_sessions() != 0 { connections.changed().await.unwrap(); }
-    }).await.unwrap();
-    let context = app.character(CharacterId::Kind).unwrap().get_context(app.at()).await.unwrap();
+        while link.connected_sessions() != 0 {
+            connections.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let context = app
+        .character(CharacterId::Kind)
+        .unwrap()
+        .get_context(app.at())
+        .await
+        .unwrap();
     let messages = context.view.messages();
     let expected_receipts = usize::from(token.is_some());
     assert_eq!(messages.len(), 2 + expected_receipts);
-    assert_eq!(messages.iter().filter(|m| m.kind == EventKind::PlayerMessage).count(), 1);
-    assert_eq!(messages.iter().filter(|m| m.kind == EventKind::CharacterObservation).count(), expected_receipts);
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|m| m.kind == EventKind::PlayerMessage)
+            .count(),
+        1
+    );
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|m| m.kind == EventKind::CharacterObservation)
+            .count(),
+        expected_receipts
+    );
     assert!(calls.try_recv().is_err());
     assert!(retry.borrow().is_none());
     app.shutdown().await.unwrap();
@@ -1541,17 +2097,28 @@ async fn import_silero_voice(app: &ApplicationLifecycle) -> neuromita::settings:
     std::fs::write(&file, br#"{"silero_rvc_onnx":{"silero_rvc_pitch":6}}"#).unwrap();
     let initial = settings.snapshot().unwrap();
     let mut review = PythonFolderReview::inspect_voice(root.clone(), &initial).unwrap();
-    let index = review.imported().iter().position(|key| key == "silero_rvc_onnx.v5_ru.Kind").unwrap();
+    let index = review
+        .imported()
+        .iter()
+        .position(|key| key == "silero_rvc_onnx.v5_ru.Kind")
+        .unwrap();
     review.select(index, true);
     let undo = settings.apply_python_folder(review).await.unwrap();
     std::fs::remove_file(file).unwrap();
     std::fs::remove_dir(folder).unwrap();
     std::fs::remove_dir(root).unwrap();
     let current = settings.snapshot().unwrap();
-    let voice = current.values.worker_inference.options("silero-tts", "v5_ru").voice("v5_ru", CharacterId::Kind);
+    let voice = current
+        .values
+        .worker_inference
+        .options("silero-tts", "v5_ru")
+        .voice("v5_ru", CharacterId::Kind);
     assert_eq!((voice.speaker.as_str(), voice.pitch), ("kseniya", 1));
     assert_eq!(current.values.speech, initial.values.speech);
-    eprintln!("Reviewed Silero profile: Kind v5_ru {} pitch {:+}, RVC unchanged", voice.speaker, voice.pitch);
+    eprintln!(
+        "Reviewed Silero profile: Kind v5_ru {} pitch {:+}, RVC unchanged",
+        voice.speaker, voice.pitch
+    );
     undo
 }
 
@@ -1561,35 +2128,59 @@ async fn prepare_silero(app: &ApplicationLifecycle) {
     SettingsApi::edit::<neuromita::settings::NativeWorkerSettings>(|settings| {
         *settings = serde_json::from_value(json!({
             "silero-tts":{"v5_ru":{"backend":"flex","gpu":null}}
-        })).unwrap();
-    }).unwrap();
+        }))
+        .unwrap();
+    })
+    .unwrap();
     SettingsApi::edit::<SpeechSettings>(|s| {
-        s.select_model(AiService::Tts, Some(SpeechModelReference::rust("v5_ru", "silero-tts"))).unwrap();
+        s.select_model(
+            AiService::Tts,
+            Some(SpeechModelReference::rust("v5_ru", "silero-tts")),
+        )
+        .unwrap();
         s.tts.enabled = true;
         s.tts.backend = TtsBackend::Local;
         s.tts.local_auto_load = true;
-    }).unwrap();
+    })
+    .unwrap();
     let start = std::time::Instant::now();
     loop {
-        let status = app.presenter().ai_runtime.refresh_status().await.service(AiService::Tts);
+        let status = app
+            .presenter()
+            .ai_runtime
+            .refresh_status()
+            .await
+            .service(AiService::Tts);
         if status.phase == RuntimePhase::ModelReady {
-            eprintln!("Silero ready after {:?}: {:?}", start.elapsed(), status.active_model);
+            eprintln!(
+                "Silero ready after {:?}: {:?}",
+                start.elapsed(),
+                status.active_model
+            );
             break;
         }
-        assert!(status.phase != RuntimePhase::Failed && start.elapsed() < Duration::from_secs(90),
-            "local model failed to start: {status:?}");
+        assert!(
+            status.phase != RuntimePhase::Failed && start.elapsed() < Duration::from_secs(90),
+            "local model failed to start: {status:?}"
+        );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
 
 async fn check_tool_openers(interim: bool, mode: OpenerVoice) {
-    use neuromita::voice::{AudioArtifact, AudioFormat, VoiceError, VoiceFuture, VoiceOptions, VoiceProvider};
+    use neuromita::voice::{
+        AudioArtifact, AudioFormat, VoiceError, VoiceFuture, VoiceOptions, VoiceProvider,
+    };
     struct Speech {
         mode: OpenerVoice,
         calls: mpsc::UnboundedSender<(Arc<str>, VoiceOptions)>,
     }
     fn wave(value: i16) -> Vec<u8> {
-        neuromita::audio::segment::SpeechSegment { samples: vec![value; 160] }.as_wav().unwrap()
+        neuromita::audio::segment::SpeechSegment {
+            samples: vec![value; 160],
+        }
+        .as_wav()
+        .unwrap()
     }
     impl VoiceProvider for Speech {
         fn synthesize(&self, text: Arc<str>, options: VoiceOptions) -> VoiceFuture<'_> {
@@ -1597,35 +2188,57 @@ async fn check_tool_openers(interim: bool, mode: OpenerVoice) {
                 self.calls.send((text.clone(), options)).unwrap();
                 let value = match text.as_ref() {
                     "Сейчас проверю." => 1,
-                    "Перепроверю." if self.mode == OpenerVoice::StallSecond => std::future::pending().await,
+                    "Перепроверю." if self.mode == OpenerVoice::StallSecond => {
+                        std::future::pending().await
+                    }
                     "Перепроверю." => return Err(VoiceError::Unavailable),
                     "Пять." => 3,
                     _ => panic!("unexpected speech: {text}"),
                 };
-                Ok(AudioArtifact { format: AudioFormat::Wave, bytes: wave(value).into() })
+                Ok(AudioArtifact {
+                    format: AudioFormat::Wave,
+                    bytes: wave(value).into(),
+                })
             })
         }
     }
     let (tx, mut calls) = mpsc::unbounded_channel();
-    let live = matches!(mode, OpenerVoice::Silero | OpenerVoice::ImportedSilero | OpenerVoice::Unity);
+    let live = matches!(
+        mode,
+        OpenerVoice::Silero | OpenerVoice::ImportedSilero | OpenerVoice::Unity
+    );
     let voiced = mode != OpenerVoice::Off;
     let mut artifacts = Vec::new();
     use neuromita::generation::{StructuredResponse, ToolCall, ToolSettings};
     use neuromita::settings::SettingsApi;
-    use tokio::{io::{AsyncWriteExt, BufReader}, net::TcpStream};
+    use tokio::{
+        io::{AsyncWriteExt, BufReader},
+        net::TcpStream,
+    };
     struct Calculator {
         interim: bool,
         finish: Arc<tokio::sync::Semaphore>,
     }
     impl GenerationProvider for Calculator {
-        fn kind(&self) -> ProviderKind { ProviderKind::Gemini }
-        fn generate(&self, input: neuromita::generation::GenerationInput, _: ProviderTemplate) -> ProviderFuture<'_> {
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::Gemini
+        }
+        fn generate(
+            &self,
+            input: neuromita::generation::GenerationInput,
+            _: ProviderTemplate,
+        ) -> ProviderFuture<'_> {
             let interim = self.interim;
             let finish = self.finish.clone();
             Box::pin(async move {
                 // Every structured tool exchange contributes a call and a result.
                 if input.tool_history.is_empty() || (interim && input.tool_history.len() == 2) {
-                    let mut response = StructuredResponse::spoken(if input.tool_history.is_empty() { "Сейчас проверю." } else { "Перепроверю." });
+                    let mut response =
+                        StructuredResponse::spoken(if input.tool_history.is_empty() {
+                            "Сейчас проверю."
+                        } else {
+                            "Перепроверю."
+                        });
                     response.tool_call = Some(ToolCall {
                         name: "calculator".into(),
                         args: json!({"expression":"2+3"}).as_object().unwrap().clone(),
@@ -1644,10 +2257,17 @@ async fn check_tool_openers(interim: bool, mode: OpenerVoice) {
     }
     let _lock = TEST_LOCK.lock().await;
     let finish = Arc::new(tokio::sync::Semaphore::new(0));
-    let mut config = config_with_provider(Arc::new(Calculator { interim, finish: finish.clone() }));
+    let mut config = config_with_provider(Arc::new(Calculator {
+        interim,
+        finish: finish.clone(),
+    }));
     if live {
-        let root = std::path::PathBuf::from(std::env::var_os("NEUROMITA_TEST_SILERO_ROOT").unwrap());
-        assert!(root.join("AIData/WorkerPackages/silero-tts/package.json").is_file());
+        let root =
+            std::path::PathBuf::from(std::env::var_os("NEUROMITA_TEST_SILERO_ROOT").unwrap());
+        assert!(
+            root.join("AIData/WorkerPackages/silero-tts/package.json")
+                .is_file()
+        );
         #[cfg(feature = "sqlite-system")]
         if mode == OpenerVoice::Unity {
             config.timeline = TimelineConfig::Persistent {
@@ -1658,22 +2278,31 @@ async fn check_tool_openers(interim: bool, mode: OpenerVoice) {
     } else {
         config.voice = Arc::new(Speech { mode, calls: tx });
     }
-    config.game_link = Some(neuromita::game_link::GameLinkConfig::new("127.0.0.1:0".parse().unwrap()));
+    config.game_link = Some(neuromita::game_link::GameLinkConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+    ));
     let app = ApplicationLifecycle::start(config).await.unwrap();
-    SettingsApi::edit::<neuromita::settings::VoiceSettings>(|settings| settings.in_game = voiced).unwrap();
+    SettingsApi::edit::<neuromita::settings::VoiceSettings>(|settings| settings.in_game = voiced)
+        .unwrap();
     if live {
         prepare_silero(&app).await;
     }
     SettingsApi::edit::<ToolSettings>(|tools| {
         tools.enabled = true;
         tools.calculator = true;
-    }).unwrap();
+    })
+    .unwrap();
     let voice_review = if mode == OpenerVoice::ImportedSilero {
         let before = app.presenter().settings.snapshot().unwrap();
         Some((before, import_silero_voice(&app).await))
-    } else { None };
+    } else {
+        None
+    };
     if mode == OpenerVoice::Unity {
-        eprintln!("UNITY_SILERO_PORT={}", app.game_link().unwrap().address().port());
+        eprintln!(
+            "UNITY_SILERO_PORT={}",
+            app.game_link().unwrap().address().port()
+        );
         let kind = app.character(CharacterId::Kind).unwrap();
         let accepted = timeout(Duration::from_secs(120), async {
             loop {
@@ -1683,7 +2312,8 @@ async fn check_tool_openers(interim: bool, mode: OpenerVoice) {
                 }
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
-        }).await;
+        })
+        .await;
         if accepted.is_ok() {
             tokio::time::sleep(Duration::from_secs(5)).await;
             let context = kind.get_context(app.at()).await.unwrap();
@@ -1696,9 +2326,15 @@ async fn check_tool_openers(interim: bool, mode: OpenerVoice) {
         accepted.expect("Unity did not complete its turn");
         return;
     }
-    let (read, mut write) = TcpStream::connect(app.game_link().unwrap().address()).await.unwrap().into_split();
+    let (read, mut write) = TcpStream::connect(app.game_link().unwrap().address())
+        .await
+        .unwrap()
+        .into_split();
     let mut reader = BufReader::new(read);
-    write.write_all(b"{\"action\":\"hello\",\"client_role\":\"game\"}\n").await.unwrap();
+    write
+        .write_all(b"{\"action\":\"hello\",\"client_role\":\"game\"}\n")
+        .await
+        .unwrap();
     receive_unity(&mut reader, "hello_ack", false).await;
     let mut task = json!({
         "action":"create_task","req_id":Uuid::new_v4(),"type":"answer","character":"Kind","sender":"Player",
@@ -1707,11 +2343,16 @@ async fn check_tool_openers(interim: bool, mode: OpenerVoice) {
     if interim {
         task["interim_tool_speech"] = json!(true);
     }
-    write.write_all(format!("{task}\n").as_bytes()).await.unwrap();
+    write
+        .write_all(format!("{task}\n").as_bytes())
+        .await
+        .unwrap();
     let pending = receive_unity(&mut reader, "task_update", false).await;
     assert_eq!(pending["status"], "PENDING", "{pending}");
     let uid = pending["uid"].as_str().unwrap();
-    async fn next_dialogue(reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>) -> serde_json::Value {
+    async fn next_dialogue(
+        reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+    ) -> serde_json::Value {
         use tokio::io::AsyncBufReadExt;
         timeout(Duration::from_secs(10), async {
             loop {
@@ -1722,15 +2363,21 @@ async fn check_tool_openers(interim: bool, mode: OpenerVoice) {
                     return frame;
                 }
             }
-        }).await.expect("missing dialogue frame")
+        })
+        .await
+        .expect("missing dialogue frame")
     }
     if interim {
-        for (depth, text) in ["Сейчас проверю.", "Перепроверю."].iter().enumerate() {
+        for (depth, text) in ["Сейчас проверю.", "Перепроверю."].iter().enumerate()
+        {
             let mut expected = json!({"type":"dialogue_interim", "uid":uid,
                 "opener_id":format!("{uid}:{depth}"), "phase":"pending", "text":text});
             assert_eq!(next_dialogue(&mut reader).await, expected);
             if voiced && !live {
-                let (spoken, options) = timeout(Duration::from_secs(3), calls.recv()).await.unwrap().unwrap();
+                let (spoken, options) = timeout(Duration::from_secs(3), calls.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
                 assert_eq!(&*spoken, *text);
                 assert_eq!(options.character, Some(CharacterId::Kind));
                 if depth == 1 && mode == OpenerVoice::StallSecond {
@@ -1770,11 +2417,20 @@ async fn check_tool_openers(interim: bool, mode: OpenerVoice) {
     if interim {
         assert_eq!(result["response"], "Пять.");
         assert_eq!(result["segments"].as_array().unwrap().len(), 1);
-        let (read, mut writer) = TcpStream::connect(app.game_link().unwrap().address()).await.unwrap().into_split();
+        let (read, mut writer) = TcpStream::connect(app.game_link().unwrap().address())
+            .await
+            .unwrap()
+            .into_split();
         let mut replay = BufReader::new(read);
-        writer.write_all(b"{\"action\":\"hello\",\"client_role\":\"game\"}\n").await.unwrap();
+        writer
+            .write_all(b"{\"action\":\"hello\",\"client_role\":\"game\"}\n")
+            .await
+            .unwrap();
         receive_unity(&mut replay, "hello_ack", false).await;
-        writer.write_all(format!("{task}\n").as_bytes()).await.unwrap();
+        writer
+            .write_all(format!("{task}\n").as_bytes())
+            .await
+            .unwrap();
         let retried = next_dialogue(&mut replay).await;
         assert_eq!(retried["status"], "SUCCESS", "{retried}");
         assert_eq!(&retried["body"]["result"], result);
@@ -1784,11 +2440,23 @@ async fn check_tool_openers(interim: bool, mode: OpenerVoice) {
         assert_eq!(result["segments"][0], json!({"text":"Сейчас проверю."}));
         assert_eq!(result["segments"][1]["text"], "Пять.");
     }
-    let view = app.character(CharacterId::Kind).unwrap().get_context(app.at()).await.unwrap();
+    let view = app
+        .character(CharacterId::Kind)
+        .unwrap()
+        .get_context(app.at())
+        .await
+        .unwrap();
     assert_eq!(view.view.messages().len(), 2);
     if let Some((before, undo)) = voice_review {
-        app.presenter().settings.undo_python_folder(undo).await.unwrap();
-        assert_eq!(app.presenter().settings.snapshot().unwrap().values, before.values);
+        app.presenter()
+            .settings
+            .undo_python_folder(undo)
+            .await
+            .unwrap();
+        assert_eq!(
+            app.presenter().settings.snapshot().unwrap().values,
+            before.values
+        );
     }
     app.shutdown().await.unwrap();
     assert!(calls.try_recv().is_err(), "unexpected repeated synthesis");
@@ -1797,7 +2465,11 @@ async fn check_tool_openers(interim: bool, mode: OpenerVoice) {
         let mut previous = Vec::new();
         for path in &artifacts {
             let bytes = std::fs::read(path).unwrap();
-            assert!(bytes.starts_with(b"RIFF") && bytes.len() > 44 && bytes[44..].iter().any(|b| *b != 0));
+            assert!(
+                bytes.starts_with(b"RIFF")
+                    && bytes.len() > 44
+                    && bytes[44..].iter().any(|b| *b != 0)
+            );
             assert!(!previous.contains(&bytes));
             previous.push(bytes);
             if interim {

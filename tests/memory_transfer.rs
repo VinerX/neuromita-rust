@@ -296,28 +296,51 @@ async fn imported_creation_dates_survive_archive_and_sqlite_reopen_before_evicti
     std::fs::create_dir(&root).unwrap();
     let persistent = || {
         let mut cfg = config();
-        cfg.timeline = TimelineConfig::Persistent { database: root.join("timeline.sqlite3") };
+        cfg.timeline = TimelineConfig::Persistent {
+            database: root.join("timeline.sqlite3"),
+        };
         cfg
     };
     let offset = chrono::FixedOffset::east_opt(3 * 3600).unwrap();
-    let dates = ["03.12.2026 10:00:00", "01.12.2026_10.00", "02.12.2026 10:00"];
+    let dates = [
+        "03.12.2026 10:00:00",
+        "01.12.2026_10.00",
+        "02.12.2026 10:00",
+    ];
     let mut original = Vec::new();
     for (i, date) in dates.iter().enumerate() {
         let id = MemoryId(uuid::Uuid::from_u128(i as u128 + 1));
         let mut record = MemoryRecord::fact(id, MemoryPriority::Normal, ["a", "b", "c"][i]);
-        record.origin = Some(MemoryOrigin::from_python(Some(date), offset, i as u64 + 1, 0).unwrap());
+        record.origin =
+            Some(MemoryOrigin::from_python(Some(date), offset, i as u64 + 1, 0).unwrap());
         original.push(record);
     }
-    assert_eq!(original[0].origin.unwrap().created.unwrap().to_rfc3339(), "2026-12-03T07:00:00+00:00");
+    assert_eq!(
+        original[0].origin.unwrap().created.unwrap().to_rfc3339(),
+        "2026-12-03T07:00:00+00:00"
+    );
     assert!(MemoryOrigin::from_python(Some("31.02.2026 10:00"), offset, 1, 0).is_err());
     let target = CharacterId::Kind;
     let app = ApplicationLifecycle::start(persistent()).await.unwrap();
     let source = CharacterApi::get(CharacterId::Crazy).unwrap();
-    source.edit_memories(source.memories().await.unwrap(), original.iter().cloned()
-        .map(|record| MemoryCommand::ImportRecord { record }).collect()).await.unwrap();
+    source
+        .edit_memories(
+            source.memories().await.unwrap(),
+            original
+                .iter()
+                .cloned()
+                .map(|record| MemoryCommand::ImportRecord { record })
+                .collect(),
+        )
+        .await
+        .unwrap();
     let bytes = MemoryTransferApi::export(CharacterId::Crazy).await.unwrap();
-    let plan = MemoryTransferApi::preview_import(target, &bytes).await.unwrap();
-    MemoryTransferApi::apply_confirmed(target, plan, true, &CancellationToken::new()).await.unwrap();
+    let plan = MemoryTransferApi::preview_import(target, &bytes)
+        .await
+        .unwrap();
+    MemoryTransferApi::apply_confirmed(target, plan, true, &CancellationToken::new())
+        .await
+        .unwrap();
     app.shutdown().await.unwrap();
 
     let app = ApplicationLifecycle::start(persistent()).await.unwrap();
@@ -328,15 +351,37 @@ async fn imported_creation_dates_survive_archive_and_sqlite_reopen_before_evicti
     let mut settings = base.values.memory;
     settings.active_capacity = 2;
     settings.auto_forget = true;
-    gui.settings.save_standard(base.revision, StandardSettingsEdit::Memory(settings)).await.unwrap();
-    let result = gui.characters.edit_memories(target, snapshot, vec![MemoryCommand::Add {
-        priority: MemoryPriority::Normal, content: "d".into(),
-    }]).await.unwrap();
-    let forgotten: Vec<_> = result.snapshot.records().iter()
-        .filter(|r| r.state == MemoryState::Forgotten).map(|r| r.content.as_str()).collect();
+    gui.settings
+        .save_standard(base.revision, StandardSettingsEdit::Memory(settings))
+        .await
+        .unwrap();
+    let result = gui
+        .characters
+        .edit_memories(
+            target,
+            snapshot,
+            vec![MemoryCommand::Add {
+                priority: MemoryPriority::Normal,
+                content: "d".into(),
+            }],
+        )
+        .await
+        .unwrap();
+    let forgotten: Vec<_> = result
+        .snapshot
+        .records()
+        .iter()
+        .filter(|r| r.state == MemoryState::Forgotten)
+        .map(|r| r.content.as_str())
+        .collect();
     assert_eq!(forgotten, ["b", "c"]);
     for row in &original {
-        let saved = result.snapshot.records().iter().find(|r| r.id == row.id).unwrap();
+        let saved = result
+            .snapshot
+            .records()
+            .iter()
+            .find(|r| r.id == row.id)
+            .unwrap();
         assert_eq!(saved.origin, row.origin);
     }
     app.shutdown().await.unwrap();
@@ -518,29 +563,88 @@ async fn presenter_transfer_uses_same_owner_and_cannot_rebind_after_restart() {
     let app = ApplicationLifecycle::start(config()).await.unwrap();
     let memory = app.presenter().memory.clone();
     let source = CharacterApi::get(CharacterId::Crazy).unwrap();
-    source.edit_memories(source.memories().await.unwrap(), vec![MemoryCommand::Add {
-        priority: MemoryPriority::High,
-        content: "instance-bound transfer".into(),
-    }]).await.unwrap();
+    source
+        .edit_memories(
+            source.memories().await.unwrap(),
+            vec![MemoryCommand::Add {
+                priority: MemoryPriority::High,
+                content: "instance-bound transfer".into(),
+            }],
+        )
+        .await
+        .unwrap();
     let bytes = memory.export(CharacterId::Crazy).await.unwrap();
-    assert_eq!(bytes, MemoryTransferApi::export(CharacterId::Crazy).await.unwrap());
-    let preview = MemoryTransferApi::preview_import(CharacterId::Kind, &bytes).await.unwrap();
+    assert_eq!(
+        bytes,
+        MemoryTransferApi::export(CharacterId::Crazy).await.unwrap()
+    );
+    let preview = MemoryTransferApi::preview_import(CharacterId::Kind, &bytes)
+        .await
+        .unwrap();
     let stop = CancellationToken::new();
-    assert!(matches!(memory.apply_import(CharacterId::Crazy, preview.clone(), true, &stop).await,
-        Err(MemoryTransferApiError::ForeignPreview)));
-    assert!(matches!(memory.apply_import(CharacterId::Kind, preview.clone(), false, &stop).await,
-        Err(MemoryTransferApiError::Transfer(MemoryTransferError::ConfirmationRequired))));
-    let result = memory.apply_import(CharacterId::Kind, preview, true, &stop).await.unwrap();
-    assert_eq!(result.snapshot.records(), source.memories().await.unwrap().records());
-    assert_eq!(result.snapshot.records(), CharacterApi::get(CharacterId::Kind).unwrap().memories().await.unwrap().records());
-    let stale = memory.preview_import(CharacterId::Kind, &bytes).await.unwrap();
+    assert!(matches!(
+        memory
+            .apply_import(CharacterId::Crazy, preview.clone(), true, &stop)
+            .await,
+        Err(MemoryTransferApiError::ForeignPreview)
+    ));
+    assert!(matches!(
+        memory
+            .apply_import(CharacterId::Kind, preview.clone(), false, &stop)
+            .await,
+        Err(MemoryTransferApiError::Transfer(
+            MemoryTransferError::ConfirmationRequired
+        ))
+    ));
+    let result = memory
+        .apply_import(CharacterId::Kind, preview, true, &stop)
+        .await
+        .unwrap();
+    assert_eq!(
+        result.snapshot.records(),
+        source.memories().await.unwrap().records()
+    );
+    assert_eq!(
+        result.snapshot.records(),
+        CharacterApi::get(CharacterId::Kind)
+            .unwrap()
+            .memories()
+            .await
+            .unwrap()
+            .records()
+    );
+    let stale = memory
+        .preview_import(CharacterId::Kind, &bytes)
+        .await
+        .unwrap();
     app.shutdown().await.unwrap();
 
     let next = ApplicationLifecycle::start(config()).await.unwrap();
-    assert!(matches!(memory.export(CharacterId::Crazy).await, Err(MemoryTransferApiError::Unavailable)));
-    assert!(matches!(memory.apply_import(CharacterId::Kind, stale, true, &stop).await,
-        Err(MemoryTransferApiError::Unavailable)));
-    assert!(CharacterApi::get(CharacterId::Kind).unwrap().memories().await.unwrap().records().is_empty());
-    assert!(next.presenter().memory.export(CharacterId::Kind).await.is_ok());
+    assert!(matches!(
+        memory.export(CharacterId::Crazy).await,
+        Err(MemoryTransferApiError::Unavailable)
+    ));
+    assert!(matches!(
+        memory
+            .apply_import(CharacterId::Kind, stale, true, &stop)
+            .await,
+        Err(MemoryTransferApiError::Unavailable)
+    ));
+    assert!(
+        CharacterApi::get(CharacterId::Kind)
+            .unwrap()
+            .memories()
+            .await
+            .unwrap()
+            .records()
+            .is_empty()
+    );
+    assert!(
+        next.presenter()
+            .memory
+            .export(CharacterId::Kind)
+            .await
+            .is_ok()
+    );
     next.shutdown().await.unwrap();
 }

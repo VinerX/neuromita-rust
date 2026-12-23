@@ -13,7 +13,10 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
-use tokio::{sync::{mpsc, watch}, time::Instant};
+use tokio::{
+    sync::{mpsc, watch},
+    time::Instant,
+};
 use tokio_util::sync::CancellationToken;
 
 const RETRY_DELAY: Duration = Duration::from_secs(3);
@@ -24,7 +27,10 @@ fn continuous_enabled(preferences: &AsrPreferences) -> bool {
 }
 
 fn idle(phase: SpeechSessionPhase) -> bool {
-    matches!(phase, SpeechSessionPhase::Stopped | SpeechSessionPhase::Failed)
+    matches!(
+        phase,
+        SpeechSessionPhase::Stopped | SpeechSessionPhase::Failed
+    )
 }
 
 struct ContinuousConversation {
@@ -44,35 +50,45 @@ impl SpeechConversation for ContinuousConversation {
         transcript: &'a Transcript,
     ) -> SpeechFuture<'a, Option<AudioArtifact>> {
         Box::pin(async move {
-            ticket.admit(|| {
-                let snapshot = self.settings.borrow();
-                if self.stop.is_cancelled() || self.connection.is_cancelled()
-                    || snapshot.closed || snapshot.values.speech.asr != self.preferences
-                    || !continuous_enabled(&self.preferences)
-                    || (self.preferences.pause_while_speaking && *self.speaking.borrow())
-                {
-                    return Ok(());
-                }
-                let text = transcript.text.trim();
-                if text.is_empty() {
-                    return Ok(());
-                }
-                if text.len() > MAX_TRANSCRIPT_BYTES {
-                    return Err(SpeechSessionError::Conversation("game transcript exceeded the capture limit".into()));
-                }
-                deliver(&self.output, &self.connection, json!({
-                    "type": "asr_text",
-                    "session_id": self.session,
-                    "id": ticket.id().simple().to_string(),
-                    "text": text,
-                    "final": true,
-                    "autosend": self.preferences.instant_send,
-                    "delay_sec": if self.preferences.delayed_send {
-                        f64::from(self.preferences.send_delay_ms) / 1000.0
-                    } else { 0.0 },
-                }));
-                Ok(())
-            }).transpose()?;
+            ticket
+                .admit(|| {
+                    let snapshot = self.settings.borrow();
+                    if self.stop.is_cancelled()
+                        || self.connection.is_cancelled()
+                        || snapshot.closed
+                        || snapshot.values.speech.asr != self.preferences
+                        || !continuous_enabled(&self.preferences)
+                        || (self.preferences.pause_while_speaking && *self.speaking.borrow())
+                    {
+                        return Ok(());
+                    }
+                    let text = transcript.text.trim();
+                    if text.is_empty() {
+                        return Ok(());
+                    }
+                    if text.len() > MAX_TRANSCRIPT_BYTES {
+                        return Err(SpeechSessionError::Conversation(
+                            "game transcript exceeded the capture limit".into(),
+                        ));
+                    }
+                    deliver(
+                        &self.output,
+                        &self.connection,
+                        json!({
+                            "type": "asr_text",
+                            "session_id": self.session,
+                            "id": ticket.id().simple().to_string(),
+                            "text": text,
+                            "final": true,
+                            "autosend": self.preferences.instant_send,
+                            "delay_sec": if self.preferences.delayed_send {
+                                f64::from(self.preferences.send_delay_ms) / 1000.0
+                            } else { 0.0 },
+                        }),
+                    );
+                    Ok(())
+                })
+                .transpose()?;
             Ok(None)
         })
     }
@@ -108,7 +124,9 @@ async fn run(
     session: String,
     mut speaking: watch::Receiver<bool>,
 ) {
-    let Ok(mut settings) = services.settings.observe() else { return; };
+    let Ok(mut settings) = services.settings.observe() else {
+        return;
+    };
     let mut observation = services.controller.lock().await.observe();
     let mut runtime = services.runtime.observe();
     let mut running: Option<RunningCapture> = None;
@@ -137,7 +155,8 @@ async fn run(
 
         let stamp = observation.borrow_and_update().stamp();
         let available = continuous_enabled(&preferences)
-            && services.runtime.snapshot().service(AiService::Asr).phase == RuntimePhase::ModelReady;
+            && services.runtime.snapshot().service(AiService::Asr).phase
+                == RuntimePhase::ModelReady;
         let wanted = available && !protected && now >= resume_at;
         if let Some(active) = &running {
             let still_owned = stamp.generation == active.stamp.generation && !idle(stamp.phase);
@@ -164,10 +183,17 @@ async fn run(
                 connection: connection.clone(),
                 output: output.clone(),
             });
-            match services.start_game_capture(destination, None, stop.clone()).await {
+            match services
+                .start_game_capture(destination, None, stop.clone())
+                .await
+            {
                 Ok(stamp) => {
                     last_error = None;
-                    running = Some(RunningCapture { stamp, preferences, stop });
+                    running = Some(RunningCapture {
+                        stamp,
+                        preferences,
+                        stop,
+                    });
                 }
                 Err(error) => {
                     stop.cancel();
@@ -196,7 +222,10 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{audio::ticket::SpeechStream, settings::{AppSettings, PersistenceState}};
+    use crate::{
+        audio::ticket::SpeechStream,
+        settings::{AppSettings, PersistenceState},
+    };
 
     #[tokio::test]
     async fn automatic_utterances_are_unique_final_and_fenced_by_game_speech_and_settings() {
@@ -210,8 +239,11 @@ mod tests {
         let mut values = AppSettings::initial_profile();
         values.speech.asr = preferences.clone();
         let snapshot = SettingsSnapshot {
-            closed: false, revision: 0, values,
-            persisted_revision: None, persistence: PersistenceState::Pending,
+            closed: false,
+            revision: 0,
+            values,
+            persisted_revision: None,
+            persistence: PersistenceState::Pending,
         };
         let (settings_tx, settings) = watch::channel(Arc::new(snapshot.clone()));
         let (speaking_tx, speaking) = watch::channel(false);
@@ -219,11 +251,19 @@ mod tests {
         let connection = CancellationToken::new();
         let stop = connection.child_token();
         let target = ContinuousConversation {
-            session: "unity-session".into(), preferences, settings, speaking,
-            stop: stop.clone(), connection, output,
+            session: "unity-session".into(),
+            preferences,
+            settings,
+            speaking,
+            stop: stop.clone(),
+            connection,
+            output,
         };
         let stream = SpeechStream::new(stop.clone());
-        let transcript = Transcript { text: "hello".into(), language: None };
+        let transcript = Transcript {
+            text: "hello".into(),
+            language: None,
+        };
         let first = stream.ticket();
         target.reply(&first, &transcript).await.unwrap();
         target.reply(&first, &transcript).await.unwrap();

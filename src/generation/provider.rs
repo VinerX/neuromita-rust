@@ -11,8 +11,8 @@ use super::{
     GenerationPreset, ModelMemoryAddPolicy, ProviderKind, ProviderTemplate, StructuredResponse,
     ToolSettings,
 };
-use crate::{game_context::GameExecutor, prompts::PostDslProgram};
 use crate::{character::CharacterContext, knowledge::history_window::HistoryWindow};
+use crate::{game_context::GameExecutor, prompts::PostDslProgram};
 
 pub use crate::generation_contract::GenerationError;
 
@@ -107,7 +107,10 @@ impl GenerationRequest {
         self
     }
 
-    pub fn with_image_description_detail(mut self, detail: crate::settings::ImageDescriptionDetail) -> Self {
+    pub fn with_image_description_detail(
+        mut self,
+        detail: crate::settings::ImageDescriptionDetail,
+    ) -> Self {
         self.image_description_detail = detail;
         self
     }
@@ -195,7 +198,9 @@ pub(crate) struct NativeToolExchange {
     pub result: String,
 }
 
-pub use crate::generation_contract::{GenerationObserver, PreparedRequest, PromptMessage, PromptRole, ProviderReply, ProviderUsage};
+pub use crate::generation_contract::{
+    GenerationObserver, PreparedRequest, PromptMessage, PromptRole, ProviderReply, ProviderUsage,
+};
 
 impl std::ops::Deref for GenerationInput {
     type Target = CharacterContext;
@@ -234,7 +239,13 @@ impl ProposedResponse {
         structured: StructuredResponse,
         policy: ModelMemoryAddPolicy,
     ) -> Result<Self, GenerationError> {
-        Self::from_structured_for(structured, policy, GameExecutor::Native, ResponseMode::Speech, None)
+        Self::from_structured_for(
+            structured,
+            policy,
+            GameExecutor::Native,
+            ResponseMode::Speech,
+            None,
+        )
     }
 
     fn from_structured_for(
@@ -277,8 +288,8 @@ pub type ProviderFuture<'a> =
 
 #[path = "virtual_actor.rs"]
 mod virtual_actor;
-pub use virtual_actor::VirtualPrompt;
 pub(super) use virtual_actor::ResponseContract;
+pub use virtual_actor::VirtualPrompt;
 
 pub trait GenerationProvider: Send + Sync {
     fn generate_virtual<'a>(
@@ -375,8 +386,10 @@ impl ResponseGenerator {
         let prompt_variables = request.prompt_variables;
         let context_variables = request.context.variables.clone();
         let tools = request.tools;
-        let image_target = ((request.image_descriptions || vision_text.is_some()) && request.assets.is_some())
-            .then(|| super::live_multimodal::description_target(captured)).flatten();
+        let image_target = ((request.image_descriptions || vision_text.is_some())
+            && request.assets.is_some())
+        .then(|| super::live_multimodal::description_target(captured))
+        .flatten();
         let external_caption = vision_text.as_ref().and_then(|captions| {
             let target = image_target.as_ref()?;
             Some((target.clone(), captions.get(&target.event)?.clone()))
@@ -404,23 +417,42 @@ impl ResponseGenerator {
             && input.response_mode() == ResponseMode::Speech;
         let mut openers = Vec::new();
         let mut depth = 0;
-        let gift = input.context.runtime_context.as_deref()
-            .filter(|r| r.executor == GameExecutor::Unity
-                && input.context.character_id != crate::identity::CharacterId::GameMaster)
-            .and_then(|r| r.world.get("player_gift_offer_id")?.as_str()).map(str::to_owned);
+        let gift = input
+            .context
+            .runtime_context
+            .as_deref()
+            .filter(|r| {
+                r.executor == GameExecutor::Unity
+                    && input.context.character_id != crate::identity::CharacterId::GameMaster
+            })
+            .and_then(|r| r.world.get("player_gift_offer_id")?.as_str())
+            .map(str::to_owned);
         let mut gift_repair_attempted = false;
         let mut empty_spoken_repair_attempted = false;
         let structured = loop {
             let template = attempts.template().clone();
             let kind = template.kind();
             input.retries = attempts.http_policy(request.retries);
-            let mut attempt = AttemptObserver { inner: observer, body_started: false, suggested: None };
+            let mut attempt = AttemptObserver {
+                inner: observer,
+                body_started: false,
+                suggested: None,
+            };
             let result = if let Some(provider) = self.providers.get(&kind) {
-                tokio::time::timeout_at(deadline, provider.generate_observed(input.clone(), template, &mut attempt))
-                    .await.unwrap_or(Err(GenerationError::DeadlineExceeded))
-            } else { Err(GenerationError::Unavailable(kind)) };
+                tokio::time::timeout_at(
+                    deadline,
+                    provider.generate_observed(input.clone(), template, &mut attempt),
+                )
+                .await
+                .unwrap_or(Err(GenerationError::DeadlineExceeded))
+            } else {
+                Err(GenerationError::Unavailable(kind))
+            };
             let mut output = match result {
-                Ok(output) => { attempts.lock(); output }
+                Ok(output) => {
+                    attempts.lock();
+                    output
+                }
                 Err(GenerationError::EmptySpoken) if !empty_spoken_repair_attempted => {
                     attempts.lock();
                     empty_spoken_repair_attempted = true;
@@ -434,21 +466,34 @@ impl ResponseGenerator {
                 }
                 Err(error) => {
                     if !attempt.body_started
-                        && let Some(delay) = attempts.advance_dialogue(&error, request.retries, attempt.suggested)
+                        && let Some(delay) =
+                            attempts.advance_dialogue(&error, request.retries, attempt.suggested)
                     {
                         observer.stream_reset();
-                        let rotation = attempts.progress(request.retries).filter(|(next, _)| *next > 1);
+                        let rotation = attempts
+                            .progress(request.retries)
+                            .filter(|(next, _)| *next > 1);
                         if let Some((next, total)) = rotation {
-                            let status = match error { GenerationError::Http(code) => Some(code), _ => None };
+                            let status = match error {
+                                GenerationError::Http(code) => Some(code),
+                                _ => None,
+                            };
                             observer.retry_scheduled(status, next, total, delay.as_millis() as u64);
                         }
                         if rotation.is_some() && request.retries.fixed_delay {
-                            if tokio::time::timeout_at(deadline, tokio::time::sleep(delay)).await.is_err() {
+                            if tokio::time::timeout_at(deadline, tokio::time::sleep(delay))
+                                .await
+                                .is_err()
+                            {
                                 observer.failed(&GenerationError::DeadlineExceeded);
                                 return Err(GenerationError::DeadlineExceeded);
                             }
                         } else {
-                            if !delay.is_zero() { tokio::time::sleep(delay).await; } else { tokio::task::yield_now().await; }
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            } else {
+                                tokio::task::yield_now().await;
+                            }
                             deadline = attempt_deadline(attempts.template())?;
                         }
                         continue;
@@ -461,11 +506,15 @@ impl ResponseGenerator {
                 break super::novel::sanitize_response(output);
             }
             if let Some(id) = &gift
-                && output.tool_call.as_ref().is_none_or(|call| call.name == "reminder")
+                && output
+                    .tool_call
+                    .as_ref()
+                    .is_none_or(|call| call.name == "reminder")
                 && !has_gift_decision(&output, id)
             {
                 if gift_repair_attempted {
-                    let error = GenerationError::Response("missing or invalid item offer decision".into());
+                    let error =
+                        GenerationError::Response("missing or invalid item offer decision".into());
                     observer.failed(&error);
                     return Err(error);
                 }
@@ -510,7 +559,9 @@ impl ResponseGenerator {
                     "intermediate tool response must not include segment actions".into(),
                 ));
             }
-            if !super::tools::ToolAvailability::for_context(&tools, &input.context).supports(&tool_call.name) {
+            if !super::tools::ToolAvailability::for_context(&tools, &input.context)
+                .supports(&tool_call.name)
+            {
                 return Err(GenerationError::Response(format!(
                     "tool {}: disabled or unknown tool",
                     tool_call.name
@@ -583,7 +634,11 @@ impl ResponseGenerator {
         let (mut structured, post_variables) = match post_dsl {
             Some(program) => {
                 let mut structured = structured;
-                let output = match program.apply(std::mem::take(&mut structured.segments), structured.custom_fields.take(), &context_variables) {
+                let output = match program.apply(
+                    std::mem::take(&mut structured.segments),
+                    structured.custom_fields.take(),
+                    &context_variables,
+                ) {
                     Ok(output) => output,
                     Err(error) => {
                         let failure = GenerationError::Response(format!("post-DSL: {error}"));
@@ -599,7 +654,10 @@ impl ResponseGenerator {
             }
             None => (structured, Default::default()),
         };
-        if gift.as_ref().is_some_and(|id| !has_gift_decision(&structured, id)) {
+        if gift
+            .as_ref()
+            .is_some_and(|id| !has_gift_decision(&structured, id))
+        {
             let error = GenerationError::Response("post-DSL removed item offer decision".into());
             observer.failed(&error);
             return Err(error);
@@ -640,7 +698,8 @@ impl ResponseGenerator {
 }
 
 fn attempt_deadline(template: &ProviderTemplate) -> Result<tokio::time::Instant, GenerationError> {
-    tokio::time::Instant::now().checked_add(template.timeout())
+    tokio::time::Instant::now()
+        .checked_add(template.timeout())
         .ok_or_else(|| GenerationError::Response("provider timeout exceeds clock range".into()))
 }
 
@@ -650,21 +709,38 @@ struct AttemptObserver<'a> {
     suggested: Option<u64>,
 }
 impl GenerationObserver for AttemptObserver<'_> {
-    fn retry_after(&mut self, ms: u64) { self.suggested = Some(ms); }
+    fn retry_after(&mut self, ms: u64) {
+        self.suggested = Some(ms);
+    }
 
     fn retry_scheduled(&mut self, status: Option<u16>, next: usize, total: u8, delay_ms: u64) {
         self.inner.retry_scheduled(status, next, total, delay_ms);
     }
 
-    fn request_prepared(&mut self, request: PreparedRequest) { self.inner.request_prepared(request); }
-    fn response_received(&mut self, response: ProviderReply) { self.inner.response_received(response); }
-    fn stream_body_started(&mut self) { self.body_started = true; self.inner.stream_body_started(); }
-    fn stream_delta(&mut self, delta: &str) { self.body_started = true; self.inner.stream_delta(delta); }
-    fn stream_reset(&mut self) { self.inner.stream_reset(); }
+    fn request_prepared(&mut self, request: PreparedRequest) {
+        self.inner.request_prepared(request);
+    }
+    fn response_received(&mut self, response: ProviderReply) {
+        self.inner.response_received(response);
+    }
+    fn stream_body_started(&mut self) {
+        self.body_started = true;
+        self.inner.stream_body_started();
+    }
+    fn stream_delta(&mut self, delta: &str) {
+        self.body_started = true;
+        self.inner.stream_delta(delta);
+    }
+    fn stream_reset(&mut self) {
+        self.inner.stream_reset();
+    }
 }
 
 fn has_gift_decision(output: &StructuredResponse, id: &str) -> bool {
-    let mut decisions = output.segments.iter().flat_map(|segment| &segment.intents)
+    let mut decisions = output
+        .segments
+        .iter()
+        .flat_map(|segment| &segment.intents)
         .filter(|intent| intent.kind == "inventory.respond_to_mita_offer");
     decisions.next().is_some_and(|intent| {
         intent.payload.get("offer_id").and_then(Value::as_str) == Some(id)
@@ -688,15 +764,18 @@ mod tests {
         for accept in [true, false] {
             let decision = serde_json::from_value::<crate::generation_contract::SegmentIntent>(
                 serde_json::json!({"type":"inventory.respond_to_mita_offer",
-                    "payload":{"offer_id":"current","accept":accept}})
-            ).unwrap();
+                    "payload":{"offer_id":"current","accept":accept}}),
+            )
+            .unwrap();
             reply.segments[0].intents = vec![decision.clone()];
             assert!(has_gift_decision(&reply, "current"));
             assert!(!has_gift_decision(&reply, "expired"));
             reply.segments[0].intents.push(decision);
             assert!(!has_gift_decision(&reply, "current"));
             reply.segments[0].intents.pop();
-            reply.segments[0].intents[0].payload.insert("accept".into(), Value::from("false"));
+            reply.segments[0].intents[0]
+                .payload
+                .insert("accept".into(), Value::from("false"));
             assert!(!has_gift_decision(&reply, "current"));
         }
     }
@@ -712,10 +791,11 @@ mod tests {
     fn unity_invitation_uses_animation_field_and_preserves_world_interactions() {
         let mut structured = StructuredResponse::spoken("You may pat my head.");
         structured.segments[0].animations = vec!["cover_mouth_shy".into(), "hug".into()];
-        structured.segments[0].interactions = [" patting ", "HUG", "sit_nearest", "carry_mita", "CarryMita"]
-            .into_iter()
-            .map(String::from)
-            .collect();
+        structured.segments[0].interactions =
+            [" patting ", "HUG", "sit_nearest", "carry_mita", "CarryMita"]
+                .into_iter()
+                .map(String::from)
+                .collect();
         structured
             .segments
             .push(crate::turn::ResponseSegment::spoken("No further contact."));

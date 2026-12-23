@@ -622,7 +622,14 @@ async fn provider_capture_is_delivered_independently_and_records_outcomes() {
         RequestState::Finished(RequestOutcome::Success(_))
     ));
     let disabled_collector = FineTuneCollector::from_settings(&disabled).unwrap();
-    assert_eq!(FineTuneStore::open(disabled_collector.data_dir().to_owned()).unwrap().stats().unwrap().total, 0);
+    assert_eq!(
+        FineTuneStore::open(disabled_collector.data_dir().to_owned())
+            .unwrap()
+            .stats()
+            .unwrap()
+            .total,
+        0
+    );
     disabled_app.shutdown().await.unwrap();
 }
 
@@ -742,7 +749,14 @@ async fn actual_wire_request_and_prevalidation_response_are_captured() {
         call.body["contents"].as_array().unwrap().last().unwrap()["parts"][0]["text"],
         "actual wire request"
     );
-    assert!((call.body["generationConfig"]["temperature"].as_f64().unwrap() - 0.4).abs() < 1e-6);
+    assert!(
+        (call.body["generationConfig"]["temperature"]
+            .as_f64()
+            .unwrap()
+            - 0.4)
+            .abs()
+            < 1e-6
+    );
     let accepted_raw = gemini_body(
         &json!({"segments":[{"text":"wire answer"}]}).to_string(),
         12,
@@ -942,33 +956,88 @@ fn paged_filtered_list_and_single_delete_preserve_other_records() {
     let store = FineTuneStore::open(root.path().join("data")).unwrap();
     let mut ids = Vec::new();
     for i in 0..45 {
-        let mut row = sample("2026-01-02T00:00:00Z", if i%2==0 {"mita"}else{"kind"}, "model", "record");
+        let mut row = sample(
+            "2026-01-02T00:00:00Z",
+            if i % 2 == 0 { "mita" } else { "kind" },
+            "model",
+            "record",
+        );
         row.rating = Some(Rating::Positive);
-        append(&store,&row,Retention::Unlimited).unwrap();
-        store.append_outcome(&OutcomeRecord{sample_id:row.id,request_id:None,accepted_event_id:None,outcome:SampleOutcome::Accepted,recorded_at:row.timestamp}).unwrap();
-        if i%2==0{ids.push(row.id);}
+        append(&store, &row, Retention::Unlimited).unwrap();
+        store
+            .append_outcome(&OutcomeRecord {
+                sample_id: row.id,
+                request_id: None,
+                accepted_event_id: None,
+                outcome: SampleOutcome::Accepted,
+                recorded_at: row.timestamp,
+            })
+            .unwrap();
+        if i % 2 == 0 {
+            ids.push(row.id);
+        }
     }
-    let filters=SampleFilters{characters:vec!["mita".into()],rating:RatingFilter::PositiveOnly,outcome:OutcomeFilter::Accepted,..Default::default()};
-    let page=store.list_page(&filters,20,20).unwrap();
-    assert_eq!(page.matched,23);
-    assert_eq!(page.rows.iter().map(|r|r.id).collect::<Vec<_>>(),ids[20..]);
-    let path=store.root().join("samples_202601.jsonl");
+    let filters = SampleFilters {
+        characters: vec!["mita".into()],
+        rating: RatingFilter::PositiveOnly,
+        outcome: OutcomeFilter::Accepted,
+        ..Default::default()
+    };
+    let page = store.list_page(&filters, 20, 20).unwrap();
+    assert_eq!(page.matched, 23);
+    assert_eq!(
+        page.rows.iter().map(|r| r.id).collect::<Vec<_>>(),
+        ids[20..]
+    );
+    let path = store.root().join("samples_202601.jsonl");
     use std::io::Write;
-    fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"malformed\n").unwrap();
-    let id=ids[21];
-    store.delete_sample(id,ClearConfirmation::confirmed()).unwrap();
-    assert!(matches!(store.delete_sample(id,ClearConfirmation::confirmed()),Err(FineTuneError::SampleNotFound(_))));
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(b"malformed\n")
+        .unwrap();
+    let id = ids[21];
+    store
+        .delete_sample(id, ClearConfirmation::confirmed())
+        .unwrap();
+    assert!(matches!(
+        store.delete_sample(id, ClearConfirmation::confirmed()),
+        Err(FineTuneError::SampleNotFound(_))
+    ));
     assert!(fs::read(&path).unwrap().ends_with(b"malformed\n"));
-    assert_eq!(store.stats().unwrap().total,44);
-    assert_eq!(store.stats().unwrap().accepted,44);
-    assert!(!fs::read_to_string(store.root().join("outcomes_202601.jsonl")).unwrap().contains(&id.to_string()));
-    let out=root.path().join("filtered.jsonl");
-    assert_eq!(store.export(&filters,ExportFormat::RawJsonl,&out).unwrap().written,22);
-    assert!(fs::read_to_string(out).unwrap().lines().all(|l|serde_json::from_str::<Value>(l).unwrap()["character_id"]=="mita"));
-    let duplicate=sample("2026-02-01T00:00:00Z","mita","model","duplicate");
-    append(&store,&duplicate,Retention::Unlimited).unwrap();append(&store,&duplicate,Retention::Unlimited).unwrap();
-    let duplicate_path=store.root().join("samples_202602.jsonl");let before=fs::read(&duplicate_path).unwrap();
-    assert!(store.delete_sample(duplicate.id,ClearConfirmation::confirmed()).is_err());assert_eq!(fs::read(duplicate_path).unwrap(),before);
+    assert_eq!(store.stats().unwrap().total, 44);
+    assert_eq!(store.stats().unwrap().accepted, 44);
+    assert!(
+        !fs::read_to_string(store.root().join("outcomes_202601.jsonl"))
+            .unwrap()
+            .contains(&id.to_string())
+    );
+    let out = root.path().join("filtered.jsonl");
+    assert_eq!(
+        store
+            .export(&filters, ExportFormat::RawJsonl, &out)
+            .unwrap()
+            .written,
+        22
+    );
+    assert!(
+        fs::read_to_string(out)
+            .unwrap()
+            .lines()
+            .all(|l| serde_json::from_str::<Value>(l).unwrap()["character_id"] == "mita")
+    );
+    let duplicate = sample("2026-02-01T00:00:00Z", "mita", "model", "duplicate");
+    append(&store, &duplicate, Retention::Unlimited).unwrap();
+    append(&store, &duplicate, Retention::Unlimited).unwrap();
+    let duplicate_path = store.root().join("samples_202602.jsonl");
+    let before = fs::read(&duplicate_path).unwrap();
+    assert!(
+        store
+            .delete_sample(duplicate.id, ClearConfirmation::confirmed())
+            .is_err()
+    );
+    assert_eq!(fs::read(duplicate_path).unwrap(), before);
 }
 
 #[test]

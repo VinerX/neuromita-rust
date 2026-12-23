@@ -3,7 +3,7 @@
 use super::*;
 use crate::game_link::UnityRetry;
 use crate::{
-    request::unity_service::Observation, presentation::speech_capture::SharedSpeechCapture,
+    presentation::speech_capture::SharedSpeechCapture, request::unity_service::Observation,
     timeline::selection::TimelineTurn,
 };
 use std::{
@@ -70,7 +70,8 @@ impl Access {
         if settings.closed
             || !settings.values.game_link.enabled
             || settings.values.game_link.ignore_requests
-            || (character == CharacterId::GameMaster && !settings.values.dialogue.game_master_enabled)
+            || (character == CharacterId::GameMaster
+                && !settings.values.dialogue.game_master_enabled)
         {
             return Err("Blocked by settings".into());
         }
@@ -78,7 +79,9 @@ impl Access {
             return Err("character is on desktop".into());
         }
         let timeline = api.timeline.lock().map_err(|_| "timeline poisoned")?;
-        let instance = timeline.for_game_scope(character, exact.as_ref()).map_err(|e| e.to_string())?;
+        let instance = timeline
+            .for_game_scope(character, exact.as_ref())
+            .map_err(|e| e.to_string())?;
         let timeline = instance.as_ref().map_or(&*timeline, |(_, scoped)| scoped);
         let turn = timeline
             .assert_gameplay_ready()
@@ -90,9 +93,9 @@ impl Access {
 
     fn current(&self, api: &GameLinkServices) -> bool {
         Self::capture(api, self.turn.character, self.exact.clone()).is_ok_and(|now| {
-            now.turn.selection == self.turn.selection &&
-            now.turn.owner == self.turn.owner &&
-            now.turn.context_epoch == self.turn.context_epoch
+            now.turn.selection == self.turn.selection
+                && now.turn.owner == self.turn.owner
+                && now.turn.context_epoch == self.turn.context_epoch
         })
     }
 }
@@ -288,7 +291,10 @@ impl Hub {
         ))?;
         let result = apply()?;
         if let Some(failure) = &state.retry
-            && peer.api.upgrade().is_none_or(|api| !failure.current(&state, &api))
+            && peer
+                .api
+                .upgrade()
+                .is_none_or(|api| !failure.current(&state, &api))
         {
             self.clear_retry(&mut state);
         }
@@ -349,7 +355,11 @@ impl Hub {
             .session;
         let mut receipt = cartridge_runtime::Receipt::capture(&mut wire)?;
         state.expire(config);
-        if state.retry.as_ref().is_some_and(|failure| !state.uids.contains_key(&failure.uid)) {
+        if state
+            .retry
+            .as_ref()
+            .is_some_and(|failure| !state.uids.contains_key(&failure.uid))
+        {
             self.clear_retry(&mut state);
         }
         let id = match &task {
@@ -380,15 +390,19 @@ impl Hub {
         // Unity promotes the pending context on the first frame. A retry key
         // on a Hardcore frame would cause Unity to reject the whole turn.
         let retry_key = match &task {
-            Submission::Actor(t) if t.kind == "answer" && t.is_player_reply() => route.data["req_id"].as_str(),
+            Submission::Actor(t) if t.kind == "answer" && t.is_player_reply() => {
+                route.data["req_id"].as_str()
+            }
             Submission::Cartridge(t) if t.player_insertion().is_some() => Some(t.request.as_str()),
             _ => None,
-        }.map(|id| format!("in:{}", id.trim()));
+        }
+        .map(|id| format!("in:{}", id.trim()));
         let (access, job, durable) = match task {
             Submission::Actor(task) => self.prepare_actor(api, session, task, &wire, route)?,
             Submission::Cartridge(turn) => {
                 let retained = turn.player_insertion().map(|_| turn.clone());
-                let (scope, generation) = state.cartridges.prepare(api, turn, &mut receipt, None)?;
+                let (scope, generation) =
+                    state.cartridges.prepare(api, turn, &mut receipt, None)?;
                 state.cartridge_attempt = retained.map(|turn| (id, turn));
                 (
                     Authority::Cartridge(scope),
@@ -397,20 +411,24 @@ impl Hub {
                 )
             }
         };
-        if !access.exact() && let Some(key) = retry_key {
+        if !access.exact()
+            && let Some(key) = retry_key
+        {
             route.data["unity_retry_message_id"] = json!(key);
         }
         let uid = match &job {
             Job::Request(handle) => handle.id().0,
             Job::Observe(..) | Job::Cartridge(_) => Uuid::new_v4(),
             Job::Recovered(frame) => {
-                let restored = frame["uid"].as_str().and_then(|s| Uuid::parse_str(s).ok())
+                let restored = frame["uid"]
+                    .as_str()
+                    .and_then(|s| Uuid::parse_str(s).ok())
                     .ok_or("Invalid stored Unity task identity")?;
                 if state.uids.contains_key(&restored) || state.requests.contains_key(&restored) {
                     return Err("Stored Unity task UID is already in use".into());
                 }
                 restored
-            },
+            }
         };
         let (latest, completed) = match &job {
             Job::Recovered(frame) => {
@@ -446,10 +464,15 @@ impl Hub {
             peer.send(frame);
         }
         if completed.is_none() {
-            tokio::spawn(
-                self.clone()
-                    .follow(api.clone(), job, route.clone(), id, uid, durable, lease.connection),
-            );
+            tokio::spawn(self.clone().follow(
+                api.clone(),
+                job,
+                route.clone(),
+                id,
+                uid,
+                durable,
+                lease.connection,
+            ));
         }
         Ok(())
     }
@@ -470,7 +493,9 @@ impl Hub {
         }
         let stats = if scope.is_none() && task.character != CharacterId::GameMaster {
             let timeline = api.timeline.lock().map_err(|_| "timeline poisoned")?;
-            timeline.assert_turn(access.turn).map_err(|e| e.to_string())?;
+            timeline
+                .assert_turn(access.turn)
+                .map_err(|e| e.to_string())?;
             let at = crate::timeline::ContextAnchor {
                 branch_id: access.turn.selection.branch_id.0,
                 through: access.turn.context_head,
@@ -507,19 +532,32 @@ impl Hub {
         Ok((Authority::Actor(access), job, durable))
     }
 
-    fn publish_opener(&self, api: &GameLinkServices, connection: Uuid, uid: Uuid, frame: Value) -> bool {
+    fn publish_opener(
+        &self,
+        api: &GameLinkServices,
+        connection: Uuid,
+        uid: Uuid,
+        frame: Value,
+    ) -> bool {
         let state = self.state();
-        let Some(entry) = state.lookup(connection, uid, api) else { return false };
+        let Some(entry) = state.lookup(connection, uid, api) else {
+            return false;
+        };
         if entry.completed.is_some() || entry.access.exact() {
             return false;
         }
-        let Some(peer) = state.owner(connection) else { return false };
+        let Some(peer) = state.owner(connection) else {
+            return false;
+        };
         peer.send(frame);
         !peer.stop.is_cancelled()
     }
 
     async fn send_opener(
-        &self, api: &GameLinkServices, connection: Uuid, handle: &RequestHandle,
+        &self,
+        api: &GameLinkServices,
+        connection: Uuid,
+        handle: &RequestHandle,
         opener: crate::request::ToolOpener,
     ) {
         let uid = handle.id().0;
@@ -536,7 +574,10 @@ impl Hub {
             let mut updates = handle.observe();
             let end = async {
                 while let Ok(Some(snapshot)) = updates.next().await {
-                    if !matches!(snapshot.state, RequestState::Processing(crate::request::ProcessingStage::GeneratingText)) {
+                    if !matches!(
+                        snapshot.state,
+                        RequestState::Processing(crate::request::ProcessingStage::GeneratingText)
+                    ) {
                         break;
                     }
                 }
@@ -549,7 +590,10 @@ impl Hub {
                 } => result,
             };
             if let Some(audio) = audio {
-                path = tokio::task::spawn_blocking(move || write_voice_file(&audio)).await.ok().and_then(Result::ok);
+                path = tokio::task::spawn_blocking(move || write_voice_file(&audio))
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
             }
         }
         if handle.snapshot().cancel_reason.is_some() {
@@ -630,7 +674,11 @@ impl Hub {
                 Some("Task is unavailable"),
             )
         };
-        if state.cartridge_attempt.as_ref().is_some_and(|(key, _)| *key == id) {
+        if state
+            .cartridge_attempt
+            .as_ref()
+            .is_some_and(|(key, _)| *key == id)
+        {
             if frame["status"] == "FAILED_ON_GENERATION" {
                 frame["body"]["data"]["cartridge_retry_available"] = json!(true);
             } else {
@@ -638,19 +686,27 @@ impl Hub {
             }
         }
         let entry = state.requests.get_mut(&id).expect("locked Unity entry");
-        let retry = if generation_failed && !entry.revoked
+        let retry = if generation_failed
+            && !entry.revoked
             && route.retry.is_some()
             && let Authority::Actor(access) = &entry.access
             && let Ok(timeline) = api.timeline.lock()
             && let Ok(at) = timeline.unity_retry_anchor(access.turn.character, RequestId(id))
         {
-            Some(retry::Failure { at, route, uid, restored_character: None })
+            Some(retry::Failure {
+                at,
+                route,
+                uid,
+                restored_character: None,
+            })
         } else {
             None
         };
         if durable {
             let mut stored = frame.clone();
-            if let Some(failure) = &retry && let Authority::Actor(access) = &entry.access {
+            if let Some(failure) = &retry
+                && let Authority::Actor(access) = &entry.access
+            {
                 stored["_retry_checkpoint"] = failure.checkpoint(access.turn);
             }
             if let Err(error) = finish_player_task(&api.timeline, RequestId(id), &stored) {
@@ -664,7 +720,11 @@ impl Hub {
         if retry.is_some() {
             state.retry = retry;
         }
-        if state.games.last().is_some_and(|peer| peer.session == session && !peer.stop.is_cancelled()) {
+        if state
+            .games
+            .last()
+            .is_some_and(|peer| peer.session == session && !peer.stop.is_cancelled())
+        {
             self.confirm_retry(&state, &api, session, uid);
             state.games.last().expect("locked game owner").send(frame);
         }
@@ -683,7 +743,13 @@ enum Completion {
 
 impl Completion {
     // The hub lock protects the final insertion check, history and UID publication.
-    fn publish(self, api: &GameLinkServices, access: &Authority, route: &TaskRoute, uid: Uuid) -> Value {
+    fn publish(
+        self,
+        api: &GameLinkServices,
+        access: &Authority,
+        route: &TaskRoute,
+        uid: Uuid,
+    ) -> Value {
         match self {
             Self::Frame(frame) => frame,
             Self::Cartridge(Err(cartridge_runtime::Failure::Generation)) => route.frame(
@@ -695,8 +761,12 @@ impl Completion {
             ),
             Self::Cartridge(outcome) => {
                 match outcome.ok().and_then(|reply| {
-                    let Authority::Cartridge(scope) = access else { return None; };
-                    reply.commit_with(|character, before, after| scope.persist(api, character, before, after))
+                    let Authority::Cartridge(scope) = access else {
+                        return None;
+                    };
+                    reply.commit_with(|character, before, after| {
+                        scope.persist(api, character, before, after)
+                    })
                 }) {
                     Some(mut result) => {
                         result["response_protocol_version"] =

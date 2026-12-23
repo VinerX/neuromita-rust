@@ -234,7 +234,12 @@ impl FineTuneStore {
         self.list_page(filters, 0, limit)
     }
 
-    pub fn list_page(&self, filters: &SampleFilters, offset: usize, limit: usize) -> Result<ListOutcome, FineTuneError> {
+    pub fn list_page(
+        &self,
+        filters: &SampleFilters,
+        offset: usize,
+        limit: usize,
+    ) -> Result<ListOutcome, FineTuneError> {
         let _guard = self.guard()?;
         let (outcomes, unreadable_outcomes) = self.load_outcomes_locked()?;
         let mut outcome = ListOutcome {
@@ -266,16 +271,23 @@ impl FineTuneStore {
 
     pub fn read_sample(&self, id: SampleId) -> Result<FineTuneSample, FineTuneError> {
         let _guard = self.guard()?;
-        self.find_sample_locked(id).map(|(_,sample)|sample)
+        self.find_sample_locked(id).map(|(_, sample)| sample)
     }
 
-    fn find_sample_locked(&self, id: SampleId) -> Result<(PathBuf,FineTuneSample), FineTuneError> {
+    fn find_sample_locked(&self, id: SampleId) -> Result<(PathBuf, FineTuneSample), FineTuneError> {
         let mut target = None;
         for path in self.sample_files()? {
             for_each_line(&path, |line| {
-                if let Parsed::Valid(sample) = parse_line::<FineTuneSample>(line) && sample.id == id {
-                    if target.is_some() { return Err(io_error(&path, io::Error::new(io::ErrorKind::InvalidData, "duplicate sample ID"))); }
-                    target = Some((path.clone(),sample));
+                if let Parsed::Valid(sample) = parse_line::<FineTuneSample>(line)
+                    && sample.id == id
+                {
+                    if target.is_some() {
+                        return Err(io_error(
+                            &path,
+                            io::Error::new(io::ErrorKind::InvalidData, "duplicate sample ID"),
+                        ));
+                    }
+                    target = Some((path.clone(), sample));
                 }
                 Ok(())
             })?;
@@ -283,11 +295,17 @@ impl FineTuneStore {
         target.ok_or(FineTuneError::SampleNotFound(id))
     }
 
-    pub fn delete_sample(&self, id: SampleId, _confirmation: ClearConfirmation) -> Result<(), FineTuneError> {
+    pub fn delete_sample(
+        &self,
+        id: SampleId,
+        _confirmation: ClearConfirmation,
+    ) -> Result<(), FineTuneError> {
         let _guard = self.guard()?;
-        let (path,_) = self.find_sample_locked(id)?;
+        let (path, _) = self.find_sample_locked(id)?;
         let removed = self.rewrite_dropping(&path, 1, |sample| sample.id == id)?;
-        if removed.removed_ids.is_empty() { return Err(FineTuneError::SampleNotFound(id)); }
+        if removed.removed_ids.is_empty() {
+            return Err(FineTuneError::SampleNotFound(id));
+        }
         self.invalidate_cache();
         self.prune_outcomes(&HashSet::from([id]))?;
         self.invalidate_cache();
@@ -381,15 +399,24 @@ impl FineTuneStore {
         use ring::digest::{Context, SHA256};
         let mut digest = Context::new(&SHA256);
         let mut buffer = [0u8; 64 * 1024];
-        for path in self.sample_files()?.into_iter().chain(self.outcome_files()?) {
-            let name = path.file_name().expect("managed filename").as_encoded_bytes();
+        for path in self
+            .sample_files()?
+            .into_iter()
+            .chain(self.outcome_files()?)
+        {
+            let name = path
+                .file_name()
+                .expect("managed filename")
+                .as_encoded_bytes();
             digest.update(&(name.len() as u64).to_le_bytes());
             digest.update(name);
             let mut file = File::open(&path).map_err(|e| io_error(&path, e))?;
             let mut content = Context::new(&SHA256);
             loop {
                 let size = file.read(&mut buffer).map_err(|e| io_error(&path, e))?;
-                if size == 0 { break; }
+                if size == 0 {
+                    break;
+                }
                 content.update(&buffer[..size]);
             }
             digest.update(content.finish().as_ref());
@@ -400,7 +427,11 @@ impl FineTuneStore {
         })
     }
 
-    pub fn clear_reviewed(&self, revision: &DatasetRevision, _confirmation: ClearConfirmation) -> Result<ClearOutcome, FineTuneError> {
+    pub fn clear_reviewed(
+        &self,
+        revision: &DatasetRevision,
+        _confirmation: ClearConfirmation,
+    ) -> Result<ClearOutcome, FineTuneError> {
         let _guard = self.guard()?;
         if revision.instance != self.instance || &self.revision_locked()? != revision {
             return Err(FineTuneError::DatasetChanged);

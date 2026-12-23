@@ -1,6 +1,6 @@
 //! Read-only inspection of a visible message projection. No database access.
-use neuromita::localization::i18n;
 use super::{settings_kit as sk, state::State, theme::*};
+use neuromita::localization::i18n;
 use neuromita::timeline::domain::ProjectedMessage;
 use rune::{El, ScrollSpec, col, row};
 use uuid::Uuid;
@@ -77,7 +77,10 @@ pub(super) fn detail(s: &State, branch: Uuid, m: &ProjectedMessage) -> El {
         .gap(6.0)
         .padding(10.0)
         .scroll(ScrollSpec::default())
-        .child(sk::hint(s.t(i18n("rune.history.visible-data", "Видимые данные Timeline · только чтение"))))
+        .child(sk::hint(s.t(i18n(
+            "rune.history.visible-data",
+            "Видимые данные Timeline · только чтение",
+        ))))
         .child(cell("branch_id", &branch.to_string()))
         .children(columns(m).into_iter().map(|(key, value)| cell(key, &value)))
         .child(cell("content", &m.content))

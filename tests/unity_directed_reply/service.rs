@@ -86,7 +86,9 @@ async fn start() -> (
     start_with(|_| {}).await
 }
 
-async fn start_with(configure: impl FnOnce(&mut ApplicationConfig)) -> (
+async fn start_with(
+    configure: impl FnOnce(&mut ApplicationConfig),
+) -> (
     ApplicationLifecycle,
     Socket,
     mpsc::UnboundedReceiver<Pending>,
@@ -122,19 +124,33 @@ async fn sandbox_stats_follow_accepted_state_and_replay_the_original_snapshot() 
     let mut frame = task("answer", "Kind");
     frame["data"] = json!({"message":"Hello","character_stats":{"attitude":1}});
     let mut first = None;
-    for (actor, before, after) in [("Kind",60.0,62.0), ("Kind",62.0,64.0), ("Crazy",60.0,62.0)] {
+    for (actor, before, after) in [
+        ("Kind", 60.0, 62.0),
+        ("Kind", 62.0, 64.0),
+        ("Crazy", 60.0, 62.0),
+    ] {
         frame["character"] = json!(actor);
         frame["req_id"] = json!(Uuid::new_v4());
         let pending = game.submit(&frame, "PENDING").await;
-        assert_eq!(pending["body"]["data"]["character_stats"]["attitude"], before);
+        assert_eq!(
+            pending["body"]["data"]["character_stats"]["attitude"],
+            before
+        );
         let Pending(_, reply) = next(&mut calls).await;
-        reply.send(serde_json::from_value(json!({
-            "attitude_change":2,"segments":[{"text":"Hello!"}]
-        })).unwrap()).unwrap();
+        reply
+            .send(
+                serde_json::from_value(json!({
+                    "attitude_change":2,"segments":[{"text":"Hello!"}]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
         let done = game.status("SUCCESS").await;
-        assert_eq!(done["body"]["data"]["character_stats"],
-            json!({"attitude":after,"boredom":10.0,"stress":5.0}));
-        first.get_or_insert((frame.clone(),done));
+        assert_eq!(
+            done["body"]["data"]["character_stats"],
+            json!({"attitude":after,"boredom":10.0,"stress":5.0})
+        );
+        first.get_or_insert((frame.clone(), done));
     }
     let (original, response) = first.unwrap();
     assert_eq!(game.submit(&original, "SUCCESS").await, response);
@@ -260,7 +276,8 @@ async fn game_master_observe_is_private_and_returns_only_control_intents() {
     let _lock = TEST_LOCK.lock().await;
     let (app, mut game, mut calls) = start().await;
     game.hello().await;
-    game.submit(&task("game_master_observe", "GameMaster"), "ABORTED").await;
+    game.submit(&task("game_master_observe", "GameMaster"), "ABORTED")
+        .await;
     assert!(calls.try_recv().is_err());
     SettingsApi::edit::<DialogueSettings>(|s| s.game_master_enabled = true).unwrap();
     app.publish_conversation_message(
@@ -368,17 +385,24 @@ async fn scene_directives_follow_current_turn_order_without_a_persistent_rule_en
         }
         game.submit(&frame, "PENDING").await;
         let Pending(input, reply) = next(&mut calls).await;
-        assert_eq!(input.runtime_context.as_ref().unwrap().scene.as_deref(), scene);
+        assert_eq!(
+            input.runtime_context.as_ref().unwrap().scene.as_deref(),
+            scene
+        );
         let wire = local_gemini_payload(input).await;
         let system = wire["systemInstruction"].to_string();
         assert!(!wire.to_string().contains("ForgedMarker"));
         if scene == Some("kitchen") {
-            assert!(system.find("OpenDoorMarker").unwrap() < system.find("CloseDoorMarker").unwrap());
+            assert!(
+                system.find("OpenDoorMarker").unwrap() < system.find("CloseDoorMarker").unwrap()
+            );
             assert!(!system.contains("OPENDOORMARKER"));
         } else {
             assert!(!system.contains("OpenDoorMarker") && !system.contains("CloseDoorMarker"));
         }
-        reply.send(StructuredResponse::spoken("Understood")).unwrap();
+        reply
+            .send(StructuredResponse::spoken("Understood"))
+            .unwrap();
         game.status("SUCCESS").await;
     }
     assert!(calls.try_recv().is_err());
@@ -403,7 +427,10 @@ async fn owner_settings_and_selection_gate_both_service_tasks_and_replay() {
     foreign
         .send(&json!({"action":"hello","client_role":"observer"}))
         .await;
-    assert_eq!(foreign.receive("hello_ack").await["owns_player_input"], false);
+    assert_eq!(
+        foreign.receive("hello_ack").await["owns_player_input"],
+        false
+    );
     for frame in [&flush, &observe] {
         foreign.submit(frame, "ABORTED").await;
         let mut stamped = frame.clone();

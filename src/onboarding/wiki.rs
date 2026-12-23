@@ -114,43 +114,79 @@ static BUNDLED: [WikiArticle; 6] = [
         id: "index.md",
         title_ru: "Главная",
         title_en: "Home",
-        markdown_ru: LazyLock::new(|| WikiDocument::parse(include_str!("../../docs/wiki/ru/index.md"))),
-        markdown_en: LazyLock::new(|| WikiDocument::parse(include_str!("../../docs/wiki/en/index.md"))),
+        markdown_ru: LazyLock::new(|| {
+            WikiDocument::parse(include_str!("../../docs/wiki/ru/index.md"))
+        }),
+        markdown_en: LazyLock::new(|| {
+            WikiDocument::parse(include_str!("../../docs/wiki/en/index.md"))
+        }),
     },
     WikiArticle {
         id: "getting-started.md",
         title_ru: "Быстрый старт",
         title_en: "Getting started",
-        markdown_ru: LazyLock::new(|| WikiDocument::parse(include_str!("../../docs/wiki/ru/getting-started.md"))),
-        markdown_en: LazyLock::new(|| WikiDocument::parse(include_str!("../../docs/wiki/en/getting-started.md"))),
+        markdown_ru: LazyLock::new(|| {
+            WikiDocument::parse(include_str!("../../docs/wiki/ru/getting-started.md"))
+        }),
+        markdown_en: LazyLock::new(|| {
+            WikiDocument::parse(include_str!("../../docs/wiki/en/getting-started.md"))
+        }),
     },
     WikiArticle {
         id: "chat-and-characters.md",
         title_ru: "Чат и персонажи",
         title_en: "Chat & characters",
-        markdown_ru: LazyLock::new(|| WikiDocument::parse(include_str!("../../docs/wiki/ru/chat-and-characters.md"))),
-        markdown_en: LazyLock::new(|| WikiDocument::parse(include_str!("../../docs/wiki/en/chat-and-characters.md"))),
+        markdown_ru: LazyLock::new(|| {
+            WikiDocument::parse(include_str!("../../docs/wiki/ru/chat-and-characters.md"))
+        }),
+        markdown_en: LazyLock::new(|| {
+            WikiDocument::parse(include_str!("../../docs/wiki/en/chat-and-characters.md"))
+        }),
     },
     WikiArticle {
         id: "voice-microphone-camera-and-screen.md",
         title_ru: "Голос, микрофон и экран",
         title_en: "Voice, microphone & screen",
-        markdown_ru: LazyLock::new(|| WikiDocument::parse(include_str!("../../docs/wiki/ru/voice-microphone-camera-and-screen.md"))),
-        markdown_en: LazyLock::new(|| WikiDocument::parse(include_str!("../../docs/wiki/en/voice-microphone-camera-and-screen.md"))),
+        markdown_ru: LazyLock::new(|| {
+            WikiDocument::parse(include_str!(
+                "../../docs/wiki/ru/voice-microphone-camera-and-screen.md"
+            ))
+        }),
+        markdown_en: LazyLock::new(|| {
+            WikiDocument::parse(include_str!(
+                "../../docs/wiki/en/voice-microphone-camera-and-screen.md"
+            ))
+        }),
     },
     WikiArticle {
         id: "memory-data-ai-hub-and-debugging.md",
         title_ru: "Память и AI Hub",
         title_en: "Memory & AI Hub",
-        markdown_ru: LazyLock::new(|| WikiDocument::parse(include_str!("../../docs/wiki/ru/memory-data-ai-hub-and-debugging.md"))),
-        markdown_en: LazyLock::new(|| WikiDocument::parse(include_str!("../../docs/wiki/en/memory-data-ai-hub-and-debugging.md"))),
+        markdown_ru: LazyLock::new(|| {
+            WikiDocument::parse(include_str!(
+                "../../docs/wiki/ru/memory-data-ai-hub-and-debugging.md"
+            ))
+        }),
+        markdown_en: LazyLock::new(|| {
+            WikiDocument::parse(include_str!(
+                "../../docs/wiki/en/memory-data-ai-hub-and-debugging.md"
+            ))
+        }),
     },
     WikiArticle {
         id: "home-news-updates-and-launch.md",
         title_ru: "Главная и обновления",
         title_en: "Home & updates",
-        markdown_ru: LazyLock::new(|| WikiDocument::parse(include_str!("../../docs/wiki/ru/home-news-updates-and-launch.md"))),
-        markdown_en: LazyLock::new(|| WikiDocument::parse(include_str!("../../docs/wiki/en/home-news-updates-and-launch.md"))),
+        markdown_ru: LazyLock::new(|| {
+            WikiDocument::parse(include_str!(
+                "../../docs/wiki/ru/home-news-updates-and-launch.md"
+            ))
+        }),
+        markdown_en: LazyLock::new(|| {
+            WikiDocument::parse(include_str!(
+                "../../docs/wiki/en/home-news-updates-and-launch.md"
+            ))
+        }),
     },
 ];
 

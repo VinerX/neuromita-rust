@@ -310,8 +310,14 @@ async fn static_apis_restart_without_crossing_application_lifetimes() {
         RequestState::Cancelled
     ));
     assert!(old_chat.snapshot().closed);
-    assert!(matches!(old_audio.devices().await, Err(neuromita::audio::device::DeviceError::Stopped(_))));
-    assert!(matches!(old_audio.start_test("unused", "unused").await, Err(neuromita::audio::device::DeviceError::Stopped(_))));
+    assert!(matches!(
+        old_audio.devices().await,
+        Err(neuromita::audio::device::DeviceError::Stopped(_))
+    ));
+    assert!(matches!(
+        old_audio.start_test("unused", "unused").await,
+        Err(neuromita::audio::device::DeviceError::Stopped(_))
+    ));
     assert!(!old_audio.observe_test().borrow().running);
     assert!(
         old_chat
@@ -378,7 +384,10 @@ async fn static_apis_restart_without_crossing_application_lifetimes() {
             .is_err()
     );
     assert!(old_chat.cancel(active.id()).is_err());
-    assert!(matches!(old_audio.start_test("unused", "unused").await, Err(neuromita::audio::device::DeviceError::Stopped(_))));
+    assert!(matches!(
+        old_audio.start_test("unused", "unused").await,
+        Err(neuromita::audio::device::DeviceError::Stopped(_))
+    ));
     assert!(matches!(
         old_volume.set(Volume::new(99).unwrap()),
         Err(SettingsError::Stopped)

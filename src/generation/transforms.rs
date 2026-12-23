@@ -36,8 +36,11 @@ pub enum MessageTransformKind {
 
 impl MessageTransformKind {
     pub const EDITOR: [Self; 5] = [
-        Self::NormalizeSystemMessages, Self::MergeSystemMessages, Self::EnsureLastMessageUser,
-        Self::SystemToUserPrefix, Self::EnsureAlternatingRoles,
+        Self::NormalizeSystemMessages,
+        Self::MergeSystemMessages,
+        Self::EnsureLastMessageUser,
+        Self::SystemToUserPrefix,
+        Self::EnsureAlternatingRoles,
     ];
 
     pub fn id(self) -> &'static str {
@@ -54,13 +57,23 @@ impl MessageTransformKind {
 
     pub fn instantiate(self) -> MessageTransform {
         match self {
-            Self::NormalizeSystemMessages => MessageTransform::NormalizeSystemMessages { tag: "[SYSTEM INFO]".into() },
+            Self::NormalizeSystemMessages => MessageTransform::NormalizeSystemMessages {
+                tag: "[SYSTEM INFO]".into(),
+            },
             Self::MergeSystemMessages => MessageTransform::MergeSystemMessages,
             Self::EnsureAlternatingRoles => MessageTransform::EnsureAlternatingRoles,
-            Self::EnsureLastMessageUser => MessageTransform::EnsureLastMessageUser { fallback_user_text: ".".into() },
-            Self::SystemToUserPrefix => MessageTransform::SystemToUserPrefix { tag: "[SYSTEM CONTEXT]".into() },
-            Self::SystemMessagesToUser => MessageTransform::SystemMessagesToUser { tag: "[SYSTEM INFO]".into() },
-            Self::TrailingSystemToUserPrefix => MessageTransform::TrailingSystemToUserPrefix { tag: "[SYSTEM INFO]".into() },
+            Self::EnsureLastMessageUser => MessageTransform::EnsureLastMessageUser {
+                fallback_user_text: ".".into(),
+            },
+            Self::SystemToUserPrefix => MessageTransform::SystemToUserPrefix {
+                tag: "[SYSTEM CONTEXT]".into(),
+            },
+            Self::SystemMessagesToUser => MessageTransform::SystemMessagesToUser {
+                tag: "[SYSTEM INFO]".into(),
+            },
+            Self::TrailingSystemToUserPrefix => MessageTransform::TrailingSystemToUserPrefix {
+                tag: "[SYSTEM INFO]".into(),
+            },
         }
     }
 }
@@ -74,7 +87,9 @@ impl MessageTransform {
             Self::EnsureLastMessageUser { .. } => MessageTransformKind::EnsureLastMessageUser,
             Self::SystemToUserPrefix { .. } => MessageTransformKind::SystemToUserPrefix,
             Self::SystemMessagesToUser { .. } => MessageTransformKind::SystemMessagesToUser,
-            Self::TrailingSystemToUserPrefix { .. } => MessageTransformKind::TrailingSystemToUserPrefix,
+            Self::TrailingSystemToUserPrefix { .. } => {
+                MessageTransformKind::TrailingSystemToUserPrefix
+            }
         }
     }
 }

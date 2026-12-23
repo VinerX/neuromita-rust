@@ -48,18 +48,25 @@ async fn explicit_prompt_set_requires_a_catalog_before_provider_invocation() {
     let settings = &app.presenter().settings.characters;
     let before = settings.profile(CharacterId::Crazy).unwrap();
     assert!(matches!(
-        settings.for_character(CharacterId::Crazy).prompt_set.set(Some("Default".into())),
+        settings
+            .for_character(CharacterId::Crazy)
+            .prompt_set
+            .set(Some("Default".into())),
         Err(SettingsError::Validation(_))
     ));
     assert_eq!(settings.profile(CharacterId::Crazy).unwrap(), before);
     let mut invalid = before.settings().clone();
     invalid.prompt_set = Some("Default".into());
-    assert!(matches!(settings.save_profile(&before, invalid.clone()), Err(SettingsError::Validation(_))));
+    assert!(matches!(
+        settings.save_profile(&before, invalid.clone()),
+        Err(SettingsError::Validation(_))
+    ));
     assert_eq!(settings.profile(CharacterId::Crazy).unwrap(), before);
 
     // A low-level or persisted configuration can still refer to a missing catalog.
     // Admission must independently reject it, not fall back to built-in prompts.
-    neuromita::api::PresetApi::save_profile(CharacterId::Crazy, before.revision(), invalid).unwrap();
+    neuromita::api::PresetApi::save_profile(CharacterId::Crazy, before.revision(), invalid)
+        .unwrap();
     let result = app
         .presenter()
         .conversation
@@ -135,7 +142,12 @@ async fn factory_preset_is_saved_selected_generated_and_reloaded_through_present
         )
         .unwrap();
     app.presenter().presets.update(id, record).unwrap();
-    app.presenter().settings.presets.active.set(Some(id)).unwrap();
+    app.presenter()
+        .settings
+        .presets
+        .active
+        .set(Some(id))
+        .unwrap();
     let request = app
         .presenter()
         .conversation
@@ -184,7 +196,10 @@ async fn every_builtin_character_has_an_owner_and_independent_context() {
     ))
     .await
     .unwrap();
-    assert_eq!(app.presenter().conversation.characters().len(), CharacterId::ALL.len());
+    assert_eq!(
+        app.presenter().conversation.characters().len(),
+        CharacterId::ALL.len()
+    );
     for id in CharacterId::ALL {
         let view = app
             .character(id)
@@ -654,10 +669,13 @@ async fn conversation_retry_reuses_input_event_and_rejects_duplicate_or_stale_at
         ))
     ));
     let call = server.next().await;
-    assert_eq!(user_texts(&call.body), [
-        "Retry me",
-        "Текущая задача — ответить на исходное сообщение с учётом известного контекста.",
-    ]);
+    assert_eq!(
+        user_texts(&call.body),
+        [
+            "Retry me",
+            "Текущая задача — ответить на исходное сообщение с учётом известного контекста.",
+        ]
+    );
     call.respond.send(Reply::Text("Recovered reply")).unwrap();
     assert!(matches!(
         finished(&retry).await.state,
@@ -1041,7 +1059,9 @@ async fn presenter_to_provider_observation_cancellation_and_commit() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|part| part["text"].as_str().is_some_and(|text| text.contains("Безумная Мита")))
+            .any(|part| part["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("Безумная Мита")))
     );
 
     let queued = presenter
@@ -1287,7 +1307,10 @@ async fn accepted_structured_segments_keep_emotions_and_order_in_canonical_timel
         context.view.messages().last().unwrap().content,
         "Hello How are you?"
     );
-    assert_eq!(context.view.messages().last().unwrap().event_id, accepted.event_id);
+    assert_eq!(
+        context.view.messages().last().unwrap().event_id,
+        accepted.event_id
+    );
 
     let second = app
         .presenter()
@@ -1716,13 +1739,26 @@ async fn model_memory_settings_capture_policy_through_live_generation() {
         .reply(CharacterId::Crazy, "Remember tea".into())
         .unwrap();
     let incoming = server.next().await;
-    assert!(!incoming.body["tools"][0]["functionDeclarations"].as_array().unwrap().is_empty());
-    assert!(incoming.body["generationConfig"].get("responseSchema").is_none());
+    assert!(
+        !incoming.body["tools"][0]["functionDeclarations"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        incoming.body["generationConfig"]
+            .get("responseSchema")
+            .is_none()
+    );
     let schemas: Vec<Value> = incoming.body["systemInstruction"]["parts"]
         .as_array()
         .unwrap()
         .iter()
-        .filter_map(|part| part["text"].as_str()?.strip_prefix("Return only JSON conforming to this response schema:\n"))
+        .filter_map(|part| {
+            part["text"]
+                .as_str()?
+                .strip_prefix("Return only JSON conforming to this response schema:\n")
+        })
         .map(|schema| serde_json::from_str(schema).unwrap())
         .collect();
     assert_eq!(schemas.len(), 1);
@@ -1762,12 +1798,21 @@ async fn model_memory_settings_capture_policy_through_live_generation() {
         .as_array()
         .unwrap()
         .iter()
-        .map(|item| (item["role"].as_str().unwrap(), item["parts"][0]["text"].as_str().unwrap()))
+        .map(|item| {
+            (
+                item["role"].as_str().unwrap(),
+                item["parts"][0]["text"].as_str().unwrap(),
+            )
+        })
         .collect();
     assert_eq!(conversation.len(), 5);
     assert_eq!(
         &conversation[..3],
-        &[("user", "Remember tea"), ("model", "saved"), ("user", "Again")]
+        &[
+            ("user", "Remember tea"),
+            ("model", "saved"),
+            ("user", "Again")
+        ]
     );
     let [("model", memory), ("user", instruction)] = &conversation[3..] else {
         panic!("expected memory and a final reply instruction after the dialogue");
@@ -3136,11 +3181,13 @@ async fn secret_reveal_is_character_scoped_and_committed_only_with_a_valid_reply
         preset(&server.endpoint),
         ResponseGenerator::new([
             Arc::new(GeminiProvider::new().unwrap()) as Arc<dyn GenerationProvider>
-        ]).unwrap(),
+        ])
+        .unwrap(),
         limits(),
         "127.0.0.1:0".parse().unwrap(),
-    ).with_prompt_catalog(PromptCatalog::new(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Prompts")
+    )
+    .with_prompt_catalog(PromptCatalog::new(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Prompts"),
     ));
     let app = ApplicationLifecycle::start(config).await.unwrap();
     let no = r#"{"segments":[{"text":"Wait."}],"secret_exposed":false}"#;
@@ -3156,26 +3203,70 @@ async fn secret_reveal_is_character_scoped_and_committed_only_with_a_valid_reply
         (CharacterId::Ghost, yes, true, true, true),
         (CharacterId::Creepy, yes, true, true, true),
     ] {
-        let handle = app.presenter().conversation.reply(actor, "Hello".into()).unwrap();
+        let handle = app
+            .presenter()
+            .conversation
+            .reply(actor, "Hello".into())
+            .unwrap();
         let incoming = server.next().await;
         let system = &incoming.body["systemInstruction"]["parts"];
-        let schema = system.as_array().unwrap().iter().find_map(|part| {
-            let raw = part["text"].as_str()?.strip_prefix("Return only JSON conforming to this response schema:\n")?;
-            Some(serde_json::from_str::<Value>(raw).unwrap())
-        }).unwrap_or_else(|| incoming.body["generationConfig"]["responseSchema"].clone());
+        let schema = system
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|part| {
+                let raw = part["text"]
+                    .as_str()?
+                    .strip_prefix("Return only JSON conforming to this response schema:\n")?;
+                Some(serde_json::from_str::<Value>(raw).unwrap())
+            })
+            .unwrap_or_else(|| incoming.body["generationConfig"]["responseSchema"].clone());
         assert!(schema["properties"]["segments"].is_object());
-        assert_eq!(schema["properties"]["secret_exposed"].is_object(), pending, "{actor}");
-        assert_eq!(schema["required"].as_array().unwrap().iter().any(|k| k == "secret_exposed"), pending);
+        assert_eq!(
+            schema["properties"]["secret_exposed"].is_object(),
+            pending,
+            "{actor}"
+        );
+        assert_eq!(
+            schema["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|k| k == "secret_exposed"),
+            pending
+        );
         if actor == CharacterId::Crazy {
             let text = system.to_string();
-            assert_eq!(text.contains("теперь ты раскрываешь свою истинную сущность"), !pending);
-            assert_eq!(text.contains("Следующие фразы — твой первый шаг"), !pending && answer == yes);
+            assert_eq!(
+                text.contains("теперь ты раскрываешь свою истинную сущность"),
+                !pending
+            );
+            assert_eq!(
+                text.contains("Следующие фразы — твой первый шаг"),
+                !pending && answer == yes
+            );
         }
         incoming.respond.send(Reply::Structured(answer)).unwrap();
         let state = &finished(&handle).await.state;
-        assert_eq!(matches!(state, RequestState::Finished(RequestOutcome::Success(_))), accepted, "{actor} {state:?}");
-        let variables = app.character(actor).unwrap().debug_variables().await.unwrap();
-        assert_eq!(variables.get("secretExposed").and_then(Value::as_bool).unwrap_or_default(), revealed, "{actor}");
+        assert_eq!(
+            matches!(state, RequestState::Finished(RequestOutcome::Success(_))),
+            accepted,
+            "{actor} {state:?}"
+        );
+        let variables = app
+            .character(actor)
+            .unwrap()
+            .debug_variables()
+            .await
+            .unwrap();
+        assert_eq!(
+            variables
+                .get("secretExposed")
+                .and_then(Value::as_bool)
+                .unwrap_or_default(),
+            revealed,
+            "{actor}"
+        );
     }
     app.shutdown().await.unwrap();
     server.shutdown().await;
@@ -3379,9 +3470,7 @@ async fn selected_prompt_post_dsl_persists_only_accepted_changes() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn queued_prompt_snapshot_survives_hot_reload_and_freezes_post_dsl() {
-    use neuromita::{
-        prompts::PromptCatalog,
-    };
+    use neuromita::prompts::PromptCatalog;
     let _serial = CORE_TEST_MUTEX.lock().await;
     let mut server = GeminiServer::start().await;
     let root = std::env::temp_dir().join(format!("neuromita-snapshot-{}", Uuid::new_v4()));
@@ -3442,7 +3531,13 @@ async fn queued_prompt_snapshot_survives_hot_reload_and_freezes_post_dsl() {
     std::fs::write(set.join("Main/identity.txt"), "Changed [{player_name}]").unwrap();
     std::fs::write(set.join("PostScripts/main_rules.postscript"),
         "RULE rewrite\n MATCH TEXT \"hello\"\n ACTIONS\n REPLACE_MATCH WITH \"fresh\"\n END_ACTIONS\nEND_RULE").unwrap();
-    app.presenter().settings.characters.for_character(CharacterId::Crazy).prompt_set.set(Some("Alternative".into())).unwrap();
+    app.presenter()
+        .settings
+        .characters
+        .for_character(CharacterId::Crazy)
+        .prompt_set
+        .set(Some("Alternative".into()))
+        .unwrap();
     first_call.respond.send(Reply::Text("hello")).unwrap();
     assert!(matches!(
         finished(&first).await.state,
@@ -3471,7 +3566,13 @@ async fn queued_prompt_snapshot_survives_hot_reload_and_freezes_post_dsl() {
         finished(&next).await.state,
         RequestState::Finished(RequestOutcome::Success(_))
     ));
-    app.presenter().settings.characters.for_character(CharacterId::Crazy).prompt_set.set(Some("Default".into())).unwrap();
+    app.presenter()
+        .settings
+        .characters
+        .for_character(CharacterId::Crazy)
+        .prompt_set
+        .set(Some("Default".into()))
+        .unwrap();
     let changed = app
         .presenter()
         .conversation
@@ -3567,7 +3668,13 @@ async fn preset_is_frozen_at_admission_and_missing_preset_is_rejected_before_que
         .unwrap();
 
     neuromita::api::PresetApi::select_active(None, Some(PresetId(1))).unwrap();
-    app.presenter().settings.characters.for_character(CharacterId::Crazy).react.set(PresetSelection::Specific(PresetId(0))).unwrap();
+    app.presenter()
+        .settings
+        .characters
+        .for_character(CharacterId::Crazy)
+        .react
+        .set(PresetSelection::Specific(PresetId(0)))
+        .unwrap();
 
     first_call.respond.send(Reply::Text("first reply")).unwrap();
     assert!(matches!(
@@ -3606,8 +3713,19 @@ async fn preset_is_frozen_at_admission_and_missing_preset_is_rejected_before_que
     ));
 
     let before = SettingsApi::snapshot_all().unwrap();
-    assert!(app.presenter().settings.characters.for_character(CharacterId::Crazy).reply.set(PresetSelection::Specific(PresetId(999))).is_err());
-    assert_eq!(SettingsApi::snapshot_all().unwrap().revision, before.revision);
+    assert!(
+        app.presenter()
+            .settings
+            .characters
+            .for_character(CharacterId::Crazy)
+            .reply
+            .set(PresetSelection::Specific(PresetId(999)))
+            .is_err()
+    );
+    assert_eq!(
+        SettingsApi::snapshot_all().unwrap().revision,
+        before.revision
+    );
     assert!(server.calls.try_recv().is_err());
 
     app.shutdown().await.unwrap();
@@ -3831,7 +3949,8 @@ async fn preset_api_exposes_separate_catalog_crud_without_touching_settings() {
     .unwrap();
 
     let settings_before = SettingsApi::snapshot_all().unwrap();
-    let make = |model: &str| PresetRecord { resilience: Default::default(),
+    let make = |model: &str| PresetRecord {
+        resilience: Default::default(),
         name: model.into(),
         definition: PresetDefinition::Gemini(GeminiPresetDefinition {
             options: Default::default(),
@@ -3872,7 +3991,8 @@ async fn persistent_bootstrap_and_preset_presenter_survive_restart() {
     let _serial = CORE_TEST_MUTEX.lock().await;
     let mut server = GeminiServer::start().await;
     let directory = std::env::temp_dir().join(format!("neuromita-catalog-{}", Uuid::new_v4()));
-    let record = |model: &str| PresetRecord { resilience: Default::default(),
+    let record = |model: &str| PresetRecord {
+        resilience: Default::default(),
         name: model.to_owned(),
         definition: PresetDefinition::Gemini(GeminiPresetDefinition {
             options: Default::default(),
@@ -3934,7 +4054,12 @@ async fn persistent_bootstrap_and_preset_presenter_survive_restart() {
         .reply
         .set(PresetSelection::Specific(id))
         .unwrap();
-    app.presenter().settings.presets.active.set(Some(id)).unwrap();
+    app.presenter()
+        .settings
+        .presets
+        .active
+        .set(Some(id))
+        .unwrap();
     app.shutdown().await.unwrap();
 
     assert!(directory.join("settings.json").exists());
@@ -4009,15 +4134,13 @@ async fn unconfigured_core_administers_settings_and_reloads_without_fallback() {
         .await
         .unwrap();
     assert!(view.messages.is_empty());
-    assert!(matches!(
-        view.model,
-        Err(PresetCatalogError::NoSelection)
-    ));
+    assert!(matches!(view.model, Err(PresetCatalogError::NoSelection)));
     assert!(app.presenter().presets.require(PresetId(0)).is_err());
     let id = app
         .presenter()
         .presets
-        .create(PresetRecord { resilience: Default::default(),
+        .create(PresetRecord {
+            resilience: Default::default(),
             name: "Explicit".into(),
             definition: PresetDefinition::Gemini(GeminiPresetDefinition {
                 options: Default::default(),
@@ -4032,7 +4155,12 @@ async fn unconfigured_core_administers_settings_and_reloads_without_fallback() {
         })
         .unwrap();
     app.presenter().presets.require(id).unwrap();
-    app.presenter().settings.presets.active.set(Some(id)).unwrap();
+    app.presenter()
+        .settings
+        .presets
+        .active
+        .set(Some(id))
+        .unwrap();
     app.presenter()
         .settings
         .characters
@@ -4078,12 +4206,26 @@ async fn unconfigured_core_administers_settings_and_reloads_without_fallback() {
         PresetSelection::Specific(id)
     );
     let (draft, _) = app.presenter().presets.create_unconfigured().unwrap();
-    assert!(app.presenter().settings.presets.active.set(Some(draft)).is_err());
+    assert!(
+        app.presenter()
+            .settings
+            .presets
+            .active
+            .set(Some(draft))
+            .is_err()
+    );
     app.presenter().presets.delete(draft).unwrap();
     assert!(app.presenter().presets.delete(id).is_err());
     assert_eq!(app.presenter().settings.presets.active.get(), Some(id));
-    assert!(matches!(app.presenter().conversation.snapshot(CharacterId::Crazy).await.unwrap().model,
-        Err(PresetCatalogError::MissingCredential(_))));
+    assert!(matches!(
+        app.presenter()
+            .conversation
+            .snapshot(CharacterId::Crazy)
+            .await
+            .unwrap()
+            .model,
+        Err(PresetCatalogError::MissingCredential(_))
+    ));
     app.shutdown().await.unwrap();
     std::fs::remove_dir_all(directory).unwrap();
 }
@@ -4277,10 +4419,17 @@ async fn conversation_history_page_is_bounded_observer_scoped_and_rejects_stale_
         .await
         .unwrap();
     let active = api.selection.snapshot();
-    let settings_history = api.conversation.character_history_page(CharacterId::Kind, None, 0).await.unwrap();
+    let settings_history = api
+        .conversation
+        .character_history_page(CharacterId::Kind, None, 0)
+        .await
+        .unwrap();
     assert_eq!(settings_history.character, CharacterId::Kind);
     assert_eq!(settings_history.total, 1);
-    assert_eq!(settings_history.messages[0].content, "private-not-for-crazy");
+    assert_eq!(
+        settings_history.messages[0].content,
+        "private-not-for-crazy"
+    );
     assert_eq!(api.selection.snapshot(), active);
     let snapshot = api.conversation.snapshot(CharacterId::Crazy).await.unwrap();
     assert_eq!(snapshot.messages.len(), 205);
@@ -4312,11 +4461,18 @@ async fn conversation_history_page_is_bounded_observer_scoped_and_rejects_stale_
         .unwrap();
     assert_eq!(tail.messages.len(), 200);
     assert_eq!(tail.messages[0].content, "history-5");
-    let fence=neuromita::request::TimelineFence {at:snapshot.at,selection:snapshot.selection};
-    let export=api.conversation.export_visible_history(CharacterId::Crazy,fence).await.unwrap();
-    let json:serde_json::Value=serde_json::from_slice(&export).unwrap();
-    assert_eq!(json["format"],"neuromita-visible-history-text");
-    assert_eq!(json["messages"].as_array().unwrap().len(),205);
+    let fence = neuromita::request::TimelineFence {
+        at: snapshot.at,
+        selection: snapshot.selection,
+    };
+    let export = api
+        .conversation
+        .export_visible_history(CharacterId::Crazy, fence)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&export).unwrap();
+    assert_eq!(json["format"], "neuromita-visible-history-text");
+    assert_eq!(json["messages"].as_array().unwrap().len(), 205);
     assert!(!String::from_utf8_lossy(&export).contains("private-not-for-crazy"));
     let target = older.messages[0].event_id;
     let preview = api
@@ -4331,13 +4487,31 @@ async fn conversation_history_page_is_bounded_observer_scoped_and_rejects_stale_
     api.conversation.apply_change(preview).unwrap();
     assert!(matches!(
         api.conversation
-            .character_history_page(CharacterId::Crazy, Some((snapshot.at, snapshot.selection)), 200)
+            .character_history_page(
+                CharacterId::Crazy,
+                Some((snapshot.at, snapshot.selection)),
+                200
+            )
             .await,
         Err(ConversationError::StalePreview)
     ));
-    assert!(matches!(api.conversation.export_visible_history(CharacterId::Crazy,fence).await,Err(ConversationError::StalePreview)));
-    assert!(matches!(api.conversation.preview_history_change(CharacterId::Crazy,fence,neuromita::presentation::ConversationChange::ClearMessages).await,Err(ConversationError::StalePreview)));
-    assert_eq!(api.selection.snapshot(),active);
+    assert!(matches!(
+        api.conversation
+            .export_visible_history(CharacterId::Crazy, fence)
+            .await,
+        Err(ConversationError::StalePreview)
+    ));
+    assert!(matches!(
+        api.conversation
+            .preview_history_change(
+                CharacterId::Crazy,
+                fence,
+                neuromita::presentation::ConversationChange::ClearMessages
+            )
+            .await,
+        Err(ConversationError::StalePreview)
+    ));
+    assert_eq!(api.selection.snapshot(), active);
     let current = api.conversation.snapshot(CharacterId::Crazy).await.unwrap();
     let after_hide = api
         .conversation

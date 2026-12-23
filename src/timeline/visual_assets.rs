@@ -3,7 +3,10 @@ use std::io::Read;
 
 use thiserror::Error;
 
-use crate::vision::{self, ImageInput, Perspective, Trigger, VisualProvenance, VisualSource, VisualValidationError, MAX_FILE_BYTES};
+use crate::vision::{
+    self, ImageInput, MAX_FILE_BYTES, Perspective, Trigger, VisualProvenance, VisualSource,
+    VisualValidationError,
+};
 
 use super::storage::assets::{TimelineAssetError, TimelineAssetRef, TimelineAssetStore};
 

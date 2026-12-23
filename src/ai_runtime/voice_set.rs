@@ -374,7 +374,9 @@ impl VoiceSet {
     pub fn open(root: &Path, reference: &VoiceSetReference) -> Result<Self, VoiceSetError> {
         let set = Self::open_manifest(root, reference)?;
         let files = set.manifest.files();
-        if files.is_empty() { return Err(VoiceSetError::Invalid("empty VoiceSet revision")); }
+        if files.is_empty() {
+            return Err(VoiceSetError::Invalid("empty VoiceSet revision"));
+        }
         for file in files.values() {
             let path = set.directory.join(&file.path);
             check_path(&path, false)?;
@@ -385,7 +387,10 @@ impl VoiceSet {
         Ok(set)
     }
 
-    pub(super) fn open_manifest(root: &Path, reference: &VoiceSetReference) -> Result<Self, VoiceSetError> {
+    pub(super) fn open_manifest(
+        root: &Path,
+        reference: &VoiceSetReference,
+    ) -> Result<Self, VoiceSetError> {
         if !reference.valid() || !root.is_absolute() {
             return Err(VoiceSetError::Invalid("invalid set identity or root"));
         }

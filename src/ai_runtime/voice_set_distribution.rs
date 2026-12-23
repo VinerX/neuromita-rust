@@ -20,9 +20,7 @@ use super::{
     },
     native_package_install::{ManagedLock, NativePackageInstallResult, sync_dir},
     native_registry::{NativeFileRef, check_path, parse_sha256, verify_file},
-    voice_set::{
-        VoiceSet, VoiceSetManifest, VoiceSetReference, VoiceSetSummary, digest,
-    },
+    voice_set::{VoiceSet, VoiceSetManifest, VoiceSetReference, VoiceSetSummary, digest},
 };
 use crate::{character::CharacterId, download_sources::GithubReleaseSource};
 
@@ -90,7 +88,9 @@ impl Catalog {
             let manifest: VoiceSetManifest =
                 serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
             manifest.validate().map_err(|e| e.to_string())?;
-            if manifest.files().is_empty() { return Err("Empty VoiceSet revision".into()); }
+            if manifest.files().is_empty() {
+                return Err("Empty VoiceSet revision".into());
+            }
             if !identities.insert((manifest.id.clone(), manifest.version.clone())) {
                 return Err("Invalid or duplicate VoiceSet version".into());
             }
@@ -290,18 +290,22 @@ impl Release {
         root.join(&self.identity.id).join(&self.identity.revision)
     }
 
-    pub(super) fn plan(
-        &self,
-        root: &Path,
-    ) -> Result<VoiceSetInstallPlan, String> {
+    pub(super) fn plan(&self, root: &Path) -> Result<VoiceSetInstallPlan, String> {
         let directory = self.directory(root);
         check_existing_ancestors(&directory).map_err(|e| e.to_string())?;
         if directory.try_exists().map_err(|e| e.to_string())? {
             VoiceSet::open_manifest(root, &self.identity).map_err(|e| e.to_string())?;
         }
-        let missing_characters = CharacterId::ALL.into_iter()
+        let missing_characters = CharacterId::ALL
+            .into_iter()
             .filter(|character| character.runtime_profile().voice_enabled)
-            .filter(|character| !self.manifest.characters.iter().any(|entry| entry.character == *character))
+            .filter(|character| {
+                !self
+                    .manifest
+                    .characters
+                    .iter()
+                    .any(|entry| entry.character == *character)
+            })
             .collect();
         let files = self.manifest.files();
         let mut installed_files = Vec::new();
@@ -373,12 +377,8 @@ impl Release {
         .map_err(|_| NativeHttpsError::InstallerTask)?;
         let checked = checked
             .map_err(|_| NativeHttpsError::Invalid("VoiceSet installation state changed"))?;
-        if checked.confirmation() != plan.confirmation()
-
-        {
-            return Err(NativeHttpsError::Invalid(
-                "VoiceSet plan changed",
-            ));
+        if checked.confirmation() != plan.confirmation() {
+            return Err(NativeHttpsError::Invalid("VoiceSet plan changed"));
         }
         let stage = DownloadStage::new(&root, &release.identity.id)?;
         let transfer = NativeHttpsPackageTransfer::with_redirect_policy(
@@ -444,12 +444,7 @@ impl Release {
         stage: &DownloadStage,
         _plan: &VoiceSetInstallPlan,
     ) -> Result<NativePackageInstallResult, NativeHttpsError> {
-        publish_verified(
-            root,
-            &self.identity,
-            &self.bytes,
-            stage,
-        )
+        publish_verified(root, &self.identity, &self.bytes, stage)
     }
 }
 
@@ -458,9 +453,11 @@ pub(super) fn publish_verified(
     identity: &VoiceSetReference,
     bytes: &[u8],
     stage: &DownloadStage,
- ) -> Result<NativePackageInstallResult, NativeHttpsError> {
+) -> Result<NativePackageInstallResult, NativeHttpsError> {
     let manifest: VoiceSetManifest = serde_json::from_slice(bytes)?;
-    manifest.validate().map_err(|_| NativeHttpsError::Invalid("invalid VoiceSet manifest"))?;
+    manifest
+        .validate()
+        .map_err(|_| NativeHttpsError::Invalid("invalid VoiceSet manifest"))?;
     if manifest.id != identity.id || digest(bytes) != identity.revision {
         return Err(NativeHttpsError::Integrity);
     }
@@ -473,8 +470,11 @@ pub(super) fn publish_verified(
         validate_resource(&stage.package.join(&file.path))?;
     }
     let directory = root.join(&identity.id).join(&identity.revision);
-    let reused = directory.try_exists()? && VoiceSet::open(root, identity).is_ok()
-        && files.values().all(|file| verify_file(&directory, file).is_ok());
+    let reused = directory.try_exists()?
+        && VoiceSet::open(root, identity).is_ok()
+        && files
+            .values()
+            .all(|file| verify_file(&directory, file).is_ok());
     if !reused {
         let manifest_path = stage.package.join("manifest.json");
         let mut output = fs::File::create(manifest_path)?;
@@ -486,8 +486,13 @@ pub(super) fn publish_verified(
         fs::create_dir_all(parent)?;
         check_path(parent, true)?;
         for file in files.values() {
-            for ancestor in stage.package.join(&file.path).ancestors().skip(1)
-                .take_while(|dir| dir.starts_with(&stage.package)) {
+            for ancestor in stage
+                .package
+                .join(&file.path)
+                .ancestors()
+                .skip(1)
+                .take_while(|dir| dir.starts_with(&stage.package))
+            {
                 sync_dir(ancestor)?;
             }
         }
@@ -500,7 +505,9 @@ pub(super) fn publish_verified(
             fs::rename(&directory, &previous)?;
         }
         if let Err(error) = fs::rename(&stage.package, &directory) {
-            if replacing { fs::rename(&previous, &directory)?; }
+            if replacing {
+                fs::rename(&previous, &directory)?;
+            }
             return Err(error.into());
         }
         sync_dir(parent)?;
@@ -714,12 +721,25 @@ mod tests {
         let plan = release.plan(&f.root).unwrap();
         assert_eq!(plan.missing_files.len(), 6);
         assert_eq!(plan.missing_characters.len(), 7);
-        assert_eq!(plan.download_bytes, (WAV.len() + TEXT.len() + WEIGHTS.len()) as u64);
+        assert_eq!(
+            plan.download_bytes,
+            (WAV.len() + TEXT.len() + WEIGHTS.len()) as u64
+        );
         let stage = DownloadStage::new(&f.root, "fixture").unwrap();
         for item in &plan.missing_files {
             let path = stage.package.join(&item.path);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, if item.path.ends_with(".wav") { WAV } else if item.path.ends_with(".txt") { TEXT } else { WEIGHTS }).unwrap();
+            fs::write(
+                path,
+                if item.path.ends_with(".wav") {
+                    WAV
+                } else if item.path.ends_with(".txt") {
+                    TEXT
+                } else {
+                    WEIGHTS
+                },
+            )
+            .unwrap();
         }
         fs::remove_file(stage.package.join("Crazy/voice.pth")).unwrap();
         assert!(release.publish(&f.root, &stage, &plan).is_err());
@@ -728,12 +748,28 @@ mod tests {
         release.publish(&f.root, &stage, &plan).unwrap();
         let set = VoiceSet::open(&f.root, &release.identity).unwrap();
         assert!(set.rvc_voice(CharacterId::Crazy).unwrap().verify().is_ok());
-        assert_eq!(set.reference(CharacterId::Crazy, ReferenceKind::Short).unwrap().wav, WAV);
+        assert_eq!(
+            set.reference(CharacterId::Crazy, ReferenceKind::Short)
+                .unwrap()
+                .wav,
+            WAV
+        );
         let next = release.plan(&f.root).unwrap();
         assert!(next.missing_files.is_empty());
         assert_eq!(next.download_bytes, 0);
         let (progress, _) = mpsc::unbounded_channel();
-        assert!(release.install(f.root.clone(), NativeHttpsOrigin::parse("https://example.invalid/").unwrap(), plan, CancellationToken::new(), progress).await.is_err());
+        assert!(
+            release
+                .install(
+                    f.root.clone(),
+                    NativeHttpsOrigin::parse("https://example.invalid/").unwrap(),
+                    plan,
+                    CancellationToken::new(),
+                    progress
+                )
+                .await
+                .is_err()
+        );
     }
     #[tokio::test]
     async fn incomplete_old_revision_is_not_visible_and_verified_assets_are_reused() {

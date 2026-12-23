@@ -1,4 +1,8 @@
-use crate::{identity::CharacterId, reminders::*, runtime::{self, ApiUnavailable}};
+use crate::{
+    identity::CharacterId,
+    reminders::*,
+    runtime::{self, ApiUnavailable},
+};
 
 impl RemindersApi {
     fn handle() -> Result<std::sync::Arc<RemindersHandle>, ReminderError> {

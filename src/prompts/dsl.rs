@@ -13,13 +13,16 @@ use super::{
 };
 
 fn split_lore_age(content: &str, rag_only: bool) -> Result<(&str, Option<u16>), PromptError> {
-    let invalid = || PromptError::Dsl(
-        "AGE_BEFORE_START requires SEED_RAG_MEMORY and a positive age up to 100 years".into()
-    );
+    let invalid = || {
+        PromptError::Dsl(
+            "AGE_BEFORE_START requires SEED_RAG_MEMORY and a positive age up to 100 years".into(),
+        )
+    };
     let mut tokens = content.split_whitespace();
     while let Some(token) = tokens.next() {
         if !token.eq_ignore_ascii_case("AGE_BEFORE_START") {
-            if token.split(|c: char| !c.is_alphanumeric() && c != '_')
+            if token
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
                 .any(|word| word.eq_ignore_ascii_case("AGE_BEFORE_START"))
             {
                 return Err(invalid());
@@ -27,23 +30,34 @@ fn split_lore_age(content: &str, rag_only: bool) -> Result<(&str, Option<u16>), 
             continue;
         }
         let raw = tokens.next().ok_or_else(invalid)?.to_ascii_lowercase();
-        if !rag_only || tokens.next().is_some() { return Err(invalid()); }
+        if !rag_only || tokens.next().is_some() {
+            return Err(invalid());
+        }
         let digits = raw.bytes().take_while(u8::is_ascii_digit).count();
-        if !(1..=4).contains(&digits) { return Err(invalid()); }
+        if !(1..=4).contains(&digits) {
+            return Err(invalid());
+        }
         let multiplier = match &raw[digits..] {
-            "d" => 1, "w" => 7, "mo" => 30, "y" => 365, _ => return Err(invalid()),
+            "d" => 1,
+            "w" => 7,
+            "mo" => 30,
+            "y" => 365,
+            _ => return Err(invalid()),
         };
-        let days = raw[..digits].parse::<u16>().ok()
+        let days = raw[..digits]
+            .parse::<u16>()
+            .ok()
             .and_then(|n| n.checked_mul(multiplier))
             .filter(|n| (1..=crate::memory::LoreDate::MAX_DAYS).contains(n))
             .ok_or_else(invalid)?;
         let text = content.rsplit_once(token).ok_or_else(invalid)?.0.trim_end();
-        if text.is_empty() { return Err(invalid()); }
+        if text.is_empty() {
+            return Err(invalid());
+        }
         return Ok((text, Some(days)));
     }
     Ok((content, None))
 }
-
 
 const MAX_DEPTH: usize = 10;
 const MAX_FILE_SIZE: u64 = 1_000_000;
@@ -709,7 +723,15 @@ mod lore_tests {
             assert_eq!(split_lore_age(&input, true).unwrap(), ("факт", Some(days)));
             assert!(split_lore_age(&input, false).is_err());
         }
-        for age in ["", "0d", "1m", "101y", "9999y", "1d extra", "5d AGE_BEFORE_START 1w"] {
+        for age in [
+            "",
+            "0d",
+            "1m",
+            "101y",
+            "9999y",
+            "1d extra",
+            "5d AGE_BEFORE_START 1w",
+        ] {
             assert!(split_lore_age(&format!("x AGE_BEFORE_START {age}"), true).is_err());
         }
     }

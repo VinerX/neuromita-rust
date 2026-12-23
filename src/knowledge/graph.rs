@@ -131,7 +131,9 @@ pub fn query_extracted_graph(
                 "{} {} {}",
                 relation.relation.subject, relation.relation.predicate, relation.relation.object
             );
-            let matching_terms = terms.intersection(&tokens(&names.document(&combined, &[]))).count();
+            let matching_terms = terms
+                .intersection(&tokens(&names.document(&combined, &[])))
+                .count();
             (matching_terms > 0).then_some(GraphHit {
                 provenance: relation,
                 matching_terms,

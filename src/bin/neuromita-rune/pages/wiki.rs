@@ -1,7 +1,12 @@
+use super::super::{
+    components::button,
+    state::{Page, State},
+    theme::*,
+    wiki_state::WikiIntent,
+};
 use neuromita::onboarding::wiki;
 use rune::{El, ScrollSpec, col, row};
 use rune_kit::Markdown;
-use super::super::{components::button, state::{Page, State}, theme::*, wiki_state::WikiIntent};
 
 fn local(s: &State, ru: &str, en: &str) -> String {
     if s.locale.as_str() == "ru" {
@@ -12,7 +17,9 @@ fn local(s: &State, ru: &str, en: &str) -> String {
 }
 
 pub(in crate::desktop) fn view(s: &State) -> El {
-    let Some(read) = s.wiki_read() else { return rune::el(); };
+    let Some(read) = s.wiki_read() else {
+        return rune::el();
+    };
     let binding = read.binding;
     let code = if read.russian { "ru" } else { "en" };
     let current = read.current;
@@ -27,7 +34,9 @@ pub(in crate::desktop) fn view(s: &State) -> El {
                 article.title(code).into(),
                 std::convert::identity,
             )
-            .on_press(move |s: &mut State, tx: &mut rune::Tx| s.wiki_intent(binding, WikiIntent::Open(target), tx))
+            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                s.wiki_intent(binding, WikiIntent::Open(target), tx)
+            })
             .build();
             if target == current.id {
                 item.current(rune::Current::Page)
@@ -50,15 +59,25 @@ pub(in crate::desktop) fn view(s: &State) -> El {
                     std::convert::identity,
                 )
                 .description(card.body(code))
-                .on_press(move |s: &mut State, tx: &mut rune::Tx| s.wiki_intent(binding, WikiIntent::Open(target), tx))
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                    s.wiki_intent(binding, WikiIntent::Open(target), tx)
+                })
                 .build()
             }),
         ));
     }
     article = article.child(
         Markdown::new(document.markdown.as_str())
-            .block_keys(document.sections.iter().map(|s| (s.offset, format!("wiki-anchor-{}", s.anchor))).collect::<Vec<_>>())
-            .on_link_tx(move |s: &mut State, target, tx| s.wiki_intent(binding, WikiIntent::Open(target), tx))
+            .block_keys(
+                document
+                    .sections
+                    .iter()
+                    .map(|s| (s.offset, format!("wiki-anchor-{}", s.anchor)))
+                    .collect::<Vec<_>>(),
+            )
+            .on_link_tx(move |s: &mut State, target, tx| {
+                s.wiki_intent(binding, WikiIntent::Open(target), tx)
+            })
             .link_menu(false)
             .selectable(true)
             .build(&kit())
@@ -83,23 +102,47 @@ pub(in crate::desktop) fn view(s: &State) -> El {
                         std::convert::identity,
                     )
                     .disabled(!read.can_back)
-                    .on_press(move |s: &mut State, tx: &mut rune::Tx| s.wiki_intent(binding, WikiIntent::Back, tx))
+                    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                        s.wiki_intent(binding, WikiIntent::Back, tx)
+                    })
                     .build(),
                 )
-                .child(button("wiki-forward", local(s, "Вперёд", "Forward"), std::convert::identity)
+                .child(
+                    button(
+                        "wiki-forward",
+                        local(s, "Вперёд", "Forward"),
+                        std::convert::identity,
+                    )
                     .disabled(!read.can_forward)
-                    .on_press(move |s: &mut State, tx: &mut rune::Tx| s.wiki_intent(binding, WikiIntent::Forward, tx))
-                    .build())
+                    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                        s.wiki_intent(binding, WikiIntent::Forward, tx)
+                    })
+                    .build(),
+                )
                 .children([true, false].map(|russian| {
                     let selected = read.russian == russian;
-                    let key = if russian { "wiki-language-ru" } else { "wiki-language-en" };
+                    let key = if russian {
+                        "wiki-language-ru"
+                    } else {
+                        "wiki-language-en"
+                    };
                     let title = if russian { "Русский" } else { "English" };
                     let item = button(key, title.into(), |visual| {
-                        if selected { visual.fill(c(ACCENT_SOFT)).border(1.0, c(ACCENT_BORDER)) } else { visual }
+                        if selected {
+                            visual.fill(c(ACCENT_SOFT)).border(1.0, c(ACCENT_BORDER))
+                        } else {
+                            visual
+                        }
                     })
-                    .on_press(move |s: &mut State, tx: &mut rune::Tx| s.wiki_intent(binding, WikiIntent::Language(russian), tx))
+                    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                        s.wiki_intent(binding, WikiIntent::Language(russian), tx)
+                    })
                     .build();
-                    if selected { item.current(rune::Current::True) } else { item }
+                    if selected {
+                        item.current(rune::Current::True)
+                    } else {
+                        item
+                    }
                 })),
         )
         .children(read.error.map(|error| {

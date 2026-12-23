@@ -8,7 +8,7 @@ use crate::{
         GenerationError, GenerationObserver, PreparedRequest, PromptRole, ProviderKind,
         ProviderReply, ProviderUsage,
     },
-    identity::{RequestId, EventId},
+    identity::{EventId, RequestId},
     interaction::{RequestSource, TurnIntent},
 };
 

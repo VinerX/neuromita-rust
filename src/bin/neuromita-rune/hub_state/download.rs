@@ -61,7 +61,11 @@ impl DownloadUi {
         self.cancel_target
     }
 
-    pub(crate) fn observe(&mut self, next: Option<(String, i32, bool)>, cancel_target: Option<uuid::Uuid>) -> DownloadChange {
+    pub(crate) fn observe(
+        &mut self,
+        next: Option<(String, i32, bool)>,
+        cancel_target: Option<uuid::Uuid>,
+    ) -> DownloadChange {
         let cancel_target = cancel_target.filter(|_| next.as_ref().is_some_and(|v| v.2));
         let target_changed = self.cancel_target != cancel_target;
         if self.current == next && !target_changed {

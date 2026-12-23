@@ -31,7 +31,9 @@ pub enum NativeDownloadResult {
     },
 }
 
-pub(crate) async fn latest_native_release(repository: &str) -> Result<Option<CheckedRelease>, UpdateError> {
+pub(crate) async fn latest_native_release(
+    repository: &str,
+) -> Result<Option<CheckedRelease>, UpdateError> {
     let catalog = GithubUpdateCatalog::new(repository)?;
     match catalog.latest_release().await {
         Ok(release) => Ok(Some(release)),

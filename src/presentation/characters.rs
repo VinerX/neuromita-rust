@@ -2,8 +2,9 @@ use tokio::sync::watch;
 
 use crate::{
     character::{
-        CharacterConversationView, CharacterDefinition, CharacterError, CharacterHandle, CharacterId, CharacterMemorySnapshot,
-        CharacterRegistry, CharacterState, CharacterView, MemoryEditResult,
+        CharacterConversationView, CharacterDefinition, CharacterError, CharacterHandle,
+        CharacterId, CharacterMemorySnapshot, CharacterRegistry, CharacterState, CharacterView,
+        MemoryEditResult,
     },
     memory::{MemoryCapacityPlan, MemoryCommand, MemoryKind, MemoryRecord, MemoryState},
     prompts::PostDslProgram,
@@ -321,7 +322,12 @@ impl CharactersPresenter {
         stop: tokio_util::sync::CancellationToken,
         memory_settings: super::ObservedProperty<crate::settings::MemorySettings>,
     ) -> Self {
-        Self { registry, knowledge, stop, memory_settings }
+        Self {
+            registry,
+            knowledge,
+            stop,
+            memory_settings,
+        }
     }
     pub(super) fn get(&self, id: CharacterId) -> Result<CharacterHandle, CharacterError> {
         self.registry.get(id).ok_or(CharacterError::Unavailable)
@@ -365,13 +371,19 @@ impl CharactersPresenter {
             return Err("application is unavailable".into());
         }
         let owner = self.get(id).map_err(|error| error.to_string())?;
-        let knowledge = self.knowledge.upgrade().ok_or("application is unavailable")?;
+        let knowledge = self
+            .knowledge
+            .upgrade()
+            .ok_or("application is unavailable")?;
         let knowledge = knowledge.read().await.map_err(|error| error.to_string())?;
         crate::knowledge::historical_recall::recall_from_character(
-            &knowledge, &owner,
+            &knowledge,
+            &owner,
             crate::knowledge::forgotten_recall::RecallSelector::Ids(vec![memory_id]),
             query,
-        ).await.map_err(|error| error.to_string())
+        )
+        .await
+        .map_err(|error| error.to_string())
     }
 
     pub async fn memories(
@@ -425,7 +437,9 @@ impl CharactersPresenter {
         commands: Vec<MemoryCommand>,
     ) -> Result<MemoryEditResult, CharacterError> {
         let capacity = self.memory_settings.get().eviction_policy();
-        self.get(id)?.edit_memories_with_capacity(expected, commands, capacity).await
+        self.get(id)?
+            .edit_memories_with_capacity(expected, commands, capacity)
+            .await
     }
     /// UI receives the same definitions used to instantiate owned characters.
     pub fn catalog(&self) -> Vec<CharacterDefinition> {
@@ -445,7 +459,11 @@ impl CharactersPresenter {
     ) -> Result<CharacterView, CharacterError> {
         self.get(id)?.get_context(at).await
     }
-    pub(crate) async fn conversation_view(&self, id: CharacterId, at: ContextAnchor) -> Result<CharacterConversationView, CharacterError> {
+    pub(crate) async fn conversation_view(
+        &self,
+        id: CharacterId,
+        at: ContextAnchor,
+    ) -> Result<CharacterConversationView, CharacterError> {
         self.get(id)?.conversation_view(at).await
     }
     pub async fn observe(

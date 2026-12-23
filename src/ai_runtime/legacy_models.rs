@@ -191,7 +191,8 @@ impl Scanner<'_> {
     }
 
     fn character(&mut self, character: CharacterId) -> Result<CharacterVoiceDraft, MigrationError> {
-        let name = legacy_name(character).ok_or_else(|| invalid("Character has no legacy voice profile"))?;
+        let name = legacy_name(character)
+            .ok_or_else(|| invalid("Character has no legacy voice profile"))?;
         if self.present(&format!("{name}.onnx"))?.is_some() {
             self.diagnostics.push(format!(
                 "Unsupported RVC ONNX checkpoint skipped: {name}.onnx"
@@ -236,7 +237,10 @@ impl LegacyModelsMigration {
         };
         let mut characters = Vec::new();
         let mut missing_characters = Vec::new();
-        for character in CharacterId::ALL.into_iter().filter(|id| id.runtime_profile().voice_enabled) {
+        for character in CharacterId::ALL
+            .into_iter()
+            .filter(|id| id.runtime_profile().voice_enabled)
+        {
             let entry = scanner.character(character)?;
             if entry.short_reference.is_none()
                 && entry.long_reference.is_none()
@@ -285,9 +289,21 @@ impl LegacyModelsMigration {
         .validate()
         .map_err(invalid)?;
         let total_bytes = scanner.total_bytes;
-        let short_reference_count = draft.characters.iter().filter(|entry| entry.short_reference.is_some()).count();
-        let long_reference_count = draft.characters.iter().filter(|entry| entry.long_reference.is_some()).count();
-        let rvc_voice_count = draft.characters.iter().filter(|entry| entry.rvc_v2.is_some()).count();
+        let short_reference_count = draft
+            .characters
+            .iter()
+            .filter(|entry| entry.short_reference.is_some())
+            .count();
+        let long_reference_count = draft
+            .characters
+            .iter()
+            .filter(|entry| entry.long_reference.is_some())
+            .count();
+        let rvc_voice_count = draft
+            .characters
+            .iter()
+            .filter(|entry| entry.rvc_v2.is_some())
+            .count();
         Ok(LegacyModelsPlan {
             draft,
             short_reference_count,
@@ -311,7 +327,10 @@ mod tests {
         fs::write(root.join("GhostMita.pth"), b"weights").unwrap();
         fs::write(root.join("GhostMita.onnx"), b"unsupported").unwrap();
         fs::write(root.join("Mila.txt"), "incomplete").unwrap();
-        File::create(root.join("GhostMita.wav")).unwrap().set_len(MAX_REFERENCE + 1).unwrap();
+        File::create(root.join("GhostMita.wav"))
+            .unwrap()
+            .set_len(MAX_REFERENCE + 1)
+            .unwrap();
         fs::write(root.join("GhostMita.txt"), "oversized reference").unwrap();
         let mut wav = [0; 44];
         wav[..4].copy_from_slice(b"RIFF");
@@ -330,13 +349,24 @@ mod tests {
         let plan = LegacyModelsMigration.migrate(request.clone()).unwrap();
         assert_eq!(plan.draft.characters.len(), 3);
         assert_eq!(plan.files.len(), 3);
-        assert_eq!((plan.short_reference_count, plan.long_reference_count, plan.rvc_voice_count), (1, 0, 2));
+        assert_eq!(
+            (
+                plan.short_reference_count,
+                plan.long_reference_count,
+                plan.rvc_voice_count
+            ),
+            (1, 0, 2)
+        );
         assert_eq!(
             plan.total_bytes,
             plan.files.values().map(|file| file.size_bytes).sum::<u64>() + 7
         );
         assert_eq!(plan.diagnostics.len(), 3);
-        assert!(plan.diagnostics.iter().any(|message| message.starts_with("Reference GhostMita skipped")));
+        assert!(
+            plan.diagnostics
+                .iter()
+                .any(|message| message.starts_with("Reference GhostMita skipped"))
+        );
         assert!(!plan.files.contains_key(&root.join("GhostMita.txt")));
         assert_eq!(plan.missing_characters.len(), 6);
         assert_eq!(

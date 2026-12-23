@@ -50,7 +50,10 @@ struct MediaCandidate<'a> {
 pub(super) fn description_target(
     context: &crate::character::CharacterContext,
 ) -> Option<crate::timeline::domain::ImageDescriptionTarget> {
-    use crate::{game_context::GameExecutor, interaction::TurnIntent, timeline::domain::ImageDescriptionTarget};
+    use crate::{
+        game_context::GameExecutor, interaction::TurnIntent,
+        timeline::domain::ImageDescriptionTarget,
+    };
     let runtime = context.runtime_context.as_deref();
     if context.character_id == crate::identity::CharacterId::GameMaster
         || GameExecutor::for_context(context) == GameExecutor::Novel
@@ -64,11 +67,20 @@ pub(super) fn description_target(
     };
     let observation = runtime.and_then(|runtime| runtime.current_observation);
     let mut candidates = [focus, observation.filter(|id| Some(*id) != focus)]
-        .into_iter().flatten().filter_map(|id| context.view.message_by_event(id))
-        .filter(|message| message.fields.get("content").and_then(Value::as_array)
-            .is_some_and(|parts| parts.iter().any(|part| part["type"] == "image")));
+        .into_iter()
+        .flatten()
+        .filter_map(|id| context.view.message_by_event(id))
+        .filter(|message| {
+            message
+                .fields
+                .get("content")
+                .and_then(Value::as_array)
+                .is_some_and(|parts| parts.iter().any(|part| part["type"] == "image"))
+        });
     let only = candidates.next()?;
-    if candidates.next().is_some() { return None; }
+    if candidates.next().is_some() {
+        return None;
+    }
     ImageDescriptionTarget::capture(only)
 }
 
@@ -82,25 +94,38 @@ fn select_media(candidates: &mut [MediaCandidate<'_>], keep_recent: u8) -> HashS
     }
     // Current frames are mandatory. The window counts messages, not attachments.
     let has_player = candidates.iter().any(|item| item.player_image);
-    let recent: HashSet<_> = candidates.iter().rev()
+    let recent: HashSet<_> = candidates
+        .iter()
+        .rev()
         .filter(|item| item.image_count > 0 && (!has_player || item.player_image))
         .take(usize::from(keep_recent))
-        .map(|item| item.id).collect();
-    let history = || candidates.iter().rev()
-        .filter(|item| !item.required && (item.described.is_none() || recent.contains(&item.id)));
-    for item in history().filter(|item| recent.contains(&item.id))
+        .map(|item| item.id)
+        .collect();
+    let history = || {
+        candidates.iter().rev().filter(|item| {
+            !item.required && (item.described.is_none() || recent.contains(&item.id))
+        })
+    };
+    for item in history()
+        .filter(|item| recent.contains(&item.id))
         .chain(history().filter(|item| !recent.contains(&item.id)))
     {
         let new_bytes = bytes.saturating_add(item.bytes);
         let new_images = history_images.saturating_add(item.image_count);
-        if item.valid_sizes && new_bytes <= MAX_TOTAL_BYTES && new_images <= usize::from(HISTORY_IMAGE_LIMIT) {
+        if item.valid_sizes
+            && new_bytes <= MAX_TOTAL_BYTES
+            && new_images <= usize::from(HISTORY_IMAGE_LIMIT)
+        {
             bytes = new_bytes;
             history_images = new_images;
             selected.insert(item.id);
         }
     }
     // A recent sequence can exceed the remaining history budget. Keep its caption in that case.
-    for item in candidates.iter_mut().filter(|item| selected.contains(&item.id)) {
+    for item in candidates
+        .iter_mut()
+        .filter(|item| selected.contains(&item.id))
+    {
         item.described = None;
     }
     selected
@@ -125,7 +150,15 @@ impl LiveMedia {
         dialect: LiveDialect,
         keep_recent: u8,
     ) -> Result<Option<Self>, GenerationError> {
-        Self::prepare_routed(conversation, view, assets, dialect, keep_recent, false, Default::default())
+        Self::prepare_routed(
+            conversation,
+            view,
+            assets,
+            dialect,
+            keep_recent,
+            false,
+            Default::default(),
+        )
     }
 
     pub(super) fn prepare_routed(
@@ -146,9 +179,14 @@ impl LiveMedia {
             ));
         }
         if conversation.current_observation.is_some_and(|id| {
-            !conversation.messages.iter().any(|message| message.source == Some(id))
+            !conversation
+                .messages
+                .iter()
+                .any(|message| message.source == Some(id))
         }) {
-            return Err(GenerationError::Response("current game observation is not visible in the generation snapshot".into()));
+            return Err(GenerationError::Response(
+                "current game observation is not visible in the generation snapshot".into(),
+            ));
         }
         let known = view
             .messages()
@@ -156,9 +194,14 @@ impl LiveMedia {
             .map(|message| (message.event_id, message))
             .collect::<HashMap<_, _>>();
         let mut affected = Vec::new();
-        let historical = |id| Some(id) != conversation.target && Some(id) != conversation.current_observation;
-        let history_len = conversation.messages.iter().filter_map(|m| m.source)
-            .filter(|id| historical(*id)).count();
+        let historical =
+            |id| Some(id) != conversation.target && Some(id) != conversation.current_observation;
+        let history_len = conversation
+            .messages
+            .iter()
+            .filter_map(|m| m.source)
+            .filter(|id| historical(*id))
+            .count();
         let mut history_index = 0;
         let mut qualities = HashMap::new();
         for projected in &conversation.messages {
@@ -194,9 +237,20 @@ impl LiveMedia {
                 crate::timeline::domain::parse_message_content(content).map_err(|error| {
                     GenerationError::Response(format!("invalid visible message: {error}"))
                 })?;
-            if external_captions && parts.iter().any(|p| matches!(p, TimelineMessagePart::Image { .. })) {
-                if parts.iter().any(|p| matches!(p, TimelineMessagePart::Audio { .. } | TimelineMessagePart::File { .. })) {
-                    return Err(GenerationError::Response("mixed image attachments cannot be routed separately".into()));
+            if external_captions
+                && parts
+                    .iter()
+                    .any(|p| matches!(p, TimelineMessagePart::Image { .. }))
+            {
+                if parts.iter().any(|p| {
+                    matches!(
+                        p,
+                        TimelineMessagePart::Audio { .. } | TimelineMessagePart::File { .. }
+                    )
+                }) {
+                    return Err(GenerationError::Response(
+                        "mixed image attachments cannot be routed separately".into(),
+                    ));
                 }
                 continue;
             }
@@ -217,7 +271,8 @@ impl LiveMedia {
                 let mut image_count = 0;
                 let mut bytes = 0u64;
                 let mut valid_sizes = true;
-                let mut required = conversation.target == Some(id) || conversation.current_observation == Some(id);
+                let mut required =
+                    conversation.target == Some(id) || conversation.current_observation == Some(id);
                 for part in &parts {
                     if let Some(asset) = part.asset() {
                         bytes = bytes.saturating_add(asset.size);
@@ -233,17 +288,29 @@ impl LiveMedia {
                 let provenance = original.fields.get("provenance");
                 let player_image = image_count > 0
                     && original.kind == crate::timeline::domain::EventKind::PlayerMessage
-                    && provenance.and_then(|p| p.get("perspective")).and_then(Value::as_str) != Some("character")
-                    && ![original.fields.get("image_source"), provenance.and_then(|p| p.get("source"))]
-                        .into_iter().flatten().filter_map(Value::as_str)
-                        .any(|source| source.eq_ignore_ascii_case("mita_camera"));
+                    && provenance
+                        .and_then(|p| p.get("perspective"))
+                        .and_then(Value::as_str)
+                        != Some("character")
+                    && ![
+                        original.fields.get("image_source"),
+                        provenance.and_then(|p| p.get("source")),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .any(|source| source.eq_ignore_ascii_case("mita_camera"));
                 let described = if !required && (image_count == 1 || original.is_frame_sequence()) {
                     original.image_description().map(|description| {
-                        let mut caption = Some(format!("[Earlier image — description: {description}]"));
-                        parts.into_iter().filter_map(|part| match part {
-                            TimelineMessagePart::Text { text } => Some(text),
-                            _ => caption.take(),
-                        }).collect()
+                        let mut caption =
+                            Some(format!("[Earlier image — description: {description}]"));
+                        parts
+                            .into_iter()
+                            .filter_map(|part| match part {
+                                TimelineMessagePart::Text { text } => Some(text),
+                                _ => caption.take(),
+                            })
+                            .collect()
                     })
                 } else {
                     None
@@ -254,8 +321,15 @@ impl LiveMedia {
                     valid_sizes = false;
                 }
                 affected.push(MediaCandidate {
-                    id, prefix: prefix.to_owned(), projected, required, image_count,
-                    bytes, valid_sizes, player_image, described,
+                    id,
+                    prefix: prefix.to_owned(),
+                    projected,
+                    required,
+                    image_count,
+                    bytes,
+                    valid_sizes,
+                    player_image,
+                    described,
                 });
             }
         }
@@ -301,7 +375,14 @@ impl LiveMedia {
             })?
         };
         let mut entries = HashMap::new();
-        for MediaCandidate { id, prefix, projected, described, .. } in affected {
+        for MediaCandidate {
+            id,
+            prefix,
+            projected,
+            described,
+            ..
+        } in affected
+        {
             let role = match projected.role {
                 LlmRole::User => PromptRole::User,
                 LlmRole::Assistant => PromptRole::Assistant,
@@ -309,11 +390,16 @@ impl LiveMedia {
             let text_part = |text: String| match dialect {
                 LiveDialect::Gemini => json!({"text":text}),
                 LiveDialect::OpenAiChat => json!({"type":"text","text":text}),
-                LiveDialect::OpenAiResponses => json!({"type":if role == PromptRole::Assistant {"output_text"} else {"input_text"},"text":text}),
+                LiveDialect::OpenAiResponses => {
+                    json!({"type":if role == PromptRole::Assistant {"output_text"} else {"input_text"},"text":text})
+                }
             };
             let parts = if let Some(description) = described {
-                std::iter::once(prefix).filter(|text| !text.is_empty())
-                    .chain(description).map(text_part).collect()
+                std::iter::once(prefix)
+                    .filter(|text| !text.is_empty())
+                    .chain(description)
+                    .map(text_part)
+                    .collect()
             } else if let Some(encoded) = encoded.get(&id) {
                 let mut parts = encoded[if matches!(dialect, LiveDialect::Gemini) {
                     "parts"
@@ -322,12 +408,18 @@ impl LiveMedia {
                 }]
                 .as_array()
                 .cloned()
-                .ok_or_else(|| GenerationError::Response("invalid multimodal codec output".into()))?;
-                if !prefix.is_empty() { parts.insert(0, text_part(prefix)); }
+                .ok_or_else(|| {
+                    GenerationError::Response("invalid multimodal codec output".into())
+                })?;
+                if !prefix.is_empty() {
+                    parts.insert(0, text_part(prefix));
+                }
                 parts
             } else {
                 let mut parts = Vec::new();
-                if !projected.text.is_empty() { parts.push(text_part(projected.text.clone())); }
+                if !projected.text.is_empty() {
+                    parts.push(text_part(projected.text.clone()));
+                }
                 parts.push(text_part("[Earlier image not included]".into()));
                 parts
             };
@@ -488,7 +580,11 @@ mod tests {
 
     #[test]
     fn media_selection_prioritizes_target_and_bounds_recent_history() {
-        let message = LlmMessage { role: LlmRole::User, text: "frame".into(), source: None };
+        let message = LlmMessage {
+            role: LlmRole::User,
+            text: "frame".into(),
+            source: None,
+        };
         let candidate = |required, image_count, bytes| MediaCandidate {
             id: EventId(uuid::Uuid::new_v4()),
             prefix: String::new(),
@@ -512,7 +608,10 @@ mod tests {
         assert!(chosen.contains(&candidates[0].id));
         assert!(!chosen.contains(&candidates[2].id));
         let mut by_count = [candidate(false, 2, 1), candidate(false, 3, 1)];
-        assert_eq!(select_media(&mut by_count, 1), HashSet::from([by_count[1].id]));
+        assert_eq!(
+            select_media(&mut by_count, 1),
+            HashSet::from([by_count[1].id])
+        );
     }
 
     fn conversation(view: &MitaView) -> LlmConversation {
@@ -565,7 +664,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("nm-quality-{}", Uuid::new_v4()));
         let assets = TimelineAssetStore::new(root.join("assets"), 1024 * 1024).unwrap();
         let image = image::RgbImage::from_fn(96, 96, |x, y| {
-            image::Rgb([(x*y) as u8, (x*x+y*y) as u8, (x*y*y) as u8])
+            image::Rgb([(x * y) as u8, (x * x + y * y) as u8, (x * y * y) as u8])
         });
         let mut png = Cursor::new(Vec::new());
         image.write_to(&mut png, image::ImageFormat::Png).unwrap();
@@ -578,23 +677,40 @@ mod tests {
             let mut draft = EventDraft::new(EventKind::PlayerMessage);
             draft.observers.insert(CharacterId::Crazy);
             draft.actor = Some("player".into());
-            draft.payload.insert("message".into(), json!({
-                "content":[{"type":"text","text":"drawing"},{"type":"image","asset":asset}]
-            }));
+            draft.payload.insert(
+                "message".into(),
+                json!({
+                    "content":[{"type":"text","text":"drawing"},{"type":"image","asset":asset}]
+                }),
+            );
             draft
         };
         let (old, current) = (frame(), frame());
         let (a, b) = (old.id, current.id);
-        repo.append(branch, 0, "frames", json!({}), vec![old, current]).unwrap();
-        let view = TimelineMessageQueries::capture(&repo, branch, CharacterId::Crazy, None).unwrap();
+        repo.append(branch, 0, "frames", json!({}), vec![old, current])
+            .unwrap();
+        let view =
+            TimelineMessageQueries::capture(&repo, branch, CharacterId::Crazy, None).unwrap();
         let c = conversation(&view);
         let quality = crate::settings::HistoryImageQuality {
-            enabled: true, initial: 20, minimum: 0, start: 0, ..Default::default()
+            enabled: true,
+            initial: 20,
+            minimum: 0,
+            start: 0,
+            ..Default::default()
         };
-        for dialect in [LiveDialect::Gemini, LiveDialect::OpenAiChat, LiveDialect::OpenAiResponses] {
-            let media = LiveMedia::prepare_routed(&c, &view, Some(&assets), dialect, 1, false, quality)
-                .unwrap().unwrap();
-            let original = LiveMedia::prepare(&c, &view, Some(&assets), dialect).unwrap().unwrap();
+        for dialect in [
+            LiveDialect::Gemini,
+            LiveDialect::OpenAiChat,
+            LiveDialect::OpenAiResponses,
+        ] {
+            let media =
+                LiveMedia::prepare_routed(&c, &view, Some(&assets), dialect, 1, false, quality)
+                    .unwrap()
+                    .unwrap();
+            let original = LiveMedia::prepare(&c, &view, Some(&assets), dialect)
+                .unwrap()
+                .unwrap();
             assert_eq!(media.entries[&b].parts, original.entries[&b].parts);
             let part = &media.entries[&a].parts[1];
             let encoded = if let Some(data) = part.get("inlineData") {
@@ -602,12 +718,21 @@ mod tests {
                 data["data"].as_str().unwrap()
             } else {
                 let url = &part["image_url"];
-                url.as_str().or_else(|| url["url"].as_str()).unwrap()
-                    .strip_prefix("data:image/jpeg;base64,").unwrap()
+                url.as_str()
+                    .or_else(|| url["url"].as_str())
+                    .unwrap()
+                    .strip_prefix("data:image/jpeg;base64,")
+                    .unwrap()
             };
             let jpeg = STANDARD.decode(encoded).unwrap();
             assert!(jpeg.len() < bytes.len());
-            assert_eq!(image::load_from_memory(&jpeg).unwrap().into_rgb8().dimensions(), (96, 96));
+            assert_eq!(
+                image::load_from_memory(&jpeg)
+                    .unwrap()
+                    .into_rgb8()
+                    .dimensions(),
+                (96, 96)
+            );
             assert_eq!(assets.read_visible(&view, a, &asset).unwrap(), bytes);
         }
         fs::remove_dir_all(root).unwrap();
@@ -625,12 +750,15 @@ mod tests {
             let mut draft = EventDraft::new(EventKind::PlayerMessage);
             draft.observers.insert(CharacterId::Crazy);
             draft.actor = Some("player".into());
-            draft.payload.insert("message".into(), json!({
-                "content":[{"type":"text","text":"before"},{"type":"image","asset":asset},
-                           {"type":"text","text":"after"}],
-                "image_source":source, "image_description":"legacy",
-                "image_descriptions":{"manual":"  private  caption ", "brief":"unused"}
-            }));
+            draft.payload.insert(
+                "message".into(),
+                json!({
+                    "content":[{"type":"text","text":"before"},{"type":"image","asset":asset},
+                               {"type":"text","text":"after"}],
+                    "image_source":source, "image_description":"legacy",
+                    "image_descriptions":{"manual":"  private  caption ", "brief":"unused"}
+                }),
+            );
             draft
         };
         let old = frame(1, "screen");
@@ -640,45 +768,82 @@ mod tests {
         camera.payload["message"]["image_descriptions"] = json!(["invalid"]);
         let active = frame(4, "mita_camera");
         let ids = [old.id, player.id, camera.id, active.id];
-        repo.append(branch, 0, "frames", json!({}), vec![old, player, camera, active]).unwrap();
-        let view = TimelineMessageQueries::capture(&repo, branch, CharacterId::Crazy, None).unwrap();
-        let other = TimelineMessageQueries::capture(&repo, branch, CharacterId::Kind, None).unwrap();
+        repo.append(
+            branch,
+            0,
+            "frames",
+            json!({}),
+            vec![old, player, camera, active],
+        )
+        .unwrap();
+        let view =
+            TimelineMessageQueries::capture(&repo, branch, CharacterId::Crazy, None).unwrap();
+        let other =
+            TimelineMessageQueries::capture(&repo, branch, CharacterId::Kind, None).unwrap();
         let mut c = conversation(&view);
         c.messages[0].text = format!("Focus: {}", c.messages[0].text);
-        for dialect in [LiveDialect::Gemini, LiveDialect::OpenAiChat, LiveDialect::OpenAiResponses] {
-            let media = LiveMedia::prepare(&c, &view, Some(&assets), dialect).unwrap().unwrap();
+        for dialect in [
+            LiveDialect::Gemini,
+            LiveDialect::OpenAiChat,
+            LiveDialect::OpenAiResponses,
+        ] {
+            let media = LiveMedia::prepare(&c, &view, Some(&assets), dialect)
+                .unwrap()
+                .unwrap();
             let parts = &media.entries[&ids[0]].parts;
             assert_eq!(parts.len(), 4);
             assert_eq!(parts[0]["text"], "Focus: ");
             assert_eq!(parts[1]["text"], "before");
-            assert_eq!(parts[2]["text"], "[Earlier image — description: private caption]");
+            assert_eq!(
+                parts[2]["text"],
+                "[Earlier image — description: private caption]"
+            );
             assert_eq!(parts[3]["text"], "after");
-            assert_eq!(media.entries[&ids[2]].parts[1]["text"], "[Earlier image — description: legacy]");
+            assert_eq!(
+                media.entries[&ids[2]].parts[1]["text"],
+                "[Earlier image — description: legacy]"
+            );
             for id in [ids[1], ids[3]] {
                 let part = &media.entries[&id].parts[1];
                 assert!(part.get("inlineData").is_some() || part.get("image_url").is_some());
             }
             for (window, expected) in [(0, [true, true]), (1, [true, false]), (2, [false, false])] {
-                let scoped = LiveMedia::prepare_with_history(&c, &view, Some(&assets), dialect, window)
-                    .unwrap().unwrap();
+                let scoped =
+                    LiveMedia::prepare_with_history(&c, &view, Some(&assets), dialect, window)
+                        .unwrap()
+                        .unwrap();
                 for (id, described) in ids[..2].iter().zip(expected) {
-                    assert_eq!(scoped.entries[id].parts.iter().any(|part|
-                        part["text"].as_str().is_some_and(|text| text.contains("private caption"))), described);
+                    assert_eq!(
+                        scoped.entries[id].parts.iter().any(|part| part["text"]
+                            .as_str()
+                            .is_some_and(|text| text.contains("private caption"))),
+                        described
+                    );
                 }
                 assert_eq!(scoped.entries[&ids[3]].parts, media.entries[&ids[3]].parts);
             }
-            let private = LiveMedia::prepare(&conversation(&other), &other, Some(&assets), dialect).unwrap().unwrap();
+            let private = LiveMedia::prepare(&conversation(&other), &other, Some(&assets), dialect)
+                .unwrap()
+                .unwrap();
             assert_eq!(private.entries.len(), 1);
             assert!(private.entries.contains_key(&ids[1]));
         }
         let mut edit = EventDraft::new(EventKind::MessageRevised);
         edit.observers.insert(CharacterId::Crazy);
         edit.payload.insert("event_id".into(), json!(ids[0].0));
-        edit.payload.insert("message".into(), json!({"content":frame(5, "file").payload["message"]["content"]}));
-        repo.append(branch, 4, "revise", json!({}), vec![edit]).unwrap();
-        let revised = TimelineMessageQueries::capture(&repo, branch, CharacterId::Crazy, None).unwrap();
+        edit.payload.insert(
+            "message".into(),
+            json!({"content":frame(5, "file").payload["message"]["content"]}),
+        );
+        repo.append(branch, 4, "revise", json!({}), vec![edit])
+            .unwrap();
+        let revised =
+            TimelineMessageQueries::capture(&repo, branch, CharacterId::Crazy, None).unwrap();
         assert_eq!(revised.messages()[0].image_description(), None);
-        assert_eq!(view.messages()[0].image_description().as_deref(), Some("private caption"));
+        assert_eq!(
+            view.messages()[0].image_description().as_deref(),
+            Some("private caption")
+        );
         fs::remove_dir_all(root).ok();
     }
 
@@ -698,48 +863,79 @@ mod tests {
             let frame = assets.import("image/jpeg", Cursor::new([index])).unwrap();
             parts.push(json!({"type":"image", "asset":frame}));
         }
-        observation.payload.insert("message".into(), json!({
-            "content":parts,
-            "provenance":{"representation":"sequence","source":"tv_observer"},
-            "image_description":"A new view of the street"
-        }));
+        observation.payload.insert(
+            "message".into(),
+            json!({
+                "content":parts,
+                "provenance":{"representation":"sequence","source":"tv_observer"},
+                "image_description":"A new view of the street"
+            }),
+        );
         let observation_id = observation.id;
         let mut input = EventDraft::new(EventKind::PlayerMessage);
         input.actor = Some("player".into());
-        input.observers.extend([CharacterId::Crazy, CharacterId::Kind]);
-        input.payload.insert("content".into(), json!("What do you think?"));
+        input
+            .observers
+            .extend([CharacterId::Crazy, CharacterId::Kind]);
+        input
+            .payload
+            .insert("content".into(), json!("What do you think?"));
         let target = input.id;
-        repo.append(branch, 0, "tv-turn", json!({}), vec![observation,input]).unwrap();
-        let view = TimelineMessageQueries::capture(&repo, branch, CharacterId::Crazy, None).unwrap();
-        let other = TimelineMessageQueries::capture(&repo, branch, CharacterId::Kind, None).unwrap();
+        repo.append(branch, 0, "tv-turn", json!({}), vec![observation, input])
+            .unwrap();
+        let view =
+            TimelineMessageQueries::capture(&repo, branch, CharacterId::Crazy, None).unwrap();
+        let other =
+            TimelineMessageQueries::capture(&repo, branch, CharacterId::Kind, None).unwrap();
         assert_eq!(other.messages().len(), 1);
         let window = HistoryWindow::capture(&view, Some(target), 1);
         assert!(window.is_archived(observation_id));
         let (messages, _) = super::super::conversation::project_history_window(
-            &view, CharacterId::Crazy, Some((target, crate::interaction::TurnIntent::Reply(target))),
-            Some(&window), Some(observation_id),
+            &view,
+            CharacterId::Crazy,
+            Some((target, crate::interaction::TurnIntent::Reply(target))),
+            Some(&window),
+            Some(observation_id),
         );
         let mut c = conversation(&view);
         c.messages = messages;
         c.current_observation = Some(observation_id);
         c.target = Some(target);
         assert_eq!(c.messages.len(), 2);
-        for dialect in [LiveDialect::Gemini, LiveDialect::OpenAiChat, LiveDialect::OpenAiResponses] {
-            let media = LiveMedia::prepare(&c, &view, Some(&assets), dialect).unwrap().unwrap();
+        for dialect in [
+            LiveDialect::Gemini,
+            LiveDialect::OpenAiChat,
+            LiveDialect::OpenAiResponses,
+        ] {
+            let media = LiveMedia::prepare(&c, &view, Some(&assets), dialect)
+                .unwrap()
+                .unwrap();
             let entry = &media.entries[&observation_id];
             assert_eq!(entry.parts.len(), 9);
-            assert!(!entry.parts.iter().any(|part| part.to_string().contains("Earlier image not included")));
+            assert!(
+                !entry
+                    .parts
+                    .iter()
+                    .any(|part| part.to_string().contains("Earlier image not included"))
+            );
         }
         c.current_observation = None;
-        for dialect in [LiveDialect::Gemini, LiveDialect::OpenAiChat, LiveDialect::OpenAiResponses] {
-            let media = LiveMedia::prepare(&c, &view, None, dialect).unwrap().unwrap();
+        for dialect in [
+            LiveDialect::Gemini,
+            LiveDialect::OpenAiChat,
+            LiveDialect::OpenAiResponses,
+        ] {
+            let media = LiveMedia::prepare(&c, &view, None, dialect)
+                .unwrap()
+                .unwrap();
             let parts = &media.entries[&observation_id].parts;
             let text = serde_json::to_string(parts).unwrap();
             assert_eq!(text.matches("A new view of the street").count(), 1);
             assert!(text.contains("Heard on TV: hello"));
         }
         c.current_observation = Some(observation_id);
-        c.messages.retain(|message| message.source != Some(observation_id));
+        c.messages
+            .retain(|message| message.source != Some(observation_id));
         assert!(LiveMedia::prepare(&c, &view, Some(&assets), LiveDialect::Gemini).is_err());
         fs::remove_dir_all(root).ok();
     }
@@ -1375,11 +1571,35 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        let routed = LiveMedia::prepare_routed(&c, &view, Some(&store), LiveDialect::Gemini, 1, true, Default::default())
-            .unwrap().expect("separate image routing must preserve audio");
-        assert!(routed.entries.values().any(|entry| entry.parts.iter()
-            .any(|part| part["inlineData"]["mimeType"] == "audio/ogg")));
-        assert!(LiveMedia::prepare_routed(&c, &view, Some(&store), LiveDialect::OpenAiChat, 1, true, Default::default()).is_err());
+        let routed = LiveMedia::prepare_routed(
+            &c,
+            &view,
+            Some(&store),
+            LiveDialect::Gemini,
+            1,
+            true,
+            Default::default(),
+        )
+        .unwrap()
+        .expect("separate image routing must preserve audio");
+        assert!(routed.entries.values().any(|entry| {
+            entry
+                .parts
+                .iter()
+                .any(|part| part["inlineData"]["mimeType"] == "audio/ogg")
+        }));
+        assert!(
+            LiveMedia::prepare_routed(
+                &c,
+                &view,
+                Some(&store),
+                LiveDialect::OpenAiChat,
+                1,
+                true,
+                Default::default()
+            )
+            .is_err()
+        );
         fs::remove_dir_all(path).ok();
         fs::remove_dir_all(root).ok();
     }
@@ -1537,99 +1757,280 @@ mod live_http_tests {
     fn failover_context() -> CharacterContext {
         let mut store = TimelineStore::new();
         let branch = BranchId::new();
-        store.create_session(SessionId::new(),branch).unwrap();
+        store.create_session(SessionId::new(), branch).unwrap();
         let mut draft = EventDraft::new(EventKind::PlayerMessage);
         draft.actor = Some("player".into());
         draft.observers.insert(CharacterId::Crazy);
-        draft.payload.insert("content".into(),json!([{"type":"text","text":"hello"}]));
+        draft
+            .payload
+            .insert("content".into(), json!([{"type":"text","text":"hello"}]));
         let target = draft.id;
-        store.append(branch,0,"failover-fixture",json!({}),vec![draft]).unwrap();
-        let view = TimelineMessageQueries::capture(&store,branch,CharacterId::Crazy,None).unwrap();
-        let mut context = context(view,branch,target);
+        store
+            .append(branch, 0, "failover-fixture", json!({}), vec![draft])
+            .unwrap();
+        let view =
+            TimelineMessageQueries::capture(&store, branch, CharacterId::Crazy, None).unwrap();
+        let mut context = context(view, branch, target);
         context.current_input = "hello".into();
         context
     }
 
-    async fn read_failover_request(listener: &TcpListener) -> (BufReader<tokio::net::TcpStream>, String, Value) {
-        let (stream,_) = tokio::time::timeout(Duration::from_secs(8),listener.accept()).await.unwrap().unwrap();
+    async fn read_failover_request(
+        listener: &TcpListener,
+    ) -> (BufReader<tokio::net::TcpStream>, String, Value) {
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(8), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
         let mut reader = BufReader::new(stream);
         let mut headers = String::new();
         let mut length = 0;
         loop {
             let mut line = String::new();
-            assert_ne!(reader.read_line(&mut line).await.unwrap(),0);
-            if line == "\r\n" { break; }
-            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") { length=value.trim().parse::<usize>().unwrap(); }
+            assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse::<usize>().unwrap();
+            }
             headers.push_str(&line);
         }
-        let mut data = vec![0;length];
+        let mut data = vec![0; length];
         reader.read_exact(&mut data).await.unwrap();
-        (reader,headers,serde_json::from_slice(&data).unwrap())
+        (reader, headers, serde_json::from_slice(&data).unwrap())
     }
 
-    async fn failover_reply(reader: &mut BufReader<tokio::net::TcpStream>, status: &str, content_type: &str, body: &str) {
+    async fn failover_reply(
+        reader: &mut BufReader<tokio::net::TcpStream>,
+        status: &str,
+        content_type: &str,
+        body: &str,
+    ) {
         reader.get_mut().write_all(format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
     }
 
-    fn failover_record(endpoint: &str, model: &str, key: crate::generation::CredentialReference, stream: bool, retries: u8) -> crate::generation::PresetRecord {
-        use crate::generation::{PresetRecord, PresetDefinition};
+    fn failover_record(
+        endpoint: &str,
+        model: &str,
+        key: crate::generation::CredentialReference,
+        stream: bool,
+        retries: u8,
+    ) -> crate::generation::PresetRecord {
+        use crate::generation::{PresetDefinition, PresetRecord};
         let protocol = OpenAiProtocol::Compatible;
-        let mut options = protocol.options(); options.stream = stream; options.max_retries = retries;
-        PresetRecord { resilience: Default::default(), name: model.into(), definition: PresetDefinition::OpenAi(OpenAiPresetDefinition { protocol, endpoint: endpoint.into(), model: model.into(), credential: Some(key), temperature: 0.5, max_output_tokens: 128, timeout_ms: 3000, options, transforms: Vec::new() }) }
+        let mut options = protocol.options();
+        options.stream = stream;
+        options.max_retries = retries;
+        PresetRecord {
+            resilience: Default::default(),
+            name: model.into(),
+            definition: PresetDefinition::OpenAi(OpenAiPresetDefinition {
+                protocol,
+                endpoint: endpoint.into(),
+                model: model.into(),
+                credential: Some(key),
+                temperature: 0.5,
+                max_output_tokens: 128,
+                timeout_ms: 3000,
+                options,
+                transforms: Vec::new(),
+            }),
+        }
     }
 
     #[tokio::test]
     async fn reserve_key_rotation_and_fallback_are_admitted_from_durable_catalog() {
-        use crate::generation::{ApplicationPresetCredentials, JsonPresetRepository, PresetCatalog, PresetCredentials, SecretKey, PresetDefinition, PresetConnectionEdit, PresetGenerationEdit, PresetProtocol, PresetResilienceEdit, ReserveKeyEdit, FallbackPreset};
-        let root = std::env::temp_dir().join(format!("resilience-{}",Uuid::new_v4()));
+        use crate::generation::{
+            ApplicationPresetCredentials, FallbackPreset, JsonPresetRepository, PresetCatalog,
+            PresetConnectionEdit, PresetCredentials, PresetDefinition, PresetGenerationEdit,
+            PresetProtocol, PresetResilienceEdit, ReserveKeyEdit, SecretKey,
+        };
+        let root = std::env::temp_dir().join(format!("resilience-{}", Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}/v1/chat/completions",listener.local_addr().unwrap());
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
         let repo = Arc::new(JsonPresetRepository::new(root.join("presets.json")));
         let credentials = Arc::new(ApplicationPresetCredentials::new(root.join("keys.json")));
-        let main_key = credentials.store(&SecretKey::new("fixture-main-key")).unwrap();
-        let backup_key = credentials.store(&SecretKey::new("fixture-backup-key")).unwrap();
-        let catalog = PresetCatalog::open(Default::default(),repo.clone(),credentials.clone()).unwrap();
-        let main = catalog.create(failover_record(&endpoint,"primary-model",main_key.clone(),false,1)).unwrap();
-        let fallback = catalog.create(failover_record(&endpoint,"backup-model",backup_key,false,0)).unwrap();
-        let mut backup = catalog.list().into_iter().find(|(id,_)| *id==fallback).unwrap().1;
+        let main_key = credentials
+            .store(&SecretKey::new("fixture-main-key"))
+            .unwrap();
+        let backup_key = credentials
+            .store(&SecretKey::new("fixture-backup-key"))
+            .unwrap();
+        let catalog =
+            PresetCatalog::open(Default::default(), repo.clone(), credentials.clone()).unwrap();
+        let main = catalog
+            .create(failover_record(
+                &endpoint,
+                "primary-model",
+                main_key.clone(),
+                false,
+                1,
+            ))
+            .unwrap();
+        let fallback = catalog
+            .create(failover_record(
+                &endpoint,
+                "backup-model",
+                backup_key,
+                false,
+                0,
+            ))
+            .unwrap();
+        let mut backup = catalog
+            .list()
+            .into_iter()
+            .find(|(id, _)| *id == fallback)
+            .unwrap()
+            .1;
         backup.resilience.fallbacks = vec![FallbackPreset { preset_id: main }];
-        catalog.update(fallback,backup).unwrap();
+        catalog.update(fallback, backup).unwrap();
         let revision = catalog.observe().borrow().revision;
-        let edit = || PresetConnectionEdit { key: None, name: "primary".into(), resilience: Some(PresetResilienceEdit { reserve_keys: vec![ReserveKeyEdit::Replace(SecretKey::new("fixture-reserve-key"))], distribute: true, fallbacks: vec![FallbackPreset { preset_id: fallback }] }), connection: Some(PresetGenerationEdit { parameters: None, routing: None, transforms: None, advanced: None, protocol: PresetProtocol::OpenAi(OpenAiProtocol::Compatible), send_temperature: true, send_max_output_tokens: true, stream: false, max_retries: 1, endpoint: endpoint.clone(), model: "primary-model".into(), credential: Some(main_key.clone()), temperature: 0.5, max_output_tokens: 128, timeout_ms: 3000 }) };
-        assert!(catalog.update_connection_checked(main,Some(revision+1),edit()).is_err());
-        catalog.update_connection_checked(main,Some(revision),edit()).unwrap();
+        let edit = || PresetConnectionEdit {
+            key: None,
+            name: "primary".into(),
+            resilience: Some(PresetResilienceEdit {
+                reserve_keys: vec![ReserveKeyEdit::Replace(SecretKey::new(
+                    "fixture-reserve-key",
+                ))],
+                distribute: true,
+                fallbacks: vec![FallbackPreset {
+                    preset_id: fallback,
+                }],
+            }),
+            connection: Some(PresetGenerationEdit {
+                parameters: None,
+                routing: None,
+                transforms: None,
+                advanced: None,
+                protocol: PresetProtocol::OpenAi(OpenAiProtocol::Compatible),
+                send_temperature: true,
+                send_max_output_tokens: true,
+                stream: false,
+                max_retries: 1,
+                endpoint: endpoint.clone(),
+                model: "primary-model".into(),
+                credential: Some(main_key.clone()),
+                temperature: 0.5,
+                max_output_tokens: 128,
+                timeout_ms: 3000,
+            }),
+        };
+        assert!(
+            catalog
+                .update_connection_checked(main, Some(revision + 1), edit())
+                .is_err()
+        );
+        catalog
+            .update_connection_checked(main, Some(revision), edit())
+            .unwrap();
         let disk = std::fs::read_to_string(root.join("presets.json")).unwrap();
-        assert!(!disk.contains("fixture-main-key") && !disk.contains("fixture-reserve-key") && !disk.contains("fixture-backup-key"));
+        assert!(
+            !disk.contains("fixture-main-key")
+                && !disk.contains("fixture-reserve-key")
+                && !disk.contains("fixture-backup-key")
+        );
         drop(catalog);
-        let catalog = PresetCatalog::open(Default::default(),repo,credentials).unwrap();
+        let catalog = PresetCatalog::open(Default::default(), repo, credentials).unwrap();
         let admitted = catalog.get(main).unwrap().unwrap();
-        assert_eq!(admitted.diagnostic_redaction_values(),vec!["fixture-main-key","fixture-reserve-key","fixture-backup-key"]);
+        assert_eq!(
+            admitted.diagnostic_redaction_values(),
+            vec![
+                "fixture-main-key",
+                "fixture-reserve-key",
+                "fixture-backup-key"
+            ]
+        );
         assert!(!format!("{admitted:?}").contains("fixture-reserve-key"));
         let server = tokio::spawn(async move {
-            let expected = [("fixture-main-key","primary-model","429 Too Many Requests"),("fixture-reserve-key","primary-model","503 Service Unavailable"),("fixture-backup-key","backup-model","200 OK"),("fixture-reserve-key","primary-model","200 OK"),
-                ("fixture-main-key","primary-model","503 Service Unavailable"),
-                ("fixture-reserve-key","primary-model","429 Too Many Requests"),
-                ("fixture-main-key","primary-model","200 OK"),
-                ("fixture-backup-key","backup-model","503 Service Unavailable"),
-                ("fixture-backup-key","backup-model","429 Too Many Requests"),
-                ("fixture-backup-key","backup-model","200 OK")];
-            for (key,model,status) in expected {
-                let (mut stream,headers,payload) = read_failover_request(&listener).await;
-                assert!(headers.to_ascii_lowercase().contains(&format!("authorization: bearer {key}")));
-                assert_eq!(payload["model"],model);
+            let expected = [
+                ("fixture-main-key", "primary-model", "429 Too Many Requests"),
+                (
+                    "fixture-reserve-key",
+                    "primary-model",
+                    "503 Service Unavailable",
+                ),
+                ("fixture-backup-key", "backup-model", "200 OK"),
+                ("fixture-reserve-key", "primary-model", "200 OK"),
+                (
+                    "fixture-main-key",
+                    "primary-model",
+                    "503 Service Unavailable",
+                ),
+                (
+                    "fixture-reserve-key",
+                    "primary-model",
+                    "429 Too Many Requests",
+                ),
+                ("fixture-main-key", "primary-model", "200 OK"),
+                (
+                    "fixture-backup-key",
+                    "backup-model",
+                    "503 Service Unavailable",
+                ),
+                (
+                    "fixture-backup-key",
+                    "backup-model",
+                    "429 Too Many Requests",
+                ),
+                ("fixture-backup-key", "backup-model", "200 OK"),
+            ];
+            for (key, model, status) in expected {
+                let (mut stream, headers, payload) = read_failover_request(&listener).await;
+                assert!(
+                    headers
+                        .to_ascii_lowercase()
+                        .contains(&format!("authorization: bearer {key}"))
+                );
+                assert_eq!(payload["model"], model);
                 let answer = json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"segments\":[{\"text\":\"ack\"}]}"}}]}).to_string();
-                let mime = if status.starts_with("429") { "application/json\r\nRetry-After: 3" } else { "application/json" };
-                failover_reply(&mut stream,status,mime,if status=="200 OK" { &answer } else { "{}" }).await;
+                let mime = if status.starts_with("429") {
+                    "application/json\r\nRetry-After: 3"
+                } else {
+                    "application/json"
+                };
+                failover_reply(
+                    &mut stream,
+                    status,
+                    mime,
+                    if status == "200 OK" { &answer } else { "{}" },
+                )
+                .await;
             }
         });
-        let generator = ResponseGenerator::new([Arc::new(OpenAiProvider::new().unwrap()) as Arc<dyn crate::generation::GenerationProvider>]).unwrap();
+        let generator = ResponseGenerator::new([Arc::new(OpenAiProvider::new().unwrap())
+            as Arc<dyn crate::generation::GenerationProvider>])
+        .unwrap();
         let mut observation = Observe::default();
-        let response = generator.generate_observed(GenerationRequest::new(failover_context(),admitted,None),&mut observation).await.unwrap();
-        assert_eq!(response.text().as_ref(),"ack");
-        assert_eq!(observation.0.iter().map(|r| r.model.as_ref()).collect::<Vec<_>>(),["primary-model","primary-model","backup-model"]);
-        let response = generator.generate(GenerationRequest::new(failover_context(),catalog.get(main).unwrap().unwrap(),None)).await.unwrap();
-        assert_eq!(response.text().as_ref(),"ack");
+        let response = generator
+            .generate_observed(
+                GenerationRequest::new(failover_context(), admitted, None),
+                &mut observation,
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.text().as_ref(), "ack");
+        assert_eq!(
+            observation
+                .0
+                .iter()
+                .map(|r| r.model.as_ref())
+                .collect::<Vec<_>>(),
+            ["primary-model", "primary-model", "backup-model"]
+        );
+        let response = generator
+            .generate(GenerationRequest::new(
+                failover_context(),
+                catalog.get(main).unwrap().unwrap(),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.text().as_ref(), "ack");
         #[derive(Default)]
         struct Schedule(Vec<(Option<u16>, usize, u8, u64)>);
         impl GenerationObserver for Schedule {
@@ -1638,56 +2039,126 @@ mod live_http_tests {
             }
         }
         let policy = crate::settings::DialogueRetries {
-            attempts: 3, fixed_delay: true, delay_ms: 5, max_delay_ms: 25,
+            attempts: 3,
+            fixed_delay: true,
+            delay_ms: 5,
+            max_delay_ms: 25,
         };
         for preset in [main, fallback] {
             let mut observed = Schedule::default();
-            let request = GenerationRequest::new(failover_context(), catalog.get(preset).unwrap().unwrap(), None)
-                .with_retries(policy);
-            let result = generator.generate_observed(request, &mut observed).await.unwrap();
+            let request = GenerationRequest::new(
+                failover_context(),
+                catalog.get(preset).unwrap().unwrap(),
+                None,
+            )
+            .with_retries(policy);
+            let result = generator
+                .generate_observed(request, &mut observed)
+                .await
+                .unwrap();
             assert_eq!(result.text().as_ref(), "ack");
             assert_eq!(observed.0, [(Some(503), 2, 3, 5), (Some(429), 3, 3, 25)]);
         }
         server.await.unwrap();
-        let main_record = catalog.list().into_iter().find(|(id,_)|*id==main).unwrap().1;
-        assert!(matches!(main_record.definition,PresetDefinition::OpenAi(_)));
+        let main_record = catalog
+            .list()
+            .into_iter()
+            .find(|(id, _)| *id == main)
+            .unwrap()
+            .1;
+        assert!(matches!(
+            main_record.definition,
+            PresetDefinition::OpenAi(_)
+        ));
         catalog.delete(fallback).unwrap();
-        assert!(catalog.list().iter().find(|(id,_)|*id==main).unwrap().1.resilience.fallbacks.is_empty());
+        assert!(
+            catalog
+                .list()
+                .iter()
+                .find(|(id, _)| *id == main)
+                .unwrap()
+                .1
+                .resilience
+                .fallbacks
+                .is_empty()
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
     async fn reserve_failover_never_replays_started_stream_even_before_text() {
-        use crate::generation::{ApplicationPresetCredentials, JsonPresetRepository, PresetCatalog, PresetCredentials, SecretKey, FallbackPreset};
-        let root = std::env::temp_dir().join(format!("resilience-stream-{}",Uuid::new_v4()));
+        use crate::generation::{
+            ApplicationPresetCredentials, FallbackPreset, JsonPresetRepository, PresetCatalog,
+            PresetCredentials, SecretKey,
+        };
+        let root = std::env::temp_dir().join(format!("resilience-stream-{}", Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}/v1/chat/completions",listener.local_addr().unwrap());
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
         let repo = Arc::new(JsonPresetRepository::new(root.join("presets.json")));
         let credentials = Arc::new(ApplicationPresetCredentials::new(root.join("keys.json")));
-        let key = credentials.store(&SecretKey::new("fixture-stream-key")).unwrap();
-        let catalog = PresetCatalog::open(Default::default(),repo,credentials.clone()).unwrap();
-        let fallback = catalog.create(failover_record(&endpoint,"backup-model",key.clone(),false,0)).unwrap();
-        let mut record = failover_record(&endpoint,"stream-model",key,true,1);
-        record.resilience.reserve_keys.push(credentials.store(&SecretKey::new("fixture-reserve-key")).unwrap());
-        record.resilience.fallbacks.push(FallbackPreset { preset_id: fallback });
+        let key = credentials
+            .store(&SecretKey::new("fixture-stream-key"))
+            .unwrap();
+        let catalog = PresetCatalog::open(Default::default(), repo, credentials.clone()).unwrap();
+        let fallback = catalog
+            .create(failover_record(
+                &endpoint,
+                "backup-model",
+                key.clone(),
+                false,
+                0,
+            ))
+            .unwrap();
+        let mut record = failover_record(&endpoint, "stream-model", key, true, 1);
+        record.resilience.reserve_keys.push(
+            credentials
+                .store(&SecretKey::new("fixture-reserve-key"))
+                .unwrap(),
+        );
+        record.resilience.fallbacks.push(FallbackPreset {
+            preset_id: fallback,
+        });
         let id = catalog.create(record).unwrap();
         let server = tokio::spawn(async move {
-            let (mut stream,_,_) = read_failover_request(&listener).await;
-            failover_reply(&mut stream,"200 OK","text/event-stream",": keepalive\n\n").await;
+            let (mut stream, _, _) = read_failover_request(&listener).await;
+            failover_reply(
+                &mut stream,
+                "200 OK",
+                "text/event-stream",
+                ": keepalive\n\n",
+            )
+            .await;
             drop(stream);
-            assert!(tokio::time::timeout(Duration::from_millis(450),listener.accept()).await.is_err(),"started stream was replayed");
+            assert!(
+                tokio::time::timeout(Duration::from_millis(450), listener.accept())
+                    .await
+                    .is_err(),
+                "started stream was replayed"
+            );
         });
-        let generator = ResponseGenerator::new([Arc::new(OpenAiProvider::new().unwrap()) as Arc<dyn crate::generation::GenerationProvider>]).unwrap();
+        let generator = ResponseGenerator::new([Arc::new(OpenAiProvider::new().unwrap())
+            as Arc<dyn crate::generation::GenerationProvider>])
+        .unwrap();
         let mut observation = Observe::default();
-        let result = generator.generate_observed(GenerationRequest::new(failover_context(),catalog.get(id).unwrap().unwrap(),None),&mut observation).await;
+        let result = generator
+            .generate_observed(
+                GenerationRequest::new(failover_context(), catalog.get(id).unwrap().unwrap(), None),
+                &mut observation,
+            )
+            .await;
         assert!(result.is_err());
-        assert_eq!(observation.0.len(),1);
+        assert_eq!(observation.0.len(), 1);
         server.await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    mod vision_routing { include!("vision_routing.rs"); }
+    mod vision_routing {
+        include!("vision_routing.rs");
+    }
 
     #[tokio::test]
     async fn live_provider_payloads_contain_image_once_and_observer_never_sees_binary() {
@@ -1758,8 +2229,10 @@ mod live_http_tests {
                 .unwrap();
             assert_eq!(output.text().as_ref(), "ack");
             let payload = server.await.unwrap();
-            assert!(matches!(output.effects(), [crate::turn::ResponseEffect::DescribeImage(source, text)]
-                if source.event == target && text == "blue cup"));
+            assert!(
+                matches!(output.effects(), [crate::turn::ResponseEffect::DescribeImage(source, text)]
+                if source.event == target && text == "blue cup")
+            );
             assert!(payload.to_string().contains("image_description"));
             assert!(!payload.to_string().contains("blue cup"));
             let entries = if provider_name == "gemini" {
@@ -2768,9 +3241,12 @@ mod live_http_tests {
                 {"type":"text","text":"original-suffix"}
             ]),
         );
-        original_message.payload.insert("message".into(), json!({
-            "image_descriptions":{"normal":"older-caption", "brief":"discarded-caption"}
-        }));
+        original_message.payload.insert(
+            "message".into(),
+            json!({
+                "image_descriptions":{"normal":"older-caption", "brief":"discarded-caption"}
+            }),
+        );
         let source_id = original_message.id;
         timeline
             .append(main, 1, "media", json!({}), vec![original_message])
@@ -2792,12 +3268,17 @@ mod live_http_tests {
         let mut latest = EventDraft::new(EventKind::PlayerMessage);
         latest.actor = Some("player".into());
         latest.observers.insert(CharacterId::Crazy);
-        latest.payload.insert("content".into(), json!([
-            {"type":"text","text":"compare"}, {"type":"image","asset":revised}
-        ]));
+        latest.payload.insert(
+            "content".into(),
+            json!([
+                {"type":"text","text":"compare"}, {"type":"image","asset":revised}
+            ]),
+        );
         let latest_id = latest.id;
         let sibling_head = timeline.branch(sibling).unwrap().head_sequence;
-        timeline.append(sibling, sibling_head, "compare", json!({}), vec![latest]).unwrap();
+        timeline
+            .append(sibling, sibling_head, "compare", json!({}), vec![latest])
+            .unwrap();
         let comparison =
             TimelineMessageQueries::capture(&timeline, sibling, CharacterId::Crazy, None).unwrap();
 
@@ -2861,9 +3342,19 @@ mod live_http_tests {
 
         for provider_name in ["gemini", "chat", "responses"] {
             let body = capture_history_sse_body(
-                provider_name, comparison.clone(), sibling, latest_id, Arc::clone(&assets),
-            ).await.to_string();
-            assert_eq!(body.matches("[Earlier image — description: older-caption]").count(), 1);
+                provider_name,
+                comparison.clone(),
+                sibling,
+                latest_id,
+                Arc::clone(&assets),
+            )
+            .await
+            .to_string();
+            assert_eq!(
+                body.matches("[Earlier image — description: older-caption]")
+                    .count(),
+                1
+            );
             assert!(!body.contains("discarded-caption"));
             assert!(!body.contains("aGlzdG9yeS1vcmlnaW5hbC1iaW5hcnk="));
             assert_eq!(body.matches("aGlzdG9yeS1yZXZpc2VkLWJpbmFyeQ==").count(), 1);
@@ -2904,7 +3395,10 @@ mod live_http_tests {
                 )
                 .await;
                 let serialized = bytes.to_string();
-                assert!(!serialized.contains("older-caption"), "{provider_name}/{label}");
+                assert!(
+                    !serialized.contains("older-caption"),
+                    "{provider_name}/{label}"
+                );
                 assert_eq!(
                     serialized
                         .matches("aGlzdG9yeS1vcmlnaW5hbC1iaW5hcnk=")

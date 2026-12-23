@@ -297,13 +297,20 @@ impl UpdateStager {
         }
         self.prepare_directory().await?;
         let digest = asset.sha256();
-        let path = self.stage_directory.join(format!("sha256-{digest}.artifact"));
+        let path = self
+            .stage_directory
+            .join(format!("sha256-{digest}.artifact"));
         tokio::select! {
             _ = cancel.cancelled() => return Err(UpdateError::Cancelled),
             result = self.verify_file(&path, asset) => result
                 .map_err(|_| UpdateError::CorruptStage(path.clone()))?,
         }
-        Ok(StagedArtifact { path, size: asset.size(), sha256: digest, reused: true })
+        Ok(StagedArtifact {
+            path,
+            size: asset.size(),
+            sha256: digest,
+            reused: true,
+        })
     }
 
     pub async fn stage(

@@ -113,8 +113,8 @@ fn invalid(message: &'static str) -> io::Error {
 }
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
     use ring::digest::{SHA256, digest};
+    use std::fmt::Write as _;
     let mut encoded = String::with_capacity(64);
     for byte in digest(&SHA256, bytes).as_ref() {
         write!(encoded, "{byte:02x}").expect("writing hex to String");

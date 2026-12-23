@@ -184,9 +184,15 @@ impl WorkerWeightsPlan {
         self.downloads.iter().map(|item| item.file.size_bytes).sum()
     }
 
-    pub(super) fn download_size_bytes(&self, sources: &BTreeMap<String, LocalWorkerArtifact>) -> u64 {
-        self.downloads.iter().filter(|item| !sources.contains_key(&item.argument))
-            .map(|item| item.file.size_bytes).sum()
+    pub(super) fn download_size_bytes(
+        &self,
+        sources: &BTreeMap<String, LocalWorkerArtifact>,
+    ) -> u64 {
+        self.downloads
+            .iter()
+            .filter(|item| !sources.contains_key(&item.argument))
+            .map(|item| item.file.size_bytes)
+            .sum()
     }
 
     pub(super) fn validate_sources(
@@ -344,8 +350,14 @@ impl WorkerWeightsPlan {
                     "missing local model artifact source",
                 ))?;
                 if input.retained {
-                    if !link_retained(source, &stage.package, &item.file, stop).await? { return Err(NativeHttpsError::Invalid("cannot retain unchanged resource without copying")); }
-                } else { copy_local(source, &dest, &item.file, stop).await?; }
+                    if !link_retained(source, &stage.package, &item.file, stop).await? {
+                        return Err(NativeHttpsError::Invalid(
+                            "cannot retain unchanged resource without copying",
+                        ));
+                    }
+                } else {
+                    copy_local(source, &dest, &item.file, stop).await?;
+                }
             } else if let Some(url) = &item.url {
                 let url = Url::parse(url)
                     .map_err(|_| NativeHttpsError::Invalid("invalid model artifact URL"))?;
@@ -398,13 +410,17 @@ async fn link_retained(
 ) -> Result<bool, NativeHttpsError> {
     ensure_not_cancelled(stop)?;
     check_path(source, false)?;
-    if tokio::fs::hard_link(source, directory.join(&file.path)).await.is_err() {
+    if tokio::fs::hard_link(source, directory.join(&file.path))
+        .await
+        .is_err()
+    {
         return Ok(false);
     }
     let directory = directory.to_owned();
     let file = file.clone();
     tokio::task::spawn_blocking(move || verify_file(&directory, &file))
-        .await.map_err(|_| NativeHttpsError::InstallerTask)??;
+        .await
+        .map_err(|_| NativeHttpsError::InstallerTask)??;
     ensure_not_cancelled(stop)?;
     Ok(true)
 }
@@ -503,7 +519,9 @@ mod tests {
         let stop = CancellationToken::new();
         let file = root.join("weights.bin");
         std::fs::write(&file, b"good").unwrap();
-        let artifact = LocalWorkerArtifact::fingerprint(file, None, 1024, &stop).await.unwrap();
+        let artifact = LocalWorkerArtifact::fingerprint(file, None, 1024, &stop)
+            .await
+            .unwrap();
         let plan = WorkerWeightsPlan {
             model_id: "fixture".into(),
             source_revision: "a".repeat(40),
@@ -530,7 +548,11 @@ mod tests {
             assert!(plan.verify_installed(&dir).is_err());
         }
         let (progress, _) = mpsc::unbounded_channel();
-        assert!(plan.install(root, &stage.root, &Default::default(), &stop, &progress).await.is_err());
+        assert!(
+            plan.install(root, &stage.root, &Default::default(), &stop, &progress)
+                .await
+                .is_err()
+        );
         assert_eq!(std::fs::read(path).unwrap(), b"alternative");
     }
 
@@ -541,7 +563,9 @@ mod tests {
         let source = root.join("old.safetensors");
         std::fs::write(&source, b"verified weights").unwrap();
         let stop = CancellationToken::new();
-        let mut artifact = LocalWorkerArtifact::fingerprint(source, None, 1024, &stop).await.unwrap();
+        let mut artifact = LocalWorkerArtifact::fingerprint(source, None, 1024, &stop)
+            .await
+            .unwrap();
         artifact.retained = true;
         let mut file = artifact.file.clone();
         file.path = "new/model.safetensors".into();
@@ -561,17 +585,23 @@ mod tests {
         let destination = plan.directory(root).unwrap();
         assert_eq!(plan.download_size_bytes(&sources), 0);
         let (progress, mut events) = mpsc::unbounded_channel();
-        plan.install(root, &stage.root, &sources, &stop, &progress).await.unwrap();
+        plan.install(root, &stage.root, &sources, &stop, &progress)
+            .await
+            .unwrap();
         let event = events.try_recv().unwrap();
         assert!(matches!(event.phase, NativeTransferPhase::Publishing));
         assert_eq!(event.planned_bytes, Some(0));
         assert!(events.try_recv().is_err());
-        assert_eq!(std::fs::read(destination.join("new/model.safetensors")).unwrap(), b"verified weights");
+        assert_eq!(
+            std::fs::read(destination.join("new/model.safetensors")).unwrap(),
+            b"verified weights"
+        );
     }
 
     #[test]
     fn gigaam_download_origin_requires_official_https_path() {
-        let official = Url::parse("https://cdn.chatwm.opensmodel.sberdevices.ru/GigaAM/v3_ctc.ckpt").unwrap();
+        let official =
+            Url::parse("https://cdn.chatwm.opensmodel.sberdevices.ru/GigaAM/v3_ctc.ckpt").unwrap();
         assert!(allowed_url(&official, None));
         for invalid in [
             "http://cdn.chatwm.opensmodel.sberdevices.ru/GigaAM/v3_ctc.ckpt",

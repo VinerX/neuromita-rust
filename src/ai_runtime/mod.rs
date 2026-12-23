@@ -2,8 +2,8 @@
 
 pub mod install_operation;
 pub mod installation_owner;
-pub mod live_speech;
 pub mod legacy_models;
+pub mod live_speech;
 pub mod model_identity;
 pub mod native_approval;
 pub mod native_controller;
@@ -19,13 +19,13 @@ pub mod native_speech;
 pub mod native_trust;
 mod native_vendor_release;
 mod native_worker_installation;
-mod native_worker_store;
 pub mod native_worker_package;
 pub mod native_worker_recipe;
 pub mod native_worker_runtime;
 mod native_worker_rvc;
 mod native_worker_semantic;
 mod native_worker_speech;
+mod native_worker_store;
 pub mod native_worker_weights;
 pub mod native_workflow;
 pub mod runtime_status;

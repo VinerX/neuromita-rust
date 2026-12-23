@@ -32,7 +32,9 @@ pub(super) async fn select(
     let admitted = active_retrieval_facts(memories)
         .cloned()
         .collect::<Vec<_>>();
-    if messages.is_empty() && admitted.is_empty() { return Ok(Vec::new()); }
+    if messages.is_empty() && admitted.is_empty() {
+        return Ok(Vec::new());
+    }
     if admitted.len() + messages.len() > super::MAX_JOINT_SOURCES {
         trace.outcome = super::Selection::Capacity;
         return Ok(Vec::new());
@@ -42,23 +44,32 @@ pub(super) async fn select(
         .map(|record| record.content.as_str())
         .chain(messages.iter().map(|message| message.content.as_str()));
     let mut waiting = None;
-    let native = runtime.private_models(|| {
-        waiting = Some(std::time::Instant::now());
-        progress(RetrievalStage::WaitingForModels);
-    }).await;
-    trace.timing.model_wait_us = waiting.map(|start| start.elapsed().as_micros().try_into().unwrap_or(u64::MAX));
+    let native = runtime
+        .private_models(|| {
+            waiting = Some(std::time::Instant::now());
+            progress(RetrievalStage::WaitingForModels);
+        })
+        .await;
+    trace.timing.model_wait_us =
+        waiting.map(|start| start.elapsed().as_micros().try_into().unwrap_or(u64::MAX));
     let native = native?;
     trace.native_vectors = native.is_some();
     let mut scores = if let Some(models) = &native {
         let encoder = models.encoder();
         let space = encoder.space().clone();
         progress(RetrievalStage::EmbeddingQuery);
-        let vector = timed(&mut trace.timing.query_us,
-            encoder.embed(EmbeddingPurpose::Query, query.to_owned())).await?;
+        let vector = timed(
+            &mut trace.timing.query_us,
+            encoder.embed(EmbeddingPurpose::Query, query.to_owned()),
+        )
+        .await?;
         vector.ensure_space(&space)?;
         progress(RetrievalStage::EmbeddingDocuments);
-        let vectors = timed(&mut trace.timing.documents_us,
-            encoder.embed_documents(documents.map(str::to_owned).collect())).await?;
+        let vectors = timed(
+            &mut trace.timing.documents_us,
+            encoder.embed_documents(documents.map(str::to_owned).collect()),
+        )
+        .await?;
         if vectors.len() != admitted.len() + messages.len() || encoder.space() != &space {
             return Err(GenerationFusionError::InvalidEvidence);
         }
@@ -94,20 +105,31 @@ pub(super) async fn select(
             memory_scores: scores,
             history_scores,
             memory_mode: native.as_ref().map_or_else(
-                || if fusion { FusionMode::Union } else { FusionMode::VectorOnly },
+                || {
+                    if fusion {
+                        FusionMode::Union
+                    } else {
+                        FusionMode::VectorOnly
+                    }
+                },
                 |models| models.fusion,
             ),
             history_fusion: fusion,
             minimum_cosine: Some(0.0),
-            limit: bounds.limit.max(reranker.map_or(0, |(_, policy)| policy.limit)),
+            limit: bounds
+                .limit
+                .max(reranker.map_or(0, |(_, policy)| policy.limit)),
         },
     )?;
     trace.capture(&combined);
     if let Some((model, policy)) = reranker.filter(|_| !combined.is_empty()) {
         let count = policy.limit.min(combined.len());
         progress(RetrievalStage::Reranking);
-        timed(&mut trace.timing.rerank_us,
-            crate::knowledge::reranking::rerank_prefix(model, query, &mut combined, policy)).await?;
+        timed(
+            &mut trace.timing.rerank_us,
+            crate::knowledge::reranking::rerank_prefix(model, query, &mut combined, policy),
+        )
+        .await?;
         trace.reranked = count;
         trace.reordered(&combined);
         tracing::info!(

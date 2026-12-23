@@ -132,7 +132,9 @@ fn status(
 }
 fn releases(s: &State) -> El {
     use super::super::{features::releases::Surface, release_state::ReleaseIntent};
-    let Some(feed) = s.release_read(Surface::Home) else { return el(); };
+    let Some(feed) = s.release_read(Surface::Home) else {
+        return el();
+    };
     let binding = feed.binding;
     let mut contents = col().gap(8.0).w_full();
     for rec in feed.records.iter() {
@@ -467,14 +469,20 @@ pub fn view(s: &State, animate_menu: bool) -> El {
                     let tab = Tab::Section(neuromita::settings::SettingsArea::Updates);
                     let lease = s.mount_lease(Mount::Page(Page::Home));
                     let version = version.to_owned();
-                    let title = s.t(strings::home_update_available().arg("version", version.clone()));
+                    let title =
+                        s.t(strings::home_update_available().arg("version", version.clone()));
                     button("home-update-available", title, |visual| visual.self_start())
-                        .disabled(!tab.visible(s.settings.as_ref().map(|settings| &settings.values)))
+                        .disabled(
+                            !tab.visible(s.settings.as_ref().map(|settings| &settings.values)),
+                        )
                         .on_press(move |s: &mut State| {
-                            if lease.is_some_and(|lease| s.admits_mount(lease)) && s.updater().available_version() == Some(version.as_str()) {
+                            if lease.is_some_and(|lease| s.admits_mount(lease))
+                                && s.updater().available_version() == Some(version.as_str())
+                            {
                                 s.navigate_settings(tab);
                             }
-                        }).build()
+                        })
+                        .build()
                 }))
                 .child(spacer())
                 .child(

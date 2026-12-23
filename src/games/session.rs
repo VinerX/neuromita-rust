@@ -7,8 +7,8 @@ use super::{
     EndReason, GameFact, GameId, GameKey, GameProjection, GameSessionId, ModelGameAction,
     ReactionInvite, UserGameCommand, chess, seabattle,
 };
-use crate::identity::EventId;
 use crate::identity::BranchId;
+use crate::identity::EventId;
 
 const START_INSTRUCTION: &str = "[Sea Battle] The player started a Sea Battle match with you. \
 React briefly in character to the invitation. Do not start or end a game in this reply.";
@@ -56,7 +56,12 @@ pub struct GameReceipt {
 
 impl GameReceipt {
     pub fn position(&self) -> super::GamePosition {
-        super::GamePosition { branch: self.branch, key: self.key, next_generation: self.next_generation, auto_reactions: self.auto_reactions }
+        super::GamePosition {
+            branch: self.branch,
+            key: self.key,
+            next_generation: self.next_generation,
+            auto_reactions: self.auto_reactions,
+        }
     }
 }
 
@@ -247,7 +252,12 @@ impl std::fmt::Debug for GameSlot {
 
 impl GameSlot {
     pub(crate) fn position(&self, branch: BranchId) -> super::GamePosition {
-        super::GamePosition { branch, key: self.key(), next_generation: self.next_generation, auto_reactions: self.auto_reactions() }
+        super::GamePosition {
+            branch,
+            key: self.key(),
+            next_generation: self.next_generation,
+            auto_reactions: self.auto_reactions(),
+        }
     }
 
     pub fn key(&self) -> Option<GameKey> {

@@ -231,12 +231,19 @@ fn batch_reports_cache_write_failures_and_stats_are_physical() {
     let cache = tmp.0.join("cache");
     fs::write(&cache, b"not a directory").unwrap();
     let runtime = BeatRuntime::new(BeatCache::new(&cache));
-    let summary = runtime.index_wav_directory(&music, &job(false), &|| false, |_| {}).unwrap();
-    assert_eq!((summary.scanned, summary.generated, summary.failed), (1, 0, 1));
+    let summary = runtime
+        .index_wav_directory(&music, &job(false), &|| false, |_| {})
+        .unwrap();
+    assert_eq!(
+        (summary.scanned, summary.generated, summary.failed),
+        (1, 0, 1)
+    );
     assert!(runtime.cache.stats().is_err());
     fs::remove_file(&cache).unwrap();
     assert_eq!(runtime.cache.stats().unwrap().entries, 0);
-    let summary = runtime.index_wav_directory(&music, &job(false), &|| false, |_| {}).unwrap();
+    let summary = runtime
+        .index_wav_directory(&music, &job(false), &|| false, |_| {})
+        .unwrap();
     assert_eq!(summary.generated, 1);
     fs::write(cache.join("other.json"), b"not a cache entry").unwrap();
     fs::write(cache.join("beat-v2-fake.json"), b"not a cache entry").unwrap();

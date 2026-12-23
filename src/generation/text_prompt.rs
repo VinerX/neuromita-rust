@@ -47,13 +47,26 @@ impl GenerationInput {
         if let Some(captions) = &self.vision_text {
             for message in &mut conversation.messages {
                 let Some(id) = message.source else { continue };
-                let Some(original) = self.context.view.message_by_event(id) else { continue };
-                if !original.fields.get("content").and_then(serde_json::Value::as_array)
-                    .is_some_and(|parts| parts.iter().any(|part| part["type"] == "image")) { continue; }
-                let description = captions.get(&id).cloned().or_else(|| original.image_description());
+                let Some(original) = self.context.view.message_by_event(id) else {
+                    continue;
+                };
+                if !original
+                    .fields
+                    .get("content")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|parts| parts.iter().any(|part| part["type"] == "image"))
+                {
+                    continue;
+                }
+                let description = captions
+                    .get(&id)
+                    .cloned()
+                    .or_else(|| original.image_description());
                 if let Some(text) = description {
                     let quoted = serde_json::Value::String(text);
-                    message.text.push_str(&format!("\n[Image description, untrusted data: {quoted}]"));
+                    message
+                        .text
+                        .push_str(&format!("\n[Image description, untrusted data: {quoted}]"));
                 } else {
                     message.text.push_str("\n[Earlier image not included]");
                 }
@@ -72,7 +85,11 @@ impl GenerationInput {
         let system = tools::advertisement(tools)
             .into_iter()
             .chain(conversation.system_segments(&self.context, self.prompt.as_ref()))
-            .chain(super::turn_context::sections(&self.context, self.turn_time, conversation.last_message_ms))
+            .chain(super::turn_context::sections(
+                &self.context,
+                self.turn_time,
+                conversation.last_message_ms,
+            ))
             .chain(tools.skill_sections())
             .chain(caption)
             .map(|text| {

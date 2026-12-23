@@ -41,7 +41,10 @@ impl TimelineTurn {
             selection,
             context_head,
             character,
-            owner: ActorKey::new(crate::identity::SessionId::new(), crate::identity::ActorId::new()),
+            owner: ActorKey::new(
+                crate::identity::SessionId::new(),
+                crate::identity::ActorId::new(),
+            ),
             context_epoch,
             trigger,
         }

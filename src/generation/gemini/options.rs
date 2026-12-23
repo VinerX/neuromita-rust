@@ -70,7 +70,10 @@ pub enum ThinkingLevel {
 
 impl GeminiRequestOptions {
     pub(crate) fn validate(&self) -> Result<(), super::PresetError> {
-        if let Some(p) = &self.parameters { p.compile(super::super::parameter_schema::Dialect::GeminiGenerateContent).map_err(|_|super::PresetError::Options)?; }
+        if let Some(p) = &self.parameters {
+            p.compile(super::super::parameter_schema::Dialect::GeminiGenerateContent)
+                .map_err(|_| super::PresetError::Options)?;
+        }
         if self.max_retries > 4 {
             return Err(super::PresetError::Options);
         }

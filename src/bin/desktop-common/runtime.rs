@@ -1,25 +1,34 @@
 use std::{path::PathBuf, sync::Arc, thread, time::Duration};
 
-use neuromita::{
-    app::ApplicationLifecycle, character::CharacterId,
-    presentation::GuiPresenter,
-    settings::{SettingsError, Volume},
-    telegram_admin::TelegramAdmin, telegram_voice::DynamicTelegramVoice,
-};
-use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
-use super::observations::{CoreViews, CoreViewInputs, ViewDemand, DirectViews, character_debug_snapshot};
-use super::{conversation_tasks::ConversationTasks, media_tasks::MediaTasks};
-use super::{memory_jobs::MemoryJobs, preset_jobs::PresetJobs, inventory_jobs::InventoryJobs};
-use super::native_jobs::NativeJobs;
-use super::{cloud_tasks::{CloudTasks, TelegramTasks}, game_tasks::GameTasks};
-#[cfg(not(feature = "rune-ui"))]
-pub(crate) use super::native_jobs::native_backend;
-use super::{beat_jobs::BeatJobs, updater_jobs::UpdaterJobs, speech_jobs::SpeechTasks, dataset::DatasetJobs};
 #[cfg(feature = "rune-ui")]
 use super::contracts::*;
 #[cfg(not(feature = "rune-ui"))]
 pub use super::contracts::*;
+use super::native_jobs::NativeJobs;
+#[cfg(not(feature = "rune-ui"))]
+pub(crate) use super::native_jobs::native_backend;
+use super::observations::{
+    CoreViewInputs, CoreViews, DirectViews, ViewDemand, character_debug_snapshot,
+};
+use super::{
+    beat_jobs::BeatJobs, dataset::DatasetJobs, speech_jobs::SpeechTasks, updater_jobs::UpdaterJobs,
+};
+use super::{
+    cloud_tasks::{CloudTasks, TelegramTasks},
+    game_tasks::GameTasks,
+};
+use super::{conversation_tasks::ConversationTasks, media_tasks::MediaTasks};
+use super::{inventory_jobs::InventoryJobs, memory_jobs::MemoryJobs, preset_jobs::PresetJobs};
+use neuromita::{
+    app::ApplicationLifecycle,
+    character::CharacterId,
+    presentation::GuiPresenter,
+    settings::{SettingsError, Volume},
+    telegram_admin::TelegramAdmin,
+    telegram_voice::DynamicTelegramVoice,
+};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 #[cfg(not(feature = "rune-ui"))]
 pub use super::chat_fence;
@@ -36,7 +45,15 @@ impl DesktopRuntime {
     #[cfg(test)]
     pub(crate) fn test_channel() -> (Self, mpsc::Receiver<Command>) {
         let (commands, receive) = mpsc::channel(32);
-        (Self { commands, stop: CancellationToken::new(), thread: None, test_link: Default::default() }, receive)
+        (
+            Self {
+                commands,
+                stop: CancellationToken::new(),
+                thread: None,
+                test_link: Default::default(),
+            },
+            receive,
+        )
     }
 
     pub fn spawn(
@@ -65,7 +82,9 @@ impl DesktopRuntime {
     fn spawn_with_capture_source(
         directory: PathBuf,
         model: Option<String>,
-        capture: impl FnOnce(&std::path::Path) -> Option<neuromita::video_capture::VideoCapture> + Send + 'static,
+        capture: impl FnOnce(&std::path::Path) -> Option<neuromita::video_capture::VideoCapture>
+        + Send
+        + 'static,
         publish: impl Fn(Update) + Send + Sync + 'static,
     ) -> std::io::Result<Self> {
         let (commands, receive) = mpsc::channel(32);
@@ -173,7 +192,11 @@ async fn run(
         telegram_voice.clone(),
         telegram_admin.clone(),
         capture,
-        if cfg!(test) { 0 } else { neuromita::app::standalone::GAME_LINK_PORT },
+        if cfg!(test) {
+            0
+        } else {
+            neuromita::app::standalone::GAME_LINK_PORT
+        },
     )
     .await
     {
@@ -249,10 +272,14 @@ async fn execute_settings_mutation(
     mutation: SettingsMutation,
     publish: &impl Fn(Update),
 ) -> Result<u64, String> {
-    use SettingsMutation as M;
     use super::administration::execute;
+    use SettingsMutation as M;
     match mutation {
-        M::Standard(revision, edit) => api.settings.save_standard(revision, edit).await.map_err(|e| e.to_string())?,
+        M::Standard(revision, edit) => api
+            .settings
+            .save_standard(revision, edit)
+            .await
+            .map_err(|e| e.to_string())?,
         M::Visibility(area, on) => execute(api, Command::SectionVisibility(area, on))?,
         M::HidePrivate(on) => execute(api, Command::HidePrivate(on))?,
         M::Structured(mode) => execute(api, Command::StructuredDisplay(mode))?,
@@ -263,13 +290,22 @@ async fn execute_settings_mutation(
         }
         M::VoiceInLauncher(on) => execute(api, Command::VoiceInLauncher(on))?,
         M::VoiceInGame(on) => execute(api, Command::VoiceInGame(on))?,
-        M::Volume(value) => Volume::new(value).map_err(SettingsError::from).and_then(|v| api.conversation.set_volume(v)).map_err(|e| e.to_string())?,
-        M::AsrEnabled(on) => api.settings.set_asr_enabled(on).map_err(|e| e.to_string())?,
+        M::Volume(value) => Volume::new(value)
+            .map_err(SettingsError::from)
+            .and_then(|v| api.conversation.set_volume(v))
+            .map_err(|e| e.to_string())?,
+        M::AsrEnabled(on) => api
+            .settings
+            .set_asr_enabled(on)
+            .map_err(|e| e.to_string())?,
         M::Asr(value, language) => execute(api, Command::SaveAsr(value, language))?,
     }
     // Observe at least this authoritative revision before unlocking the editor. A later external
     // write may supersede the requested value, so value equality alone is not acknowledgement.
-    api.settings.snapshot().map(|snapshot| snapshot.revision).map_err(|e| e.to_string())
+    api.settings
+        .snapshot()
+        .map(|snapshot| snapshot.revision)
+        .map_err(|e| e.to_string())
 }
 
 async fn await_desktop_command_until_stop(
@@ -297,7 +333,8 @@ async fn stopping_desktop_drops_an_admitted_attachment_command_without_late_publ
             started_tx.send(()).unwrap();
             late_rx.await.unwrap();
             publish.store(true, std::sync::atomic::Ordering::SeqCst);
-        }).await
+        })
+        .await
     });
     started_rx.await.unwrap();
     stop.cancel();
@@ -360,16 +397,22 @@ async fn observe(
     publish(Update::McpConfiguration(mcp_configuration.clone()));
     let mut presets = presenter.observe_presets();
     let mut selection = presenter.observe_selection().map_err(|e| e.to_string())?;
-    let mut timeline_commits = presenter.observe_timeline_commits().map_err(|e| e.to_string())?;
+    let mut timeline_commits = presenter
+        .observe_timeline_commits()
+        .map_err(|e| e.to_string())?;
     let mut observed_timeline_selection = *selection.borrow();
     let mut microphone_test = administration.audio_input.observe_test();
     let mut draft_updates = administration.speech_chat.observe();
     let mut partial_updates = app.observe_partial_transcripts();
     #[cfg(feature = "rune-ui")]
     let mut speech_reviews = administration.speech_chat.observe_review();
-    publish(Update::SpeechPartial(partial_updates.borrow_and_update().clone()));
+    publish(Update::SpeechPartial(
+        partial_updates.borrow_and_update().clone(),
+    ));
     #[cfg(feature = "rune-ui")]
-    publish(Update::SpeechReview(speech_reviews.borrow_and_update().clone()));
+    publish(Update::SpeechReview(
+        speech_reviews.borrow_and_update().clone(),
+    ));
     publish(Update::SpeechDraft(
         draft_updates.borrow_and_update().clone(),
     ));
@@ -383,7 +426,11 @@ async fn observe(
         .native_hub
         .as_ref()
         .ok_or("desktop has no NativeHub Presenter")?;
-    let mut native_jobs = NativeJobs::new(native_owner.clone(), administration.settings.clone(), publish);
+    let mut native_jobs = NativeJobs::new(
+        native_owner.clone(),
+        administration.settings.clone(),
+        publish,
+    );
     let mut speech_model_tasks = SpeechTasks::new();
     #[cfg(feature = "rune-ui")]
     let mut personal = super::personal_tasks::PersonalTasks::default();
@@ -400,9 +447,16 @@ async fn observe(
                 .map_err(|error| error.to_string())
         });
         #[cfg(feature = "rune-ui")]
-        publish(Update::SpeechSelectionAt(ticket, selector, snapshot.map(|_| ())));
+        publish(Update::SpeechSelectionAt(
+            ticket,
+            selector,
+            snapshot.map(|_| ()),
+        ));
         #[cfg(not(feature = "rune-ui"))]
-        { let _ = ticket; publish(Update::SpeechSelection(selector, snapshot)); }
+        {
+            let _ = ticket;
+            publish(Update::SpeechSelection(selector, snapshot));
+        }
     };
     direct_views.initial(publish);
     games.initial(publish);
@@ -926,45 +980,67 @@ async fn profile_action(
     match action {
         ProfileAction::CatalogFolder(root) => {
             let review = tokio::task::spawn_blocking(move || presets.preview_python_presets(root))
-                .await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
             Ok(ProfileResult::CatalogReview(Box::new(review)))
         }
         ProfileAction::CatalogApply(review) => {
             let undo = tokio::task::spawn_blocking(move || presets.apply_python_presets(*review))
-                .await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
             Ok(ProfileResult::CatalogApplied(Box::new(undo)))
         }
         ProfileAction::CatalogUndo(undo) => {
             tokio::task::spawn_blocking(move || presets.undo_python_presets(*undo))
-                .await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
             Ok(ProfileResult::CatalogReverted)
         }
         ProfileAction::PythonVoiceFolder(path) => {
             let current = settings.snapshot().map_err(|e| e.to_string())?;
-            let review = tokio::task::spawn_blocking(move ||
+            let review = tokio::task::spawn_blocking(move || {
                 neuromita::settings::PythonFolderReview::inspect_voice(path, &current)
-            ).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
             Ok(ProfileResult::PythonReview(Box::new(review)))
         }
         ProfileAction::PythonFolder(path) => {
             let current = settings.snapshot().map_err(|e| e.to_string())?;
-            let review = tokio::task::spawn_blocking(move ||
+            let review = tokio::task::spawn_blocking(move || {
                 neuromita::settings::PythonFolderReview::inspect(path, &current)
-            ).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
             Ok(ProfileResult::PythonReview(Box::new(review)))
         }
         ProfileAction::PythonApply(review) => {
-            let undo = settings.apply_python_folder(*review).await.map_err(|e| e.to_string())?;
+            let undo = settings
+                .apply_python_folder(*review)
+                .await
+                .map_err(|e| e.to_string())?;
             Ok(ProfileResult::PythonApplied(Box::new(undo)))
         }
         ProfileAction::PythonUndo(undo) => {
-            settings.undo_python_folder(*undo).await.map_err(|e| e.to_string())?;
+            settings
+                .undo_python_folder(*undo)
+                .await
+                .map_err(|e| e.to_string())?;
             Ok(ProfileResult::PythonReverted)
         }
         ProfileAction::Export(path, requirements) => {
-            let profile = settings.export_profile(requirements).map_err(|e| e.to_string())?;
+            let profile = settings
+                .export_profile(requirements)
+                .map_err(|e| e.to_string())?;
             tokio::task::spawn_blocking(move || profile.save_profile_copy(&path))
-                .await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
             Ok(ProfileResult::Exported)
         }
         ProfileAction::Preview(path) => {
@@ -972,16 +1048,26 @@ async fn profile_action(
             let profile = tokio::task::spawn_blocking(move || {
                 use std::io::Read;
                 let mut bytes = Vec::new();
-                std::fs::File::open(path).map_err(|e| e.to_string())?.take(4_194_305)
-                    .read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-                if bytes.len() > 4_194_304 { return Err("Profile exceeds 4 MiB".to_owned()); }
+                std::fs::File::open(path)
+                    .map_err(|e| e.to_string())?
+                    .take(4_194_305)
+                    .read_to_end(&mut bytes)
+                    .map_err(|e| e.to_string())?;
+                if bytes.len() > 4_194_304 {
+                    return Err("Profile exceeds 4 MiB".to_owned());
+                }
                 neuromita::settings::SettingsTransfer::decode(&bytes).map_err(|e| e.to_string())
-            }).await.map_err(|e| e.to_string())??;
+            })
+            .await
+            .map_err(|e| e.to_string())??;
             let review = settings.review_profile(&profile, Some(native)).await?;
             Ok(ProfileResult::Preview(expected, Box::new(profile), review))
         }
         ProfileAction::Apply(expected, profile) => {
-            settings.apply_profile(expected, *profile).await.map_err(|e| e.to_string())?;
+            settings
+                .apply_profile(expected, *profile)
+                .await
+                .map_err(|e| e.to_string())?;
             Ok(ProfileResult::Applied)
         }
     }

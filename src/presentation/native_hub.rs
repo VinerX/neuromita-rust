@@ -251,7 +251,9 @@ impl NativeHubApi {
         self.owner.worker_catalog().await
     }
 
-    pub async fn voice_set_inventory(&self) -> Result<crate::ai_runtime::voice_set::VoiceSetInventory, String> {
+    pub async fn voice_set_inventory(
+        &self,
+    ) -> Result<crate::ai_runtime::voice_set::VoiceSetInventory, String> {
         self.owner.voice_set_inventory().await
     }
 
@@ -277,28 +279,70 @@ impl NativeHubApi {
             .await
     }
 
-    pub async fn preview_worker_recipe(&self, selection: crate::ai_runtime::native_worker_recipe::WorkerRecipeSelection) -> Result<crate::ai_runtime::native_worker_recipe::WorkerRecipePlan, String> {
+    pub async fn preview_worker_recipe(
+        &self,
+        selection: crate::ai_runtime::native_worker_recipe::WorkerRecipeSelection,
+    ) -> Result<crate::ai_runtime::native_worker_recipe::WorkerRecipePlan, String> {
         self.owner.preview_worker_recipe(selection).await
     }
 
-    pub async fn prepare_worker_update(&self, id: &str, digest: &str, cancel: &tokio_util::sync::CancellationToken) -> Result<crate::ai_runtime::native_worker_recipe::WorkerRecipePlan, String> {
+    pub async fn prepare_worker_update(
+        &self,
+        id: &str,
+        digest: &str,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<crate::ai_runtime::native_worker_recipe::WorkerRecipePlan, String> {
         self.owner.prepare_worker_update(id, digest, cancel).await
     }
 
-    pub async fn remove_worker(&self, id: &str, digest: &str, model: Option<&str>) -> Result<Option<String>, String> {
+    pub async fn remove_worker(
+        &self,
+        id: &str,
+        digest: &str,
+        model: Option<&str>,
+    ) -> Result<Option<String>, String> {
         self.owner.remove_worker(id, digest, model).await
     }
 
-    pub async fn stop_service_worker(&self, service: crate::ai_runtime::AiService, model: &crate::settings::InstalledWorkerReference, generation: uuid::Uuid) -> Result<(), String> {
-        self.owner.stop_service_worker(service, model, generation).await
+    pub async fn stop_service_worker(
+        &self,
+        service: crate::ai_runtime::AiService,
+        model: &crate::settings::InstalledWorkerReference,
+        generation: uuid::Uuid,
+    ) -> Result<(), String> {
+        self.owner
+            .stop_service_worker(service, model, generation)
+            .await
     }
 
-    pub async fn discover_recipe_rvc(&self, selection: crate::ai_runtime::native_worker_recipe::WorkerRecipeSelection, revision: &str, cancel: &tokio_util::sync::CancellationToken) -> Result<crate::ai_runtime::native_worker_recipe::WorkerRecipePlan, String> {
-        self.owner.discover_recipe_rvc(selection, revision, cancel).await
+    pub async fn discover_recipe_rvc(
+        &self,
+        selection: crate::ai_runtime::native_worker_recipe::WorkerRecipeSelection,
+        revision: &str,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<crate::ai_runtime::native_worker_recipe::WorkerRecipePlan, String> {
+        self.owner
+            .discover_recipe_rvc(selection, revision, cancel)
+            .await
     }
 
-    pub(crate) async fn install_reviewed_worker_recipe(&self, selection: crate::ai_runtime::native_worker_recipe::WorkerRecipeSelection, revision: &str, license_accepted: bool, cancel: &tokio_util::sync::CancellationToken, knowledge: Option<&crate::knowledge::runtime::KnowledgeRuntime>) -> Result<crate::ai_runtime::native_worker_recipe::WorkerRecipeInstallOutcome, String> {
-        self.owner.install_reviewed_worker_recipe(selection, revision, license_accepted, cancel, knowledge).await
+    pub(crate) async fn install_reviewed_worker_recipe(
+        &self,
+        selection: crate::ai_runtime::native_worker_recipe::WorkerRecipeSelection,
+        revision: &str,
+        license_accepted: bool,
+        cancel: &tokio_util::sync::CancellationToken,
+        knowledge: Option<&crate::knowledge::runtime::KnowledgeRuntime>,
+    ) -> Result<crate::ai_runtime::native_worker_recipe::WorkerRecipeInstallOutcome, String> {
+        self.owner
+            .install_reviewed_worker_recipe(
+                selection,
+                revision,
+                license_accepted,
+                cancel,
+                knowledge,
+            )
+            .await
     }
 
     pub async fn install_worker_recipe(
@@ -318,7 +362,9 @@ impl NativeHubApi {
         edits: Vec<crate::settings::WorkerInferenceEdit>,
         conversions: Vec<crate::settings::WorkerVoiceConversionEdit>,
     ) -> Result<crate::ai_runtime::native_worker_package::WorkerPackagePlan, String> {
-        self.owner.save_worker_configuration(request, execution, edits, conversions).await
+        self.owner
+            .save_worker_configuration(request, execution, edits, conversions)
+            .await
     }
 
     pub async fn save_worker_inference(
@@ -342,8 +388,15 @@ impl NativeHubApi {
             .await
     }
 
-    pub async fn prepare_worker_package(&self, package_id: &str, archive_sha256: &str, cancel: &tokio_util::sync::CancellationToken) -> Result<bool, String> {
-        self.owner.install_worker_package_cancellable(package_id, archive_sha256, None, cancel).await
+    pub async fn prepare_worker_package(
+        &self,
+        package_id: &str,
+        archive_sha256: &str,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<bool, String> {
+        self.owner
+            .install_worker_package_cancellable(package_id, archive_sha256, None, cancel)
+            .await
     }
 
     pub async fn install_worker_package(
@@ -352,7 +405,9 @@ impl NativeHubApi {
         archive_sha256: &str,
         backend: Option<NativeBackend>,
     ) -> Result<bool, String> {
-        self.owner.install_worker_package(package_id, archive_sha256, backend).await
+        self.owner
+            .install_worker_package(package_id, archive_sha256, backend)
+            .await
     }
 
     pub fn new(

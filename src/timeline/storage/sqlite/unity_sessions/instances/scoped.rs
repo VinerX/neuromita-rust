@@ -25,7 +25,8 @@ impl SqliteTimelineRepository {
             self.require_main()?;
         }
         self.read_snapshot(|db| {
-            if self.write_selection(db, super::super::super::WriteScope::Gameplay)? != Some(selection)
+            if self.write_selection(db, super::super::super::WriteScope::Gameplay)?
+                != Some(selection)
                 || super::super::branch_info(db, selection.branch_id)?.session_id != session
             {
                 return Err(TimelineError::ConcurrentWrite);

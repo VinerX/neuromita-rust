@@ -16,19 +16,19 @@ use crate::reminder_contract::{
         CreateReminder, CreateTimer, DeliveryFailure, DeliveryId, DeliveryOutcome,
         DeliverySettlement, DeliveryState, DueSpec, FiredOccurrence, NextOccurrence,
         ReminderChange, ReminderConfig, ReminderError, ReminderId, ReminderKind, ReminderRecord,
-        ReminderToolCommand, ReminderToolReply, ReminderView, RemindersSnapshot,
-        RepeatRule, UpdateReminder,
+        ReminderToolCommand, ReminderToolReply, ReminderView, RemindersSnapshot, RepeatRule,
+        UpdateReminder,
     },
     time::{TimeZoneId, UtcInstant},
 };
 use crate::{
     identity::{CharacterId, EventId},
-    timeline::reminder::{self, ReminderProjection, resolve_tool},
     request::{
         CancelReason, ChatApiState, ReactRequest, RequestHandle, RequestOutcome, RequestSnapshot,
         RequestSource, RequestState, SubmitError,
     },
     settings::{RemindersSettings, SettingsError, SettingsOwner, SettingsSnapshot},
+    timeline::reminder::{self, ReminderProjection, resolve_tool},
     timeline::{
         SessionTimeline,
         domain::{BranchId, EventDraft, TimelineError, TimelineFact},
@@ -422,7 +422,7 @@ impl ReminderService {
             Ok(snapshot) => {
                 self.snapshots.send_replace(Arc::new(snapshot));
             }
-            Err(ReminderError::Stopped) => {},
+            Err(ReminderError::Stopped) => {}
             Err(error) => tracing::warn!(%error, "reminder snapshot unavailable"),
         }
     }
@@ -1161,7 +1161,12 @@ impl ReminderService {
         for change in &changes {
             drafts.push(reminder::change_draft(change, None, now)?);
         }
-        drafts.push(reminder::tool_result_draft(character, &reply.text, None, now)?);
+        drafts.push(reminder::tool_result_draft(
+            character,
+            &reply.text,
+            None,
+            now,
+        )?);
         // Every tool invocation is its own operation; the key must not depend
         // on clock granularity, otherwise two calls in one instant collide.
         let key = format!("reminder-tool:{}", uuid::Uuid::new_v4());

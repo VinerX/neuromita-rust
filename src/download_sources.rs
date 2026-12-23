@@ -81,7 +81,10 @@ impl DownloadSources {
 
         let path = root.join(FILE_NAME);
         let error = |message: &dyn std::fmt::Display| {
-            io::Error::new(io::ErrorKind::InvalidData, format!("{}: {message}", path.display()))
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}: {message}", path.display()),
+            )
         };
         let _lock = file_publication::writer_lock(&path)?;
         let original = match fs::read(&path) {

@@ -988,17 +988,25 @@ impl ServerHandler for NeuroMita {
             ));
         }
         let mut command = command_for_tool(request.name.as_ref(), args)?;
-        if request.name == "presenter_speech_draft" && command["query"]["include_content"] == true
+        if request.name == "presenter_speech_draft"
+            && command["query"]["include_content"] == true
             && let Some(key) = self.diagnostic_key
         {
             command["query"]["authorization"] = json!(key.simple().to_string());
         }
         if request.name == "presenter_speech_review" {
             if !self.allow_content {
-                return Err(ErrorData::invalid_params("speech review requires --allow-content", None));
+                return Err(ErrorData::invalid_params(
+                    "speech review requires --allow-content",
+                    None,
+                ));
             }
-            let key = self.diagnostic_key.ok_or_else(|| ErrorData::invalid_params(
-                "speech review requires embedded MCP content access", None))?;
+            let key = self.diagnostic_key.ok_or_else(|| {
+                ErrorData::invalid_params(
+                    "speech review requires embedded MCP content access",
+                    None,
+                )
+            })?;
             command["change"]["authorization"] = json!(key.simple().to_string());
         }
         if request.name == "presenter_select_character" {
@@ -1015,8 +1023,9 @@ impl ServerHandler for NeuroMita {
         if request.name == "presenter_diagnostic_export" {
             let token = match self.diagnostic_key {
                 Some(key) => key.simple().to_string(),
-                None => std::env::var("NEUROMITA_LOCAL_DIAGNOSTICS_TOKEN")
-                    .map_err(|_| ErrorData::invalid_params("external diagnostic export secret missing", None))?,
+                None => std::env::var("NEUROMITA_LOCAL_DIAGNOSTICS_TOKEN").map_err(|_| {
+                    ErrorData::invalid_params("external diagnostic export secret missing", None)
+                })?,
             };
             if !(32..=256).contains(&token.len()) {
                 return Err(ErrorData::invalid_params(
@@ -1026,13 +1035,19 @@ impl ServerHandler for NeuroMita {
             }
             command["query"]["authorization"] = json!(token);
         }
-        use crate::ai_runtime::{native_model::WORKER_PRECOMPILE_DEADLINE, native_service::INDEXED_WORKER_START_DEADLINE};
+        use crate::ai_runtime::{
+            native_model::WORKER_PRECOMPILE_DEADLINE, native_service::INDEXED_WORKER_START_DEADLINE,
+        };
         let timeout = match request.name.as_ref() {
             "presenter_worker_model_start" => self
                 .timeout
                 .max(INDEXED_WORKER_START_DEADLINE + Duration::from_secs(5)),
-            "presenter_worker_probe" if command["action"]["probe"]["kind"] == "fish_tensor_rt_precompile" => self
-                .timeout.max(WORKER_PRECOMPILE_DEADLINE + Duration::from_secs(5)),
+            "presenter_worker_probe"
+                if command["action"]["probe"]["kind"] == "fish_tensor_rt_precompile" =>
+            {
+                self.timeout
+                    .max(WORKER_PRECOMPILE_DEADLINE + Duration::from_secs(5))
+            }
             _ => self.timeout,
         };
         let response = match call_local_control(self.core, timeout, command).await {
@@ -1152,7 +1167,9 @@ fn command_for_tool(name: &str, mut args: Map<String, Value>) -> Result<Value, E
         }
         "presenter_profile_import" => {
             let profile = string(&mut args, "profile")?;
-            let expected_revision = args.remove("expected_revision").ok_or_else(|| ErrorData::invalid_params("missing expected_revision", None))?;
+            let expected_revision = args
+                .remove("expected_revision")
+                .ok_or_else(|| ErrorData::invalid_params("missing expected_revision", None))?;
             json!({"command":"presenter_admin_write","change":{"change":"profile_import","profile":profile,"expected_revision":expected_revision}})
         }
         "presenter_settings_read" => {
@@ -1190,13 +1207,24 @@ fn command_for_tool(name: &str, mut args: Map<String, Value>) -> Result<Value, E
         }
         "presenter_speech_review" => {
             let expected_character = string(&mut args, "expected_character")?;
-            let expected_revision = args.remove("expected_revision").and_then(|v| v.as_u64())
+            let expected_revision = args
+                .remove("expected_revision")
+                .and_then(|v| v.as_u64())
                 .ok_or_else(|| ErrorData::invalid_params("expected_revision must be u64", None))?;
-            let review_revision = args.remove("review_revision").and_then(|v| v.as_u64())
+            let review_revision = args
+                .remove("review_revision")
+                .and_then(|v| v.as_u64())
                 .ok_or_else(|| ErrorData::invalid_params("review_revision must be u64", None))?;
-            let edited = args.remove("edited").filter(|v| v.is_null() || v.as_str()
-                .is_some_and(|s| !s.trim().is_empty() && s.len() <= 65536))
-                .ok_or_else(|| ErrorData::invalid_params("edited text or explicit null required", None))?;
+            let edited = args
+                .remove("edited")
+                .filter(|v| {
+                    v.is_null()
+                        || v.as_str()
+                            .is_some_and(|s| !s.trim().is_empty() && s.len() <= 65536)
+                })
+                .ok_or_else(|| {
+                    ErrorData::invalid_params("edited text or explicit null required", None)
+                })?;
             json!({"command":"presenter_admin_write","change":{
                 "change":"speech_review","expected_character":expected_character,
                 "expected_revision":expected_revision,"review_revision":review_revision,"edited":edited}})
@@ -1792,7 +1820,10 @@ fn command_for_tool(name: &str, mut args: Map<String, Value>) -> Result<Value, E
                                 ErrorData::invalid_params("invalid speech model reference", None)
                             })?;
                         if reference.implementation != crate::settings::WorkerImplementation::Rust
-                            || reference.source.as_ref().is_none_or(|source| !source.valid())
+                            || reference
+                                .source
+                                .as_ref()
+                                .is_none_or(|source| !source.valid())
                         {
                             return Err(ErrorData::invalid_params(
                                 "official native model with exact revision required",
@@ -1856,7 +1887,11 @@ fn command_for_tool(name: &str, mut args: Map<String, Value>) -> Result<Value, E
                             ErrorData::invalid_params("invalid TTS model reference", None)
                         })?;
                     if reference.implementation != crate::settings::WorkerImplementation::Rust
-                        || reference.worker_id().is_none() || reference.source.as_ref().is_none_or(|source| !source.valid())
+                        || reference.worker_id().is_none()
+                        || reference
+                            .source
+                            .as_ref()
+                            .is_none_or(|source| !source.valid())
                     {
                         return Err(ErrorData::invalid_params(
                             "exact native TTS model required",
@@ -2047,7 +2082,10 @@ fn command_for_tool(name: &str, mut args: Map<String, Value>) -> Result<Value, E
                 None
             };
             if args.remove("confirmed") != Some(json!(true)) {
-                return Err(ErrorData::invalid_params("worker removal requires explicit confirmation", None));
+                return Err(ErrorData::invalid_params(
+                    "worker removal requires explicit confirmation",
+                    None,
+                ));
             }
             json!({"command":"presenter_action","action":{"action":"native_worker_remove",
                 "package_id":package_id,"archive_sha256":archive_sha256,"model_id":model_id}})
@@ -2311,11 +2349,13 @@ mod tests {
 
     #[test]
     fn speech_review_requires_an_explicit_decision() {
-        let mut request = json!({"expected_character":"Crazy","expected_revision":2,"review_revision":7});
+        let mut request =
+            json!({"expected_character":"Crazy","expected_revision":2,"review_revision":7});
         assert!(command_for_tool("presenter_speech_review", args(request.clone())).is_err());
         for edited in [json!("confirmed"), Value::Null] {
             request["edited"] = edited.clone();
-            let command = command_for_tool("presenter_speech_review", args(request.clone())).unwrap();
+            let command =
+                command_for_tool("presenter_speech_review", args(request.clone())).unwrap();
             assert_eq!(command["change"]["review_revision"], 7);
             assert_eq!(command["change"]["edited"], edited);
             assert!(command["change"].get("authorization").is_none());

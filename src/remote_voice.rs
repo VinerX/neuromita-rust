@@ -596,13 +596,19 @@ impl RemoteVoiceAdmin {
     }
 
     pub fn cancel(&self) -> RemoteVoiceAdminSnapshot {
-        self.cancel_at_revision(None).expect("unconditional cancellation")
+        self.cancel_at_revision(None)
+            .expect("unconditional cancellation")
     }
 
-    pub fn cancel_at_revision(&self, expected_revision: Option<u64>) -> Result<RemoteVoiceAdminSnapshot, RemoteVoiceError> {
+    pub fn cancel_at_revision(
+        &self,
+        expected_revision: Option<u64>,
+    ) -> Result<RemoteVoiceAdminSnapshot, RemoteVoiceError> {
         let mut state = self.state.lock().expect("remote voice admin poisoned");
         if expected_revision.is_some_and(|revision| revision != state.revision) {
-            return Err(RemoteVoiceError::InvalidPreset("catalog revision changed".into()));
+            return Err(RemoteVoiceError::InvalidPreset(
+                "catalog revision changed".into(),
+            ));
         }
         Ok(if let Some(cancel) = state.preview.take() {
             cancel.cancel();

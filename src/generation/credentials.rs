@@ -421,7 +421,9 @@ fn windows_fixture_credential_store_has_no_broad_read_allow_entry() {
     std::fs::create_dir(&profile).unwrap();
     let path = profile.join("preset-credentials.json");
     let store = ApplicationPresetCredentials::new(path.clone());
-    let credential = store.store(&SecretKey::new("unusable-acl-fixture-value")).unwrap();
+    let credential = store
+        .store(&SecretKey::new("unusable-acl-fixture-value"))
+        .unwrap();
     assert!(matches!(credential, CredentialReference::Local(_)));
     let probe = std::process::Command::new("powershell.exe")
         .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", r#"
@@ -444,5 +446,9 @@ fn windows_fixture_credential_store_has_no_broad_read_allow_entry() {
     let output = probe.unwrap();
     let report = String::from_utf8_lossy(&output.stdout);
     println!("{report}");
-    assert!(output.status.success(), "fixture ACL probe: {report}{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "fixture ACL probe: {report}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

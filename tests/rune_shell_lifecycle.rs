@@ -1,26 +1,42 @@
 //! Execute the production shell projection and PTT transport lease without native renderer codegen.
 #![allow(dead_code)]
-#[path = "../src/bin/neuromita-rune/shell_route.rs"]
-mod shell_route;
 #[path = "../src/bin/neuromita-rune/ptt_hold.rs"]
 mod ptt_hold;
+#[path = "../src/bin/neuromita-rune/shell_route.rs"]
+mod shell_route;
 use neuromita::settings::SettingsArea;
-use shell_route::{Mount, Page, Tab};
 use ptt_hold::{Hold, Source};
+use shell_route::{Mount, Page, Tab};
 use tokio::sync::mpsc;
 
 #[derive(Debug, PartialEq, Eq)]
-enum Msg { Press, Release, Other }
+enum Msg {
+    Press,
+    Release,
+    Other,
+}
 
 #[test]
 fn overlay_precedence_and_exact_settings_mount() {
     let tab = Tab::Section(SettingsArea::Asr);
-    assert_eq!(Mount::project(Page::Settings, tab, true, true), Mount::Consent);
-    assert_eq!(Mount::project(Page::Settings, tab, false, true), Mount::Guide);
+    assert_eq!(
+        Mount::project(Page::Settings, tab, true, true),
+        Mount::Consent
+    );
+    assert_eq!(
+        Mount::project(Page::Settings, tab, false, true),
+        Mount::Guide
+    );
     assert_eq!(Mount::Guide.page(), None);
     assert_eq!(Mount::Guide.settings(), None);
-    assert_eq!(Mount::project(Page::Settings, tab, false, false).settings(), Some(tab));
-    assert_eq!(Mount::project(Page::Home, tab, false, false), Mount::Page(Page::Home));
+    assert_eq!(
+        Mount::project(Page::Settings, tab, false, false).settings(),
+        Some(tab)
+    );
+    assert_eq!(
+        Mount::project(Page::Home, tab, false, false),
+        Mount::Page(Page::Home)
+    );
 }
 
 #[test]
@@ -39,7 +55,10 @@ fn direct_transition_and_noop() {
 fn release_survives_saturated_queue() {
     let (tx, mut rx) = mpsc::channel(2);
     let mut hold = Hold::default();
-    assert!(hold.begin(0, Source::Pointer, (), &tx, Msg::Press, Msg::Release).unwrap());
+    assert!(
+        hold.begin(0, Source::Pointer, (), &tx, Msg::Press, Msg::Release)
+            .unwrap()
+    );
     assert_eq!(rx.try_recv().unwrap(), Msg::Press);
     tx.try_send(Msg::Other).unwrap();
     assert!(tx.try_send(Msg::Other).is_err());
@@ -53,7 +72,10 @@ fn release_survives_saturated_queue() {
 fn hold_is_atomic_when_capacity_insufficient() {
     let (tx, mut rx) = mpsc::channel(1);
     let mut hold = Hold::default();
-    assert!(hold.begin(0, Source::Keyboard, (), &tx, Msg::Press, Msg::Release).is_err());
+    assert!(
+        hold.begin(0, Source::Keyboard, (), &tx, Msg::Press, Msg::Release)
+            .is_err()
+    );
     assert!(rx.try_recv().is_err());
     assert_eq!(tx.capacity(), 1);
     assert!(!hold.cancel());
@@ -63,7 +85,10 @@ fn hold_is_atomic_when_capacity_insufficient() {
 fn atomic_begin_and_release_are_ordered() {
     let (tx, mut rx) = mpsc::channel(2);
     let mut hold = Hold::default();
-    assert!(hold.begin(0, Source::Keyboard, (), &tx, Msg::Press, Msg::Release).unwrap());
+    assert!(
+        hold.begin(0, Source::Keyboard, (), &tx, Msg::Press, Msg::Release)
+            .unwrap()
+    );
     assert!(hold.finish(0, None, |_| true));
     assert_eq!(rx.try_recv().unwrap(), Msg::Press);
     assert_eq!(rx.try_recv().unwrap(), Msg::Release);
@@ -73,8 +98,15 @@ fn atomic_begin_and_release_are_ordered() {
 fn duplicate_and_foreign_input_do_not_release() {
     let (tx, mut rx) = mpsc::channel(4);
     let mut hold = Hold::default();
-    assert!(hold.begin(0, Source::Pointer, (), &tx, Msg::Press, Msg::Release).unwrap());
-    assert!(!hold.begin(0, Source::Keyboard, (), &tx, Msg::Press, Msg::Release).unwrap());
+    assert!(
+        hold.begin(0, Source::Pointer, (), &tx, Msg::Press, Msg::Release)
+            .unwrap()
+    );
+    assert!(
+        !hold
+            .begin(0, Source::Keyboard, (), &tx, Msg::Press, Msg::Release)
+            .unwrap()
+    );
     assert!(!hold.finish(0, Some(Source::Keyboard), |_| true));
     assert_eq!(rx.try_recv().unwrap(), Msg::Press);
     assert!(rx.try_recv().is_err());
@@ -87,14 +119,26 @@ fn duplicate_and_foreign_input_do_not_release() {
 fn retired_binding_cannot_start_or_release_new_hold() {
     let (tx, mut rx) = mpsc::channel(4);
     let mut hold = Hold::default();
-    assert!(hold.begin(0, Source::Pointer, (), &tx, Msg::Press, Msg::Release).unwrap());
+    assert!(
+        hold.begin(0, Source::Pointer, (), &tx, Msg::Press, Msg::Release)
+            .unwrap()
+    );
     hold.retire();
     let next = hold.epoch();
-    assert!(!hold.begin(0, Source::Pointer, (), &tx, Msg::Press, Msg::Release).unwrap());
-    assert!(hold.begin(next, Source::Pointer, (), &tx, Msg::Press, Msg::Release).unwrap());
+    assert!(
+        !hold
+            .begin(0, Source::Pointer, (), &tx, Msg::Press, Msg::Release)
+            .unwrap()
+    );
+    assert!(
+        hold.begin(next, Source::Pointer, (), &tx, Msg::Press, Msg::Release)
+            .unwrap()
+    );
     assert!(!hold.finish(0, Some(Source::Pointer), |_| true));
     assert!(hold.finish(next, Some(Source::Pointer), |_| true));
-    for value in [Msg::Press, Msg::Release, Msg::Press, Msg::Release] { assert_eq!(rx.try_recv().unwrap(), value); }
+    for value in [Msg::Press, Msg::Release, Msg::Press, Msg::Release] {
+        assert_eq!(rx.try_recv().unwrap(), value);
+    }
     assert!(rx.try_recv().is_err());
 }
 
@@ -103,7 +147,8 @@ fn drop_publishes_reserved_release() {
     let (tx, mut rx) = mpsc::channel(2);
     {
         let mut hold = Hold::default();
-        hold.begin(0, Source::Keyboard, (), &tx, Msg::Press, Msg::Release).unwrap();
+        hold.begin(0, Source::Keyboard, (), &tx, Msg::Press, Msg::Release)
+            .unwrap();
     }
     assert_eq!(rx.try_recv().unwrap(), Msg::Press);
     assert_eq!(rx.try_recv().unwrap(), Msg::Release);
@@ -114,7 +159,10 @@ fn disconnected_receiver_rejects_press() {
     let (tx, rx) = mpsc::channel(3);
     drop(rx);
     let mut hold = Hold::default();
-    assert!(hold.begin(0, Source::Keyboard, (), &tx, Msg::Press, Msg::Release).is_err());
+    assert!(
+        hold.begin(0, Source::Keyboard, (), &tx, Msg::Press, Msg::Release)
+            .is_err()
+    );
     assert!(!hold.cancel());
 }
 
@@ -134,14 +182,24 @@ fn mount_lease_rejects_wrong_surface_and_retired_epoch() {
     assert!(lease.admits(gallery, 1));
     assert!(!lease.admits(home, 1));
     assert!(!lease.admits(gallery, 3));
-    assert!(MountLease::capture(gallery, gallery, 3).unwrap().admits(gallery, 3));
+    assert!(
+        MountLease::capture(gallery, gallery, 3)
+            .unwrap()
+            .admits(gallery, 3)
+    );
 }
 
 #[test]
 fn section_lease_rejects_closed_open_aba_and_navigation() {
     use shell_route::{MountLease, SectionLease};
     let mount = Mount::Settings(Tab::General);
-    let lease = SectionLease::new(MountLease::capture(mount, mount, 3).unwrap(), "chat", true, 5, true);
+    let lease = SectionLease::new(
+        MountLease::capture(mount, mount, 3).unwrap(),
+        "chat",
+        true,
+        5,
+        true,
+    );
     assert!(lease.admits(mount, 3, 5, true));
     assert!(!lease.admits(mount, 3, 6, false));
     assert!(!lease.admits(mount, 3, 7, true));
@@ -181,26 +239,29 @@ fn guide_publication_retires_on_local_and_durable_changes() {
     assert!(!model.finish_failure(ticket, true));
     assert!(model.close());
     model.open();
-    assert_ne!(model.manual_binding().unwrap().manual_generation(), first.manual_generation());
+    assert_ne!(
+        model.manual_binding().unwrap().manual_generation(),
+        first.manual_generation()
+    );
     assert_eq!(model.manual_page(), Some(0));
     assert!(model.language().is_none());
 }
 
 #[test]
 fn retired_scroll_callbacks_cannot_touch_the_next_publication() {
-    let mut owner = scoped_scroll::ScrollOwner::<(u32,u32)>::default();
+    let mut owner = scoped_scroll::ScrollOwner::<(u32, u32)>::default();
     let old = owner.lease();
-    old.set((12,100));
+    old.set((12, 100));
     owner.retire();
     let next = owner.lease();
-    assert_eq!(next.read(), Some((12,100)));
+    assert_eq!(next.read(), Some((12, 100)));
     assert_ne!(next.identity(), old.identity());
     assert!(old.read().is_none());
-    old.set((99,100));
+    old.set((99, 100));
     assert!(old.read().is_none());
-    assert_eq!(owner.read(), (12,100));
-    next.set((15,100));
-    assert_eq!(owner.read(), (15,100));
+    assert_eq!(owner.read(), (12, 100));
+    next.set((15, 100));
+    assert_eq!(owner.read(), (15, 100));
     drop(owner);
     assert!(next.read().is_none());
 }
@@ -212,24 +273,50 @@ fn static_page_registration_checks_required_routes_and_duplicates() {
     let mut extended = Page::ALL.to_vec();
     extended.push(Page::ExtensionProbe);
     assert_eq!(validate_page_registration(&extended, &Page::ALL), Ok(()));
-    assert_eq!(validate_page_registration(&extended, &[Page::ExtensionProbe]), Ok(()));
+    assert_eq!(
+        validate_page_registration(&extended, &[Page::ExtensionProbe]),
+        Ok(())
+    );
     extended.push(Page::Home);
-    assert_eq!(validate_page_registration(&extended, &Page::ALL), Err("duplicate page registration: home".into()));
-    let missing = Page::ALL.into_iter().filter(|page| *page != Page::Settings).collect::<Vec<_>>();
-    assert_eq!(validate_page_registration(&missing, &Page::ALL), Err("missing required page registration: settings".into()));
+    assert_eq!(
+        validate_page_registration(&extended, &Page::ALL),
+        Err("duplicate page registration: home".into())
+    );
+    let missing = Page::ALL
+        .into_iter()
+        .filter(|page| *page != Page::Settings)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        validate_page_registration(&missing, &Page::ALL),
+        Err("missing required page registration: settings".into())
+    );
 }
 
 #[test]
 fn release_binding_cannot_cross_idle_to_listening_hold_replacement() {
     let (tx, mut rx) = mpsc::channel(4);
     let mut hold = Hold::default();
-    assert!(hold.begin(0, Source::Pointer, 1, &tx, Msg::Press, Msg::Release).unwrap());
+    assert!(
+        hold.begin(0, Source::Pointer, 1, &tx, Msg::Press, Msg::Release)
+            .unwrap()
+    );
     let current = 2;
-    assert!(hold.finish(0, Some(Source::Pointer), |admitted| *admitted == 1 || current == 1));
-    assert!(hold.begin(0, Source::Pointer, current, &tx, Msg::Press, Msg::Release).unwrap());
-    assert!(!hold.finish(0, Some(Source::Pointer), |admitted| *admitted == 1 || current == 1));
+    assert!(
+        hold.finish(0, Some(Source::Pointer), |admitted| *admitted == 1
+            || current == 1)
+    );
+    assert!(
+        hold.begin(0, Source::Pointer, current, &tx, Msg::Press, Msg::Release)
+            .unwrap()
+    );
+    assert!(
+        !hold.finish(0, Some(Source::Pointer), |admitted| *admitted == 1
+            || current == 1)
+    );
     assert!(hold.finish(0, Some(Source::Pointer), |admitted| *admitted == current));
-    for value in [Msg::Press, Msg::Release, Msg::Press, Msg::Release] { assert_eq!(rx.try_recv().unwrap(), value); }
+    for value in [Msg::Press, Msg::Release, Msg::Press, Msg::Release] {
+        assert_eq!(rx.try_recv().unwrap(), value);
+    }
 }
 
 #[test]

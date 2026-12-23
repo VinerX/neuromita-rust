@@ -83,8 +83,15 @@ impl SpeechTicket {
     }
 
     pub fn with_current<T>(&self, publish: impl FnOnce() -> T) -> Option<T> {
-        let generation = self.stream.generation.lock().expect("speech generation poisoned");
-        (generation.id == self.generation && !self.stop.is_cancelled() && !self.admitted.load(Ordering::Acquire)).then(publish)
+        let generation = self
+            .stream
+            .generation
+            .lock()
+            .expect("speech generation poisoned");
+        (generation.id == self.generation
+            && !self.stop.is_cancelled()
+            && !self.admitted.load(Ordering::Acquire))
+        .then(publish)
     }
 
     pub fn admit<T>(&self, admission: impl FnOnce() -> T) -> Option<T> {

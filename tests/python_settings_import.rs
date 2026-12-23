@@ -48,7 +48,10 @@ fn python_retry_settings_are_explicit_and_never_silently_clamped() {
     }));
     let preview = PythonSettingsMigration.preview(&bytes, &current).unwrap();
     current.settings.dialogue.retries = DialogueRetries {
-        attempts: 5, fixed_delay: true, delay_ms: 201, max_delay_ms: 120_000,
+        attempts: 5,
+        fixed_delay: true,
+        delay_ms: 201,
+        max_delay_ms: 120_000,
     };
     assert_eq!(preview.transfer.stored().settings, current.settings);
     assert!(preview.skipped_keys.is_empty());
@@ -61,10 +64,14 @@ fn python_retry_settings_are_explicit_and_never_silently_clamped() {
     current.settings.dialogue.retries.delay_ms = 0;
     assert_eq!(preview.transfer.stored().settings, current.settings);
     for bad in [json!(-1), json!(0.0004), json!(1e12), json!("inf")] {
-        let bytes = source(json!({"MODEL_MESSAGE_ATTEMPTS_TIME": bad, "MODEL_MESSAGE_ATTEMPTS_COUNT": 1}));
+        let bytes =
+            source(json!({"MODEL_MESSAGE_ATTEMPTS_TIME": bad, "MODEL_MESSAGE_ATTEMPTS_COUNT": 1}));
         let preview = PythonSettingsMigration.preview(&bytes, &current).unwrap();
         assert_eq!(preview.skipped_keys, vec!["MODEL_MESSAGE_ATTEMPTS_TIME"]);
-        assert_eq!(preview.transfer.stored().settings.dialogue.retries.attempts, 1);
+        assert_eq!(
+            preview.transfer.stored().settings.dialogue.retries.attempts,
+            1
+        );
     }
 }
 
@@ -78,7 +85,9 @@ fn python_dialogue_timing_preserves_independent_switches_and_threshold() {
     let preview = PythonSettingsMigration.preview(&bytes, &current).unwrap();
     let mut desired = current.settings.clone();
     desired.dialogue.timing = neuromita::settings::DialogueTiming {
-        current_gap: false, history_markers: false, minimum_minutes: 120
+        current_gap: false,
+        history_markers: false,
+        minimum_minutes: 120,
     };
     assert_eq!(preview.transfer.stored().settings, desired);
 }
@@ -100,7 +109,9 @@ fn python_memory_profiles_match_rune_without_activating_forgetting() {
         let values = &preview.transfer.stored().settings;
         assert_eq!(MemoryProfile::detect(values), Some(profile));
         assert!(!values.memory.auto_forget);
-        assert!(values.memory.prompt_char_limit >= 2_000 * u32::from(values.memory.prompt_fact_limit));
+        assert!(
+            values.memory.prompt_char_limit >= 2_000 * u32::from(values.memory.prompt_fact_limit)
+        );
         let mut manual = current.settings.clone();
         profile.apply(&mut manual);
         assert_eq!(&manual, values);
@@ -119,7 +130,10 @@ fn python_memory_profiles_match_rune_without_activating_forgetting() {
         let bytes = source(json!({"MEMORY_CAPACITY":capacity, "CHAT_FONT_SIZE":33}));
         let preview = PythonSettingsMigration.preview(&bytes, &current).unwrap();
         assert_eq!(preview.skipped_keys, ["MEMORY_CAPACITY"]);
-        assert_eq!(preview.transfer.stored().settings.memory, current.settings.memory);
+        assert_eq!(
+            preview.transfer.stored().settings.memory,
+            current.settings.memory
+        );
     }
 }
 
@@ -152,7 +166,9 @@ fn python_search_limits_and_voice_switches_preserve_provider_and_retrieval_mode(
                 desired.history_generation.max_results = 8;
                 desired.history_generation.max_content_chars = 64;
                 desired.history_generation.query_tail = Some(HistoryQueryTail {
-                    messages: 0, role: expected, max_chars_per_message: 350,
+                    messages: 0,
+                    role: expected,
+                    max_chars_per_message: 350,
                 });
                 assert_eq!(preview.transfer.stored().settings, desired);
             }
@@ -171,7 +187,15 @@ fn python_search_limits_and_voice_switches_preserve_provider_and_retrieval_mode(
         let bytes = source(json!({"RAG_MAX_RESULTS": n.to_string()}));
         let preview = PythonSettingsMigration.preview(&bytes, &current).unwrap();
         assert_eq!(preview.imported_keys, ["RAG_MAX_RESULTS"]);
-        assert_eq!(preview.transfer.stored().settings.history_generation.max_results, n);
+        assert_eq!(
+            preview
+                .transfer
+                .stored()
+                .settings
+                .history_generation
+                .max_results,
+            n
+        );
     }
     let concat = source(json!({
         "RAG_QUERY_EMBED_MODE": "concat", "RAG_QUERY_TAIL_MESSAGES": 3,
@@ -179,8 +203,18 @@ fn python_search_limits_and_voice_switches_preserve_provider_and_retrieval_mode(
     }));
     let preview = PythonSettingsMigration.preview(&concat, &current).unwrap();
     assert_eq!(preview.imported_keys, ["RAG_QUERY_TAIL_MESSAGES"]);
-    assert_eq!(preview.transfer.stored().settings.history_generation.query_tail,
-        Some(HistoryQueryTail { messages: 3, ..Default::default() }));
+    assert_eq!(
+        preview
+            .transfer
+            .stored()
+            .settings
+            .history_generation
+            .query_tail,
+        Some(HistoryQueryTail {
+            messages: 3,
+            ..Default::default()
+        })
+    );
     let bytes = source(json!({
         "RAG_MAX_RESULTS": 76, "RAG_CLIP_MAX_CHARS": 65536,
         "RAG_QUERY_TAIL_MESSAGES": 256, "RAG_QUERY_TAIL_MAX_CHARS": 0,
@@ -188,13 +222,20 @@ fn python_search_limits_and_voice_switches_preserve_provider_and_retrieval_mode(
     }));
     let preview = PythonSettingsMigration.preview(&bytes, &current).unwrap();
     assert_eq!(preview.skipped_keys.len(), 5);
-    assert_eq!(preview.transfer.stored().settings.history_generation, current.settings.history_generation);
+    assert_eq!(
+        preview.transfer.stored().settings.history_generation,
+        current.settings.history_generation
+    );
 }
 
 #[test]
 fn python_speech_and_continuity_preserve_local_bindings_and_flag_lossy_values() {
     let current = baseline();
-    for (mode, expected) in [("radio", "radio"), ("ptt", "push_to_talk"), ("vad", "continuous")] {
+    for (mode, expected) in [
+        ("radio", "radio"),
+        ("ptt", "push_to_talk"),
+        ("vad", "continuous"),
+    ] {
         let bytes = source(json!({
             "ASR_INPUT_MODE":mode, "MIC_MUTE_WHILE_SPEAKING":"yes",
             "VOICEOVER_LOCAL_CHAT":false, "RAG_CONTINUITY_ENABLED":false,
@@ -244,8 +285,17 @@ fn preview_overlays_only_confirmed_python_fields_and_lists_omissions() {
     }));
     let preview = PythonSettingsMigration.preview(&input, &current).unwrap();
     assert_eq!(preview.imported_keys.len(), 6);
-    assert_eq!(preview.transfer.stored().settings.capture.jpeg_quality,25);
-    assert_eq!(preview.transfer.stored().settings.dialogue.image_quality.initial, 25);
+    assert_eq!(preview.transfer.stored().settings.capture.jpeg_quality, 25);
+    assert_eq!(
+        preview
+            .transfer
+            .stored()
+            .settings
+            .dialogue
+            .image_quality
+            .initial,
+        25
+    );
     assert!(
         preview
             .skipped_keys
@@ -273,38 +323,102 @@ fn preview_overlays_only_confirmed_python_fields_and_lists_omissions() {
 
 #[test]
 fn imports_independent_screen_and_camera_encoding_but_not_legacy_device_index() {
-    let current=baseline();
+    let current = baseline();
     let preview=PythonSettingsMigration.preview(&source(json!({"SCREEN_CAPTURE_INTERVAL":"1.25","CAMERA_CAPTURE_INTERVAL":5.5,"SCREEN_CAPTURE_QUALITY":"25","CAMERA_CAPTURE_QUALITY":70,"SCREEN_CAPTURE_WIDTH":1024,"SCREEN_CAPTURE_HEIGHT":768,"CAMERA_CAPTURE_WIDTH":640,"CAMERA_CAPTURE_HEIGHT":480,"CAMERA_DEVICE":1,"ENABLE_SCREEN_ANALYSIS":true})),&current).unwrap();
-    assert_eq!(preview.imported_keys.len(),8);
-    let capture=&preview.transfer.stored().settings.capture;
-    assert_eq!((capture.interval_ms,capture.jpeg_quality,capture.screen_size.width,capture.screen_size.height),(1250,25,1024,768));
-    assert_eq!((capture.camera.interval_ms,capture.camera.jpeg_quality,capture.camera.size.width,capture.camera.size.height),(5500,70,640,480));
+    assert_eq!(preview.imported_keys.len(), 8);
+    let capture = &preview.transfer.stored().settings.capture;
+    assert_eq!(
+        (
+            capture.interval_ms,
+            capture.jpeg_quality,
+            capture.screen_size.width,
+            capture.screen_size.height
+        ),
+        (1250, 25, 1024, 768)
+    );
+    assert_eq!(
+        (
+            capture.camera.interval_ms,
+            capture.camera.jpeg_quality,
+            capture.camera.size.width,
+            capture.camera.size.height
+        ),
+        (5500, 70, 640, 480)
+    );
     assert!(capture.camera.device_id.is_none());
     assert!(preview.skipped_keys.contains(&"CAMERA_DEVICE".to_owned()));
-    assert!(preview.skipped_keys.contains(&"ENABLE_SCREEN_ANALYSIS".to_owned()));
-    for input in [json!({"SCREEN_CAPTURE_INTERVAL":"NaN"}),json!({"CAMERA_CAPTURE_INTERVAL":0}),json!({"CAMERA_CAPTURE_WIDTH":4097}),json!({"SCREEN_CAPTURE_QUALITY":101})] {
-        assert!(PythonSettingsMigration.preview(&source(input),&current).is_err());
+    assert!(
+        preview
+            .skipped_keys
+            .contains(&"ENABLE_SCREEN_ANALYSIS".to_owned())
+    );
+    for input in [
+        json!({"SCREEN_CAPTURE_INTERVAL":"NaN"}),
+        json!({"CAMERA_CAPTURE_INTERVAL":0}),
+        json!({"CAMERA_CAPTURE_WIDTH":4097}),
+        json!({"SCREEN_CAPTURE_QUALITY":101}),
+    ] {
+        assert!(
+            PythonSettingsMigration
+                .preview(&source(input), &current)
+                .is_err()
+        );
     }
 }
 
 #[test]
 fn imports_pyqt_chat_presentation_values() {
-    let current=baseline();
+    let current = baseline();
     let preview=PythonSettingsMigration.preview(&source(json!({"CHAT_MAX_BUBBLE_WIDTH":"0","SHOW_CHAT_TIMESTAMPS":false,"SHOW_SYSTEM_MESSAGES":false})),&current).unwrap();
-    assert_eq!(preview.imported_keys.len(),3);
-    assert_eq!(preview.transfer.stored().settings.interface.chat_presentation,neuromita::settings::ChatPresentationSettings{max_bubble_width:0,show_timestamps:false,show_system_messages:false,structured_expanded_by_default:current.settings.interface.chat_presentation.structured_expanded_by_default});
-    for input in [json!({"CHAT_MAX_BUBBLE_WIDTH":8193}),json!({"SHOW_CHAT_TIMESTAMPS":"invalid"})] {assert!(PythonSettingsMigration.preview(&source(input),&current).is_err());}
+    assert_eq!(preview.imported_keys.len(), 3);
+    assert_eq!(
+        preview
+            .transfer
+            .stored()
+            .settings
+            .interface
+            .chat_presentation,
+        neuromita::settings::ChatPresentationSettings {
+            max_bubble_width: 0,
+            show_timestamps: false,
+            show_system_messages: false,
+            structured_expanded_by_default: current
+                .settings
+                .interface
+                .chat_presentation
+                .structured_expanded_by_default
+        }
+    );
+    for input in [
+        json!({"CHAT_MAX_BUBBLE_WIDTH":8193}),
+        json!({"SHOW_CHAT_TIMESTAMPS":"invalid"}),
+    ] {
+        assert!(
+            PythonSettingsMigration
+                .preview(&source(input), &current)
+                .is_err()
+        );
+    }
 }
 
 #[test]
 fn imports_explicit_minigame_permissions_without_replacing_other_settings() {
-    let current=baseline();
+    let current = baseline();
     let preview=PythonSettingsMigration.preview(&source(json!({"ENABLE_GAMES":true,"ALLOW_GAMES_WHEN_CONNECTED":false,"ENABLE_GAME_CHESS":false,"ENABLE_GAME_SEABATTLE":true})),&current).unwrap();
-    assert_eq!(preview.imported_keys.len(),4);
-    let mut expected=current.settings.clone();
-    expected.minigames=neuromita::settings::MinigameSettings{enabled:true,allow_with_unity:false,chess:false,sea_battle:true};
-    assert_eq!(preview.transfer.stored().settings,expected);
-    assert!(PythonSettingsMigration.preview(&source(json!({"ENABLE_GAME_CHESS":"invalid"})),&current).is_err());
+    assert_eq!(preview.imported_keys.len(), 4);
+    let mut expected = current.settings.clone();
+    expected.minigames = neuromita::settings::MinigameSettings {
+        enabled: true,
+        allow_with_unity: false,
+        chess: false,
+        sea_battle: true,
+    };
+    assert_eq!(preview.transfer.stored().settings, expected);
+    assert!(
+        PythonSettingsMigration
+            .preview(&source(json!({"ENABLE_GAME_CHESS":"invalid"})), &current)
+            .is_err()
+    );
 }
 
 #[test]

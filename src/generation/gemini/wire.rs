@@ -117,7 +117,7 @@ fn fixture_input(context: CharacterContext) -> GenerationInput {
         context,
         prompt: None,
         retries: Default::default(),
-            active_memory: None,
+        active_memory: None,
         prepared_knowledge: None,
         history_window: None,
         tool_history: Vec::new(),
@@ -140,8 +140,14 @@ pub(super) struct EncodedRequest {
 }
 
 impl EncodedRequest {
-    pub(super) fn attach_frame(&mut self, frame: &crate::generation::vision::Frame) -> Result<(), GenerationError> {
-        frame.attach(&mut self.body.contents, crate::generation::live_multimodal::LiveDialect::Gemini)?;
+    pub(super) fn attach_frame(
+        &mut self,
+        frame: &crate::generation::vision::Frame,
+    ) -> Result<(), GenerationError> {
+        frame.attach(
+            &mut self.body.contents,
+            crate::generation::live_multimodal::LiveDialect::Gemini,
+        )?;
         self.media_present = true;
         Ok(())
     }
@@ -151,7 +157,8 @@ pub(super) fn encode_observed(
     input: &GenerationInput,
     template: &GeminiTemplate,
 ) -> Result<EncodedRequest, GenerationError> {
-    let (text, media) = input.provider_prompt(super::super::live_multimodal::LiveDialect::Gemini)?;
+    let (text, media) =
+        input.provider_prompt(super::super::live_multimodal::LiveDialect::Gemini)?;
     encode_prompt_with_media(
         text.messages,
         text.origins,
@@ -203,8 +210,13 @@ fn encode_prompt_with_media(
     media: Option<&super::super::live_multimodal::LiveMedia>,
 ) -> Result<EncodedRequest, GenerationError> {
     let parameters = template.options().parameters.as_ref();
-    let structured = template.options().structured_output && parameters.is_none_or(|p|p.structured());
-    let declarations = if parameters.is_none_or(|p|p.native_tools()) { contract.definitions() } else { Vec::new() };
+    let structured =
+        template.options().structured_output && parameters.is_none_or(|p| p.structured());
+    let declarations = if parameters.is_none_or(|p| p.native_tools()) {
+        contract.definitions()
+    } else {
+        Vec::new()
+    };
     let native_tools = !declarations.is_empty();
     if !structured || native_tools {
         let index = prompt
@@ -358,10 +370,25 @@ fn encode_prompt_with_media(
         tool_config: native_tools.then(|| json!({"functionCallingConfig":{"mode":"AUTO"}})),
     };
     if let Some(parameters) = parameters {
-        let object = body.generation_config.as_object_mut().expect("Gemini generation object");
-        for key in ["temperature","maxOutputTokens","topP","topK","thinkingConfig"] { object.remove(key); }
-        let mut compiled = parameters.compile(super::super::parameter_schema::Dialect::GeminiGenerateContent).expect("validated parameter document");
-        if let Some(config) = compiled.get_mut("generationConfig") { super::super::parameter_schema::merge(&mut body.generation_config, config.take()); }
+        let object = body
+            .generation_config
+            .as_object_mut()
+            .expect("Gemini generation object");
+        for key in [
+            "temperature",
+            "maxOutputTokens",
+            "topP",
+            "topK",
+            "thinkingConfig",
+        ] {
+            object.remove(key);
+        }
+        let mut compiled = parameters
+            .compile(super::super::parameter_schema::Dialect::GeminiGenerateContent)
+            .expect("validated parameter document");
+        if let Some(config) = compiled.get_mut("generationConfig") {
+            super::super::parameter_schema::merge(&mut body.generation_config, config.take());
+        }
     }
     if let Some(media) = media {
         media.attach_tracked(
@@ -730,19 +757,34 @@ mod tests {
     #[test]
     fn virtual_prompt_omits_tools_and_actor_schema() {
         for structured_output in [true, false] {
-            let settings = super::super::GenerationSettings::new(
-                0.2, 128, std::time::Duration::from_secs(1),
-            ).unwrap();
-            let template = GeminiTemplate::google("fixture", "fixture-key", settings).unwrap()
+            let settings =
+                super::super::GenerationSettings::new(0.2, 128, std::time::Duration::from_secs(1))
+                    .unwrap();
+            let template = GeminiTemplate::google("fixture", "fixture-key", settings)
+                .unwrap()
                 .with_options(super::super::GeminiRequestOptions {
-                    structured_output, stream: true, ..Default::default()
-                }).unwrap();
-            let input = [PromptMessage { role: PromptRole::User, text: "hello".into() }];
+                    structured_output,
+                    stream: true,
+                    ..Default::default()
+                })
+                .unwrap();
+            let input = [PromptMessage {
+                role: PromptRole::User,
+                text: "hello".into(),
+            }];
             let request = encode_virtual(&input, &template).unwrap();
             assert!(!request.media_present);
             let body = serde_json::to_string(&request.body).unwrap();
             assert!(body.contains("hello") && body.contains("segments") && body.contains("target"));
-            for key in ["tools", "toolConfig", "tool_call", "memory_add", "intents", "reminder", "animations"] {
+            for key in [
+                "tools",
+                "toolConfig",
+                "tool_call",
+                "memory_add",
+                "intents",
+                "reminder",
+                "animations",
+            ] {
                 assert!(!body.contains(key), "{key} in {body}");
             }
         }
@@ -974,7 +1016,9 @@ mod tests {
         let (context, ids) = reply_fixture();
         let mut input = fixture_input(context);
         input.prompt = Some(PreparedPrompt::new(
-            "fixture".into(), vec!["stable".into()], vec!["dynamic".into()],
+            "fixture".into(),
+            vec!["stable".into()],
+            vec!["dynamic".into()],
         ));
         input.prepared_knowledge = Some("selected memory".into());
         input.tool_settings.enabled = true;
@@ -992,13 +1036,24 @@ mod tests {
         assert_eq!(&*before[3].text, "dynamic");
         assert_eq!(before.last(), input.tool_history.last());
         assert!(before.iter().any(|m| m.text.as_ref() == "selected memory"));
-        for dialect in [LiveDialect::Gemini, LiveDialect::OpenAiChat, LiveDialect::OpenAiResponses] {
+        for dialect in [
+            LiveDialect::Gemini,
+            LiveDialect::OpenAiChat,
+            LiveDialect::OpenAiResponses,
+        ] {
             let (prompt, media) = input.provider_prompt(dialect).unwrap();
             assert!(media.is_none());
             assert_eq!(prompt.messages, before);
             assert_eq!(prompt.origins.len(), before.len());
-            assert_eq!(prompt.origins.iter().flatten().copied().collect::<Vec<_>>(), ids);
-            let target = prompt.origins.iter().position(|id| *id == Some(ids[1])).unwrap();
+            assert_eq!(
+                prompt.origins.iter().flatten().copied().collect::<Vec<_>>(),
+                ids
+            );
+            let target = prompt
+                .origins
+                .iter()
+                .position(|id| *id == Some(ids[1]))
+                .unwrap();
             assert!(before[target].text.contains("old question"));
             assert_eq!(prompt.origins.last(), Some(&None));
         }
@@ -1073,7 +1128,13 @@ mod tests {
         input.history_window = Some(window);
         let before = input.text_prompt();
         assert!(!before.iter().any(|m| m.text.contains("Archived moonstone")));
-        assert_eq!(before.iter().filter(|m| m.text.contains("old question")).count(), 1);
+        assert_eq!(
+            before
+                .iter()
+                .filter(|m| m.text.contains("old question"))
+                .count(),
+            1
+        );
         let scoped = encode_observed(&input, &template).unwrap();
         let scoped_json = serde_json::to_value(scoped.body).unwrap();
         let contents = scoped_json["contents"].as_array().unwrap();
@@ -1242,15 +1303,29 @@ mod tests {
         let malformed = json!({"candidates":[{"content":{"parts":[{"text":
             r#"{"segments":[{"text":"hello","unexpected_effect":true}]}"#
         }]},"finishReason":"STOP"}]});
-        assert!(decode(&serde_json::to_vec(&malformed).unwrap(), ResponseMode::Speech).is_err());
+        assert!(
+            decode(
+                &serde_json::to_vec(&malformed).unwrap(),
+                ResponseMode::Speech
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn game_master_observation_needs_an_explicit_structured_result() {
-        let reply = |text: &str| serde_json::to_vec(&json!({"candidates":[{"content":{"parts":[{"text": text}]},
-            "finishReason":"STOP"}]})).unwrap();
+        let reply = |text: &str| {
+            serde_json::to_vec(&json!({"candidates":[{"content":{"parts":[{"text": text}]},
+            "finishReason":"STOP"}]}))
+            .unwrap()
+        };
         let empty = reply(r#"{"segments":[]}"#);
-        assert!(decode(&empty, ResponseMode::GameMasterObservation).unwrap().segments.is_empty());
+        assert!(
+            decode(&empty, ResponseMode::GameMasterObservation)
+                .unwrap()
+                .segments
+                .is_empty()
+        );
         assert!(decode(&empty, ResponseMode::Speech).is_err());
         assert!(decode(&empty, ResponseMode::ExactGameplay).is_err());
         assert!(decode(&reply("{}"), ResponseMode::GameMasterObservation).is_err());
@@ -1262,12 +1337,16 @@ mod tests {
         let reply = |segment: Value| {
             let text = json!({"segments": [segment]}).to_string();
             serde_json::to_vec(&json!({"candidates":[{"content":{"parts":[{"text": text}]},
-                "finishReason":"STOP"}]})).unwrap()
+                "finishReason":"STOP"}]}))
+            .unwrap()
         };
         let action = reply(json!({"text": "", "intents": [
             {"type": "actor.set_scale", "payload": {"scale": 1.15}}
         ]}));
-        assert!(matches!(decode(&action, ResponseMode::Speech), Err(GenerationError::EmptySpoken)));
+        assert!(matches!(
+            decode(&action, ResponseMode::Speech),
+            Err(GenerationError::EmptySpoken)
+        ));
         let response = decode(&action, ResponseMode::ExactGameplay).unwrap();
         assert_eq!(response.full_text().as_ref(), "");
         assert_eq!(response.segments[0].intents[0].kind, "actor.set_scale");
@@ -1277,20 +1356,32 @@ mod tests {
 
         for blank in [" ", "\t\n", "\u{00a0}"] {
             let placeholder = reply(json!({"text":blank,"emotions":["angry"],"hint":"Find notes"}));
-            assert!(matches!(decode(&placeholder, ResponseMode::ExactGameplay), Err(GenerationError::EmptySpoken)));
+            assert!(matches!(
+                decode(&placeholder, ResponseMode::ExactGameplay),
+                Err(GenerationError::EmptySpoken)
+            ));
         }
         let hint_only = reply(json!({"text":"","hint":"Find notes"}));
-        assert!(matches!(decode(&hint_only, ResponseMode::ExactGameplay), Err(GenerationError::EmptySpoken)));
+        assert!(matches!(
+            decode(&hint_only, ResponseMode::ExactGameplay),
+            Err(GenerationError::EmptySpoken)
+        ));
         let spoken = reply(json!({"text":"Look around.","hint":"Find notes"}));
         let spoken = decode(&spoken, ResponseMode::ExactGameplay).unwrap();
         assert_eq!(spoken.full_text().as_ref(), "Look around.");
         assert_eq!(spoken.segments[0].hint.as_deref(), Some("Find notes"));
 
         let no_action = reply(json!({"text": "", "idle_animations": [" "]}));
-        assert!(matches!(decode(&no_action, ResponseMode::ExactGameplay), Err(GenerationError::EmptySpoken)));
+        assert!(matches!(
+            decode(&no_action, ResponseMode::ExactGameplay),
+            Err(GenerationError::EmptySpoken)
+        ));
 
         let malformed = reply(json!({"text": "", "intents": [{"type": " "}]}));
-        assert!(matches!(decode(&malformed, ResponseMode::ExactGameplay), Err(GenerationError::Response(_))));
+        assert!(matches!(
+            decode(&malformed, ResponseMode::ExactGameplay),
+            Err(GenerationError::Response(_))
+        ));
     }
 
     #[test]
@@ -1402,23 +1493,46 @@ mod tests {
     #[test]
     fn custom_parameter_schema_replaces_sampling_but_preserves_gemini_transport() {
         use crate::generation::parameter_schema as ps;
-        let mut parameters=ps::for_provider("gemini").unwrap();
-        parameters.values.insert("presence_penalty".into(),json!(0.25));
+        let mut parameters = ps::for_provider("gemini").unwrap();
+        parameters
+            .values
+            .insert("presence_penalty".into(), json!(0.25));
         parameters.enabled.insert("presence_penalty".into());
         parameters.enabled.remove("temperature");
         parameters.schema.fields.push(serde_json::from_value(json!({"id":"custom","path":["generationConfig","extra","items"],"type":"array","default":[1,2]})).unwrap());
-        parameters.values.insert("custom".into(),json!([1,2]));parameters.enabled.insert("custom".into());
-        let settings=super::super::GenerationSettings::new(0.7,3000,std::time::Duration::from_secs(2)).unwrap();
-        let template=GeminiTemplate::google("fixture-model","fixture-key",settings).unwrap().with_options(super::super::GeminiRequestOptions {parameters:Some(parameters),..Default::default()}).unwrap();
-        let body=serde_json::to_value(encode_prompt(vec![PromptMessage {role:PromptRole::User,text:"hello".into()}],&template,&[],&crate::generation::ToolSettings::default()).body).unwrap();
-        let config=&body["generationConfig"];
+        parameters.values.insert("custom".into(), json!([1, 2]));
+        parameters.enabled.insert("custom".into());
+        let settings =
+            super::super::GenerationSettings::new(0.7, 3000, std::time::Duration::from_secs(2))
+                .unwrap();
+        let template = GeminiTemplate::google("fixture-model", "fixture-key", settings)
+            .unwrap()
+            .with_options(super::super::GeminiRequestOptions {
+                parameters: Some(parameters),
+                ..Default::default()
+            })
+            .unwrap();
+        let body = serde_json::to_value(
+            encode_prompt(
+                vec![PromptMessage {
+                    role: PromptRole::User,
+                    text: "hello".into(),
+                }],
+                &template,
+                &[],
+                &crate::generation::ToolSettings::default(),
+            )
+            .body,
+        )
+        .unwrap();
+        let config = &body["generationConfig"];
         assert!(config.get("temperature").is_none());
-        assert_eq!(config["presencePenalty"],0.25);
-        assert_eq!(config["extra"]["items"],json!([1,2]));
-        assert_eq!(config["candidateCount"],1);
-        assert_eq!(config["responseMimeType"],"application/json");
+        assert_eq!(config["presencePenalty"], 0.25);
+        assert_eq!(config["extra"]["items"], json!([1, 2]));
+        assert_eq!(config["candidateCount"], 1);
+        assert_eq!(config["responseMimeType"], "application/json");
         assert!(config["responseSchema"].is_object());
-        assert_eq!(body["contents"][0]["parts"][0]["text"],"hello");
+        assert_eq!(body["contents"][0]["parts"][0]["text"], "hello");
     }
 
     #[test]

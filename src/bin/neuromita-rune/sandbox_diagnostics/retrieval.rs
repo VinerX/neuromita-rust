@@ -1,6 +1,6 @@
 //! Selection comes from the scoped request trace. Prompt markers carry no authority.
-use neuromita::localization::i18n;
 use super::*;
+use neuromita::localization::i18n;
 
 struct Fragment<'a> {
     name: &'a str,
@@ -55,37 +55,101 @@ fn fragments<'a>(role: &str, text: &'a str) -> Vec<Fragment<'a>> {
     result
 }
 
-fn selection_text(s: &State, trace: &neuromita::knowledge::history_selection::HistorySelection) -> (String, Vec<(String, String)>) {
+fn selection_text(
+    s: &State,
+    trace: &neuromita::knowledge::history_selection::HistorySelection,
+) -> (String, Vec<(String, String)>) {
     use neuromita::knowledge::history_selection::{Decision, Selection};
     use neuromita::settings::HistoryGenerationMode;
     use std::fmt::Write;
 
     let status = match trace.outcome {
-        Selection::EmptyArchive => s.t(i18n("rune.retrieval.empty-archive", "Нет сообщений вне активного окна.")),
+        Selection::EmptyArchive => s.t(i18n(
+            "rune.retrieval.empty-archive",
+            "Нет сообщений вне активного окна.",
+        )),
         Selection::EmptyQuery => s.t(i18n("rune.retrieval.empty-query", "Нет слов для поиска.")),
-        Selection::Capacity => s.t(i18n("rune.retrieval.capacity", "Превышен лимит источников.")),
+        Selection::Capacity => s.t(i18n(
+            "rune.retrieval.capacity",
+            "Превышен лимит источников.",
+        )),
         Selection::NoMatch => s.t(i18n("rune.retrieval.no-match", "Подходящих сообщений нет.")),
-        Selection::NoHistory => s.t(i18n("rune.retrieval.no-history", "Архивные сообщения не попали в отбор.")),
-        Selection::Selected => s.t(i18n("rune.retrieval.selected", "Архивные сообщения отобраны для запроса.")),
+        Selection::NoHistory => s.t(i18n(
+            "rune.retrieval.no-history",
+            "Архивные сообщения не попали в отбор.",
+        )),
+        Selection::Selected => s.t(i18n(
+            "rune.retrieval.selected",
+            "Архивные сообщения отобраны для запроса.",
+        )),
         Selection::Failed => s.t(i18n("rune.retrieval.failed", "Ошибка поиска.")),
     };
-    let mut text = format!("{:?}  ·  {} {}  ·  {} {}  ·  {} {}  ·  {} {}\n{}",
-        trace.mode, s.t(i18n("rune.retrieval.window", "Окно диалога")), trace.active_limit,
-        s.t(i18n("rune.retrieval.archive", "В архиве")), trace.archived, s.t(i18n("rune.retrieval.top", "Лимит")), trace.limit,
-        s.t(i18n("rune.retrieval.rescore", "Повторно оценено")), trace.reranked, status);
-    if matches!(trace.mode, HistoryGenerationMode::Vector | HistoryGenerationMode::Fusion)
-        && trace.candidates.iter().any(|row| row.vector.is_some()) {
-        let method = if trace.native_vectors { s.t(i18n("rune.retrieval.vector", "Векторы")) } else { s.t(i18n("rune.retrieval.trigrams", "Символьные триграммы")) };
+    let mut text = format!(
+        "{:?}  ·  {} {}  ·  {} {}  ·  {} {}  ·  {} {}\n{}",
+        trace.mode,
+        s.t(i18n("rune.retrieval.window", "Окно диалога")),
+        trace.active_limit,
+        s.t(i18n("rune.retrieval.archive", "В архиве")),
+        trace.archived,
+        s.t(i18n("rune.retrieval.top", "Лимит")),
+        trace.limit,
+        s.t(i18n("rune.retrieval.rescore", "Повторно оценено")),
+        trace.reranked,
+        status
+    );
+    if matches!(
+        trace.mode,
+        HistoryGenerationMode::Vector | HistoryGenerationMode::Fusion
+    ) && trace.candidates.iter().any(|row| row.vector.is_some())
+    {
+        let method = if trace.native_vectors {
+            s.t(i18n("rune.retrieval.vector", "Векторы"))
+        } else {
+            s.t(i18n("rune.retrieval.trigrams", "Символьные триграммы"))
+        };
         let _ = write!(text, "  ·  {method}");
     }
     let t = &trace.timing;
-    let unit = s.t(neuromita::localization::i18n("rune.retrieval.time-unit", "мс"));
+    let unit = s.t(neuromita::localization::i18n(
+        "rune.retrieval.time-unit",
+        "мс",
+    ));
     let stages = [
-        (s.t(neuromita::localization::i18n("rune.retrieval.time-total", "Поиск всего")), t.total_us),
-        (s.t(neuromita::localization::i18n("rune.retrieval.time-ready", "Ожидание моделей")), t.model_wait_us),
-        (s.t(neuromita::localization::i18n("rune.retrieval.time-encoding", "Эмбеддинг запроса")), t.query_us),
-        (s.t(neuromita::localization::i18n("rune.retrieval.time-batch", "Эмбеддинги записей")), t.documents_us),
-        (s.t(neuromita::localization::i18n("rune.retrieval.time-rerank", "Повторное ранжирование")), t.rerank_us),
+        (
+            s.t(neuromita::localization::i18n(
+                "rune.retrieval.time-total",
+                "Поиск всего",
+            )),
+            t.total_us,
+        ),
+        (
+            s.t(neuromita::localization::i18n(
+                "rune.retrieval.time-ready",
+                "Ожидание моделей",
+            )),
+            t.model_wait_us,
+        ),
+        (
+            s.t(neuromita::localization::i18n(
+                "rune.retrieval.time-encoding",
+                "Эмбеддинг запроса",
+            )),
+            t.query_us,
+        ),
+        (
+            s.t(neuromita::localization::i18n(
+                "rune.retrieval.time-batch",
+                "Эмбеддинги записей",
+            )),
+            t.documents_us,
+        ),
+        (
+            s.t(neuromita::localization::i18n(
+                "rune.retrieval.time-rerank",
+                "Повторное ранжирование",
+            )),
+            t.rerank_us,
+        ),
     ];
     let mut first = true;
     for (name, value) in stages {
@@ -97,26 +161,50 @@ fn selection_text(s: &State, trace: &neuromita::knowledge::history_selection::Hi
     }
     let mut rows = Vec::new();
     for (index, row) in trace.candidates.iter().enumerate() {
-        let source = if row.history { s.t(i18n("rune.retrieval.history", "История")) } else { s.t(i18n("rune.retrieval.memory", "Память")) };
+        let source = if row.history {
+            s.t(i18n("rune.retrieval.history", "История"))
+        } else {
+            s.t(i18n("rune.retrieval.memory", "Память"))
+        };
         let decision = match row.decision {
             Decision::Included => s.t(i18n("rune.retrieval.included", "В контексте")),
             Decision::Limit => s.t(i18n("rune.retrieval.limit", "За пределами лимита")),
-            Decision::TextBudget => s.t(i18n("rune.retrieval.budget", "Не поместилось в блок памяти")),
+            Decision::TextBudget => s.t(i18n(
+                "rune.retrieval.budget",
+                "Не поместилось в блок памяти",
+            )),
         };
         let title = format!("{source}  ·  {decision}   ·   {}", row.id);
         let mut text = format!("#{} ({:.5})", row.initial_rank, row.initial_score);
         if trace.reranked > 0 {
             let _ = write!(text, " → #{} ({:.5})", index + 1, row.final_score);
         }
-        if let Some(rank) = row.vector { let _ = write!(text, "  ·  {} #{rank}", s.t(i18n("rune.retrieval.vector", "Векторы"))); }
-        if let Some(rank) = row.keyword { let _ = write!(text, "  ·  {} #{rank}", s.t(i18n("rune.retrieval.lexical", "Ключевые слова"))); }
-        if let Some(rank) = row.fts { let _ = write!(text, "  ·  FTS #{rank}"); }
+        if let Some(rank) = row.vector {
+            let _ = write!(
+                text,
+                "  ·  {} #{rank}",
+                s.t(i18n("rune.retrieval.vector", "Векторы"))
+            );
+        }
+        if let Some(rank) = row.keyword {
+            let _ = write!(
+                text,
+                "  ·  {} #{rank}",
+                s.t(i18n("rune.retrieval.lexical", "Ключевые слова"))
+            );
+        }
+        if let Some(rank) = row.fts {
+            let _ = write!(text, "  ·  FTS #{rank}");
+        }
         rows.push((title, text));
     }
     (text, rows)
 }
 
-fn selection_notice(s: &State, route: Option<neuromita::knowledge::history_selection::HistoryRoute>) -> String {
+fn selection_notice(
+    s: &State,
+    route: Option<neuromita::knowledge::history_selection::HistoryRoute>,
+) -> String {
     use neuromita::knowledge::history_selection::HistoryRoute::*;
     s.t(match route {
         Some(KnowledgeDisabled) => i18n("rune.retrieval.knowledge-off", "Поиск знаний отключён для этого запроса."),
@@ -128,56 +216,139 @@ fn selection_notice(s: &State, route: Option<neuromita::knowledge::history_selec
 }
 
 pub(super) fn view(s: &State, v: &DiagnosticView, binding: DiagnosticBinding) -> El {
-    let mut body=col().key("diagnostic-retrieval").w_full().grow(1.0).min_h(0.0).padding(12.0).gap(10.0)
+    let mut body = col()
+        .key("diagnostic-retrieval")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .padding(12.0)
+        .gap(10.0)
         .scroll(ScrollSpec::default());
-    if let Some(ctx) = &v.context && let Some(owner) = ctx.owner {
-        body = body.child(sk::hint(format!("{}  {}\n{}  {}\n{}  {}",
-            s.t(i18n("rune.retrieval.session", "Сессия")), owner.session.0,
-            s.t(i18n("rune.retrieval.branch", "Ветка")), ctx.branch_id,
-            s.t(i18n("rune.retrieval.owner", "Владелец памяти")), owner.actor.0)).wrap());
+    if let Some(ctx) = &v.context
+        && let Some(owner) = ctx.owner
+    {
+        body = body.child(
+            sk::hint(format!(
+                "{}  {}\n{}  {}\n{}  {}",
+                s.t(i18n("rune.retrieval.session", "Сессия")),
+                owner.session.0,
+                s.t(i18n("rune.retrieval.branch", "Ветка")),
+                ctx.branch_id,
+                s.t(i18n("rune.retrieval.owner", "Владелец памяти")),
+                owner.actor.0
+            ))
+            .wrap(),
+        );
         if let Some(identity) = &ctx.hardcore {
             let id = &identity.actor_instance_id;
-            body = body.child(sk::hint(format!("{}  {}{}\n{}  {}",
-                s.t(i18n("rune.retrieval.actor", "Экземпляр персонажа")), id.text,
-                if id.truncated { "…" } else { "" },
-                s.t(i18n("rune.retrieval.epoch", "Эпоха памяти")), identity.epoch)).wrap());
+            body = body.child(
+                sk::hint(format!(
+                    "{}  {}{}\n{}  {}",
+                    s.t(i18n("rune.retrieval.actor", "Экземпляр персонажа")),
+                    id.text,
+                    if id.truncated { "…" } else { "" },
+                    s.t(i18n("rune.retrieval.epoch", "Эпоха памяти")),
+                    identity.epoch
+                ))
+                .wrap(),
+            );
         }
     }
-    if let Some(budget) = v.context.as_ref().and_then(|ctx| ctx.memory_budget.as_ref()) {
-        let used = s.t(i18n("rune.retrieval.memory-size", "Символов в блоке памяти"));
-        let omitted = s.t(i18n("rune.retrieval.memory-overflow", "Активные факты, которые не поместились в блок памяти"));
+    if let Some(budget) = v
+        .context
+        .as_ref()
+        .and_then(|ctx| ctx.memory_budget.as_ref())
+    {
+        let used = s.t(i18n(
+            "rune.retrieval.memory-size",
+            "Символов в блоке памяти",
+        ));
+        let omitted = s.t(i18n(
+            "rune.retrieval.memory-overflow",
+            "Активные факты, которые не поместились в блок памяти",
+        ));
         let limit = s.t(i18n("rune.memory.prompt-limit", "Воспоминаний в запросе"));
-        let limited = s.t(i18n("rune.retrieval.memory-count", "Не вошли из-за ограничения числа воспоминаний"));
-        body = body.child(label(format!("{used}  {} / {}  ·  {limit}  ≤ {}",
-            budget.used_chars, budget.max_chars, budget.max_records), 13.0, 600.0, YELLOW).wrap());
+        let limited = s.t(i18n(
+            "rune.retrieval.memory-count",
+            "Не вошли из-за ограничения числа воспоминаний",
+        ));
+        body = body.child(
+            label(
+                format!(
+                    "{used}  {} / {}  ·  {limit}  ≤ {}",
+                    budget.used_chars, budget.max_chars, budget.max_records
+                ),
+                13.0,
+                600.0,
+                YELLOW,
+            )
+            .wrap(),
+        );
         for (reason, ids) in [(omitted, &budget.omitted), (limited, &budget.limited)] {
-            if ids.is_empty() { continue; }
-            body = body.child(label(format!("{reason}  ·  {}", ids.len()), 12.0, 600.0, YELLOW).wrap())
-                .child(sk::hint(ids.iter().map(ToString::to_string).collect::<Vec<_>>().join("  ·  ")).wrap());
+            if ids.is_empty() {
+                continue;
+            }
+            body = body
+                .child(label(format!("{reason}  ·  {}", ids.len()), 12.0, 600.0, YELLOW).wrap())
+                .child(
+                    sk::hint(
+                        ids.iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join("  ·  "),
+                    )
+                    .wrap(),
+                );
         }
     }
-    if let Some(selection) = v.context.as_ref().and_then(|ctx| ctx.history_selection.as_ref()) {
+    if let Some(selection) = v
+        .context
+        .as_ref()
+        .and_then(|ctx| ctx.history_selection.as_ref())
+    {
         let (summary, rows) = selection_text(s, selection);
         body = body.child(label(summary, 13.0, 600.0, PURPLE).wrap());
         for ((title, ranks), candidate) in rows.into_iter().zip(&selection.candidates) {
-            let included = candidate.decision == neuromita::knowledge::history_selection::Decision::Included;
-            body = body.child(col().w_full().gap(4.0).padding(9.0).radius(5.0).fill(c("#232333"))
-                .child(label(title, 12.0, 600.0, if included { GREEN } else { YELLOW }).wrap())
-                .child(label(ranks, 12.0, 400.0, BLUE).wrap()));
+            let included =
+                candidate.decision == neuromita::knowledge::history_selection::Decision::Included;
+            body = body.child(
+                col()
+                    .w_full()
+                    .gap(4.0)
+                    .padding(9.0)
+                    .radius(5.0)
+                    .fill(c("#232333"))
+                    .child(label(title, 12.0, 600.0, if included { GREEN } else { YELLOW }).wrap())
+                    .child(label(ranks, 12.0, 400.0, BLUE).wrap()),
+            );
         }
         if !selection.candidates.is_empty() {
             let explanation = if selection.reranked == 0 {
-                i18n("rune.retrieval.no-rescore", "Повторного ранжирования не было. Показаны позиции и оценки поиска.")
+                i18n(
+                    "rune.retrieval.no-rescore",
+                    "Повторного ранжирования не было. Показаны позиции и оценки поиска.",
+                )
             } else {
-                i18n("rune.retrieval.rank", "Позиция и оценка до и после повторного ранжирования. Ниже — фрагменты сохранённого запроса.")
+                i18n(
+                    "rune.retrieval.rank",
+                    "Позиция и оценка до и после повторного ранжирования. Ниже — фрагменты сохранённого запроса.",
+                )
             };
             body = body.child(sk::hint(s.t(explanation)).wrap());
         }
     } else {
-        body = body.child(sk::hint(selection_notice(s, v.context.as_ref().and_then(|ctx| ctx.history_route))).wrap());
+        body = body.child(
+            sk::hint(selection_notice(
+                s,
+                v.context.as_ref().and_then(|ctx| ctx.history_route),
+            ))
+            .wrap(),
+        );
     }
     let Some(prompt) = &v.prompt else {
-        return body.child(sk::hint(s.t(i18n("rune.retrieval.missing", "Запрос не сохранён."))));
+        return body.child(sk::hint(
+            s.t(i18n("rune.retrieval.missing", "Запрос не сохранён.")),
+        ));
     };
     let mut found = false;
     let mut partial = prompt.messages_truncated;
@@ -235,13 +406,19 @@ pub(super) fn view(s: &State, v: &DiagnosticView, binding: DiagnosticBinding) ->
     }
     if partial {
         body = body.child(
-            sk::hint(s.t(i18n("rune.retrieval.incomplete", "Сохранены не все сообщения или разделы. Выборка может быть неполной.")))
+            sk::hint(s.t(i18n(
+                "rune.retrieval.incomplete",
+                "Сохранены не все сообщения или разделы. Выборка может быть неполной.",
+            )))
             .wrap(),
         );
     }
     if !found {
         body = body.child(
-            sk::hint(s.t(i18n("rune.retrieval.empty", "В сохранённой части запроса метки RAG и памяти не найдены.")))
+            sk::hint(s.t(i18n(
+                "rune.retrieval.empty",
+                "В сохранённой части запроса метки RAG и памяти не найдены.",
+            )))
             .wrap(),
         );
     }
@@ -255,9 +432,21 @@ mod tests {
     fn missing_history_trace_is_not_treated_as_disabled() {
         use neuromita::knowledge::history_selection::HistoryRoute::*;
         let s = State::fixture();
-        let notices = [None, Some(KnowledgeDisabled), Some(HistoryDisabled), Some(Separate), Some(Joint)]
-            .map(|route| selection_notice(&s, route));
-        assert_eq!(notices.iter().collect::<std::collections::HashSet<_>>().len(), 5);
+        let notices = [
+            None,
+            Some(KnowledgeDisabled),
+            Some(HistoryDisabled),
+            Some(Separate),
+            Some(Joint),
+        ]
+        .map(|route| selection_notice(&s, route));
+        assert_eq!(
+            notices
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            5
+        );
     }
 
     #[test]
@@ -266,12 +455,26 @@ mod tests {
         let id = uuid::Uuid::new_v4();
         let trace = HistorySelection {
             mode: neuromita::settings::HistoryGenerationMode::Fusion,
-            active_limit: 10, archived: 17, limit: 1, reranked: 2, native_vectors: true,
+            active_limit: 10,
+            archived: 17,
+            limit: 1,
+            reranked: 2,
+            native_vectors: true,
             outcome: Selection::Selected,
-            timing: RetrievalTiming { total_us: Some(12340), rerank_us: Some(1020), ..Default::default() },
+            timing: RetrievalTiming {
+                total_us: Some(12340),
+                rerank_us: Some(1020),
+                ..Default::default()
+            },
             candidates: vec![Candidate {
-                id, history: true, vector: Some(4), keyword: None, fts: Some(2),
-                initial_rank: 2, initial_score: 0.125, final_score: 0.7,
+                id,
+                history: true,
+                vector: Some(4),
+                keyword: None,
+                fts: Some(2),
+                initial_rank: 2,
+                initial_score: 0.125,
+                final_score: 0.7,
                 decision: Decision::Included,
             }],
         };

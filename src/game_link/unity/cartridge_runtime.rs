@@ -126,7 +126,8 @@ fn prefix(text: &str, limit: usize) -> String {
 impl Turn {
     /// Called after checking the socket role and before Command::deserialize.
     pub(super) fn player_insertion(&self) -> Option<&str> {
-        (self.event == "answer" && self.sender.eq_ignore_ascii_case("Player")).then_some(&self.token)
+        (self.event == "answer" && self.sender.eq_ignore_ascii_case("Player"))
+            .then_some(&self.token)
     }
 
     pub fn decode(wire: &Value) -> Result<Option<Self>, String> {

@@ -1,7 +1,10 @@
 //! Serializes microphone administration and recognition suspension in Core.
 
 use super::{
-    controller::{SpeechCaptureConfig, SpeechCaptureError, SpeechSessionController, SpeechSessionStamp, SuspendedCapture},
+    controller::{
+        SpeechCaptureConfig, SpeechCaptureError, SpeechSessionController, SpeechSessionStamp,
+        SuspendedCapture,
+    },
     device::DeviceError,
     input_catalog::{AudioInputCatalog, AudioInputDevice},
     monitor::{MicrophoneMonitor, MonitorSnapshot},
@@ -49,7 +52,9 @@ impl AudioInputOwner {
 
     fn ensure_live(&self) -> Result<(), DeviceError> {
         if self.lifetime.is_cancelled() {
-            Err(DeviceError::Stopped("application audio owner stopped".into()))
+            Err(DeviceError::Stopped(
+                "application audio owner stopped".into(),
+            ))
         } else {
             Ok(())
         }
@@ -168,7 +173,9 @@ impl AudioInputOwner {
         stop: CancellationToken,
         config: SpeechCaptureConfig,
     ) -> Result<(), SpeechCaptureError> {
-        self.start_capture_at(handler, stop, config, None, None).await.map(|_| ())
+        self.start_capture_at(handler, stop, config, None, None)
+            .await
+            .map(|_| ())
     }
 
     pub(crate) async fn start_capture_at(
@@ -205,7 +212,10 @@ impl AudioInputOwner {
         let _ = self.stop_capture_at(None).await;
     }
 
-    pub(crate) async fn stop_capture_at(&self, expected: Option<SpeechSessionStamp>) -> Result<(), SpeechCaptureError> {
+    pub(crate) async fn stop_capture_at(
+        &self,
+        expected: Option<SpeechSessionStamp>,
+    ) -> Result<(), SpeechCaptureError> {
         let _operation = self.operation.lock().await;
         let mut capture = self.capture.lock().await;
         if let Some(expected) = expected {

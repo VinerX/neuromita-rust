@@ -325,7 +325,9 @@ fn write_archive(
     for file in manifest.files.values() {
         ensure_not_cancelled(cancel)?;
         if !existing(directory, file)? {
-            return Err(NativeHttpsError::Invalid("incomplete VoiceSet cannot be exported"));
+            return Err(NativeHttpsError::Invalid(
+                "incomplete VoiceSet cannot be exported",
+            ));
         }
         if seen.insert(&file.sha256) {
             let mut input = CheckedInput {
@@ -700,7 +702,14 @@ mod tests {
         };
         let stop = CancellationToken::new();
         let plan = LegacyModelsMigration::scan(request, &stop).unwrap();
-        assert_eq!((plan.short_reference_count, plan.long_reference_count, plan.rvc_voice_count), (1, 1, 3));
+        assert_eq!(
+            (
+                plan.short_reference_count,
+                plan.long_reference_count,
+                plan.rvc_voice_count
+            ),
+            (1, 1, 3)
+        );
         let (progress, _receiver) = mpsc::unbounded_channel();
         let result = publish_migration(&root, plan.clone(), &stop, &progress).unwrap();
         let revision: String = result
@@ -725,9 +734,19 @@ mod tests {
                 b"legacy checkpoint"
             );
         }
-        let crazy = manifest.characters.iter().find(|entry| entry.character == CharacterId::Crazy).unwrap();
-        assert!(crazy.short_reference.is_some() && crazy.long_reference.is_some() && crazy.rvc_v2.as_ref().unwrap().index.is_some());
-        for resource in manifest.files().values() { verify_file(&directory, resource).unwrap(); }
+        let crazy = manifest
+            .characters
+            .iter()
+            .find(|entry| entry.character == CharacterId::Crazy)
+            .unwrap();
+        assert!(
+            crazy.short_reference.is_some()
+                && crazy.long_reference.is_some()
+                && crazy.rvc_v2.as_ref().unwrap().index.is_some()
+        );
+        for resource in manifest.files().values() {
+            verify_file(&directory, resource).unwrap();
+        }
         assert!(source.join("CrazyMita.wav").is_file());
         assert!(
             publish_migration(&root, plan.clone(), &stop, &progress)
@@ -823,15 +842,36 @@ mod tests {
         fs::create_dir_all(&other).unwrap();
         let (manifest, wav) = fixture.manifest();
         let character = &manifest.characters[0];
-        let a = format!("assets/{}", character.short_reference.as_ref().unwrap().audio.sha256);
-        let t = format!("assets/{}", character.short_reference.as_ref().unwrap().transcript.sha256);
-        let r = format!("assets/{}", character.rvc_v2.as_ref().unwrap().checkpoint.sha256);
+        let a = format!(
+            "assets/{}",
+            character.short_reference.as_ref().unwrap().audio.sha256
+        );
+        let t = format!(
+            "assets/{}",
+            character
+                .short_reference
+                .as_ref()
+                .unwrap()
+                .transcript
+                .sha256
+        );
+        let r = format!(
+            "assets/{}",
+            character.rvc_v2.as_ref().unwrap().checkpoint.sha256
+        );
         let partial = fixture.0.join("partial.tar");
         let identity = archive(&partial, &manifest, &[(&a, &wav), (&t, b"hello")]);
         assert!(load(&root, &partial, &identity).is_err());
         assert!(!root.join(&identity.id).join(&identity.revision).exists());
         let full = fixture.0.join("full.tar");
-        assert_eq!(archive(&full, &manifest, &[(&a, &wav), (&t, b"hello"), (&r, b"fixture checkpoint")]), identity);
+        assert_eq!(
+            archive(
+                &full,
+                &manifest,
+                &[(&a, &wav), (&t, b"hello"), (&r, b"fixture checkpoint")]
+            ),
+            identity
+        );
         assert!(!load(&root, &full, &identity).unwrap().reused_package);
         assert!(load(&root, &full, &identity).unwrap().reused_package);
         let exported = fixture.0.join("export.tar");
@@ -839,7 +879,12 @@ mod tests {
         load(&other, &exported, &identity).unwrap();
         let set = VoiceSet::open(&other, &identity).unwrap();
         set.rvc_voice(CharacterId::Crazy).unwrap().verify().unwrap();
-        assert_eq!(set.reference(CharacterId::Crazy, ReferenceKind::Short).unwrap().transcript, "hello");
+        assert_eq!(
+            set.reference(CharacterId::Crazy, ReferenceKind::Short)
+                .unwrap()
+                .transcript,
+            "hello"
+        );
     }
 
     #[test]

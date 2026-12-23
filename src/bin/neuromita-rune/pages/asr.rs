@@ -6,6 +6,7 @@ use super::super::{
     strings as tr,
     theme::*,
 };
+use crate::desktop::components::scoped_combobox;
 use neuromita::{
     ai_runtime::{
         AiService, runtime_status::RuntimePhase, speech_languages::asr_language_capability,
@@ -16,7 +17,6 @@ use neuromita::{
 };
 use rune::{El, col, el, row};
 use rune_kit::ComboboxOption;
-use crate::desktop::components::scoped_combobox;
 use std::rc::Rc;
 
 fn select(
@@ -36,7 +36,11 @@ fn select(
     });
     let key = format!("{}-value", kind.key());
     let is_device = matches!(kind, Select::Device);
-    let trigger = if is_device && current.as_ref().is_some_and(|id| options.iter().any(|o| &o.id == id)) {
+    let trigger = if is_device
+        && current
+            .as_ref()
+            .is_some_and(|id| options.iter().any(|o| &o.id == id))
+    {
         sk::field_trigger_with_overflow_help(s, &key, shown)
     } else {
         sk::field_trigger(s, &key, shown, None)
@@ -48,21 +52,35 @@ fn select(
         let color = kit.c.text_base;
         Some(Rc::new(move |option: &ComboboxOption, _: bool| {
             rune::text(&option.label)
-                .font(font).color(color).truncate()
+                .font(font)
+                .color(color)
+                .truncate()
                 .help_when_truncated(&option.label)
                 .help_anchor(format!("settings-asr-device-option-{}", option.id))
                 .help_above()
         }) as Rc<dyn Fn(&ComboboxOption, bool) -> El>)
-    } else { None };
+    } else {
+        None
+    };
     scoped_combobox::View {
-        key: kind.key(), title, search, empty: s.t(tr::hub_empty_filter()), current,
-        disabled: !enabled || options.is_empty() || s.settings_locked(), options, trigger,
-        width: 320.0, max_height: 280.0, render_option,
-    }.build(
+        key: kind.key(),
+        title,
+        search,
+        empty: s.t(tr::hub_empty_filter()),
+        current,
+        disabled: !enabled || options.is_empty() || s.settings_locked(),
+        options,
+        trigger,
+        width: 320.0,
+        max_height: 280.0,
+        render_option,
+    }
+    .build(
         s.speech.picker_binding(kind),
         move |s: &mut State| s.speech_input_combo_at(navigation, kind),
         move |s: &mut State, id, _| s.choose_speech_input(navigation, kind, id),
-        &kit, layer,
+        &kit,
+        layer,
     )
 }
 
@@ -80,10 +98,11 @@ fn refresh(s: &State, key: &str, title: LocalizedText) -> El {
         String::new(),
         Some('\u{f021}'),
         false,
-        !s.preview && !s.settings_locked(), |visual| visual
-    .label(s.t(title))
-    .w(38.0))
-    .on_press(move |s: &mut State| s.refresh_speech_inventory_at(epoch)).build()
+        !s.preview && !s.settings_locked(),
+        |visual| visual.label(s.t(title)).w(38.0),
+    )
+    .on_press(move |s: &mut State| s.refresh_speech_inventory_at(epoch))
+    .build()
 }
 fn toolbar(s: &State, v: &AppSettings, available: bool, wide: bool, layer: &mut Vec<El>) -> El {
     let p = &v.speech.asr;
@@ -150,7 +169,10 @@ fn toolbar(s: &State, v: &AppSettings, available: bool, wide: bool, layer: &mut 
             title.clone(),
             p.enabled,
             (available || p.enabled) && !s.settings_locked(),
-            { let enabled = p.enabled; move |s: &mut State| s.toggle_asr_at(epoch, SettingToggle::Enabled, enabled) },
+            {
+                let enabled = p.enabled;
+                move |s: &mut State| s.toggle_asr_at(epoch, SettingToggle::Enabled, enabled)
+            },
         ))
         .child(
             col()
@@ -203,8 +225,11 @@ fn toolbar(s: &State, v: &AppSettings, available: bool, wide: bool, layer: &mut 
                     && available
                     && p.enabled
                     && phase.phase != RuntimePhase::Starting
-                    && !s.settings_locked(), std::convert::identity)
-            .on_press(move |s: &mut State| s.restart_asr_at(epoch)).build(),
+                    && !s.settings_locked(),
+                std::convert::identity,
+            )
+            .on_press(move |s: &mut State| s.restart_asr_at(epoch))
+            .build(),
         );
     let mut card = sk::card("settings-asr-toolbar", 16.0, 9.0).child(if wide {
         row()
@@ -219,18 +244,35 @@ fn toolbar(s: &State, v: &AppSettings, available: bool, wide: bool, layer: &mut 
     if failed {
         let detail = timeout.map_or_else(
             || s.t(tr::ref_asr_diagnostic_log()),
-            |(operation, seconds)| format!("{operation}: {seconds} s. {}", s.t(tr::ref_asr_diagnostic_log())),
+            |(operation, seconds)| {
+                format!(
+                    "{operation}: {seconds} s. {}",
+                    s.t(tr::ref_asr_diagnostic_log())
+                )
+            },
         );
         card = card.child(label(detail, 12.0, 400.0, SETTINGS_ASR_DANGER).wrap());
     }
     card = card.children(crate::desktop::components::worker_diagnostics::lines(
-        s, "asr-worker", crate::desktop::features::engine::WorkerDiagnostics::project(Some(phase)),
+        s,
+        "asr-worker",
+        crate::desktop::features::engine::WorkerDiagnostics::project(Some(phase)),
     ));
     if p.input_mode == "push_to_talk" {
         let available = s.ptt_available();
         card = card.child(crate::desktop::components::ptt_control::bind(
-            sk::button_visual("settings-asr-ptt", s.t(tr::ref_asr_ptt()), None, false, available).w_full(),
-            available, s.ptt_scope(), State::ptt_press, State::ptt_release,
+            sk::button_visual(
+                "settings-asr-ptt",
+                s.t(tr::ref_asr_ptt()),
+                None,
+                false,
+                available,
+            )
+            .w_full(),
+            available,
+            s.ptt_scope(),
+            State::ptt_press,
+            State::ptt_release,
         ));
     }
     let model = row()
@@ -238,12 +280,9 @@ fn toolbar(s: &State, v: &AppSettings, available: bool, wide: bool, layer: &mut 
         .min_w(0.0)
         .items_end()
         .gap(7.0)
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .child(crate::desktop::components::speech_model_picker::view(s, AiService::Asr, layer)),
-        )
+        .child(col().grow(1.0).min_w(0.0).child(
+            crate::desktop::components::speech_model_picker::view(s, AiService::Asr, layer),
+        ))
         .child(refresh(
             s,
             "settings-asr-refresh-models",
@@ -254,13 +293,21 @@ fn toolbar(s: &State, v: &AppSettings, available: bool, wide: bool, layer: &mut 
                 "settings-asr-catalog",
                 s.t(tr::ref_asr_catalog()),
                 Some('\u{f1b3}'),
-                false, std::convert::identity)
+                false,
+                std::convert::identity,
+            )
             .on_press({
                 let epoch = s.navigation_epoch();
                 move |s: &mut State| s.open_asr_catalog_at(epoch)
-            }).build(),
+            })
+            .build(),
         );
-    let AudioChoices { devices, backends, selected_name, inventory_empty } = AudioChoices::project(s.speech.devices(), p);
+    let AudioChoices {
+        devices,
+        backends,
+        selected_name,
+        inventory_empty,
+    } = AudioChoices::project(s.speech.devices(), p);
     let device_title = s.t(tr::ref_asr_input_device());
     let device = row()
         .w_full()
@@ -349,23 +396,28 @@ fn check(
         title.clone(),
         s.t(hint),
         icon,
-        sk::checkbox_for(key, title, on, !s.settings_locked(), move |s: &mut State| s.toggle_asr_at(epoch, field, on)),
+        sk::checkbox_for(
+            key,
+            title,
+            on,
+            !s.settings_locked(),
+            move |s: &mut State| s.toggle_asr_at(epoch, field, on),
+        ),
     )
 }
-fn numeric(
-    s: &State,
-    n: Number,
-    title: LocalizedText,
-    hint: LocalizedText,
-    icon: char,
-) -> El {
+fn numeric(s: &State, n: Number, title: LocalizedText, hint: LocalizedText, icon: char) -> El {
     let key = format!("settings-asr-{}", n.key());
     let title = s.t(title);
     let enabled = s.asr_number_enabled(n);
     let epoch = s.navigation_epoch();
-    let control = sk::spinbox_scoped(s.speech.number(n), &key, &title, enabled,
+    let control = sk::spinbox_scoped(
+        s.speech.number(n),
+        &key,
+        &title,
+        enabled,
         move |s: &mut State| s.asr_number_edit(epoch, n),
-        move |s: &mut State, step| s.commit_asr_number_at(epoch,n,step));
+        move |s: &mut State, step| s.commit_asr_number_at(epoch, n, step),
+    );
     sk::icon_setting_row(&key, title, s.t(hint), icon, control)
 }
 fn behavior(s: &State, p: &AsrPreferences, layer: &mut Vec<El>) -> El {
@@ -454,7 +506,11 @@ fn behavior(s: &State, p: &AsrPreferences, layer: &mut Vec<El>) -> El {
 }
 
 fn recognition(s: &State, p: &AsrPreferences, available: bool, layer: &mut Vec<El>) -> El {
-    let model_id = s.settings.as_ref().and_then(|settings| settings.values.speech.selected_model_id(AiService::Asr)).unwrap_or_default();
+    let model_id = s
+        .settings
+        .as_ref()
+        .and_then(|settings| settings.values.speech.selected_model_id(AiService::Asr))
+        .unwrap_or_default();
     let capability = asr_language_capability(model_id);
     let current = capability.map(|c| {
         p.model_languages
@@ -498,12 +554,28 @@ fn recognition(s: &State, p: &AsrPreferences, available: bool, layer: &mut Vec<E
             false,
         ))
         .child(sk::icon_setting_row(
-            "settings-asr-recognition-mode-row", mode_title.clone(), note, '\u{f130}',
-            col().w(180.0).child(select(s, Select::Recognition, mode_title, vec![ComboboxOption::new("batch", batch), stream_option], Some(selected.into()), shown, true, layer)),
+            "settings-asr-recognition-mode-row",
+            mode_title.clone(),
+            note,
+            '\u{f130}',
+            col().w(180.0).child(select(
+                s,
+                Select::Recognition,
+                mode_title,
+                vec![ComboboxOption::new("batch", batch), stream_option],
+                Some(selected.into()),
+                shown,
+                true,
+                layer,
+            )),
         ))
         .child(check(
-            s, "settings-asr-confirm-streamed", tr::asr_confirm_streamed_text(),
-            tr::asr_confirm_streamed_text_note(), '\u{f00c}', p.confirm_streamed_text,
+            s,
+            "settings-asr-confirm-streamed",
+            tr::asr_confirm_streamed_text(),
+            tr::asr_confirm_streamed_text_note(),
+            '\u{f00c}',
+            p.confirm_streamed_text,
             SettingToggle::ConfirmStreamedText,
         ))
         .child(top(
@@ -591,9 +663,11 @@ fn recognition(s: &State, p: &AsrPreferences, available: bool, layer: &mut Vec<E
                     s.t(tr::ref_asr_apply()),
                     Some('\u{f00c}'),
                     false,
-                    s.asr_apply_enabled(), |visual| visual
-                .grow(1.0))
-                .on_press(move |s: &mut State| s.apply_asr_numbers_at(epoch)).build(),
+                    s.asr_apply_enabled(),
+                    |visual| visual.grow(1.0),
+                )
+                .on_press(move |s: &mut State| s.apply_asr_numbers_at(epoch))
+                .build(),
             )
             .child(
                 sk::button_enabled(
@@ -601,8 +675,10 @@ fn recognition(s: &State, p: &AsrPreferences, available: bool, layer: &mut Vec<E
                     s.t(tr::ref_asr_reset()),
                     Some('\u{f0e2}'),
                     false,
-                    false, |visual| visual
-                .grow(1.0)).build(),
+                    false,
+                    |visual| visual.grow(1.0),
+                )
+                .build(),
             ),
     )
 }
@@ -615,88 +691,105 @@ fn monitor(s: &State, p: &AsrPreferences) -> El {
         .any(|d| d.id == p.device_id && d.backend == p.audio_backend);
     let locked = s.settings_locked();
     let epoch = s.navigation_epoch();
-    rune::region_with("settings-asr-monitor", (s.locale.as_str(), s.preview, locked, selected, &p.audio_backend, &p.device_id, epoch), || {
-        let running = m.status.running;
-        let meter = m.meter.clone();
-        let can_test = !s.preview && (running || (selected && !locked));
-        let backend = p.audio_backend.clone();
-        let device = p.device_id.clone();
-        sk::card("settings-asr-monitor", 16.0, 9.0)
-            .child(
-                row()
-                    .gap(12.0)
-                    .items_center()
-                    .child(
-                        sk::heading(
-                            s.t(tr::ref_asr_microphone_level()),
-                            s.t(tr::ref_asr_monitor_note()),
-                            '\u{f130}',
-                            false,
+    rune::region_with(
+        "settings-asr-monitor",
+        (
+            s.locale.as_str(),
+            s.preview,
+            locked,
+            selected,
+            &p.audio_backend,
+            &p.device_id,
+            epoch,
+        ),
+        || {
+            let running = m.status.running;
+            let meter = m.meter.clone();
+            let can_test = !s.preview && (running || (selected && !locked));
+            let backend = p.audio_backend.clone();
+            let device = p.device_id.clone();
+            sk::card("settings-asr-monitor", 16.0, 9.0)
+                .child(
+                    row()
+                        .gap(12.0)
+                        .items_center()
+                        .child(
+                            sk::heading(
+                                s.t(tr::ref_asr_microphone_level()),
+                                s.t(tr::ref_asr_monitor_note()),
+                                '\u{f130}',
+                                false,
+                            )
+                            .grow(1.0),
                         )
-                        .grow(1.0),
-                    )
-                    .child(
-                        sk::button_enabled(
-                            "settings-asr-test-mic",
-                            s.t(if running {
-                                tr::ref_asr_monitor_stop()
+                        .child(
+                            sk::button_enabled(
+                                "settings-asr-test-mic",
+                                s.t(if running {
+                                    tr::ref_asr_monitor_stop()
+                                } else {
+                                    tr::ref_asr_monitor_start()
+                                }),
+                                Some('\u{f025}'),
+                                false,
+                                can_test,
+                                std::convert::identity,
+                            )
+                            .on_press(move |s: &mut State| {
+                                s.microphone_test_at(epoch, running, &backend, &device)
+                            })
+                            .build(),
+                        ),
+                )
+                .child(
+                    rune::canvas_with_live(m.meter.revision(), move |[w, h], _, mut shape| {
+                        let [level, peak] = meter.sample();
+                        let segments = ((w / 9.0).floor() as usize).clamp(12, 120);
+                        let step = w / segments as f32;
+                        for i in 0..segments {
+                            let lit = (i + 1) * 100 <= level as usize * segments;
+                            let marker = peak > 0
+                                && i * 100 < peak as usize * segments
+                                && (i + 1) * 100 >= peak as usize * segments;
+                            let color = if marker {
+                                c(TEXT)
+                            } else if lit {
+                                c(ACCENT)
                             } else {
-                                tr::ref_asr_monitor_start()
-                            }),
-                            Some('\u{f025}'),
-                            false,
-                            can_test, std::convert::identity)
-                        .on_press(move |s: &mut State| s.microphone_test_at(epoch, running, &backend, &device)).build(),
-                    ),
-            )
-            .child(
-                rune::canvas_with_live(m.meter.revision(), move |[w, h], _, mut shape| {
-                    let [level, peak] = meter.sample();
-                    let segments = ((w / 9.0).floor() as usize).clamp(12, 120);
-                    let step = w / segments as f32;
-                    for i in 0..segments {
-                        let lit = (i + 1) * 100 <= level as usize * segments;
-                        let marker = peak > 0
-                            && i * 100 < peak as usize * segments
-                            && (i + 1) * 100 >= peak as usize * segments;
-                        let color = if marker {
-                            c(TEXT)
-                        } else if lit {
-                            c(ACCENT)
-                        } else {
-                            c(MUTED).alpha(0.16)
-                        };
-                        shape = shape.rounded_rect(
-                            [
-                                i as f32 * step + 1.0,
-                                6.0,
-                                (step - 3.0).max(0.0),
-                                (h - 12.0).max(0.0),
-                            ],
-                            3.0,
-                            color,
-                        );
+                                c(MUTED).alpha(0.16)
+                            };
+                            shape = shape.rounded_rect(
+                                [
+                                    i as f32 * step + 1.0,
+                                    6.0,
+                                    (step - 3.0).max(0.0),
+                                    (h - 12.0).max(0.0),
+                                ],
+                                3.0,
+                                color,
+                            );
+                        }
+                        shape
+                    })
+                    .key("settings-asr-meter")
+                    .w_full()
+                    .h(30.0)
+                    .a11y_hidden(),
+                )
+                .child(sk::hint(m.status.error.clone().unwrap_or_else(|| {
+                    if m.status.device.is_empty() {
+                        s.t(tr::ref_asr_monitor_no_device())
+                    } else {
+                        m.status.device.clone()
                     }
-                    shape
-                })
-                .key("settings-asr-meter")
-                .w_full()
-                .h(30.0)
-                .a11y_hidden(),
-            )
-            .child(sk::hint(m.status.error.clone().unwrap_or_else(|| {
-                if m.status.device.is_empty() {
-                    s.t(tr::ref_asr_monitor_no_device())
-                } else {
-                    m.status.device.clone()
-                }
-            })))
-    })
+                })))
+        },
+    )
 }
 pub fn view(s: &State, v: &AppSettings, layer: &mut Vec<El>) -> El {
-    let (wide, wide_toolbar) = rune::memo::layout_with("settings-scroll-asr", |r| {
-        (r[2] >= 850.0, r[2] >= 1000.0)
-    }).unwrap_or((true, true));
+    let (wide, wide_toolbar) =
+        rune::memo::layout_with("settings-scroll-asr", |r| (r[2] >= 850.0, r[2] >= 1000.0))
+            .unwrap_or((true, true));
     let available = s.asr_model_ready(v);
     let p = &v.speech.asr;
     let toolbar = toolbar(s, v, available, wide_toolbar, layer);
@@ -716,10 +809,16 @@ pub fn view(s: &State, v: &AppSettings, layer: &mut Vec<El>) -> El {
         } else {
             col().gap(14.0).child(behavior).child(recognition)
         })
-        .child(s.speech.monitor().region.view("asr-monitor-region", |s: &State, _| {
-            match s.settings.as_ref() {
-                Some(settings) => monitor(s, &settings.values.speech.asr),
-                None => el(),
-            }
-        }).w_full())
+        .child(
+            s.speech
+                .monitor()
+                .region
+                .view("asr-monitor-region", |s: &State, _| {
+                    match s.settings.as_ref() {
+                        Some(settings) => monitor(s, &settings.values.speech.asr),
+                        None => el(),
+                    }
+                })
+                .w_full(),
+        )
 }

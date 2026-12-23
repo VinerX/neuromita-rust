@@ -8,9 +8,7 @@ use super::{
     clock::Clock,
     time::{LocalDateTime, LocalTimePolicy, TimeError, TimeZoneId, UtcInstant},
 };
-use crate::{
-    identity::{CharacterId, EventId, RequestId, BranchId},
-};
+use crate::identity::{BranchId, CharacterId, EventId, RequestId};
 
 pub const MAX_TEXT_BYTES: usize = 8 * 1024;
 pub const MAX_REMINDERS: usize = 128;

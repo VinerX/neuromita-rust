@@ -10,10 +10,13 @@ use crate::portable::create_private_directory as create_private_dir;
 use thiserror::Error;
 
 use super::python_presets::{parse_credentials, parse_unique_json};
-use crate::portable::sha256_hex;
 use super::{PythonPresetStage, PythonSchemaDirectoryReview};
-use crate::settings::{PresetId, PythonSettingsMigration, PythonSettingsPreview, PythonUnmappedPolicy, SettingsTransfer, StoredSettings};
 use crate::generation::StoredPresets;
+use crate::portable::sha256_hex;
+use crate::settings::{
+    PresetId, PythonSettingsMigration, PythonSettingsPreview, PythonUnmappedPolicy,
+    SettingsTransfer, StoredSettings,
+};
 
 const JOURNAL: &str = ".preset-activation-journal";
 const STORAGE_LOCK: &str = ".preset-storage.lock";
@@ -362,8 +365,9 @@ impl PresetActivation {
         check_dir(review)?;
         check_dir(active)?;
         let _lock = lock_storage(active)?;
-        let _settings_lock = crate::portable::file_publication::writer_lock(&active.join("settings.json"))
-            .map_err(|_| PresetActivationError::StorageBusy)?;
+        let _settings_lock =
+            crate::portable::file_publication::writer_lock(&active.join("settings.json"))
+                .map_err(|_| PresetActivationError::StorageBusy)?;
         Self::ensure_ready(active)?;
         if fs::canonicalize(review)? == fs::canonicalize(active)? {
             return Err(PresetActivationError::UnsafePath);
@@ -671,15 +675,24 @@ impl PresetActivation {
     }
 }
 
-fn select_imported_preset(bytes: &[u8], id: PresetId, prompt_sets: std::collections::BTreeMap<crate::identity::CharacterId,Option<String>>) -> Result<Vec<u8>, PresetActivationError> {
-    let mut catalog: StoredPresets = serde_json::from_slice(bytes)
-        .map_err(|_| PresetActivationError::SnapshotConflict)?;
+fn select_imported_preset(
+    bytes: &[u8],
+    id: PresetId,
+    prompt_sets: std::collections::BTreeMap<crate::identity::CharacterId, Option<String>>,
+) -> Result<Vec<u8>, PresetActivationError> {
+    let mut catalog: StoredPresets =
+        serde_json::from_slice(bytes).map_err(|_| PresetActivationError::SnapshotConflict)?;
     catalog.assignments.active = Some(id);
     for (character, name) in prompt_sets {
-        if let Some(name) = name { catalog.assignments.prompt_sets.insert(character, name); }
-        else { catalog.assignments.prompt_sets.remove(&character); }
+        if let Some(name) = name {
+            catalog.assignments.prompt_sets.insert(character, name);
+        } else {
+            catalog.assignments.prompt_sets.remove(&character);
+        }
     }
-    catalog.validate_for_activation().map_err(|_| PresetActivationError::SnapshotConflict)?;
+    catalog
+        .validate_for_activation()
+        .map_err(|_| PresetActivationError::SnapshotConflict)?;
     serde_json::to_vec_pretty(&catalog).map_err(|_| PresetActivationError::SnapshotConflict)
 }
 
@@ -1241,10 +1254,18 @@ mod tests {
             .into_stored();
         updated.revision += 1;
 
-        let new_settings = SettingsTransfer::new(updated).unwrap().encode_store().unwrap();
+        let new_settings = SettingsTransfer::new(updated)
+            .unwrap()
+            .encode_store()
+            .unwrap();
         let old = [old_pair[0].clone(), old_pair[1].clone(), old_settings];
         let next = [
-            select_imported_preset(plan.file(NAMES[0]).unwrap(), PresetId(18), Default::default()).unwrap(),
+            select_imported_preset(
+                plan.file(NAMES[0]).unwrap(),
+                PresetId(18),
+                Default::default(),
+            )
+            .unwrap(),
             plan.file(NAMES[1]).unwrap().to_vec(),
             new_settings,
         ];

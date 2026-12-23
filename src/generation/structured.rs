@@ -1,15 +1,20 @@
 use std::sync::Arc;
 
-use crate::reminder_contract::{MAX_TEXT_BYTES, ReminderRequest, ReminderToolCommand, parse_repeat};
 use crate::generation_contract::object_or_json_string;
 pub use crate::generation_contract::{ResponseSegment, SegmentIntent};
+use crate::reminder_contract::{
+    MAX_TEXT_BYTES, ReminderRequest, ReminderToolCommand, parse_repeat,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::{GenerationError, ResponseEffect};
-use crate::games::ModelGameAction;
 pub use crate::character_state::CharacterWorkingState as WorkingState;
-use crate::{character_state::CharacterStateDelta, memory::{MemoryCommand, MemoryId, MemoryPriority}};
+use crate::games::ModelGameAction;
+use crate::{
+    character_state::CharacterStateDelta,
+    memory::{MemoryCommand, MemoryId, MemoryPriority},
+};
 use uuid::Uuid;
 
 pub const RESPONSE_PROTOCOL_VERSION: u32 = 3;
@@ -77,14 +82,17 @@ impl StructuredResponse {
 
     pub(crate) fn parse_for(raw: &str, mode: ResponseMode) -> Result<Self, GenerationError> {
         let raw = raw.trim();
-        let body = raw.split_once('\n').and_then(|(header, rest)| {
-            let tag = header.trim_end().strip_prefix("```")?;
-            if !tag.is_empty() && !tag.eq_ignore_ascii_case("json") {
-                return None;
-            }
-            let (body, end) = rest.rsplit_once('\n')?;
-            (end.trim() == "```").then_some(body)
-        }).unwrap_or(raw);
+        let body = raw
+            .split_once('\n')
+            .and_then(|(header, rest)| {
+                let tag = header.trim_end().strip_prefix("```")?;
+                if !tag.is_empty() && !tag.eq_ignore_ascii_case("json") {
+                    return None;
+                }
+                let (body, end) = rest.rsplit_once('\n')?;
+                (end.trim() == "```").then_some(body)
+            })
+            .unwrap_or(raw);
         let result: Self = serde_json::from_str(body).map_err(|error| {
             let format = match body.trim_start().chars().next() {
                 None => "empty",
@@ -101,7 +109,9 @@ impl StructuredResponse {
         if mode == ResponseMode::GameMasterObservation
             && !serde_json::from_str::<Value>(body).is_ok_and(|value| value["segments"].is_array())
         {
-            return Err(GenerationError::Response("GameMaster observation requires explicit segments".into()));
+            return Err(GenerationError::Response(
+                "GameMaster observation requires explicit segments".into(),
+            ));
         }
         result.validate_for(mode)?;
         Ok(result)
@@ -118,12 +128,17 @@ impl StructuredResponse {
         let has_gameplay_action = mode == ResponseMode::ExactGameplay
             && self.segments.iter().all(|segment| segment.text.is_empty())
             && self.segments.iter().any(|segment| {
-            segment.intents.iter().any(|intent| intent.kind != "hint.show")
-                || segment.emotions.iter()
-                    .chain(&segment.animations)
-                    .chain(&segment.idle_animations)
-                    .any(|value| !value.trim().is_empty())
-        });
+                segment
+                    .intents
+                    .iter()
+                    .any(|intent| intent.kind != "hint.show")
+                    || segment
+                        .emotions
+                        .iter()
+                        .chain(&segment.animations)
+                        .chain(&segment.idle_animations)
+                        .any(|value| !value.trim().is_empty())
+            });
         if mode != ResponseMode::GameMasterObservation && !has_spoken_text && !has_gameplay_action {
             return Err(GenerationError::EmptySpoken);
         }
@@ -474,7 +489,10 @@ impl StructuredResponse {
         use crate::game_context::GameExecutor;
 
         if (executor == GameExecutor::Native
-            && self.segments.iter().any(ResponseSegment::has_unsupported_non_game_content))
+            && self
+                .segments
+                .iter()
+                .any(ResponseSegment::has_unsupported_non_game_content))
             || self.image_description.is_some()
             || self.secret_exposed.is_some()
             || self.entities.is_some()
@@ -486,16 +504,21 @@ impl StructuredResponse {
             ));
         }
         match executor {
-            GameExecutor::Native => { self.game_actions()?; }
+            GameExecutor::Native => {
+                self.game_actions()?;
+            }
             GameExecutor::Unity | GameExecutor::Novel => {
                 if self.segments.len() > 64
                     || self.segments.iter().any(|segment| {
                         segment.intents.len() > 24
                             || segment.intents.iter().any(|intent| intent.kind.len() > 128)
                     })
-                    || serde_json::to_vec(&self.segments).map_or(true, |data| data.len() > 64 * 1024)
+                    || serde_json::to_vec(&self.segments)
+                        .map_or(true, |data| data.len() > 64 * 1024)
                 {
-                    return Err(GenerationError::Response("Unity response exceeds action limits".into()));
+                    return Err(GenerationError::Response(
+                        "Unity response exceeds action limits".into(),
+                    ));
                 }
             }
         }

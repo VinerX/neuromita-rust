@@ -2,11 +2,17 @@
 use neuromita::generation::{PresetId, preset_probe::ProbeModel};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Target { Create, Select(PresetId) }
+pub enum Target {
+    Create,
+    Select(PresetId),
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Mutation {
-    Save { id: PresetId, follow_up: Option<Target> },
+    Save {
+        id: PresetId,
+        follow_up: Option<Target>,
+    },
     Create,
     Delete(PresetId),
     Move(PresetId, i32),
@@ -24,7 +30,10 @@ impl Mutation {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Pending { Mutation(u64, Mutation), Probe(u64, PresetId) }
+enum Pending {
+    Mutation(u64, Mutation),
+    Probe(u64, PresetId),
+}
 
 #[derive(Default)]
 pub(crate) struct PresetOperations {
@@ -34,13 +43,23 @@ pub(crate) struct PresetOperations {
     probe_result: Option<Result<Vec<ProbeModel>, String>>,
 }
 impl PresetOperations {
-    pub(crate) fn busy(&self) -> bool { self.pending.is_some() }
+    pub(crate) fn busy(&self) -> bool {
+        self.pending.is_some()
+    }
     pub(crate) fn checking(&self) -> Option<u64> {
-        match self.pending { Some(Pending::Probe(ticket, _)) => Some(ticket), _ => None }
+        match self.pending {
+            Some(Pending::Probe(ticket, _)) => Some(ticket),
+            _ => None,
+        }
     }
     fn allocate(&mut self) -> Option<u64> {
-        if self.busy() { return None; }
-        self.next_ticket = self.next_ticket.checked_add(1).expect("preset ticket exhausted");
+        if self.busy() {
+            return None;
+        }
+        self.next_ticket = self
+            .next_ticket
+            .checked_add(1)
+            .expect("preset ticket exhausted");
         Some(self.next_ticket)
     }
     pub(crate) fn begin_mutation(&mut self, action: Mutation) -> Option<u64> {
@@ -55,26 +74,42 @@ impl PresetOperations {
         self.close_probe();
         Some(ticket)
     }
-    pub(crate) fn take_mutation(&mut self, ticket: u64, outcome: Result<Option<PresetId>, ()>) -> Option<Mutation> {
-        let Some(Pending::Mutation(expected, action)) = self.pending else { return None; };
-        if expected != ticket || outcome.is_ok_and(|selected| !action.matches_selection(selected)) { return None; }
+    pub(crate) fn take_mutation(
+        &mut self,
+        ticket: u64,
+        outcome: Result<Option<PresetId>, ()>,
+    ) -> Option<Mutation> {
+        let Some(Pending::Mutation(expected, action)) = self.pending else {
+            return None;
+        };
+        if expected != ticket || outcome.is_ok_and(|selected| !action.matches_selection(selected)) {
+            return None;
+        }
         self.pending = None;
         Some(action)
     }
     pub(crate) fn take_probe(&mut self, ticket: u64) -> Option<PresetId> {
-        let Some(Pending::Probe(expected, id)) = self.pending else { return None; };
-        if ticket != expected { return None; }
+        let Some(Pending::Probe(expected, id)) = self.pending else {
+            return None;
+        };
+        if ticket != expected {
+            return None;
+        }
         self.pending = None;
         Some(id)
     }
     pub(crate) fn cancel_probe(&mut self) -> Option<u64> {
         let ticket = self.checking();
-        if ticket.is_some() { self.pending = None; }
+        if ticket.is_some() {
+            self.pending = None;
+        }
         self.close_probe();
         ticket
     }
     pub(crate) fn reject_dispatch(&mut self, ticket: u64) {
-        if self.pending.is_some_and(|p| match p { Pending::Mutation(t, _) | Pending::Probe(t, _) => t == ticket }) {
+        if self.pending.is_some_and(|p| match p {
+            Pending::Mutation(t, _) | Pending::Probe(t, _) => t == ticket,
+        }) {
             self.pending = None;
         }
     }
@@ -82,10 +117,17 @@ impl PresetOperations {
         self.pending = None;
         self.close_probe();
     }
-    pub(crate) fn probe_epoch(&self) -> u64 { self.probe_epoch }
-    pub(crate) fn probe_result(&self) -> Option<&Result<Vec<ProbeModel>, String>> { self.probe_result.as_ref() }
+    pub(crate) fn probe_epoch(&self) -> u64 {
+        self.probe_epoch
+    }
+    pub(crate) fn probe_result(&self) -> Option<&Result<Vec<ProbeModel>, String>> {
+        self.probe_result.as_ref()
+    }
     pub(crate) fn close_probe(&mut self) {
-        self.probe_epoch = self.probe_epoch.checked_add(1).expect("preset probe epoch exhausted");
+        self.probe_epoch = self
+            .probe_epoch
+            .checked_add(1)
+            .expect("preset probe epoch exhausted");
         self.probe_result = None;
     }
     pub(crate) fn show_probe(&mut self, result: Result<Vec<ProbeModel>, String>) {
@@ -111,18 +153,27 @@ mod tests {
         assert!(next > ticket);
         assert_eq!(owner.take_probe(next), None);
         assert_eq!(owner.take_mutation(next, Ok(None)), None);
-        assert_eq!(owner.take_mutation(next, Ok(Some(PresetId(2)))), Some(Mutation::Create));
+        assert_eq!(
+            owner.take_mutation(next, Ok(Some(PresetId(2)))),
+            Some(Mutation::Create)
+        );
         assert!(!owner.busy());
     }
 
     #[test]
     fn save_receipt_is_bound_to_admitted_identity_and_follow_up() {
         let mut owner = PresetOperations::default();
-        let action = Mutation::Save { id: PresetId(7), follow_up: Some(Target::Select(PresetId(9))) };
+        let action = Mutation::Save {
+            id: PresetId(7),
+            follow_up: Some(Target::Select(PresetId(9))),
+        };
         let ticket = owner.begin_mutation(action).unwrap();
         assert_eq!(owner.take_mutation(ticket, Ok(Some(PresetId(8)))), None);
         assert_eq!(owner.cancel_probe(), None);
-        assert_eq!(owner.take_mutation(ticket, Ok(Some(PresetId(7)))), Some(action));
+        assert_eq!(
+            owner.take_mutation(ticket, Ok(Some(PresetId(7)))),
+            Some(action)
+        );
         assert_eq!(owner.take_mutation(ticket, Err(())), None);
     }
 

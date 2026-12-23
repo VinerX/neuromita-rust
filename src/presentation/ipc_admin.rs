@@ -20,7 +20,9 @@ use crate::{
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "query", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum PresenterRead {
-    ProfilePreview { profile: String },
+    ProfilePreview {
+        profile: String,
+    },
     SpeechInventory {},
     ChatDiagnostics {
         character: CharacterId,
@@ -287,7 +289,9 @@ impl ConversationEdit {
 
 fn profile_error(error: crate::settings::SettingsError) -> String {
     match error {
-        crate::settings::SettingsError::Conflict { .. } => format!("stale character settings revision ({error})"),
+        crate::settings::SettingsError::Conflict { .. } => {
+            format!("stale character settings revision ({error})")
+        }
         _ => error.to_string(),
     }
 }
@@ -295,7 +299,10 @@ fn profile_error(error: crate::settings::SettingsError) -> String {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "change", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum PresenterWrite {
-    ProfileImport { expected_revision: u64, profile: String },
+    ProfileImport {
+        expected_revision: u64,
+        profile: String,
+    },
     Settings {
         field: SettingsField,
         value: Value,
@@ -509,14 +516,25 @@ impl PresenterProbe {
     pub(crate) async fn admin_read(&self, query: PresenterRead) -> Result<Value, String> {
         match query {
             PresenterRead::ProfilePreview { profile } => {
-                let profile = crate::settings::SettingsTransfer::decode(profile.as_bytes()).map_err(|e| e.to_string())?;
-                let revision = self.settings.snapshot().map_err(|e| e.to_string())?.revision;
-                let components = self.settings.review_profile(&profile, self.native.as_ref()).await?;
+                let profile = crate::settings::SettingsTransfer::decode(profile.as_bytes())
+                    .map_err(|e| e.to_string())?;
+                let revision = self
+                    .settings
+                    .snapshot()
+                    .map_err(|e| e.to_string())?
+                    .revision;
+                let components = self
+                    .settings
+                    .review_profile(&profile, self.native.as_ref())
+                    .await?;
                 Ok(json!({"revision":revision, "components":components}))
             }
             PresenterRead::ChatSelection {} => Ok(json!({"source":"chat_selection_presenter",
                     "selection":self.selection.snapshot(),"gui_session_required":false})),
-            PresenterRead::SpeechDraft { include_content, authorization } => {
+            PresenterRead::SpeechDraft {
+                include_content,
+                authorization,
+            } => {
                 let snapshot = self.speech_chat.snapshot();
                 let mut result = json!({
                     "source":"speech_chat_presenter",
@@ -530,7 +548,8 @@ impl PresenterProbe {
                     if self.embedded_content(&authorization) {
                         let review = self.speech_chat.observe_review().borrow().clone();
                         if let Some(review) = review.filter(|r| r.selection == snapshot.selection) {
-                            result["review"] = json!({"revision":review.revision, "text":review.text});
+                            result["review"] =
+                                json!({"revision":review.revision, "text":review.text});
                         }
                     }
                 }
@@ -1394,22 +1413,39 @@ impl PresenterProbe {
 
     pub(crate) async fn admin_write(&self, change: PresenterWrite) -> Result<Value, String> {
         match change {
-            PresenterWrite::ProfileImport { expected_revision, profile } => {
-                let profile = crate::settings::SettingsTransfer::decode(profile.as_bytes()).map_err(|e| e.to_string())?;
-                let revision = self.settings.apply_profile(expected_revision, profile).await.map_err(|e| e.to_string())?;
+            PresenterWrite::ProfileImport {
+                expected_revision,
+                profile,
+            } => {
+                let profile = crate::settings::SettingsTransfer::decode(profile.as_bytes())
+                    .map_err(|e| e.to_string())?;
+                let revision = self
+                    .settings
+                    .apply_profile(expected_revision, profile)
+                    .await
+                    .map_err(|e| e.to_string())?;
                 Ok(json!({"revision":revision, "source":"settings_presenter"}))
             }
             PresenterWrite::SpeechReview {
-                expected_character, expected_revision, review_revision, edited, authorization,
+                expected_character,
+                expected_revision,
+                review_revision,
+                edited,
+                authorization,
             } => {
                 if !self.embedded_content(&authorization) {
                     return Err("speech review requires embedded MCP access".into());
                 }
                 let selection = super::ChatSelection {
-                    character: expected_character, revision: expected_revision,
+                    character: expected_character,
+                    revision: expected_revision,
                 };
-                self.speech_chat.resolve_review(selection, review_revision, edited).await?;
-                Ok(json!({"source":"speech_chat_presenter","resolved":true,"content_included":false}))
+                self.speech_chat
+                    .resolve_review(selection, review_revision, edited)
+                    .await?;
+                Ok(
+                    json!({"source":"speech_chat_presenter","resolved":true,"content_included":false}),
+                )
             }
             PresenterWrite::SpeechDraft {
                 expected_character,
@@ -1477,12 +1513,15 @@ impl PresenterProbe {
                 if text.len() > 65536 {
                     return Err("attachment text exceeds 64 KiB".into());
                 }
-                let id = self.conversation.attach_file_async(
-                    character,
-                    text,
-                    std::path::PathBuf::from(source),
-                    version.fence(),
-                ).await?;
+                let id = self
+                    .conversation
+                    .attach_file_async(
+                        character,
+                        text,
+                        std::path::PathBuf::from(source),
+                        version.fence(),
+                    )
+                    .await?;
                 Ok(
                     json!({"source":"conversation_presenter","event_id":id.0,"character":character,
                     "attachment_committed":true}),
@@ -1597,7 +1636,8 @@ impl PresenterProbe {
                     SettingsField::HistoryGeneration => {
                         let settings = serde_json::from_value(value).map_err(|e| e.to_string())?;
                         let revision = p.snapshot().map_err(|e| e.to_string())?.revision;
-                        p.save_standard(revision, super::StandardSettingsEdit::History(settings)).await
+                        p.save_standard(revision, super::StandardSettingsEdit::History(settings))
+                            .await
                     }
                     SettingsField::SectionVisibility => {
                         #[derive(Deserialize)]
@@ -1623,7 +1663,9 @@ impl PresenterProbe {
                 expected_revision,
                 profile,
             } => {
-                let saved = self.settings.characters
+                let saved = self
+                    .settings
+                    .characters
                     .save_profile_at(character, expected_revision, profile)
                     .map_err(profile_error)?;
                 Ok(

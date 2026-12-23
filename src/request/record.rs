@@ -169,14 +169,23 @@ impl RequestRecord {
             message.guidance(),
             diagnostics_limits,
         );
-        if registry.upgrade().is_some_and(|registry| registry.archives_diagnostics()) {
+        if registry
+            .upgrade()
+            .is_some_and(|registry| registry.archives_diagnostics())
+        {
             trace.enable_archive_capture();
         }
-        let tool_openers = message.game_context().filter(|game| {
-            game.interim_tool_speech && game.hardcore_scope.is_none()
-                && game.executor == crate::game_context::GameExecutor::Unity
-        }).map(|_| Vec::new());
-        let exact_scope = message.game_context().and_then(|game| game.hardcore_scope.clone());
+        let tool_openers = message
+            .game_context()
+            .filter(|game| {
+                game.interim_tool_speech
+                    && game.hardcore_scope.is_none()
+                    && game.executor == crate::game_context::GameExecutor::Unity
+            })
+            .map(|_| Vec::new());
+        let exact_scope = message
+            .game_context()
+            .and_then(|game| game.hardcore_scope.clone());
         Arc::new(Self {
             exact_scope,
             inner: Mutex::new(Execution {
@@ -645,10 +654,17 @@ impl RequestRecord {
             trace.prepared(&context);
         }
     }
-    pub(crate) fn retrieval_stage(&self, stage: Option<crate::knowledge::history_selection::RetrievalStage>) {
+    pub(crate) fn retrieval_stage(
+        &self,
+        stage: Option<crate::knowledge::history_selection::RetrievalStage>,
+    ) {
         let mut inner = self.inner.lock().expect("request mutex poisoned");
-        if self.cancellation.is_cancelled() || inner.snapshot.retrieval_stage == stage
-            || !matches!(inner.snapshot.state, RequestState::Processing(ProcessingStage::GeneratingText))
+        if self.cancellation.is_cancelled()
+            || inner.snapshot.retrieval_stage == stage
+            || !matches!(
+                inner.snapshot.state,
+                RequestState::Processing(ProcessingStage::GeneratingText)
+            )
         {
             return;
         }
@@ -677,7 +693,10 @@ impl RequestRecord {
         }
     }
 
-    pub(crate) fn history_selection(&self, selection: crate::knowledge::history_selection::HistorySelection) {
+    pub(crate) fn history_selection(
+        &self,
+        selection: crate::knowledge::history_selection::HistorySelection,
+    ) {
         if let Some(trace) = &mut self.inner.lock().expect("request mutex poisoned").trace {
             if let Some(context) = &mut trace.context_summary {
                 context.history_selection = Some(selection);
@@ -825,27 +844,44 @@ impl RequestRecord {
         self.updates.send_replace(Arc::clone(&inner.snapshot));
     }
 
-    pub(crate) fn queue_tool_opener(&self, depth: usize, text: &str,
+    pub(crate) fn queue_tool_opener(
+        &self,
+        depth: usize,
+        text: &str,
         speech: impl FnOnce() -> Option<crate::voice::VoiceFuture<'static>>,
     ) -> bool {
         let mut inner = self.inner.lock().expect("request mutex poisoned");
-        if self.cancellation.is_cancelled() || !matches!(
-            inner.snapshot.state, RequestState::Processing(ProcessingStage::GeneratingText)
-        ) {
+        if self.cancellation.is_cancelled()
+            || !matches!(
+                inner.snapshot.state,
+                RequestState::Processing(ProcessingStage::GeneratingText)
+            )
+        {
             return false;
         }
-        let Some(queue) = &mut inner.tool_openers else { return false };
+        let Some(queue) = &mut inner.tool_openers else {
+            return false;
+        };
         // Tool depth is validated by the generator. tool_started wakes observers.
-        queue.push(ToolOpener { depth, text: text.to_owned(), speech: speech() });
+        queue.push(ToolOpener {
+            depth,
+            text: text.to_owned(),
+            speech: speech(),
+        });
         true
     }
 
     pub(crate) fn take_tool_openers(&self) -> Vec<ToolOpener> {
         let mut inner = self.inner.lock().expect("request mutex poisoned");
-        if inner.cancel_reason.is_some() || matches!(inner.snapshot.state, RequestState::Cancelled) {
+        if inner.cancel_reason.is_some() || matches!(inner.snapshot.state, RequestState::Cancelled)
+        {
             inner.tool_openers = None;
         }
-        inner.tool_openers.as_mut().map(std::mem::take).unwrap_or_default()
+        inner
+            .tool_openers
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
     }
 
     pub(crate) fn tool_started(
@@ -1109,8 +1145,14 @@ mod tests {
     fn retrieval_progress_cannot_survive_cancellation_or_reactivate_a_request() {
         use crate::knowledge::history_selection::RetrievalStage;
         let registry = RequestRegistry::new(4);
-        let handle = registry.register(Box::new(request()), RequestId::new(),
-            TimelineAdmission { selection: selection(), context_epoch: 0 });
+        let handle = registry.register(
+            Box::new(request()),
+            RequestId::new(),
+            TimelineAdmission {
+                selection: selection(),
+                context_epoch: 0,
+            },
+        );
         let record = Arc::clone(&handle.record);
         let waiting = Some(RetrievalStage::WaitingForModels);
         record.retrieval_stage(waiting);

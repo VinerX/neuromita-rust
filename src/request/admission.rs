@@ -35,7 +35,10 @@ enum Regeneration {
 enum Submission {
     Existing,
     Regenerate(Regeneration),
-    NewReply { message: ConversationMessage, fence: TimelineFence },
+    NewReply {
+        message: ConversationMessage,
+        fence: TimelineFence,
+    },
 }
 
 pub(crate) trait RegenerateCancellation: Send + Sync {
@@ -156,7 +159,10 @@ impl ChatApiState {
             return None;
         }
         Some(self.send(super::ReactRequest::new(
-            character, invite.event_id, invite.instruction, source,
+            character,
+            invite.event_id,
+            invite.instruction,
+            source,
         )))
     }
 
@@ -228,20 +234,30 @@ impl ChatApiState {
 
     /// Reserve the request and its configuration before committing a new conversation input.
     pub(crate) fn reply_with_message(
-        &self, character: CharacterId, message: ConversationMessage, fence: TimelineFence,
+        &self,
+        character: CharacterId,
+        message: ConversationMessage,
+        fence: TimelineFence,
     ) -> Result<RequestHandle, SubmitError> {
-        let request = super::ReplyRequest::new(character, message.id, super::RequestSource::Presenter);
+        let request =
+            super::ReplyRequest::new(character, message.id, super::RequestSource::Presenter);
         self.reply_with_input(request, message, fence)
     }
 
     pub(crate) fn reply_with_input(
-        &self, request: super::ReplyRequest, message: ConversationMessage, fence: TimelineFence,
+        &self,
+        request: super::ReplyRequest,
+        message: ConversationMessage,
+        fence: TimelineFence,
     ) -> Result<RequestHandle, SubmitError> {
         self.submit(request, Submission::NewReply { message, fence }, None)
     }
 
     pub(crate) fn unity_player_reply(
-        &self, request: super::ReplyRequest, input: Option<(ConversationMessage, TimelineFence)>, id: RequestId,
+        &self,
+        request: super::ReplyRequest,
+        input: Option<(ConversationMessage, TimelineFence)>,
+        id: RequestId,
     ) -> Result<RequestHandle, SubmitError> {
         let submission = match input {
             Some((message, fence)) => Submission::NewReply { message, fence },
@@ -264,7 +280,11 @@ impl ChatApiState {
             source.original_input,
             super::RequestSource::Presenter,
         );
-        self.submit(request, Submission::Regenerate(Regeneration::LegacyFork(source, fence, child)), None)
+        self.submit(
+            request,
+            Submission::Regenerate(Regeneration::LegacyFork(source, fence, child)),
+            None,
+        )
     }
 
     /// Backend-only same-branch admission. No public/UI entry point yet.
@@ -279,20 +299,36 @@ impl ChatApiState {
             source.original_input,
             super::RequestSource::Presenter,
         );
-        self.submit(request, Submission::Regenerate(Regeneration::SameBranch(source, fence)), None)
+        self.submit(
+            request,
+            Submission::Regenerate(Regeneration::SameBranch(source, fence)),
+            None,
+        )
     }
 
     pub(super) fn current_capture(&self) -> Option<crate::settings::CaptureSettings> {
-        self.settings.snapshot::<crate::settings::CaptureSettings>().ok().map(|section| section.value)
+        self.settings
+            .snapshot::<crate::settings::CaptureSettings>()
+            .ok()
+            .map(|section| section.value)
     }
 
     pub(crate) fn capture_model(
-        &self, character: CharacterId, intent: TurnIntent,
-    ) -> Result<(crate::generation::PresetId, crate::generation::GenerationPreset,
-        Option<Arc<crate::prompts::PromptSetSnapshot>>), SubmitError> {
+        &self,
+        character: CharacterId,
+        intent: TurnIntent,
+    ) -> Result<
+        (
+            crate::generation::PresetId,
+            crate::generation::GenerationPreset,
+            Option<Arc<crate::prompts::PromptSetSnapshot>>,
+        ),
+        SubmitError,
+    > {
         let (id, prompt_set, model) = self.presets.assigned_model(character, Some(intent));
         let preset_id = id.ok_or(SubmitError::PresetUnavailable)?;
-        let preset = model.map_err(|_| SubmitError::PresetUnavailable)?
+        let preset = model
+            .map_err(|_| SubmitError::PresetUnavailable)?
             .ok_or(SubmitError::PresetUnavailable)?;
         let selected = prompt_set.as_deref();
         if selected.is_some() && self.prompts.is_none() {
@@ -332,10 +368,13 @@ impl ChatApiState {
             .snapshot_all()
             .map_err(|_| SubmitError::Stopped)?;
         let from_game = matches!(request.source(), super::RequestSource::Game(_));
-        if from_game && (!settings.values.game_link.enabled || settings.values.game_link.ignore_requests) {
+        if from_game
+            && (!settings.values.game_link.enabled || settings.values.game_link.ignore_requests)
+        {
             return Err(SubmitError::GameRequestsDisabled);
         }
-        let (preset_id, preset, prompt) = self.capture_model(request.character_id(), request.intent())?;
+        let (preset_id, preset, prompt) =
+            self.capture_model(request.character_id(), request.intent())?;
         // Resource I/O happens before the admission mutex is acquired.
         if matches!(request.intent(), TurnIntent::React(_))
             && let Some(snapshot) = &prompt
@@ -351,7 +390,12 @@ impl ChatApiState {
             return Err(SubmitError::Stopped);
         }
         if from_game {
-            let policy = self.settings.snapshot_all().map_err(|_| SubmitError::Stopped)?.values.game_link;
+            let policy = self
+                .settings
+                .snapshot_all()
+                .map_err(|_| SubmitError::Stopped)?
+                .values
+                .game_link;
             if !policy.enabled || policy.ignore_requests {
                 return Err(SubmitError::GameRequestsDisabled);
             }
@@ -366,7 +410,9 @@ impl ChatApiState {
             provider_model: preset.template().model().to_owned(),
             prompt_set: prompt.as_ref().map(|snapshot| snapshot.name().to_owned()),
         };
-        let scope = request.game_context().and_then(|context| context.hardcore_scope.as_ref());
+        let scope = request
+            .game_context()
+            .and_then(|context| context.hardcore_scope.as_ref());
         let mut protocol = None;
         let admission = match submission {
             Submission::Regenerate(regeneration) => {
@@ -375,9 +421,8 @@ impl ChatApiState {
                     Regeneration::SameBranch(..) => RegenerateProtocol::SameBranch,
                 });
                 let source = match regeneration {
-                    Regeneration::LegacyFork(source, _, _) | Regeneration::SameBranch(source, _) => {
-                        source
-                    }
+                    Regeneration::LegacyFork(source, _, _)
+                    | Regeneration::SameBranch(source, _) => source,
                 };
                 if request.character_id() != source.character
                     || request.intent() != TurnIntent::Reply(source.original_input)
@@ -410,10 +455,19 @@ impl ChatApiState {
                 if request.intent() != TurnIntent::Reply(message.id) {
                     return Err(SubmitError::InvalidTargetEvent);
                 }
-                self.ingress.publish_and_admit_reply(request.character_id(), message, fence, scope, durable_id)?
+                self.ingress.publish_and_admit_reply(
+                    request.character_id(),
+                    message,
+                    fence,
+                    scope,
+                    durable_id,
+                )?
             }
             Submission::Existing => self.ingress.admit(
-                request.character_id(), request.intent(), request.timeline_fence(), scope,
+                request.character_id(),
+                request.intent(),
+                request.timeline_fence(),
+                scope,
             )?,
         };
         let handle = self.registry.register_with_regenerate_protocol(

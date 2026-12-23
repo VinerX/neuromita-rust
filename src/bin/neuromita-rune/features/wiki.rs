@@ -18,7 +18,10 @@ pub struct WikiUi {
 impl Default for WikiUi {
     fn default() -> Self {
         Self {
-            visits: vec![Visit { id: "index.md", anchor: None }],
+            visits: vec![Visit {
+                id: "index.md",
+                anchor: None,
+            }],
             cursor: 0,
             russian: None,
             error: None,
@@ -32,19 +35,39 @@ impl WikiUi {
         wiki::article(self.visits[self.cursor].id)
             .expect("only bundled wiki article IDs are recorded")
     }
-    pub fn anchor(&self) -> Option<&str> { self.visits[self.cursor].anchor.as_deref() }
-    pub fn revision(&self) -> u64 { self.revision }
-    pub fn can_back(&self) -> bool { self.cursor > 0 }
-    pub fn can_forward(&self) -> bool { self.cursor + 1 < self.visits.len() }
-    pub fn russian(&self, interface_russian: bool) -> bool { self.russian.unwrap_or(interface_russian) }
-    pub fn error(&self) -> Option<&str> { self.error.as_deref() }
-    pub fn set_error(&mut self, error: Option<String>) { self.error = error; }
+    pub fn anchor(&self) -> Option<&str> {
+        self.visits[self.cursor].anchor.as_deref()
+    }
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    pub fn can_back(&self) -> bool {
+        self.cursor > 0
+    }
+    pub fn can_forward(&self) -> bool {
+        self.cursor + 1 < self.visits.len()
+    }
+    pub fn russian(&self, interface_russian: bool) -> bool {
+        self.russian.unwrap_or(interface_russian)
+    }
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+    pub fn set_error(&mut self, error: Option<String>) {
+        self.error = error;
+    }
     fn changed(&mut self) {
-        self.revision = self.revision.checked_add(1).expect("Wiki revision exhausted");
+        self.revision = self
+            .revision
+            .checked_add(1)
+            .expect("Wiki revision exhausted");
         self.error = None;
     }
     pub fn select(&mut self, article: &'static wiki::WikiArticle, anchor: Option<&str>) {
-        let visit = Visit { id: article.id, anchor: anchor.map(str::to_owned) };
+        let visit = Visit {
+            id: article.id,
+            anchor: anchor.map(str::to_owned),
+        };
         if self.visits[self.cursor] != visit {
             self.visits.truncate(self.cursor + 1);
             self.visits.push(visit);
@@ -53,19 +76,25 @@ impl WikiUi {
         }
     }
     pub fn back(&mut self) -> bool {
-        if !self.can_back() { return false; }
+        if !self.can_back() {
+            return false;
+        }
         self.cursor -= 1;
         self.changed();
         true
     }
     pub fn forward(&mut self) -> bool {
-        if !self.can_forward() { return false; }
+        if !self.can_forward() {
+            return false;
+        }
         self.cursor += 1;
         self.changed();
         true
     }
     pub fn set_language(&mut self, russian: bool) -> bool {
-        if self.russian == Some(russian) { return false; }
+        if self.russian == Some(russian) {
+            return false;
+        }
         self.russian = Some(russian);
         self.changed();
         true
@@ -75,7 +104,11 @@ impl WikiUi {
 // Explicit article-local identities; translated sections can be reordered
 // and a section can exist in only one language.
 pub fn section_target(article: &wiki::WikiArticle, language: &str, id: &str) -> Option<String> {
-    article.document(language).sections.iter().find(|section| section.id == id)
+    article
+        .document(language)
+        .sections
+        .iter()
+        .find(|section| section.id == id)
         .map(|section| format!("wiki-anchor-{}", section.anchor))
 }
 
@@ -93,9 +126,14 @@ mod tests {
         history.set_language(false);
         assert!(history.back());
         assert!(history.forward());
-        assert_eq!(section_target(history.current(), "en", history.anchor().unwrap()).as_deref(),
-                   Some("wiki-anchor-first-launch-checklist"));
-        assert_eq!(section_target(article, "ru", id), Some(format!("wiki-anchor-{ru_anchor}")));
+        assert_eq!(
+            section_target(history.current(), "en", history.anchor().unwrap()).as_deref(),
+            Some("wiki-anchor-first-launch-checklist")
+        );
+        assert_eq!(
+            section_target(article, "ru", id),
+            Some(format!("wiki-anchor-{ru_anchor}"))
+        );
         let home = wiki::article("home-news-updates-and-launch.md").unwrap();
         assert_eq!(section_target(home, "ru", "news-page"), None);
         assert!(section_target(home, "ru", "related").is_some());

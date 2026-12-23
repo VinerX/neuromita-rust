@@ -64,15 +64,22 @@ pub(super) struct RetryPlan {
 
 impl RetryPlan {
     pub(super) fn new(preset: u8, policy: crate::settings::DialogueRetries) -> Self {
-        Self { retries: policy.attempts.checked_sub(1).unwrap_or(preset), policy }
+        Self {
+            retries: policy.attempts.checked_sub(1).unwrap_or(preset),
+            policy,
+        }
     }
 
     pub(super) fn delay(&self, attempt: usize, suggested: Option<u64>) -> u64 {
         if self.policy.fixed_delay {
-            return suggested.unwrap_or_default().max(u64::from(self.policy.delay_ms))
+            return suggested
+                .unwrap_or_default()
+                .max(u64::from(self.policy.delay_ms))
                 .min(u64::from(self.policy.max_delay_ms));
         }
-        suggested.map(|ms| ms.min(2000)).unwrap_or_else(|| 200_u64 << attempt.min(3))
+        suggested
+            .map(|ms| ms.min(2000))
+            .unwrap_or_else(|| 200_u64 << attempt.min(3))
     }
 }
 
@@ -105,16 +112,19 @@ async fn send_with_retry(
         match next.send().await {
             Ok(response) => {
                 let status = response.status();
-                if !matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504)
-                {
+                if !matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504) {
                     return Ok(response);
                 }
-                let suggested = response.headers().get(reqwest::header::RETRY_AFTER)
+                let suggested = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
                     .and_then(|value| value.to_str().ok())
                     .and_then(|value| value.parse::<u64>().ok())
                     .map(|seconds| seconds.saturating_mul(1000));
                 if attempt == usize::from(retries) {
-                    if let Some(ms) = suggested { observer.retry_after(ms); }
+                    if let Some(ms) = suggested {
+                        observer.retry_after(ms);
+                    }
                     return Ok(response);
                 }
                 let delay = plan.delay(attempt, suggested);
@@ -298,7 +308,9 @@ pub(super) async fn send_sse(
             ));
             break;
         }
-        if status.is_success() && raw.is_empty() && !chunk.is_empty() { observer.stream_body_started(); }
+        if status.is_success() && raw.is_empty() && !chunk.is_empty() {
+            observer.stream_body_started();
+        }
         raw.extend_from_slice(&chunk);
         if !status.is_success() {
             continue;
@@ -491,9 +503,15 @@ mod tests {
         let payload = "x".repeat(MAX_SSE_EVENT_BYTES / 2);
         let wire = format!("data: {payload}\r\n\r\ndata: {payload}\r\n\r\n");
         let mut decoder = SseDecoder::default();
-        assert_eq!(decoder.feed(wire.as_bytes()).unwrap(), [payload.as_str(), payload.as_str()]);
+        assert_eq!(
+            decoder.feed(wire.as_bytes()).unwrap(),
+            [payload.as_str(), payload.as_str()]
+        );
         assert!(decoder.complete());
-        for chunk in format!("data:{payload}\ndata:{payload}").as_bytes().chunks(31) {
+        for chunk in format!("data:{payload}\ndata:{payload}")
+            .as_bytes()
+            .chunks(31)
+        {
             assert!(decoder.feed(chunk).unwrap().is_empty());
         }
         assert!(decoder.feed(b"\n").is_err());
@@ -501,7 +519,8 @@ mod tests {
 
     #[test]
     fn sse_decoding_is_independent_of_utf8_and_crlf_chunk_boundaries() {
-        let wire = ": keepalive\r\ndata: привет\r\ndata:\r\ndata: 🌟\r\n\r\ndata: last\n\n".as_bytes();
+        let wire =
+            ": keepalive\r\ndata: привет\r\ndata:\r\ndata: 🌟\r\n\r\ndata: last\n\n".as_bytes();
         let expected = ["привет\n\n🌟", "last"];
         for split in 0..=wire.len() {
             let mut decoder = SseDecoder::default();
@@ -512,7 +531,10 @@ mod tests {
         }
         for width in 1..=wire.len() {
             let mut decoder = SseDecoder::default();
-            let events = wire.chunks(width).flat_map(|chunk| decoder.feed(chunk).unwrap()).collect::<Vec<_>>();
+            let events = wire
+                .chunks(width)
+                .flat_map(|chunk| decoder.feed(chunk).unwrap())
+                .collect::<Vec<_>>();
             assert_eq!(events, expected, "chunk width {width}");
             assert!(decoder.complete());
         }

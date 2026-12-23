@@ -155,10 +155,14 @@ impl NativeMonitorCapture {
             cpal::SampleFormat::I32 => monitor_input::<i32>(&device, &config.into(), send, fail),
             cpal::SampleFormat::U16 => monitor_input::<u16>(&device, &config.into(), send, fail),
             cpal::SampleFormat::I8 => monitor_input::<i8>(&device, &config.into(), send, fail),
-            cpal::SampleFormat::I24 => monitor_input::<cpal::I24>(&device, &config.into(), send, fail),
+            cpal::SampleFormat::I24 => {
+                monitor_input::<cpal::I24>(&device, &config.into(), send, fail)
+            }
             cpal::SampleFormat::I64 => monitor_input::<i64>(&device, &config.into(), send, fail),
             cpal::SampleFormat::U8 => monitor_input::<u8>(&device, &config.into(), send, fail),
-            cpal::SampleFormat::U24 => monitor_input::<cpal::U24>(&device, &config.into(), send, fail),
+            cpal::SampleFormat::U24 => {
+                monitor_input::<cpal::U24>(&device, &config.into(), send, fail)
+            }
             cpal::SampleFormat::U32 => monitor_input::<u32>(&device, &config.into(), send, fail),
             cpal::SampleFormat::U64 => monitor_input::<u64>(&device, &config.into(), send, fail),
             cpal::SampleFormat::F64 => monitor_input::<f64>(&device, &config.into(), send, fail),
@@ -286,7 +290,10 @@ where
                     converter.push(mono, |frame| {
                         if !overloaded && send.try_send(frame).is_err() {
                             overloaded = true;
-                            fail_input(&failure, "microphone consumer is too slow; audio was lost".into());
+                            fail_input(
+                                &failure,
+                                "microphone consumer is too slow; audio was lost".into(),
+                            );
                         }
                     });
                 });
@@ -334,12 +341,17 @@ mod capture_failure_tests {
     async fn disconnect_takes_precedence_over_a_full_pcm_queue() {
         let (send, samples) = mpsc::channel(1);
         let (failure, receive) = watch::channel(None);
-        let mut capture = CaptureFrames { samples, failure: receive };
+        let mut capture = CaptureFrames {
+            samples,
+            failure: receive,
+        };
         send.try_send([0; FRAME_SAMPLES]).unwrap();
         fail_input(&failure, "device disconnected".into());
         fail_input(&failure, "later error".into());
 
         let result = capture.next().await;
-        assert!(matches!(result, Err(DeviceError::Stopped(error)) if error == "device disconnected"));
+        assert!(
+            matches!(result, Err(DeviceError::Stopped(error)) if error == "device disconnected")
+        );
     }
 }

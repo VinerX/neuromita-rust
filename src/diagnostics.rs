@@ -5,15 +5,13 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        mpsc::{self, SyncSender},
         atomic::{AtomicU64, Ordering},
+        mpsc::{self, SyncSender},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use tracing_subscriber::{
-    EnvFilter, Layer, layer::SubscriberExt, util::SubscriberInitExt,
-};
+use tracing_subscriber::{EnvFilter, Layer, layer::SubscriberExt, util::SubscriberInitExt};
 
 use crate::portable::PortableDataRoot;
 
@@ -32,7 +30,9 @@ struct FileOwner {
 
 impl Drop for FileOwner {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.sink.lock() { guard.take(); }
+        if let Ok(mut guard) = self.sink.lock() {
+            guard.take();
+        }
         if let Ok(mut guard) = self.complete.lock()
             && let Some(done) = guard.take()
         {
@@ -99,14 +99,20 @@ pub fn init() -> Result<DiagnosticBootstrap, Box<dyn Error + Send + Sync>> {
         Err(std::env::VarError::NotPresent) => DEFAULT_FILE_FILTER.to_owned(),
         Err(error) => return Err(error.into()),
     };
-    let file_filter = EnvFilter::builder().with_regex(false).parse(file_directives)?;
+    let file_filter = EnvFilter::builder()
+        .with_regex(false)
+        .parse(file_directives)?;
     let ansi = std::io::IsTerminal::is_terminal(&std::io::stderr())
         && std::env::var_os("NO_COLOR").is_none()
         && std::env::var("TERM").as_deref() != Ok("dumb");
 
     let sink = Arc::new(Mutex::new(None));
     let dropped = Arc::new(AtomicU64::new(0));
-    let owner = Arc::new(FileOwner { sink: sink.clone(), complete: Mutex::new(None), dropped: dropped.clone() });
+    let owner = Arc::new(FileOwner {
+        sink: sink.clone(),
+        complete: Mutex::new(None),
+        dropped: dropped.clone(),
+    });
     let console = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
         .with_ansi(ansi)
@@ -146,7 +152,8 @@ impl DiagnosticBootstrap {
     pub fn attach(&self, root: &PortableDataRoot) -> io::Result<PathBuf> {
         root.ensure_writable()?;
         let mut guard = self
-            .owner.sink
+            .owner
+            .sink
             .lock()
             .map_err(|_| io::Error::other("log writer poisoned"))?;
         if guard.is_some() {
@@ -160,18 +167,31 @@ impl DiagnosticBootstrap {
         let (sender, receiver) = mpsc::sync_channel::<Vec<u8>>(MAX_PENDING_EVENTS);
         let (finished, complete) = mpsc::channel();
         let dropped = self.owner.dropped.clone();
-        std::thread::Builder::new().name("neuromita-diagnostic-file".to_owned()).spawn(move || {
-            for event in receiver {
-                let lost = dropped.swap(0, Ordering::Relaxed);
-                if lost != 0 {
-                    let _ = session.append(format!("WARN neuromita::diagnostics: file queue dropped {lost} events\n").as_bytes());
+        std::thread::Builder::new()
+            .name("neuromita-diagnostic-file".to_owned())
+            .spawn(move || {
+                for event in receiver {
+                    let lost = dropped.swap(0, Ordering::Relaxed);
+                    if lost != 0 {
+                        let _ = session.append(
+                            format!(
+                                "WARN neuromita::diagnostics: file queue dropped {lost} events\n"
+                            )
+                            .as_bytes(),
+                        );
+                    }
+                    if session.append(&event).is_err() {
+                        break;
+                    }
                 }
-                if session.append(&event).is_err() { break; }
-            }
-            let _ = session.file.flush();
-            let _ = finished.send(());
-        })?;
-        *self.owner.complete.lock().map_err(|_| io::Error::other("log owner poisoned"))? = Some(complete);
+                let _ = session.file.flush();
+                let _ = finished.send(());
+            })?;
+        *self
+            .owner
+            .complete
+            .lock()
+            .map_err(|_| io::Error::other("log owner poisoned"))? = Some(complete);
         *guard = Some(sender);
         Ok(path)
     }
@@ -195,16 +215,24 @@ impl Write for FileWriter {
         Ok(bytes.len())
     }
 
-    fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 impl Drop for FileWriter {
     fn drop(&mut self) {
-        if self.event.is_empty() && !self.overflow { return; }
+        if self.event.is_empty() && !self.overflow {
+            return;
+        }
         // The disk thread never takes this mutex, not even during a disk stall.
         if let Ok(guard) = self.sink.try_lock() {
-            let Some(sender) = guard.as_ref() else { return; };
-            if !self.overflow && sender.try_send(std::mem::take(&mut self.event)).is_ok() { return; }
+            let Some(sender) = guard.as_ref() else {
+                return;
+            };
+            if !self.overflow && sender.try_send(std::mem::take(&mut self.event)).is_ok() {
+                return;
+            }
         }
         self.dropped.fetch_add(1, Ordering::Relaxed);
     }
@@ -333,7 +361,12 @@ mod tests {
         let (sender, receiver) = mpsc::sync_channel(1);
         let sink = Arc::new(Mutex::new(Some(sender)));
         let dropped = Arc::new(AtomicU64::new(0));
-        let writer = || FileWriter { sink: sink.clone(), dropped: dropped.clone(), event: Vec::new(), overflow: false };
+        let writer = || FileWriter {
+            sink: sink.clone(),
+            dropped: dropped.clone(),
+            event: Vec::new(),
+            overflow: false,
+        };
         let mut first = writer();
         first.write_all(b"event").unwrap();
         first.write_all(b" details\n").unwrap();

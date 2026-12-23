@@ -195,14 +195,17 @@ pub struct CharacterContext {
 
 impl CharacterContext {
     pub(crate) fn supports_secret_reveal(&self) -> bool {
-        matches!(self.character_id, CharacterId::Crazy | CharacterId::Ghost | CharacterId::Creepy)
+        matches!(
+            self.character_id,
+            CharacterId::Crazy | CharacterId::Ghost | CharacterId::Creepy
+        )
     }
 
     pub(crate) fn secret_pending(&self) -> bool {
         self.supports_secret_reveal()
-            && !["secretExposed", "secretExposedFirst"].iter().any(|key| {
-                self.variables.get(*key).and_then(|v| v.as_bool()) == Some(true)
-            })
+            && !["secretExposed", "secretExposedFirst"]
+                .iter()
+                .any(|key| self.variables.get(*key).and_then(|v| v.as_bool()) == Some(true))
     }
 
     /// Timeline owner that actually captured this context, independent of the requested template.

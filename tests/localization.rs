@@ -67,7 +67,8 @@ fn every_current_russian_declaration_has_an_english_translation() {
     let localizer = Localizer::bundled(FallbackPolicy::EnglishThenSource).unwrap();
     let sources = extract::extract_sources(&PathBuf::from(env!("CARGO_MANIFEST_DIR"))).unwrap();
     assert!(sources.len() >= 40);
-    let template: serde_json::Value = serde_json::from_str(&source_template_json().unwrap()).unwrap();
+    let template: serde_json::Value =
+        serde_json::from_str(&source_template_json().unwrap()).unwrap();
     assert_eq!(template.as_object().unwrap().len(), sources.len());
     for (id, source) in sources {
         assert_eq!(template[&id]["source"].as_str(), Some(source.as_str()));
@@ -78,7 +79,10 @@ fn every_current_russian_declaration_has_an_english_translation() {
             .resolve(&LocaleId::english(), &i18n(&id, &source))
             .unwrap();
         assert!(!translated.is_empty(), "empty English translation for {id}");
-        if source.chars().any(|ch| matches!(ch, '\u{0400}'..='\u{052f}')) {
+        if source
+            .chars()
+            .any(|ch| matches!(ch, '\u{0400}'..='\u{052f}'))
+        {
             assert_ne!(translated, source, "missing English translation for {id}");
         }
     }

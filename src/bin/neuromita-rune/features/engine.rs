@@ -17,27 +17,42 @@ pub struct Cleanup {
 }
 
 impl Cleanup {
-    pub fn phase(&self) -> &Maintenance { &self.phase }
-    pub fn generation(&self) -> u64 { self.generation }
-    pub fn running(&self) -> bool { matches!(self.phase, Maintenance::Running(_)) }
+    pub fn phase(&self) -> &Maintenance {
+        &self.phase
+    }
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+    pub fn running(&self) -> bool {
+        matches!(self.phase, Maintenance::Running(_))
+    }
 
     fn transition(&mut self, phase: Maintenance) {
         self.phase = phase;
-        self.generation = self.generation.checked_add(1).expect("cleanup generation exhausted");
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .expect("cleanup generation exhausted");
     }
 
     pub fn review(&mut self, generation: u64) -> bool {
-        if self.generation != generation || self.running() || self.phase == Maintenance::Confirm { return false; }
+        if self.generation != generation || self.running() || self.phase == Maintenance::Confirm {
+            return false;
+        }
         self.transition(Maintenance::Confirm);
         true
     }
 
     pub fn close_confirmation(&mut self) {
-        if self.phase == Maintenance::Confirm { self.transition(Maintenance::Idle); }
+        if self.phase == Maintenance::Confirm {
+            self.transition(Maintenance::Idle);
+        }
     }
 
     pub fn cancel(&mut self, generation: u64) -> bool {
-        if self.generation != generation || self.phase != Maintenance::Confirm { return false; }
+        if self.generation != generation || self.phase != Maintenance::Confirm {
+            return false;
+        }
         self.close_confirmation();
         true
     }
@@ -47,7 +62,9 @@ impl Cleanup {
     }
 
     pub fn submitted(&mut self, generation: u64, ticket: Uuid, result: Result<(), String>) -> bool {
-        if !self.can_submit(generation) { return false; }
+        if !self.can_submit(generation) {
+            return false;
+        }
         self.transition(match result {
             Ok(()) => Maintenance::Running(ticket),
             Err(error) => Maintenance::Finished(Err(error)),
@@ -56,13 +73,17 @@ impl Cleanup {
     }
 
     pub fn finish(&mut self, ticket: Uuid, result: Result<usize, String>) -> bool {
-        if self.phase != Maintenance::Running(ticket) { return false; }
+        if self.phase != Maintenance::Running(ticket) {
+            return false;
+        }
         self.transition(Maintenance::Finished(result));
         true
     }
 
     pub fn interrupted(&mut self, error: &str) {
-        if self.running() { self.transition(Maintenance::Finished(Err(error.into()))); }
+        if self.running() {
+            self.transition(Maintenance::Finished(Err(error.into())));
+        }
         self.close_confirmation();
     }
 }
@@ -75,13 +96,30 @@ pub struct WorkerStop {
 }
 
 impl WorkerStop {
-    pub fn from_status(service: neuromita::ai_runtime::AiService, model: &neuromita::settings::InstalledWorkerReference,
-        status: &neuromita::ai_runtime::runtime_status::ServiceRuntimeStatus) -> Option<Self> {
+    pub fn from_status(
+        service: neuromita::ai_runtime::AiService,
+        model: &neuromita::settings::InstalledWorkerReference,
+        status: &neuromita::ai_runtime::runtime_status::ServiceRuntimeStatus,
+    ) -> Option<Self> {
         use neuromita::ai_runtime::{AiService, runtime_status::RuntimePhase};
-        if !matches!(service, AiService::Asr | AiService::Tts | AiService::VoiceConversion) || status.phase != RuntimePhase::ModelReady { return None; }
+        if !matches!(
+            service,
+            AiService::Asr | AiService::Tts | AiService::VoiceConversion
+        ) || status.phase != RuntimePhase::ModelReady
+        {
+            return None;
+        }
         let active = status.active_model.as_ref()?;
-        if active.plugin_id != model.model_id || active.asset_revision.as_deref() != Some(model.package_id.as_str()) { return None; }
-        Some(Self { service, model: model.clone(), generation: status.generation? })
+        if active.plugin_id != model.model_id
+            || active.asset_revision.as_deref() != Some(model.package_id.as_str())
+        {
+            return None;
+        }
+        Some(Self {
+            service,
+            model: model.clone(),
+            generation: status.generation?,
+        })
     }
 }
 
@@ -100,8 +138,12 @@ pub struct WorkerDiagnostics<'a> {
 }
 
 impl<'a> WorkerDiagnostics<'a> {
-    pub fn project(status: Option<&'a neuromita::ai_runtime::runtime_status::ServiceRuntimeStatus>) -> Self {
-        let Some(status) = status else { return Self::default(); };
+    pub fn project(
+        status: Option<&'a neuromita::ai_runtime::runtime_status::ServiceRuntimeStatus>,
+    ) -> Self {
+        let Some(status) = status else {
+            return Self::default();
+        };
         Self {
             pending: status.pending_model.as_deref(),
             error: status.last_error.as_deref(),

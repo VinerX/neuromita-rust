@@ -512,7 +512,11 @@ mod tests {
             .position(|key| key == "ASR_INPUT_MODE")
             .unwrap();
         review.select(index, false);
-        for key in ["USE_VOICEOVER", "RAG_QUERY_TAIL_ROLE_FILTER", "LLM_MAX_RETRY_DELAY_SECONDS"] {
+        for key in [
+            "USE_VOICEOVER",
+            "RAG_QUERY_TAIL_ROLE_FILTER",
+            "LLM_MAX_RETRY_DELAY_SECONDS",
+        ] {
             let i = review.imported().iter().position(|k| k == key).unwrap();
             review.select(i, false);
         }
@@ -528,13 +532,21 @@ mod tests {
         expected.interface.font_size = 33;
         expected.capture.jpeg_quality = 90;
         expected.dialogue.image_quality = crate::settings::HistoryImageQuality {
-            enabled: true, percentage: true, start: 10, minimum: 0, step: 15, initial: 90,
+            enabled: true,
+            percentage: true,
+            start: 10,
+            minimum: 0,
+            step: 15,
+            initial: 90,
         };
         expected.dialogue.image_inline_description = true;
         expected.dialogue.history_image_keep_recent = 2;
         expected.dialogue.image_description_detail = crate::settings::ImageDescriptionDetail::Brief;
         expected.dialogue.retries = crate::settings::DialogueRetries {
-            attempts: 4, fixed_delay: true, delay_ms: 400, max_delay_ms: 120_000,
+            attempts: 4,
+            fixed_delay: true,
+            delay_ms: 400,
+            max_delay_ms: 120_000,
         };
         expected.speech.tts.telegram_interval_seconds = 5;
         expected.speech.tts.telegram_wait_seconds = 15;

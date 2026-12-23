@@ -19,7 +19,8 @@ use crate::{
     },
     settings::{
         AppSettings, InstalledWorkerReference, NativeKnowledgeSelection, NativeKnowledgeSettings,
-        NativeWorkerSettings, SettingsOwner, WorkerConversionCommit, WorkerExecutionPreference, WorkerVoiceConversionEdit,
+        NativeWorkerSettings, SettingsOwner, WorkerConversionCommit, WorkerExecutionPreference,
+        WorkerVoiceConversionEdit,
     },
 };
 
@@ -45,17 +46,20 @@ use super::{
     },
     native_vendor_release::{self, VendorReleaseCatalog},
     native_worker_installation::InstalledWorkerResource,
-    native_worker_store as worker_store,
     native_worker_package::{
         self, IndexedWorkerModel, IndexedWorkerSession, PackageMetadata, SavedWorkerExecution,
         WorkerPackage, WorkerPackagePlan, WorkerPurpose,
     },
+    native_worker_recipe::{
+        WorkerRecipeEntry, WorkerRecipeInstallOutcome, WorkerRecipeModel, WorkerRecipePlan,
+        WorkerRecipeRuntime, WorkerRecipeSelection,
+    },
     native_worker_runtime::{self, CudaRuntimePlan, TensorRtRuntime},
-    native_worker_recipe::{WorkerRecipeSelection, WorkerRecipePlan, WorkerRecipeEntry, WorkerRecipeModel, WorkerRecipeRuntime, WorkerRecipeInstallOutcome},
     native_worker_semantic::{
         IndexedEmbeddingProvider, IndexedRerankProvider, IndexedSemanticWorker,
     },
     native_worker_speech::IndexedSpeechSession,
+    native_worker_store as worker_store,
     native_worker_weights::{WorkerModelRequest, WorkerWeightsPlan, prepare_sources},
     native_workflow::{NativeModelWorkflow, NativeWorkflowSnapshot},
     semantic_workers::{ServiceEmbeddingProvider, ServiceRerankProvider},
@@ -285,12 +289,15 @@ impl AiHubNativeService {
 
     fn installed_beats(&self) -> Result<Option<InstalledWorkerResource>, String> {
         let root = self.worker_package_root();
-        let Some(package) = worker_store::active_package(&root, "beat-this").map_err(|error| error.to_string())? else {
+        let Some(package) =
+            worker_store::active_package(&root, "beat-this").map_err(|error| error.to_string())?
+        else {
             return Ok(None);
         };
         let mut models = InstalledWorkerResource::models_for_package(&root, &package)
             .map_err(|error| error.to_string())?
-            .into_iter().filter(|model| model.service == Some(AiService::Beats));
+            .into_iter()
+            .filter(|model| model.service == Some(AiService::Beats));
         let model = models.next();
         if models.next().is_some() {
             return Err("More than one Beat This model is installed".into());
@@ -303,11 +310,20 @@ impl AiHubNativeService {
     }
 
     pub(crate) async fn beat_worker_plan(&self) -> Result<BeatWorkerPlan, String> {
-        let installed = self.installed_beats()?.ok_or("Beat This worker and weights are not installed")?;
+        let installed = self
+            .installed_beats()?
+            .ok_or("Beat This worker and weights are not installed")?;
         let model = self.indexed_model(&installed.request).await?;
-        let revision = model.content_digest().map_err(|error| error.to_string())?
-            .iter().map(|byte| format!("{byte:02x}")).collect();
-        Ok(BeatWorkerPlan { request: installed.request, revision })
+        let revision = model
+            .content_digest()
+            .map_err(|error| error.to_string())?
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        Ok(BeatWorkerPlan {
+            request: installed.request,
+            revision,
+        })
     }
 
     pub(crate) async fn analyze_beats(
@@ -321,13 +337,19 @@ impl AiHubNativeService {
             gate = self.registry.transition_gate(AiService::Beats) => gate,
         };
         let model = self.indexed_model(&plan.request).await?;
-        let revision: String = model.content_digest().map_err(|error| error.to_string())?
-            .iter().map(|byte| format!("{byte:02x}")).collect();
+        let revision: String = model
+            .content_digest()
+            .map_err(|error| error.to_string())?
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
         if revision != plan.revision {
             return Err("Beat This installation changed during analysis".into());
         }
-        let backend = [NativeBackend::Flex, NativeBackend::Cpu].into_iter()
-            .find(|backend| model.backends.contains(backend)).ok_or("Beat This CPU backend is unavailable")?;
+        let backend = [NativeBackend::Flex, NativeBackend::Cpu]
+            .into_iter()
+            .find(|backend| model.backends.contains(backend))
+            .ok_or("Beat This CPU backend is unavailable")?;
         let launch = self.launch_prepared_worker(model, &plan.request, backend, None, None);
         let (mut worker, _) = tokio::select! {
             _ = stop.cancelled() => return Err("Beat analysis cancelled".into()),
@@ -373,12 +395,18 @@ impl AiHubNativeService {
         self: &Arc<Self>,
         request: &WorkerModelRequest,
     ) -> Result<Uuid, String> {
-        let gate = self.worker_transaction.clone().try_lock_owned().map_err(|_| "Worker installation is busy")?;
+        let gate = self
+            .worker_transaction
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| "Worker installation is busy")?;
         self.start_worker_weights_inner(request, Some(gate)).await
     }
 
     async fn start_worker_weights_inner(
-        self: &Arc<Self>, request: &WorkerModelRequest, gate: Option<tokio::sync::OwnedMutexGuard<()>>,
+        self: &Arc<Self>,
+        request: &WorkerModelRequest,
+        gate: Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Result<Uuid, String> {
         let model = self.indexed_model(request).await?;
         if gate.is_some() && !model.package.is_active(&self.worker_package_root()) {
@@ -421,7 +449,9 @@ impl AiHubNativeService {
         let operation =
             NativeDownloadOperation::spawn(control, move |cancel, progress| async move {
                 let _gate = gate;
-                let result = receipt.install(&installations, model.weights, &sources, &cancel, &progress).await;
+                let result = receipt
+                    .install(&installations, model.weights, &sources, &cancel, &progress)
+                    .await;
                 worker_store::prune_empty_stage(&installations, &package_id);
                 result
             });
@@ -461,7 +491,9 @@ impl AiHubNativeService {
             );
         }
         let model = self.indexed_model(request).await?;
-        if !model.package.is_active(&self.worker_package_root()) { return Err("Worker update is not active".into()); }
+        if !model.package.is_active(&self.worker_package_root()) {
+            return Err("Worker update is not active".into());
+        }
         let (session, snapshot) = self
             .launch_prepared_worker(model, request, backend, gpu_luid, None)
             .await?;
@@ -477,7 +509,9 @@ impl AiHubNativeService {
         gpu_luid: Option<&str>,
         initial_rvc_voice: Option<&super::voice_set::ResolvedRvcVoice>,
     ) -> Result<(IndexedWorkerSession, NativeModelSnapshot), String> {
-        if !model.package.is_active(&self.worker_package_root()) { return Err("Worker changed during launch; retry".into()); }
+        if !model.package.is_active(&self.worker_package_root()) {
+            return Err("Worker changed during launch; retry".into());
+        }
         let sessions = self.root.join("AIData/WorkerSessions");
         ensure_storage(&sessions)?;
         let runtime = self.root.join("AIData/WorkerRuntimes");
@@ -664,23 +698,45 @@ impl AiHubNativeService {
         Ok(self.track_download(&mut state, permit, operation, receiver))
     }
 
-    fn worker_offers(&self) -> Result<(Vec<WorkerPackage>, std::collections::BTreeSet<String>), String> {
-        let releases = self.worker_index.read().map_err(|_| "Worker index lock poisoned")?.clone()?;
+    fn worker_offers(
+        &self,
+    ) -> Result<(Vec<WorkerPackage>, std::collections::BTreeSet<String>), String> {
+        let releases = self
+            .worker_index
+            .read()
+            .map_err(|_| "Worker index lock poisoned")?
+            .clone()?;
         worker_store::offers(&self.worker_package_root(), releases).map_err(|e| e.to_string())
     }
 
-    pub async fn prepare_worker_update(self: &Arc<Self>, id: &str, digest: &str, cancel: &CancellationToken) -> Result<WorkerRecipePlan, String> {
+    pub async fn prepare_worker_update(
+        self: &Arc<Self>,
+        id: &str,
+        digest: &str,
+        cancel: &CancellationToken,
+    ) -> Result<WorkerRecipePlan, String> {
         let active = worker_store::active_package(&self.worker_package_root(), id)
-            .map_err(|e| e.to_string())?.filter(|p| p.archive.sha256 == digest)
+            .map_err(|e| e.to_string())?
+            .filter(|p| p.archive.sha256 == digest)
             .ok_or("Worker changed. Refresh the catalog.")?;
-        let releases = self.worker_index.read().map_err(|_| "Worker index lock poisoned")?.clone()?;
-        let target = active.update_from(&releases).ok_or("No worker update available")?;
+        let releases = self
+            .worker_index
+            .read()
+            .map_err(|_| "Worker index lock poisoned")?
+            .clone()?;
+        let target = active
+            .update_from(&releases)
+            .ok_or("No worker update available")?;
         let mut selection = WorkerRecipeSelection {
-            package_id: id.into(), archive_sha256: target.archive.sha256.clone(),
-            replace_archive: Some(digest.into()), model_ids: Vec::new(), include_rvc: false,
+            package_id: id.into(),
+            archive_sha256: target.archive.sha256.clone(),
+            replace_archive: Some(digest.into()),
+            model_ids: Vec::new(),
+            include_rvc: false,
         };
         selection.model_ids = self.worker_update_models(&selection).await?;
-        self.install_worker_package_cancellable(id, &selection.archive_sha256, None, cancel).await?;
+        self.install_worker_package_cancellable(id, &selection.archive_sha256, None, cancel)
+            .await?;
         Self::check_recipe_cancel(cancel)?;
         self.preview_worker_recipe(selection).await
     }
@@ -815,7 +871,8 @@ impl AiHubNativeService {
         let verifier = trust(&self.root)?
             .load_verifier()
             .map_err(|e| e.to_string())?;
-        let root = distribution::catalog_root(&self.root.join("AIData/VoiceSets"), &origin, publisher);
+        let root =
+            distribution::catalog_root(&self.root.join("AIData/VoiceSets"), &origin, publisher);
         ensure_storage(&root)?;
         distribution::refresh(&root, &verifier, publisher, &origin, &self.stop).await
     }
@@ -827,7 +884,8 @@ impl AiHubNativeService {
         let verifier = trust(&self.root)?
             .load_verifier()
             .map_err(|e| e.to_string())?;
-        let root = distribution::catalog_root(&self.root.join("AIData/VoiceSets"), &origin, publisher);
+        let root =
+            distribution::catalog_root(&self.root.join("AIData/VoiceSets"), &origin, publisher);
         distribution::cached(&root, &verifier, publisher)
     }
 
@@ -862,9 +920,7 @@ impl AiHubNativeService {
         let origin = super::voice_set_distribution::origin(&self.sources.voice_sets)?;
         let release = self.voice_set_catalog()?.find(selection)?;
         let plan = self.voice_set_plan(selection).await?;
-        if plan.confirmation() != confirmation
-
-        {
+        if plan.confirmation() != confirmation {
             return Err("VoiceSet plan changed".into());
         }
         let root = self.root.join("AIData/VoiceSets");
@@ -913,7 +969,8 @@ impl AiHubNativeService {
     pub async fn worker_packages(&self) -> Result<Vec<(WorkerPackage, bool)>, String> {
         let root = self.worker_package_root();
         Ok(self
-            .worker_offers()?.0
+            .worker_offers()?
+            .0
             .into_iter()
             .map(|package| {
                 let present = native_worker_package::installed(&root, &package);
@@ -928,10 +985,15 @@ impl AiHubNativeService {
         archive_sha256: &str,
     ) -> Result<WorkerPackage, String> {
         if let Some(active) = worker_store::active_package(&self.worker_package_root(), package_id)
-            .map_err(|e| e.to_string())?.filter(|p| p.archive.sha256 == archive_sha256) {
+            .map_err(|e| e.to_string())?
+            .filter(|p| p.archive.sha256 == archive_sha256)
+        {
             return Ok(active);
         }
-        self.worker_index.read().map_err(|_| "Worker index lock poisoned")?.clone()?
+        self.worker_index
+            .read()
+            .map_err(|_| "Worker index lock poisoned")?
+            .clone()?
             .into_iter()
             .find(|p| p.package_id == package_id && p.archive.sha256 == archive_sha256)
             .ok_or_else(|| {
@@ -943,9 +1005,15 @@ impl AiHubNativeService {
         self.root.join("AIData/WorkerPackages")
     }
 
-    pub(super) fn selected_worker_content(&self, model: &crate::settings::SpeechModelReference) -> Option<String> {
+    pub(super) fn selected_worker_content(
+        &self,
+        model: &crate::settings::SpeechModelReference,
+    ) -> Option<String> {
         let id = model.worker_id()?;
-        worker_store::active_package(&self.worker_package_root(), id).ok().flatten().map(|package| package.archive.sha256)
+        worker_store::active_package(&self.worker_package_root(), id)
+            .ok()
+            .flatten()
+            .map(|package| package.archive.sha256)
     }
 
     pub(crate) fn observe_auxiliary_runtime(&self) -> watch::Receiver<()> {
@@ -957,18 +1025,33 @@ impl AiHubNativeService {
     pub(crate) fn auxiliary_runtime_snapshot(&self) -> super::runtime_status::RuntimeSnapshot {
         use super::runtime_status::{RuntimeSnapshot, ServiceRuntimeStatus};
         let mut result = RuntimeSnapshot::default();
-        if self.stop.is_cancelled() { return result; }
+        if self.stop.is_cancelled() {
+            return result;
+        }
         {
-            let workers = self.indexed_semantic.read().expect("semantic owner map poisoned");
+            let workers = self
+                .indexed_semantic
+                .read()
+                .expect("semantic owner map poisoned");
             for service in [AiService::Embedding, AiService::Reranker] {
-                let status = workers.get(&service).and_then(|worker| {
-                    let (identity, observed) = worker.observed();
-                    observed.map(|worker| ServiceRuntimeStatus::from_native(&worker, identity.model.source_key().map(str::to_owned)))
-                }).unwrap_or_default();
+                let status = workers
+                    .get(&service)
+                    .and_then(|worker| {
+                        let (identity, observed) = worker.observed();
+                        observed.map(|worker| {
+                            ServiceRuntimeStatus::from_native(
+                                &worker,
+                                identity.model.source_key().map(str::to_owned),
+                            )
+                        })
+                    })
+                    .unwrap_or_default();
                 result.services.insert(service, status);
             }
         }
-        result.services.insert(AiService::VoiceConversion, self.rvc.snapshot());
+        result
+            .services
+            .insert(AiService::VoiceConversion, self.rvc.snapshot());
         result
     }
 
@@ -1014,7 +1097,10 @@ impl AiHubNativeService {
             }
         }
         drop(state);
-        let semantic = self.indexed_semantic.read().expect("semantic owner map poisoned");
+        let semantic = self
+            .indexed_semantic
+            .read()
+            .expect("semantic owner map poisoned");
         for (&service, session) in semantic.iter() {
             let (identity, observation) = session.observed();
             if observation.is_some_and(|worker| worker.phase == NativePhase::Ready) {
@@ -1025,7 +1111,10 @@ impl AiHubNativeService {
         if let Some(model) = self.rvc.snapshot().active_model
             && let Some(source) = model.asset_revision
         {
-            ready.insert(AiService::VoiceConversion, AiModelIdentity::rust(model.plugin_id, source));
+            ready.insert(
+                AiService::VoiceConversion,
+                AiModelIdentity::rust(model.plugin_id, source),
+            );
         }
         Ok(CatalogObservation {
             hardware,
@@ -1055,14 +1144,22 @@ impl AiHubNativeService {
                 .await
                 .map_err(|error| error.to_string())?;
         let mut inventory = super::voice_set::VoiceSetInventory {
-            installed, issues, ..Default::default()
+            installed,
+            issues,
+            ..Default::default()
         };
         if super::voice_set_distribution::publisher().is_ok() {
             match self.voice_set_catalog() {
                 Ok(index) => {
-                    inventory.available = index.releases.iter().map(|release| release.summary()).collect();
+                    inventory.available = index
+                        .releases
+                        .iter()
+                        .map(|release| release.summary())
+                        .collect();
                     for installed in &mut inventory.installed {
-                        installed.catalog_verified = inventory.available.iter()
+                        installed.catalog_verified = inventory
+                            .available
+                            .iter()
                             .any(|available| available.identity == installed.identity);
                     }
                 }
@@ -1084,8 +1181,13 @@ impl AiHubNativeService {
             ..Default::default()
         };
         for package in offers {
-            if !package.is_active(&self.worker_package_root()) || !package.has_retained_archive(&self.worker_package_root()) {
-                if worker_store::active_package(&self.worker_package_root(), &package.package_id).map_err(|e| e.to_string())?.is_none() {
+            if !package.is_active(&self.worker_package_root())
+                || !package.has_retained_archive(&self.worker_package_root())
+            {
+                if worker_store::active_package(&self.worker_package_root(), &package.package_id)
+                    .map_err(|e| e.to_string())?
+                    .is_none()
+                {
                     catalog.discovered.push(package);
                 }
                 continue;
@@ -1118,7 +1220,8 @@ impl AiHubNativeService {
     ) -> Result<Vec<WorkerPackagePlan>, String> {
         let mut plans = Vec::new();
         if let Some(package) = worker_store::active_package(&self.worker_package_root(), "rvc-v2")
-            .map_err(|e| e.to_string())?.filter(|p| p.has_retained_archive(&self.worker_package_root()))
+            .map_err(|e| e.to_string())?
+            .filter(|p| p.has_retained_archive(&self.worker_package_root()))
         {
             match self.plan_for_package(package, observed).await {
                 Ok(plan) => plans.push(plan),
@@ -1133,7 +1236,10 @@ impl AiHubNativeService {
         package_id: &str,
         archive_sha256: &str,
     ) -> Result<WorkerPackagePlan, String> {
-        let package = self.worker_offers()?.0.into_iter()
+        let package = self
+            .worker_offers()?
+            .0
+            .into_iter()
             .find(|p| p.package_id == package_id && p.archive.sha256 == archive_sha256)
             .ok_or("Worker changed. Refresh the catalog.")?;
         let observed = self.observe_catalog().await?;
@@ -1155,7 +1261,9 @@ impl AiHubNativeService {
         package: WorkerPackage,
         observed: &CatalogObservation,
     ) -> Result<WorkerPackagePlan, String> {
-        self.observed_package(package, observed, WeightCheck::Presence).await.map(|(plan, _)| plan)
+        self.observed_package(package, observed, WeightCheck::Presence)
+            .await
+            .map(|(plan, _)| plan)
     }
 
     async fn observed_package(
@@ -1165,26 +1273,39 @@ impl AiHubNativeService {
         check: WeightCheck,
     ) -> Result<(WorkerPackagePlan, PackageMetadata), String> {
         let root = self.worker_package_root();
-        let (mut plan, metadata) =
-            native_worker_package::catalog_plan(&self.sources.workers, &root, package, &observed.hardware, &self.stop)
-                .await
-                .map_err(|error| error.to_string())?;
+        let (mut plan, metadata) = native_worker_package::catalog_plan(
+            &self.sources.workers,
+            &root,
+            package,
+            &observed.hardware,
+            &self.stop,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
         observed.populate_execution(&mut plan);
         let current = plan.package.is_active(&root);
         let receipts_root = self.worker_package_root();
-        let mut receipts = InstalledWorkerResource::services_for_package(&receipts_root, &plan.package)
-            .map_err(|error| error.to_string())?;
+        let mut receipts =
+            InstalledWorkerResource::services_for_package(&receipts_root, &plan.package)
+                .map_err(|error| error.to_string())?;
         for receipt in &mut receipts {
-            receipt.selected = current && observed
-                .settings
-                .as_ref()
-                .is_some_and(|settings| receipt.is_selected(settings));
-            receipt.worker_ready = current && observed.ready.get(&receipt.service).is_some_and(|model| {
-                model.implementation == WorkerImplementation::Rust
-                    && model.source_key()
-                        .is_some_and(|revision| receipt.matches(&model.model_id, revision))
-            });
-            let result = match InstalledWorkerResource::read_for_package(&receipts_root, &plan.package, &receipt.model_id) {
+            receipt.selected = current
+                && observed
+                    .settings
+                    .as_ref()
+                    .is_some_and(|settings| receipt.is_selected(settings));
+            receipt.worker_ready = current
+                && observed.ready.get(&receipt.service).is_some_and(|model| {
+                    model.implementation == WorkerImplementation::Rust
+                        && model
+                            .source_key()
+                            .is_some_and(|revision| receipt.matches(&model.model_id, revision))
+                });
+            let result = match InstalledWorkerResource::read_for_package(
+                &receipts_root,
+                &plan.package,
+                &receipt.model_id,
+            ) {
                 Ok(Some(record))
                     if record.package == plan.package
                         && record.request.model_id == receipt.model_id
@@ -1213,7 +1334,12 @@ impl AiHubNativeService {
                     )
                 })
                 .collect();
-            plan.rvc_enabled_models = settings.speech.tts_conversion.get(&plan.package.package_id).cloned().unwrap_or_default();
+            plan.rvc_enabled_models = settings
+                .speech
+                .tts_conversion
+                .get(&plan.package.package_id)
+                .cloned()
+                .unwrap_or_default();
         }
         plan.service_installations = receipts;
         Ok((plan, metadata))
@@ -1264,9 +1390,14 @@ impl AiHubNativeService {
             .settings
             .as_ref()
             .ok_or("Worker execution settings require a profile")?;
-        let _transaction = self.worker_transaction.try_lock().map_err(|_| "Worker installation is busy")?;
+        let _transaction = self
+            .worker_transaction
+            .try_lock()
+            .map_err(|_| "Worker installation is busy")?;
         let plan = self.worker_package_plan(package_id, archive_sha256).await?;
-        if !plan.package.is_active(&self.worker_package_root()) { return Err("Worker package is not current".into()); }
+        if !plan.package.is_active(&self.worker_package_root()) {
+            return Err("Worker package is not current".into());
+        }
         if !plan.models.iter().any(|model| model.model_id == model_id) {
             return Err("Worker model is not listed in the approved package".into());
         }
@@ -1288,30 +1419,60 @@ impl AiHubNativeService {
         edits: Vec<crate::settings::WorkerInferenceEdit>,
         conversions: Vec<WorkerVoiceConversionEdit>,
     ) -> Result<WorkerPackagePlan, String> {
-        let settings = self.settings.as_ref().ok_or("Worker configuration requires a profile")?;
-        let _transaction = self.worker_transaction.try_lock().map_err(|_| "Worker installation is busy")?;
-        let revision = settings.snapshot_all().map_err(|error| error.to_string())?.revision;
-        let plan = self.worker_package_plan(&request.package_id, &request.archive_sha256).await?;
-        if !plan.package.is_active(&self.worker_package_root()) || !plan.package_verified || !plan.models.iter().any(|model| model.model_id == request.model_id) {
+        let settings = self
+            .settings
+            .as_ref()
+            .ok_or("Worker configuration requires a profile")?;
+        let _transaction = self
+            .worker_transaction
+            .try_lock()
+            .map_err(|_| "Worker installation is busy")?;
+        let revision = settings
+            .snapshot_all()
+            .map_err(|error| error.to_string())?
+            .revision;
+        let plan = self
+            .worker_package_plan(&request.package_id, &request.archive_sha256)
+            .await?;
+        if !plan.package.is_active(&self.worker_package_root())
+            || !plan.package_verified
+            || !plan
+                .models
+                .iter()
+                .any(|model| model.model_id == request.model_id)
+        {
             return Err("Worker model is not listed in a verified package".into());
         }
-        let choice = execution.map(|(backend, gpu)| {
-            let choice = plan.execution_preference(backend, gpu.as_deref())?;
-            if plan.execution_facts(Some(&plan.resolve_execution(choice))) != (true, true) {
-                return Err("Worker backend dependencies are not installed".into());
-            }
-            Ok::<_, String>(choice)
-        }).transpose()?;
+        let choice = execution
+            .map(|(backend, gpu)| {
+                let choice = plan.execution_preference(backend, gpu.as_deref())?;
+                if plan.execution_facts(Some(&plan.resolve_execution(choice))) != (true, true) {
+                    return Err("Worker backend dependencies are not installed".into());
+                }
+                Ok::<_, String>(choice)
+            })
+            .transpose()?;
         let mut conversion_models = std::collections::BTreeSet::new();
         for edit in &conversions {
-            let worker = edit.model.worker_id().ok_or("Publisher TTS worker required")?;
-            if edit.model.model_id != request.model_id || worker != request.package_id || !conversion_models.insert(&edit.model.model_id)
-                || !plan.service_installations.iter().any(|r| r.service == AiService::Tts && r.model_id == request.model_id && r.package_id == worker)
+            let worker = edit
+                .model
+                .worker_id()
+                .ok_or("Publisher TTS worker required")?;
+            if edit.model.model_id != request.model_id
+                || worker != request.package_id
+                || !conversion_models.insert(&edit.model.model_id)
+                || !plan.service_installations.iter().any(|r| {
+                    r.service == AiService::Tts
+                        && r.model_id == request.model_id
+                        && r.package_id == worker
+                })
             {
                 return Err("Voice conversion does not belong to this verified model".into());
             }
             self.validate_tts_conversion(&edit.model, edit.enabled)?;
-            if super::voice_set::VoiceRequirements::for_package(&request.package_id, false).is_some_and(|r| r.rvc) {
+            if super::voice_set::VoiceRequirements::for_package(&request.package_id, false)
+                .is_some_and(|r| r.rvc)
+            {
                 return Err("This model requires voice conversion".into());
             }
         }
@@ -1321,11 +1482,22 @@ impl AiHubNativeService {
         } else {
             None
         };
-        settings.commit_worker_configuration(revision, &request.package_id, &request.model_id, choice, edits,
-            WorkerConversionCommit { edits: conversions, rvc_selection })
+        settings
+            .commit_worker_configuration(
+                revision,
+                &request.package_id,
+                &request.model_id,
+                choice,
+                edits,
+                WorkerConversionCommit {
+                    edits: conversions,
+                    rvc_selection,
+                },
+            )
             .map_err(|error| error.to_string())?;
         settings.flush().await.map_err(|error| error.to_string())?;
-        self.worker_package_plan(&request.package_id, &request.archive_sha256).await
+        self.worker_package_plan(&request.package_id, &request.archive_sha256)
+            .await
     }
 
     pub async fn save_worker_inference(
@@ -1338,11 +1510,16 @@ impl AiHubNativeService {
             .settings
             .as_ref()
             .ok_or("Worker inference settings require a profile")?;
-        let _transaction = self.worker_transaction.try_lock().map_err(|_| "Worker installation is busy")?;
+        let _transaction = self
+            .worker_transaction
+            .try_lock()
+            .map_err(|_| "Worker installation is busy")?;
         let plan = self
             .worker_package_plan(&request.package_id, &request.archive_sha256)
             .await?;
-        if !plan.package.is_active(&self.worker_package_root()) { return Err("Worker package is not current".into()); }
+        if !plan.package.is_active(&self.worker_package_root()) {
+            return Err("Worker package is not current".into());
+        }
         if !plan
             .models
             .iter()
@@ -1374,7 +1551,9 @@ impl AiHubNativeService {
         &self,
         selection: WorkerRecipeSelection,
     ) -> Result<WorkerRecipePlan, String> {
-        self.review_worker_recipe(selection).await.map(|(plan, _)| plan)
+        self.review_worker_recipe(selection)
+            .await
+            .map(|(plan, _)| plan)
     }
 
     async fn review_worker_recipe(
@@ -1384,23 +1563,43 @@ impl AiHubNativeService {
         let settings_revision = self.settings_revision()?;
         let inventory_revision = *self.observe_inventory().borrow();
         let observed = self.observe_catalog().await?;
-        let tts = matches!(selection.package_id.as_str(), "silero-tts" | "f5-tts" | "fish-speech-1.5" | "omnivoice");
-        if selection.include_rvc && !tts { return Err("RVC is only offered for TTS".into()); }
-        if selection.model_ids.len() > 256 || selection.model_ids.iter().collect::<std::collections::BTreeSet<_>>().len() != selection.model_ids.len() {
+        let tts = matches!(
+            selection.package_id.as_str(),
+            "silero-tts" | "f5-tts" | "fish-speech-1.5" | "omnivoice"
+        );
+        if selection.include_rvc && !tts {
+            return Err("RVC is only offered for TTS".into());
+        }
+        if selection.model_ids.len() > 256
+            || selection
+                .model_ids
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                != selection.model_ids.len()
+        {
             return Err("Invalid or duplicate model selection".into());
         }
-        let package = self.resolve_worker_package(&selection.package_id, &selection.archive_sha256).await?;
+        let package = self
+            .resolve_worker_package(&selection.package_id, &selection.archive_sha256)
+            .await?;
         if selection.replace_archive.is_some() {
             let installed = self.worker_update_models(&selection).await?;
             if selection.include_rvc || selection.model_ids != installed {
-                return Err("The update must retain exactly the installed models from this worker".into());
+                return Err(
+                    "The update must retain exactly the installed models from this worker".into(),
+                );
             }
         }
         if selection.replace_archive.is_none() && !package.is_active(&self.worker_package_root()) {
             return Err("A staged worker requires an explicit update review".into());
         }
-        let (plan, metadata) = self.observed_package(package, &observed, WeightCheck::Integrity).await?;
-        if !plan.package_verified { return Err("Install and verify the worker first".into()); }
+        let (plan, metadata) = self
+            .observed_package(package, &observed, WeightCheck::Integrity)
+            .await?;
+        if !plan.package_verified {
+            return Err("Install and verify the worker first".into());
+        }
         let mut runtimes = Vec::new();
         let mut requests = BTreeMap::new();
         let updating = selection.replace_archive.is_some();
@@ -1410,61 +1609,133 @@ impl AiHubNativeService {
             plan.resolved_recipe_models(&selection.model_ids)?
         };
         if updating {
-            if plan.saved_execution.iter().any(|(id, execution)| selection.model_ids.contains(id) && !execution.available) {
-                return Err("The new release does not support the configured execution backend/device".into());
+            if plan
+                .saved_execution
+                .iter()
+                .any(|(id, execution)| selection.model_ids.contains(id) && !execution.available)
+            {
+                return Err(
+                    "The new release does not support the configured execution backend/device"
+                        .into(),
+                );
             }
             let source = self.update_source(&selection).await?;
             let root = self.worker_package_root();
             let (_, source_metadata) = native_worker_package::catalog_plan(
-                &self.sources.workers, &root, source.clone(), &observed.hardware, &self.stop,
-            ).await.map_err(|error| error.to_string())?;
+                &self.sources.workers,
+                &root,
+                source.clone(),
+                &observed.hardware,
+                &self.stop,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
             for id in &selection.model_ids {
                 let mut request = WorkerModelRequest {
-                    package_id: selection.package_id.clone(), archive_sha256: selection.archive_sha256.clone(),
-                    model_id: id.clone(), local_artifacts: Default::default(), tensorrt: None,
+                    package_id: selection.package_id.clone(),
+                    archive_sha256: selection.archive_sha256.clone(),
+                    model_id: id.clone(),
+                    local_artifacts: Default::default(),
+                    tensorrt: None,
                 };
-                if plan.service_installations.iter().any(|record| record.model_id == *id && record.weights_ready) {
+                if plan
+                    .service_installations
+                    .iter()
+                    .any(|record| record.model_id == *id && record.weights_ready)
+                {
                     request = InstalledWorkerResource::read_for_package(&root, &plan.package, id)
-                        .map_err(|error| error.to_string())?.ok_or("Prepared model resource disappeared")?.request;
+                        .map_err(|error| error.to_string())?
+                        .ok_or("Prepared model resource disappeared")?
+                        .request;
                 } else {
-                    self.reuse_worker_inputs(&mut request, &source, &source_metadata, &plan.package, &metadata).await?;
+                    self.reuse_worker_inputs(
+                        &mut request,
+                        &source,
+                        &source_metadata,
+                        &plan.package,
+                        &metadata,
+                    )
+                    .await?;
                 }
                 requests.insert(id.clone(), request);
             }
         }
         let preserve_execution = updating || !plan.allows_recipe_model_selection();
-        let mut entries = vec![self.recipe_entry(&plan, &metadata, &model_ids, &requests, preserve_execution, false, false, &mut runtimes)?];
+        let mut entries = vec![self.recipe_entry(
+            &plan,
+            &metadata,
+            &model_ids,
+            &requests,
+            preserve_execution,
+            false,
+            false,
+            &mut runtimes,
+        )?];
         let mut pending_rvc = None;
         if selection.include_rvc {
-            let package = self.worker_offers()?.0.into_iter().find(|p| p.package_id == "rvc-v2")
+            let package = self
+                .worker_offers()?
+                .0
+                .into_iter()
+                .find(|p| p.package_id == "rvc-v2")
                 .ok_or("RVC v2 is absent from the official worker index")?;
             let root = self.worker_package_root();
-            let cached = worker_store::discovery_archive(&root, &package.package_id).map_err(|e| e.to_string())?.try_exists().map_err(|e| e.to_string())?;
+            let cached = worker_store::discovery_archive(&root, &package.package_id)
+                .map_err(|e| e.to_string())?
+                .try_exists()
+                .map_err(|e| e.to_string())?;
             let available = if package.has_retained_archive(&root) {
-                Some(self.observed_package(package.clone(), &observed, WeightCheck::Integrity).await?)
+                Some(
+                    self.observed_package(package.clone(), &observed, WeightCheck::Integrity)
+                        .await?,
+                )
             } else if cached {
-                let (mut plan, metadata) = native_worker_package::cached_recipe_plan(&self.sources.workers, &root, package.clone(), &observed.hardware, &self.stop).await.map_err(|e| e.to_string())?;
+                let (mut plan, metadata) = native_worker_package::cached_recipe_plan(
+                    &self.sources.workers,
+                    &root,
+                    package.clone(),
+                    &observed.hardware,
+                    &self.stop,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
                 observed.populate_execution(&mut plan);
                 Some((plan, metadata))
-            } else { None };
+            } else {
+                None
+            };
             if let Some((plan, metadata)) = available {
                 let model_ids = plan.resolved_recipe_models(&[])?;
-                entries.push(self.recipe_entry(&plan, &metadata, &model_ids, &BTreeMap::new(), true, true, cached, &mut runtimes)?);
-            } else { pending_rvc = Some(package); }
+                entries.push(self.recipe_entry(
+                    &plan,
+                    &metadata,
+                    &model_ids,
+                    &BTreeMap::new(),
+                    true,
+                    true,
+                    cached,
+                    &mut runtimes,
+                )?);
+            } else {
+                pending_rvc = Some(package);
+            }
         }
         if self.settings_revision()? != settings_revision
             || *self.observe_inventory().borrow() != inventory_revision
         {
             return Err("Settings changed during installation review; refresh the plan".into());
         }
-        Ok((WorkerRecipePlan {
-            selection,
-            entries,
-            runtimes,
-            pending_rvc,
-            settings_revision,
-            inventory_revision,
-        }, requests))
+        Ok((
+            WorkerRecipePlan {
+                selection,
+                entries,
+                runtimes,
+                pending_rvc,
+                settings_revision,
+                inventory_revision,
+            },
+            requests,
+        ))
     }
 
     async fn reuse_worker_inputs(
@@ -1477,48 +1748,91 @@ impl AiHubNativeService {
     ) -> Result<(), String> {
         use super::native_worker_weights::LocalWorkerArtifact;
         let receipts_root = self.worker_package_root();
-        let weights_root = source.worker_dir(&self.worker_package_root()).map_err(|e| e.to_string())?;
+        let weights_root = source
+            .worker_dir(&self.worker_package_root())
+            .map_err(|e| e.to_string())?;
         let package_root = self.worker_package_root();
         let records = InstalledWorkerResource::models_for_package(&receipts_root, source)
             .map_err(|error| error.to_string())?;
         let mut reusable = BTreeMap::new();
-        for record in records.into_iter().filter(|record| record.request.model_id == request.model_id) {
-            let previous = source_metadata.installed_model(&package_root, source, &record.request)
-                .map_err(|error| error.to_string())?.weights;
-            let directory = previous.directory(&weights_root).map_err(|error| error.to_string())?;
+        for record in records
+            .into_iter()
+            .filter(|record| record.request.model_id == request.model_id)
+        {
+            let previous = source_metadata
+                .installed_model(&package_root, source, &record.request)
+                .map_err(|error| error.to_string())?
+                .weights;
+            let directory = previous
+                .directory(&weights_root)
+                .map_err(|error| error.to_string())?;
             for item in previous.downloads {
                 let file = item.file;
                 let input = directory.join(&file.path);
                 let check_dir = directory.clone();
                 let check_file = file.clone();
-                if tokio::task::spawn_blocking(move || super::native_registry::verify_file(&check_dir, &check_file).is_ok())
-                    .await.map_err(|error| error.to_string())? {
-                    reusable.insert(item.argument, LocalWorkerArtifact { source: Some(input), file, retained: true });
+                if tokio::task::spawn_blocking(move || {
+                    super::native_registry::verify_file(&check_dir, &check_file).is_ok()
+                })
+                .await
+                .map_err(|error| error.to_string())?
+                {
+                    reusable.insert(
+                        item.argument,
+                        LocalWorkerArtifact {
+                            source: Some(input),
+                            file,
+                            retained: true,
+                        },
+                    );
                 }
             }
         }
-        target_metadata.retain_verified_inputs(&package_root, target, request, reusable)
+        target_metadata
+            .retain_verified_inputs(&package_root, target, request, reusable)
             .map_err(|error| error.to_string())?;
         Ok(())
     }
 
-    async fn update_source(&self, selection: &WorkerRecipeSelection) -> Result<WorkerPackage, String> {
-        let digest = selection.replace_archive.as_deref().ok_or("Missing installed worker identity")?;
-        let previous = self.resolve_worker_package(&selection.package_id, digest).await?;
-        let published = self.worker_index.read().map_err(|_| "Worker index lock poisoned")?.clone()?;
-        if !previous.is_active(&self.worker_package_root()) || !previous.has_retained_archive(&self.worker_package_root())
-            || !published.iter().any(|next| next.archive.sha256 == selection.archive_sha256 && previous.can_update_to(next))
+    async fn update_source(
+        &self,
+        selection: &WorkerRecipeSelection,
+    ) -> Result<WorkerPackage, String> {
+        let digest = selection
+            .replace_archive
+            .as_deref()
+            .ok_or("Missing installed worker identity")?;
+        let previous = self
+            .resolve_worker_package(&selection.package_id, digest)
+            .await?;
+        let published = self
+            .worker_index
+            .read()
+            .map_err(|_| "Worker index lock poisoned")?
+            .clone()?;
+        if !previous.is_active(&self.worker_package_root())
+            || !previous.has_retained_archive(&self.worker_package_root())
+            || !published.iter().any(|next| {
+                next.archive.sha256 == selection.archive_sha256 && previous.can_update_to(next)
+            })
         {
             return Err("The published worker update changed; check for updates again".into());
         }
         Ok(previous)
     }
 
-    pub async fn worker_update_models(&self, selection: &WorkerRecipeSelection) -> Result<Vec<String>, String> {
+    pub async fn worker_update_models(
+        &self,
+        selection: &WorkerRecipeSelection,
+    ) -> Result<Vec<String>, String> {
         let source = self.update_source(selection).await?;
-        let records = InstalledWorkerResource::models_for_package(&self.worker_package_root(), &source)
-            .map_err(|e| e.to_string())?;
-        Ok(records.into_iter().map(|record| record.request.model_id).collect())
+        let records =
+            InstalledWorkerResource::models_for_package(&self.worker_package_root(), &source)
+                .map_err(|e| e.to_string())?;
+        Ok(records
+            .into_iter()
+            .map(|record| record.request.model_id)
+            .collect())
     }
 
     fn recipe_entry(
@@ -1533,16 +1847,26 @@ impl AiHubNativeService {
         runtimes: &mut Vec<WorkerRecipeRuntime>,
     ) -> Result<WorkerRecipeEntry, String> {
         use super::native_worker_package::WorkerBackendDependency;
-        let backend = plan.installation_backend().ok_or("No compatible default backend for this worker")?;
+        let backend = plan
+            .installation_backend()
+            .ok_or("No compatible default backend for this worker")?;
         let execution = plan.execution_preference(backend, None)?;
-        let dependencies = plan.backends.iter().filter(|candidate| model_ids.iter().any(|id| {
-            let selected = if preserve_execution {
-                plan.saved_execution.get(id).map_or(backend, |saved| saved.backend)
-            } else {
-                backend
-            };
-            candidate.backend == selected
-        })).flat_map(|candidate| plan.backend_dependencies(candidate));
+        let dependencies = plan
+            .backends
+            .iter()
+            .filter(|candidate| {
+                model_ids.iter().any(|id| {
+                    let selected = if preserve_execution {
+                        plan.saved_execution
+                            .get(id)
+                            .map_or(backend, |saved| saved.backend)
+                    } else {
+                        backend
+                    };
+                    candidate.backend == selected
+                })
+            })
+            .flat_map(|candidate| plan.backend_dependencies(candidate));
         for (dependency, installed) in dependencies {
             if let Some(runtime) = runtimes
                 .iter_mut()
@@ -1580,28 +1904,46 @@ impl AiHubNativeService {
                 destination: self.root.join("AIData/WorkerRuntimes"),
             });
         }
-        let models = model_ids.iter()
+        let models = model_ids
+            .iter()
             .map(|id| {
                 let declared = plan
                     .models
                     .iter()
                     .find(|model| model.model_id == *id)
                     .ok_or("Model absent from package")?;
-                let request = match retained.get(id) {
-                    Some(request) => request.clone(),
-                    None if plan.uses_local_artifacts(declared) => return Err("This model needs local artifacts; install the worker package first".to_owned()),
-                    None => WorkerModelRequest {
-                        package_id: plan.package.package_id.clone(),
-                        archive_sha256: plan.package.archive.sha256.clone(),
-                        model_id: id.clone(), local_artifacts: Default::default(), tensorrt: None,
-                    },
-                };
-                let model = metadata.preview_model(&self.worker_package_root(), &plan.package, &request)
+                let request =
+                    match retained.get(id) {
+                        Some(request) => request.clone(),
+                        None if plan.uses_local_artifacts(declared) => return Err(
+                            "This model needs local artifacts; install the worker package first"
+                                .to_owned(),
+                        ),
+                        None => WorkerModelRequest {
+                            package_id: plan.package.package_id.clone(),
+                            archive_sha256: plan.package.archive.sha256.clone(),
+                            model_id: id.clone(),
+                            local_artifacts: Default::default(),
+                            tensorrt: None,
+                        },
+                    };
+                let model = metadata
+                    .preview_model(&self.worker_package_root(), &plan.package, &request)
                     .map_err(|error| error.to_string())?;
                 let revision = model.weights.digest().map_err(|error| error.to_string())?;
-                let destination = model.weights.directory(&model.storage).map_err(|error| error.to_string())?;
-                let installed = plan.service_installations.iter().any(|item| item.model_id == *id && item.weights_ready);
-                let bytes = if installed { 0 } else { model.weights.download_size_bytes(&request.local_artifacts) };
+                let destination = model
+                    .weights
+                    .directory(&model.storage)
+                    .map_err(|error| error.to_string())?;
+                let installed = plan
+                    .service_installations
+                    .iter()
+                    .any(|item| item.model_id == *id && item.weights_ready);
+                let bytes = if installed {
+                    0
+                } else {
+                    model.weights.download_size_bytes(&request.local_artifacts)
+                };
                 Ok(WorkerRecipeModel {
                     id: id.clone(),
                     title: declared.catalog_title(),
@@ -1617,7 +1959,10 @@ impl AiHubNativeService {
             execution,
             recommended,
             installed: plan.package_verified,
-            destination: plan.package.installed_dir(&self.worker_package_root()).map_err(|e| e.to_string())?,
+            destination: plan
+                .package
+                .installed_dir(&self.worker_package_root())
+                .map_err(|e| e.to_string())?,
             models,
             archive_cached,
         })
@@ -1632,19 +1977,35 @@ impl AiHubNativeService {
         knowledge: Option<&KnowledgeRuntime>,
     ) -> Result<WorkerRecipeInstallOutcome, String> {
         use super::native_worker_package::WorkerBackendDependency;
-        let _transaction = self.worker_transaction.try_lock().map_err(|_| "Worker installation is busy")?;
+        let _transaction = self
+            .worker_transaction
+            .try_lock()
+            .map_err(|_| "Worker installation is busy")?;
         Self::check_recipe_cancel(cancel)?;
         let (plan, requests) = self.review_worker_recipe(selection).await?;
         Self::check_recipe_cancel(cancel)?;
         if plan.revision()? != revision {
             return Err("Installation plan changed; review it again".into());
         }
-        if !plan.has_installation_targets() { return Err("Select at least one model or RVC; the verified worker package can be retained without installing resources".into()); }
-        if plan.pending_rvc.is_some() { return Err("Discover RVC dependencies and confirm the complete plan first".into()); }
+        if !plan.has_installation_targets() {
+            return Err("Select at least one model or RVC; the verified worker package can be retained without installing resources".into());
+        }
+        if plan.pending_rvc.is_some() {
+            return Err("Discover RVC dependencies and confirm the complete plan first".into());
+        }
         if plan.requires_license() && !license_accepted {
             return Err("Confirm the NVIDIA license before installing TensorRT-RTX".into());
         }
-        let _cleanup = plan.entries.iter().map(|entry| worker_store::StageCleanup::new(self.worker_package_root(), entry.package.package_id.clone())).collect::<Vec<_>>();
+        let _cleanup = plan
+            .entries
+            .iter()
+            .map(|entry| {
+                worker_store::StageCleanup::new(
+                    self.worker_package_root(),
+                    entry.package.package_id.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
         let mut reused = true;
         for runtime in &plan.runtimes {
             Self::check_recipe_cancel(cancel)?;
@@ -1668,17 +2029,28 @@ impl AiHubNativeService {
             Self::check_recipe_cancel(cancel)?;
             let package = &entry.package;
             if !entry.installed {
-                reused &= self.run_worker_package_transfer(package.clone(), Some(entry.execution.backend), false, cancel).await?;
+                reused &= self
+                    .run_worker_package_transfer(
+                        package.clone(),
+                        Some(entry.execution.backend),
+                        false,
+                        cancel,
+                    )
+                    .await?;
             }
             for model in &entry.models {
                 Self::check_recipe_cancel(cancel)?;
-                let request = requests.get(&model.id).cloned().unwrap_or_else(|| WorkerModelRequest {
-                    package_id: package.package_id.clone(),
-                    archive_sha256: package.archive.sha256.clone(),
-                    model_id: model.id.clone(),
-                    local_artifacts: Default::default(),
-                    tensorrt: None,
-                });
+                let request =
+                    requests
+                        .get(&model.id)
+                        .cloned()
+                        .unwrap_or_else(|| WorkerModelRequest {
+                            package_id: package.package_id.clone(),
+                            archive_sha256: package.archive.sha256.clone(),
+                            model_id: model.id.clone(),
+                            local_artifacts: Default::default(),
+                            tensorrt: None,
+                        });
                 let actual = self.worker_weights_plan(&request).await?;
                 if actual.digest().map_err(|error| error.to_string())? != model.revision {
                     return Err("Verified archive model plan changed; review it again".into());
@@ -1694,19 +2066,31 @@ impl AiHubNativeService {
         }
         Self::check_recipe_cancel(cancel)?;
         let warning = if plan.selection.replace_archive.is_some() {
-            self.apply_worker_update(&plan, &requests, knowledge, cancel).await?
+            self.apply_worker_update(&plan, &requests, knowledge, cancel)
+                .await?
         } else {
             if let Some(settings) = &self.settings {
-                let expected = plan.settings_revision.ok_or("Profile changed during installation")?;
-                settings.edit_at_revision::<NativeWorkerSettings>(expected, |settings| {
-                    for entry in &plan.entries {
-                        for model in &entry.models {
-                            if settings.for_package(&entry.package.package_id).is_none_or(|models| !models.contains_key(&model.id)) {
-                                settings.set(entry.package.package_id.clone(), model.id.clone(), entry.execution);
+                let expected = plan
+                    .settings_revision
+                    .ok_or("Profile changed during installation")?;
+                settings
+                    .edit_at_revision::<NativeWorkerSettings>(expected, |settings| {
+                        for entry in &plan.entries {
+                            for model in &entry.models {
+                                if settings
+                                    .for_package(&entry.package.package_id)
+                                    .is_none_or(|models| !models.contains_key(&model.id))
+                                {
+                                    settings.set(
+                                        entry.package.package_id.clone(),
+                                        model.id.clone(),
+                                        entry.execution,
+                                    );
+                                }
                             }
                         }
-                    }
-                }).map_err(|error| error.to_string())?;
+                    })
+                    .map_err(|error| error.to_string())?;
                 settings.flush().await.map_err(|error| error.to_string())?;
             }
             None
@@ -1714,27 +2098,75 @@ impl AiHubNativeService {
         Ok(WorkerRecipeInstallOutcome { reused, warning })
     }
 
-    async fn apply_worker_update(&self, plan: &WorkerRecipePlan, requests: &BTreeMap<String, WorkerModelRequest>, knowledge: Option<&KnowledgeRuntime>, cancel: &CancellationToken) -> Result<Option<String>, String> {
+    async fn apply_worker_update(
+        &self,
+        plan: &WorkerRecipePlan,
+        requests: &BTreeMap<String, WorkerModelRequest>,
+        knowledge: Option<&KnowledgeRuntime>,
+        cancel: &CancellationToken,
+    ) -> Result<Option<String>, String> {
         let previous = self.update_source(&plan.selection).await?;
         let entry = plan.entries.first().ok_or("Missing updated worker")?;
         let root = self.worker_package_root();
-        let old = InstalledWorkerResource::models_for_package(&root, &previous).map_err(|e| e.to_string())?;
-        let next = InstalledWorkerResource::models_for_package(&root, &entry.package).map_err(|e| e.to_string())?;
-        if old.len() != next.len() || old.iter().any(|old| !next.iter().any(|new| new.request.model_id == old.request.model_id && new.service == old.service)) {
-            return Err("The new worker does not provide every installed resource and service".into());
+        let old = InstalledWorkerResource::models_for_package(&root, &previous)
+            .map_err(|e| e.to_string())?;
+        let next = InstalledWorkerResource::models_for_package(&root, &entry.package)
+            .map_err(|e| e.to_string())?;
+        if old.len() != next.len()
+            || old.iter().any(|old| {
+                !next.iter().any(|new| {
+                    new.request.model_id == old.request.model_id && new.service == old.service
+                })
+            })
+        {
+            return Err(
+                "The new worker does not provide every installed resource and service".into(),
+            );
         }
-        if self.settings_revision()? != plan.settings_revision { return Err("Settings changed during update; review the update again".into()); }
+        if self.settings_revision()? != plan.settings_revision {
+            return Err("Settings changed during update; review the update again".into());
+        }
         let observed = self.observe_catalog().await?;
-        let (candidate_plan, metadata) = native_worker_package::catalog_plan(&self.sources.workers, &root, entry.package.clone(), &observed.hardware, &self.stop).await.map_err(|e| e.to_string())?;
-        if !candidate_plan.package_verified { return Err("Updated worker archive is not verified".into()); }
+        let (candidate_plan, metadata) = native_worker_package::catalog_plan(
+            &self.sources.workers,
+            &root,
+            entry.package.clone(),
+            &observed.hardware,
+            &self.stop,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        if !candidate_plan.package_verified {
+            return Err("Updated worker archive is not verified".into());
+        }
         for record in &next {
-            let request = requests.get(&record.request.model_id).ok_or("Missing updated model request")?;
-            if !record.request.local_artifacts.iter().map(|(key, artifact)| (key, &artifact.file)).eq(request.local_artifacts.iter().map(|(key, artifact)| (key, &artifact.file))) {
+            let request = requests
+                .get(&record.request.model_id)
+                .ok_or("Missing updated model request")?;
+            if !record
+                .request
+                .local_artifacts
+                .iter()
+                .map(|(key, artifact)| (key, &artifact.file))
+                .eq(request
+                    .local_artifacts
+                    .iter()
+                    .map(|(key, artifact)| (key, &artifact.file)))
+            {
                 return Err("Updated model inputs changed after review".into());
             }
-            self.check_resource(&metadata, record, WeightCheck::Integrity).await?;
+            self.check_resource(&metadata, record, WeightCheck::Integrity)
+                .await?;
         }
-        self.publish_worker_update(&previous, &entry.package, &old, plan.settings_revision, knowledge, cancel).await
+        self.publish_worker_update(
+            &previous,
+            &entry.package,
+            &old,
+            plan.settings_revision,
+            knowledge,
+            cancel,
+        )
+        .await
     }
 
     async fn publish_worker_update(
@@ -1773,7 +2205,9 @@ impl AiHubNativeService {
         };
         // Waiting for inference/knowledge leases may outlast the review or its
         // cancellation. Do not disturb live consumers until this final check.
-        if self.settings_revision()? != reviewed_revision { return Err("Settings changed during update; review the update again".into()); }
+        if self.settings_revision()? != reviewed_revision {
+            return Err("Settings changed during update; review the update again".into());
+        }
         Self::check_recipe_cancel(cancel)?;
         let mut stopped_speech = Vec::new();
         let mut knowledge_stopped = false;
@@ -1783,24 +2217,44 @@ impl AiHubNativeService {
                 knowledge_stopped = true;
                 self.stop_semantic_workers().await?;
             }
-            if indexed.as_ref().is_some_and(|session| session.belongs_to(&previous.package_id)) && let Some(session) = indexed.take() {
+            if indexed
+                .as_ref()
+                .is_some_and(|session| session.belongs_to(&previous.package_id))
+                && let Some(session) = indexed.take()
+            {
                 session.stop().await.map_err(|e| e.to_string())?;
             }
             for record in old {
                 if let Some(service) = record.service {
-                    let reference = InstalledWorkerReference { model_id: record.request.model_id.clone(), package_id: previous.package_id.clone() };
+                    let reference = InstalledWorkerReference {
+                        model_id: record.request.model_id.clone(),
+                        package_id: previous.package_id.clone(),
+                    };
                     if let Some(kind) = Self::speech_kind_for(service)
-                        && self.state.lock().await.indexed_speech.get(&kind).is_some_and(|session| session.check(&reference.model_id, &reference.package_id).is_ok())
+                        && self
+                            .state
+                            .lock()
+                            .await
+                            .indexed_speech
+                            .get(&kind)
+                            .is_some_and(|session| {
+                                session
+                                    .check(&reference.model_id, &reference.package_id)
+                                    .is_ok()
+                            })
                     {
                         stopped_speech.push((kind, reference.clone()));
                     }
                     self.stop_matching_worker(service, &reference, None).await?;
                 }
             }
-            if self.settings_revision()? != reviewed_revision { return Err("Settings changed during update; review the update again".into()); }
+            if self.settings_revision()? != reviewed_revision {
+                return Err("Settings changed during update; review the update again".into());
+            }
             Self::check_recipe_cancel(cancel)?;
             worker_store::replace(&root, previous, next).map_err(|e| e.to_string())
-        }.await;
+        }
+        .await;
         let published = result.is_ok();
         let mut failures = result.err().into_iter().collect::<Vec<_>>();
         if published {
@@ -1813,11 +2267,16 @@ impl AiHubNativeService {
         // transition gates until restoration completes, so a stable model ID
         // cannot be claimed by an intervening start or a stale stop command.
         for (kind, reference) in &stopped_speech {
-            if self.stop.is_cancelled() { break; }
+            if self.stop.is_cancelled() {
+                break;
+            }
             match self.should_resume_speech(*kind, reference, reviewed_revision) {
                 Ok(false) => continue,
                 Ok(true) => {
-                    if let Err(error) = self.activate_indexed_speech(*kind, &reference.model_id, &reference.package_id).await {
+                    if let Err(error) = self
+                        .activate_indexed_speech(*kind, &reference.model_id, &reference.package_id)
+                        .await
+                    {
                         failures.push(format!("{kind:?} worker reinitialization failed: {error}"));
                     }
                 }
@@ -1826,16 +2285,28 @@ impl AiHubNativeService {
         }
         drop(transitions);
         if knowledge_stopped && let Some(state) = knowledge_state.as_mut() {
-            match self.build_knowledge(knowledge.expect("affected knowledge runtime"), selected).await {
-                Ok(runtime) => { state.current = Some(runtime); state.failure = None; }
-                Err(error) => { state.failure = Some(error.clone()); failures.push(format!("knowledge initialization failed: {error}")); }
+            match self
+                .build_knowledge(knowledge.expect("affected knowledge runtime"), selected)
+                .await
+            {
+                Ok(runtime) => {
+                    state.current = Some(runtime);
+                    state.failure = None;
+                }
+                Err(error) => {
+                    state.failure = Some(error.clone());
+                    failures.push(format!("knowledge initialization failed: {error}"));
+                }
             }
         }
         if published || knowledge_stopped || !stopped_speech.is_empty() {
             self.installation.inventory_changed();
         }
-        if published { Ok((!failures.is_empty()).then(|| failures.join("; "))) }
-        else { Err(failures.join("; ")) }
+        if published {
+            Ok((!failures.is_empty()).then(|| failures.join("; ")))
+        } else {
+            Err(failures.join("; "))
+        }
     }
 
     fn speech_kind_for(service: AiService) -> Option<NativeSpeechKind> {
@@ -1846,41 +2317,94 @@ impl AiHubNativeService {
         }
     }
 
-    fn should_resume_speech(&self, kind: NativeSpeechKind, reference: &InstalledWorkerReference, reviewed_revision: Option<u64>) -> Result<bool, String> {
-        let Some(settings) = &self.settings else { return Ok(true); };
+    fn should_resume_speech(
+        &self,
+        kind: NativeSpeechKind,
+        reference: &InstalledWorkerReference,
+        reviewed_revision: Option<u64>,
+    ) -> Result<bool, String> {
+        let Some(settings) = &self.settings else {
+            return Ok(true);
+        };
         let snapshot = settings.snapshot_all().map_err(|e| e.to_string())?;
-        if Some(snapshot.revision) == reviewed_revision { return Ok(true); }
+        if Some(snapshot.revision) == reviewed_revision {
+            return Ok(true);
+        }
         let speech = &snapshot.values.speech;
         let (service, enabled) = match kind {
-            NativeSpeechKind::Tts => (AiService::Tts, speech.tts.enabled && speech.tts.backend == crate::settings::TtsBackend::Local),
+            NativeSpeechKind::Tts => (
+                AiService::Tts,
+                speech.tts.enabled && speech.tts.backend == crate::settings::TtsBackend::Local,
+            ),
             NativeSpeechKind::Asr => (AiService::Asr, speech.asr.enabled),
         };
-        Ok(enabled && speech.model_for(service).is_some_and(|model| model.model_id == reference.model_id && model.worker_id() == Some(&reference.package_id)))
+        Ok(enabled
+            && speech.model_for(service).is_some_and(|model| {
+                model.model_id == reference.model_id
+                    && model.worker_id() == Some(&reference.package_id)
+            }))
     }
 
-    async fn stop_matching_worker(&self, service: AiService, model: &InstalledWorkerReference, generation: Option<Uuid>) -> Result<(), String> {
-        let changed = || "Active worker generation changed; refresh AI Hub and try again".to_owned();
+    async fn stop_matching_worker(
+        &self,
+        service: AiService,
+        model: &InstalledWorkerReference,
+        generation: Option<Uuid>,
+    ) -> Result<(), String> {
+        let changed =
+            || "Active worker generation changed; refresh AI Hub and try again".to_owned();
         match service {
             AiService::Asr | AiService::Tts => {
-                let kind = if service == AiService::Asr { NativeSpeechKind::Asr } else { NativeSpeechKind::Tts };
-                let session = self.state.lock().await.indexed_speech.get(&kind).filter(|session| session.check(&model.model_id, &model.package_id).is_ok()).cloned();
+                let kind = if service == AiService::Asr {
+                    NativeSpeechKind::Asr
+                } else {
+                    NativeSpeechKind::Tts
+                };
+                let session = self
+                    .state
+                    .lock()
+                    .await
+                    .indexed_speech
+                    .get(&kind)
+                    .filter(|session| session.check(&model.model_id, &model.package_id).is_ok())
+                    .cloned();
                 if let Some(session) = session {
-                    if generation.is_some_and(|expected| session.snapshot(kind).worker.is_none_or(|worker| worker.session_id != expected)) { return Err(changed()); }
+                    if generation.is_some_and(|expected| {
+                        session
+                            .snapshot(kind)
+                            .worker
+                            .is_none_or(|worker| worker.session_id != expected)
+                    }) {
+                        return Err(changed());
+                    }
                     let result = session.stop().await;
                     self.state.lock().await.indexed_speech.remove(&kind);
                     result?;
-                } else if generation.is_some() { return Err(changed()); }
+                } else if generation.is_some() {
+                    return Err(changed());
+                }
             }
             AiService::VoiceConversion => {
                 let mut slot = self.rvc.lock().await;
                 let matches = slot.as_ref().is_some_and(|session| {
                     let active = session.identity();
-                    active.model_id == model.model_id && active.source_key() == Some(&model.package_id)
+                    active.model_id == model.model_id
+                        && active.source_key() == Some(&model.package_id)
                 });
                 if matches {
-                    if generation.is_some_and(|expected| slot.as_mut().is_none_or(|session| session.runtime_status().generation != Some(expected))) { return Err(changed()); }
-                    if let Some(session) = slot.take() { session.stop().await?; }
-                } else if generation.is_some() { return Err(changed()); }
+                    if generation.is_some_and(|expected| {
+                        slot.as_mut().is_none_or(|session| {
+                            session.runtime_status().generation != Some(expected)
+                        })
+                    }) {
+                        return Err(changed());
+                    }
+                    if let Some(session) = slot.take() {
+                        session.stop().await?;
+                    }
+                } else if generation.is_some() {
+                    return Err(changed());
+                }
             }
             _ if generation.is_some() => return Err(changed()),
             _ => {}
@@ -1888,9 +2412,15 @@ impl AiHubNativeService {
         Ok(())
     }
 
-    pub async fn stop_service_worker(&self, service: AiService, model: &InstalledWorkerReference, generation: Uuid) -> Result<(), String> {
+    pub async fn stop_service_worker(
+        &self,
+        service: AiService,
+        model: &InstalledWorkerReference,
+        generation: Uuid,
+    ) -> Result<(), String> {
         let _transition = self.registry.transition_gate(service).await;
-        self.stop_matching_worker(service, model, Some(generation)).await
+        self.stop_matching_worker(service, model, Some(generation))
+            .await
     }
 
     pub async fn remove_worker(
@@ -1899,14 +2429,19 @@ impl AiHubNativeService {
         archive_sha256: &str,
         model_id: Option<&str>,
     ) -> Result<Option<String>, String> {
-        let _transaction = self.worker_transaction.try_lock().map_err(|_| "Worker installation is busy")?;
+        let _transaction = self
+            .worker_transaction
+            .try_lock()
+            .map_err(|_| "Worker installation is busy")?;
         let root = self.worker_package_root();
-        let package = worker_store::active_package(&root, id).map_err(|error| error.to_string())?
+        let package = worker_store::active_package(&root, id)
+            .map_err(|error| error.to_string())?
             .filter(|package| package.archive.sha256 == archive_sha256)
             .ok_or("Installed worker revision changed. Refresh AI Hub and try again.")?;
         let records = InstalledWorkerResource::models_for_package(&root, &package)
             .map_err(|error| error.to_string())?
-            .into_iter().filter(|record| model_id.is_none_or(|model| record.request.model_id == model))
+            .into_iter()
+            .filter(|record| model_id.is_none_or(|model| record.request.model_id == model))
             .collect::<Vec<_>>();
         if model_id.is_some() && records.is_empty() {
             return Err("Model resources are not installed".into());
@@ -1914,7 +2449,12 @@ impl AiHubNativeService {
 
         let _knowledge_transition = self.knowledge_transition.lock().await;
         let mut transitions = Vec::new();
-        for service in [AiService::Tts, AiService::Asr, AiService::VoiceConversion, AiService::Beats] {
+        for service in [
+            AiService::Tts,
+            AiService::Asr,
+            AiService::VoiceConversion,
+            AiService::Beats,
+        ] {
             if records.iter().any(|record| record.service == Some(service)) {
                 transitions.push(self.registry.transition_gate(service).await);
             }
@@ -1922,38 +2462,63 @@ impl AiHubNativeService {
         let mut indexed = self.indexed_worker.lock().await;
         if let Some(settings) = &self.settings {
             let settings = settings.snapshot_all().map_err(|error| error.to_string())?;
-            if records.iter().any(|record| matches!(record.service, Some(AiService::Embedding | AiService::Reranker))
-                && settings.values.native_knowledge.0.as_ref().is_some_and(|selection| {
-                    let is_target = |model: &InstalledWorkerReference| {
-                        model.package_id == id && model.model_id == record.request.model_id
-                    };
-                    is_target(&selection.embedding)
-                        || selection.reranker.as_ref().is_some_and(|reranker| is_target(&reranker.model))
-                }))
-            {
-                return Err("Select another knowledge model before removing this installation.".into());
+            if records.iter().any(|record| {
+                matches!(
+                    record.service,
+                    Some(AiService::Embedding | AiService::Reranker)
+                ) && settings
+                    .values
+                    .native_knowledge
+                    .0
+                    .as_ref()
+                    .is_some_and(|selection| {
+                        let is_target = |model: &InstalledWorkerReference| {
+                            model.package_id == id && model.model_id == record.request.model_id
+                        };
+                        is_target(&selection.embedding)
+                            || selection
+                                .reranker
+                                .as_ref()
+                                .is_some_and(|reranker| is_target(&reranker.model))
+                    })
+            }) {
+                return Err(
+                    "Select another knowledge model before removing this installation.".into(),
+                );
             }
         }
-        if indexed.as_ref().is_some_and(|session| session.belongs_to(id))
+        if indexed
+            .as_ref()
+            .is_some_and(|session| session.belongs_to(id))
             && let Some(session) = indexed.take()
         {
             session.stop().await.map_err(|error| error.to_string())?;
         }
         for record in records {
             if let Some(service) = record.service {
-                self.stop_matching_worker(service, &InstalledWorkerReference {
-                    package_id: id.to_owned(),
-                    model_id: record.request.model_id,
-                }, None).await?;
+                self.stop_matching_worker(
+                    service,
+                    &InstalledWorkerReference {
+                        package_id: id.to_owned(),
+                        model_id: record.request.model_id,
+                    },
+                    None,
+                )
+                .await?;
             }
         }
-        let warning = worker_store::remove(&root, &package, model_id).map_err(|error| error.to_string())?;
+        let warning =
+            worker_store::remove(&root, &package, model_id).map_err(|error| error.to_string())?;
         self.installation.inventory_changed();
         Ok(warning)
     }
 
     fn check_recipe_cancel(cancel: &CancellationToken) -> Result<(), String> {
-        if cancel.is_cancelled() { Err("Installation cancelled".into()) } else { Ok(()) }
+        if cancel.is_cancelled() {
+            Err("Installation cancelled".into())
+        } else {
+            Ok(())
+        }
     }
 
     async fn wait_recipe_download(
@@ -1989,45 +2554,85 @@ impl AiHubNativeService {
     }
 
     pub async fn discover_recipe_rvc(
-        self: &Arc<Self>, selection: WorkerRecipeSelection, revision: &str, cancel: &CancellationToken,
+        self: &Arc<Self>,
+        selection: WorkerRecipeSelection,
+        revision: &str,
+        cancel: &CancellationToken,
     ) -> Result<WorkerRecipePlan, String> {
-        let _transaction = self.worker_transaction.try_lock().map_err(|_| "Worker installation is busy")?;
+        let _transaction = self
+            .worker_transaction
+            .try_lock()
+            .map_err(|_| "Worker installation is busy")?;
         Self::check_recipe_cancel(cancel)?;
         let plan = self.preview_worker_recipe(selection).await?;
         Self::check_recipe_cancel(cancel)?;
-        if plan.revision()? != revision { return Err("Installation plan changed; review it again".into()); }
+        if plan.revision()? != revision {
+            return Err("Installation plan changed; review it again".into());
+        }
         let package = plan.pending_rvc.ok_or("RVC discovery is not required")?;
-        self.run_worker_package_transfer(package, None, true, cancel).await?;
+        self.run_worker_package_transfer(package, None, true, cancel)
+            .await?;
         self.preview_worker_recipe(plan.selection).await
     }
 
     pub async fn install_worker_recipe(
-        self: &Arc<Self>, package_id: &str, archive_sha256: &str, backend: Option<NativeBackend>,
+        self: &Arc<Self>,
+        package_id: &str,
+        archive_sha256: &str,
+        backend: Option<NativeBackend>,
     ) -> Result<bool, String> {
-        self.install_worker_package(package_id, archive_sha256, backend).await
+        self.install_worker_package(package_id, archive_sha256, backend)
+            .await
     }
 
     pub async fn install_worker_package(
-        self: &Arc<Self>, package_id: &str, archive_sha256: &str, backend: Option<NativeBackend>,
+        self: &Arc<Self>,
+        package_id: &str,
+        archive_sha256: &str,
+        backend: Option<NativeBackend>,
     ) -> Result<bool, String> {
-        self.install_worker_package_cancellable(package_id, archive_sha256, backend, &CancellationToken::new()).await
+        self.install_worker_package_cancellable(
+            package_id,
+            archive_sha256,
+            backend,
+            &CancellationToken::new(),
+        )
+        .await
     }
 
     pub async fn install_worker_package_cancellable(
-        self: &Arc<Self>, package_id: &str, archive_sha256: &str, backend: Option<NativeBackend>, cancel: &CancellationToken,
+        self: &Arc<Self>,
+        package_id: &str,
+        archive_sha256: &str,
+        backend: Option<NativeBackend>,
+        cancel: &CancellationToken,
     ) -> Result<bool, String> {
-        let _transaction = self.worker_transaction.try_lock().map_err(|_| "Worker installation is busy")?;
+        let _transaction = self
+            .worker_transaction
+            .try_lock()
+            .map_err(|_| "Worker installation is busy")?;
         Self::check_recipe_cancel(cancel)?;
-        let package = self.resolve_worker_package(package_id, archive_sha256).await?;
+        let package = self
+            .resolve_worker_package(package_id, archive_sha256)
+            .await?;
         let id = package.package_id.clone();
-        let result = self.run_worker_package_transfer(package, backend, false, cancel).await;
-        if result.is_err() { worker_store::finish(&self.worker_package_root(), &id).map_err(|e| e.to_string())?; }
-        else { worker_store::prune_empty_stage(&self.worker_package_root(), &id); }
+        let result = self
+            .run_worker_package_transfer(package, backend, false, cancel)
+            .await;
+        if result.is_err() {
+            worker_store::finish(&self.worker_package_root(), &id).map_err(|e| e.to_string())?;
+        } else {
+            worker_store::prune_empty_stage(&self.worker_package_root(), &id);
+        }
         result
     }
 
     async fn run_worker_package_transfer(
-        self: &Arc<Self>, package: WorkerPackage, backend: Option<NativeBackend>, discovery: bool, cancel: &CancellationToken,
+        self: &Arc<Self>,
+        package: WorkerPackage,
+        backend: Option<NativeBackend>,
+        discovery: bool,
+        cancel: &CancellationToken,
     ) -> Result<bool, String> {
         Self::check_recipe_cancel(cancel)?;
         let root = self.worker_package_root();
@@ -2039,29 +2644,58 @@ impl AiHubNativeService {
             if self.stop.is_cancelled() || state.download.is_some() {
                 return Err("Native download is busy or the application is shutting down".into());
             }
-            let permit = self.installation.begin(InstallationTarget {
-                kind: InstallComponentKind::Package, service: None,
-                module_id: package.package_id.replace('.', "_"), revision: package.archive.sha256.clone(),
-                component: if discovery { "worker-discovery" } else { "native-worker" }.into(),
-            }).map_err(|e| e.to_string())?;
-            let (events, receiver) = mpsc::unbounded_channel();
-            let control = NativeDownloadControl { id: permit.operation(), cancellation: permit.cancellation().clone(), events };
-            let source = self.sources.workers.clone();
-            let operation = NativeDownloadOperation::spawn(control, move |cancel, progress| async move {
-                let reused_package = if discovery {
-                    native_worker_package::cache_archive(&source, &root, &package, &cancel, &progress).await?
-                } else {
-                    native_worker_package::install(&source, &root, &package, backend, &cancel, &progress).await?
-                };
-                Ok(super::native_package_install::NativePackageInstallResult {
-                    model_id: package.package_id, manifest_sha256: super::native_registry::parse_sha256(&package.archive.sha256)?,
-                    reused_package, new_runtime_files: 0,
+            let permit = self
+                .installation
+                .begin(InstallationTarget {
+                    kind: InstallComponentKind::Package,
+                    service: None,
+                    module_id: package.package_id.replace('.', "_"),
+                    revision: package.archive.sha256.clone(),
+                    component: if discovery {
+                        "worker-discovery"
+                    } else {
+                        "native-worker"
+                    }
+                    .into(),
                 })
-            });
+                .map_err(|e| e.to_string())?;
+            let (events, receiver) = mpsc::unbounded_channel();
+            let control = NativeDownloadControl {
+                id: permit.operation(),
+                cancellation: permit.cancellation().clone(),
+                events,
+            };
+            let source = self.sources.workers.clone();
+            let operation =
+                NativeDownloadOperation::spawn(control, move |cancel, progress| async move {
+                    let reused_package = if discovery {
+                        native_worker_package::cache_archive(
+                            &source, &root, &package, &cancel, &progress,
+                        )
+                        .await?
+                    } else {
+                        native_worker_package::install(
+                            &source, &root, &package, backend, &cancel, &progress,
+                        )
+                        .await?
+                    };
+                    Ok(super::native_package_install::NativePackageInstallResult {
+                        model_id: package.package_id,
+                        manifest_sha256: super::native_registry::parse_sha256(
+                            &package.archive.sha256,
+                        )?,
+                        reused_package,
+                        new_runtime_files: 0,
+                    })
+                });
             self.track_download(&mut state, permit, operation, receiver)
         };
         self.wait_recipe_download(id, updates, cancel).await?;
-        Ok(self.download_operation(id).await.and_then(|status| status.reused).unwrap_or(false))
+        Ok(self
+            .download_operation(id)
+            .await
+            .and_then(|status| status.reused)
+            .unwrap_or(false))
     }
 
     pub fn new(root: PathBuf) -> Arc<Self> {
@@ -2129,7 +2763,9 @@ impl AiHubNativeService {
             registry,
             installation,
             download_status,
-            vendor: Arc::new(VendorReleaseCatalog::new(sources.workers.repository.clone())),
+            vendor: Arc::new(VendorReleaseCatalog::new(
+                sources.workers.repository.clone(),
+            )),
             worker_index: std::sync::RwLock::new(worker_index),
             settings,
             sources,
@@ -2448,29 +3084,64 @@ impl AiHubNativeService {
                 NativeSpeechKind::Asr => AiService::Asr,
             };
             let _transition = self.registry.transition_gate(service_id).await;
-            return self.activate_indexed_speech(service, model_id, revision).await;
+            return self
+                .activate_indexed_speech(service, model_id, revision)
+                .await;
         }
         let digest = super::native_registry::parse_sha256(revision).map_err(|e| e.to_string())?;
-        self.activate_for_service_pinned(service, model_id, Some(digest)).await
+        self.activate_for_service_pinned(service, model_id, Some(digest))
+            .await
     }
 
     /// Caller holds the corresponding service transition gate.
-    async fn activate_indexed_speech(&self, service: NativeSpeechKind, model_id: &str, package_id: &str) -> Result<NativeModelSnapshot, String> {
-        if self.stop.is_cancelled() { return Err("Application is shutting down".into()); }
-        let service_id = match service { NativeSpeechKind::Tts => AiService::Tts, NativeSpeechKind::Asr => AiService::Asr };
-        let prepared = self.prepare_indexed_speech(service, model_id, package_id).await?.ok_or("Selected publisher worker is missing")?;
+    async fn activate_indexed_speech(
+        &self,
+        service: NativeSpeechKind,
+        model_id: &str,
+        package_id: &str,
+    ) -> Result<NativeModelSnapshot, String> {
+        if self.stop.is_cancelled() {
+            return Err("Application is shutting down".into());
+        }
+        let service_id = match service {
+            NativeSpeechKind::Tts => AiService::Tts,
+            NativeSpeechKind::Asr => AiService::Asr,
+        };
+        let prepared = self
+            .prepare_indexed_speech(service, model_id, package_id)
+            .await?
+            .ok_or("Selected publisher worker is missing")?;
         let digest = prepared.model.content_digest().map_err(|e| e.to_string())?;
-        let claim = self.registry.claim(ServiceModel {
-            service: service_id,
-            model: crate::settings::SpeechModelReference::rust(model_id, package_id),
-        }).map_err(|error| error.to_string())?;
+        let claim = self
+            .registry
+            .claim(ServiceModel {
+                service: service_id,
+                model: crate::settings::SpeechModelReference::rust(model_id, package_id),
+            })
+            .map_err(|error| error.to_string())?;
         let (worker, snapshot) = tokio::time::timeout(
             INDEXED_WORKER_START_DEADLINE,
-            self.launch_prepared_worker(prepared.model, &prepared.request, prepared.execution.backend, prepared.execution.gpu_luid.as_deref(), None),
-        ).await.map_err(|_| "Indexed speech worker setup exceeded its deadline")??;
-        let choice = NativeRevisionChoice { model_id: model_id.into(), manifest_sha256: digest, backend: prepared.execution.backend };
+            self.launch_prepared_worker(
+                prepared.model,
+                &prepared.request,
+                prepared.execution.backend,
+                prepared.execution.gpu_luid.as_deref(),
+                None,
+            ),
+        )
+        .await
+        .map_err(|_| "Indexed speech worker setup exceeded its deadline")??;
+        let choice = NativeRevisionChoice {
+            model_id: model_id.into(),
+            manifest_sha256: digest,
+            backend: prepared.execution.backend,
+        };
         let active = IndexedSpeechSession::new(worker, choice, prepared.request.package_id, claim);
-        self.state.lock().await.indexed_speech.insert(service, Arc::new(active));
+        self.state
+            .lock()
+            .await
+            .indexed_speech
+            .insert(service, Arc::new(active));
         Ok(snapshot)
     }
 
@@ -2484,8 +3155,7 @@ impl AiHubNativeService {
             AiService::Asr => NativeSpeechKind::Asr,
             _ => return Err("Not a speech service".into()),
         };
-        let revision = model.source_key()
-            .ok_or("Exact model revision required")?;
+        let revision = model.source_key().ok_or("Exact model revision required")?;
         if model.implementation != WorkerImplementation::Rust {
             return Err("Expected a Rust speech model".into());
         }
@@ -2503,8 +3173,7 @@ impl AiHubNativeService {
             AiService::Asr => NativeSpeechKind::Asr,
             _ => return Err("Not a speech service".into()),
         };
-        let revision = model.source_key()
-            .ok_or("Exact model revision required")?;
+        let revision = model.source_key().ok_or("Exact model revision required")?;
         let Some(record) = self.indexed_speech_record(kind, &model.model_id, revision)? else {
             self.validate_speech_selection(service, model).await?;
             return Ok(None);
@@ -2530,8 +3199,7 @@ impl AiHubNativeService {
         if model.implementation != WorkerImplementation::Rust {
             return Err("RVC requires an installed publisher TTS resource".into());
         }
-        let revision = model.source_key()
-            .ok_or("Exact model revision required")?;
+        let revision = model.source_key().ok_or("Exact model revision required")?;
         let record =
             InstalledWorkerResource::read(&self.worker_package_root(), revision, &model.model_id)
                 .map_err(|error| error.to_string())?
@@ -2584,9 +3252,13 @@ impl AiHubNativeService {
         model_id: &str,
         revision: &str,
     ) -> Result<Option<InstalledWorkerResource>, String> {
-        if is_manifest_key(revision) { return Ok(None); }
+        if is_manifest_key(revision) {
+            return Ok(None);
+        }
         let root = self.worker_package_root();
-        let record = InstalledWorkerResource::read(&root, revision, model_id).map_err(|error| error.to_string())?.ok_or("Selected worker resource is not installed")?;
+        let record = InstalledWorkerResource::read(&root, revision, model_id)
+            .map_err(|error| error.to_string())?
+            .ok_or("Selected worker resource is not installed")?;
         if record.speech_kind() != Some(service) || record.request.model_id != model_id {
             return Err("Installed worker resource does not match the speech selection".into());
         }
@@ -2620,7 +3292,9 @@ impl AiHubNativeService {
         if !plan.package_verified {
             return Err("Installed worker package failed verification".into());
         }
-        let model = self.check_resource(&metadata, record, WeightCheck::Presence).await?;
+        let model = self
+            .check_resource(&metadata, record, WeightCheck::Presence)
+            .await?;
         Ok((plan, model))
     }
 
@@ -2699,7 +3373,10 @@ impl AiHubNativeService {
         observed: &CatalogObservation,
         requested: Option<&InstalledWorkerReference>,
     ) -> Result<(InstalledWorkerReference, Option<WorkerExecutionPreference>), String> {
-        let previous = observed.settings.as_ref().and_then(|values| values.speech.rvc_model.as_ref());
+        let previous = observed
+            .settings
+            .as_ref()
+            .and_then(|values| values.speech.rvc_model.as_ref());
         let mut candidates = Vec::new();
         for plan in self.rvc_plans(observed).await? {
             for receipt in &plan.service_installations {
@@ -2738,9 +3415,10 @@ impl AiHubNativeService {
                 reference.package_id.clone(),
             )
         });
-        candidates.into_iter().next().ok_or_else(||
-            "Install RVC v2 with HuBERT and RMVPE in AI Hub and configure an available backend".into()
-        )
+        candidates.into_iter().next().ok_or_else(|| {
+            "Install RVC v2 with HuBERT and RMVPE in AI Hub and configure an available backend"
+                .into()
+        })
     }
 
     pub(crate) async fn prepare_tts_dependencies(
@@ -2752,8 +3430,7 @@ impl AiHubNativeService {
             .as_ref()
             .and_then(|settings| settings.snapshot_all().ok())
             .is_some_and(|snapshot| snapshot.values.speech.rvc_enabled_for(model));
-        let revision = model.source_key()
-            .ok_or("Exact model revision required")?;
+        let revision = model.source_key().ok_or("Exact model revision required")?;
         if self
             .indexed_speech_record(NativeSpeechKind::Tts, &model.model_id, revision)?
             .is_none()
@@ -2834,9 +3511,10 @@ impl AiHubNativeService {
         if source != context.source
             || voice_set != context.voice_set
             || rvc != context.model
-            || !self.registry.active(AiService::Tts).is_ok_and(|active| {
-                active.is_some_and(|active| active.model == source)
-            })
+            || !self
+                .registry
+                .active(AiService::Tts)
+                .is_ok_and(|active| active.is_some_and(|active| active.model == source))
         {
             return Err("Speech selection changed before voice conversion".into());
         }
@@ -2861,9 +3539,10 @@ impl AiHubNativeService {
         let desired = self.current_rvc_settings();
         let keep = slot.as_mut().is_some_and(|session| {
             desired.as_ref().is_ok_and(|(source, _, rvc, execution)| {
-                self.registry.active(AiService::Tts).is_ok_and(|active| {
-                    active.is_some_and(|active| active.model == *source)
-                }) && session.matches(rvc, *execution)
+                self.registry
+                    .active(AiService::Tts)
+                    .is_ok_and(|active| active.is_some_and(|active| active.model == *source))
+                    && session.matches(rvc, *execution)
                     && session.poll_ready()
             })
         });
@@ -3024,13 +3703,27 @@ impl AiHubNativeService {
         &self,
         reference: &InstalledWorkerReference,
         service: AiService,
-    ) -> Result<(ServiceModel, NativeBackend, String, Arc<IndexedSemanticWorker>), EmbeddingError> {
+    ) -> Result<
+        (
+            ServiceModel,
+            NativeBackend,
+            String,
+            Arc<IndexedSemanticWorker>,
+        ),
+        EmbeddingError,
+    > {
         let prepared = self
             .prepare_semantic(reference, service)
             .await
             .map_err(EmbeddingError::Configuration)?;
         let backend = prepared.execution.backend;
-        let content = prepared.model.content_digest().map_err(|e| EmbeddingError::Configuration(e.to_string()))?.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let content = prepared
+            .model
+            .content_digest()
+            .map_err(|e| EmbeddingError::Configuration(e.to_string()))?
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
         let model = ServiceModel {
             service,
             model: AiModelIdentity {
@@ -3063,14 +3756,24 @@ impl AiHubNativeService {
             model.clone(),
             backend,
             content,
-            Arc::new(IndexedSemanticWorker::new(worker, model, claim, self.auxiliary_changed.clone())),
+            Arc::new(IndexedSemanticWorker::new(
+                worker,
+                model,
+                claim,
+                self.auxiliary_changed.clone(),
+            )),
         ))
     }
 
     async fn stop_semantic_workers(&self) -> Result<(), String> {
         let _embedding = self.registry.transition_gate(AiService::Embedding).await;
         let _reranker = self.registry.transition_gate(AiService::Reranker).await;
-        let workers = std::mem::take(&mut *self.indexed_semantic.write().expect("semantic owner map poisoned"));
+        let workers = std::mem::take(
+            &mut *self
+                .indexed_semantic
+                .write()
+                .expect("semantic owner map poisoned"),
+        );
         self.auxiliary_changed.send_replace(());
         let mut failure = None;
         for (service, worker) in workers {
@@ -3091,8 +3794,10 @@ impl AiHubNativeService {
             self.start_semantic(&selection.embedding, AiService::Embedding),
             async {
                 match selection.reranker {
-                    Some(selected) => self.start_semantic(&selected.model, AiService::Reranker)
-                        .await.map(|worker| Some((selected, worker))),
+                    Some(selected) => self
+                        .start_semantic(&selected.model, AiService::Reranker)
+                        .await
+                        .map(|worker| Some((selected, worker))),
                     None => Ok(None),
                 }
             },
@@ -3137,7 +3842,10 @@ impl AiHubNativeService {
         }
         .await;
         if result.is_ok() {
-            self.indexed_semantic.write().expect("semantic owner map poisoned").extend(workers);
+            self.indexed_semantic
+                .write()
+                .expect("semantic owner map poisoned")
+                .extend(workers);
             self.auxiliary_changed.send_replace(());
         } else {
             for (service, worker) in workers {
@@ -3377,7 +4085,9 @@ impl AiHubNativeService {
                 .map_err(|error| error.to_string())?;
             if expected.is_some_and(|(model_id, key)| {
                 let actual = session.choice();
-                actual.model_id != model_id || super::native_registry::parse_sha256(key).ok() != Some(actual.manifest_sha256)
+                actual.model_id != model_id
+                    || super::native_registry::parse_sha256(key).ok()
+                        != Some(actual.manifest_sha256)
             }) {
                 return Err("Активная ревизия сервиса изменилась до остановки".into());
             }
@@ -3438,10 +4148,8 @@ impl AiHubNativeService {
                 .voice_set
                 .ok_or("Select a VoiceSet for local speech")?
                 .clone();
-            let source_model = crate::settings::SpeechModelReference::rust(
-                request.model_id,
-                request.source_key,
-            );
+            let source_model =
+                crate::settings::SpeechModelReference::rust(request.model_id, request.source_key);
             let selected_set = selection.clone();
             indexed.check(request.model_id, request.source_key)?;
             let root = self.root.join("AIData/VoiceSets");
@@ -3522,54 +4230,111 @@ impl AiHubNativeService {
             .map_err(|error| error.to_string())
     }
 
-    pub async fn asr_capabilities(&self, model: &crate::settings::SpeechModelReference) -> Result<super::speech::AsrCapabilities, String> {
+    pub async fn asr_capabilities(
+        &self,
+        model: &crate::settings::SpeechModelReference,
+    ) -> Result<super::speech::AsrCapabilities, String> {
         let revision = model.source_key().ok_or("Exact ASR revision required")?;
-        let indexed = self.state.lock().await.indexed_speech.get(&NativeSpeechKind::Asr).cloned();
+        let indexed = self
+            .state
+            .lock()
+            .await
+            .indexed_speech
+            .get(&NativeSpeechKind::Asr)
+            .cloned();
         if let Some(session) = indexed {
             session.check(&model.model_id, revision)?;
-            if session.snapshot(NativeSpeechKind::Asr).worker.is_none_or(|worker| worker.phase != super::native_model::NativePhase::Ready) {
+            if session
+                .snapshot(NativeSpeechKind::Asr)
+                .worker
+                .is_none_or(|worker| worker.phase != super::native_model::NativePhase::Ready)
+            {
                 return Err("ASR worker is not ready".into());
             }
-            return session.asr_capabilities().ok_or_else(|| "Active model does not expose ASR capabilities".into());
+            return session
+                .asr_capabilities()
+                .ok_or_else(|| "Active model does not expose ASR capabilities".into());
         }
         Ok(Default::default())
     }
 
     pub(crate) async fn recover_indexed_asr(
-        &self, model: &crate::settings::SpeechModelReference,
+        &self,
+        model: &crate::settings::SpeechModelReference,
     ) -> Result<(), String> {
         let _transition = self.registry.transition_gate(AiService::Asr).await;
-        let revision = model.source_key().ok_or("Exact ASR revision required for recovery")?;
-        let session = self.state.lock().await.indexed_speech.get(&NativeSpeechKind::Asr)
-            .cloned().ok_or("There is no indexed ASR session to recover")?;
+        let revision = model
+            .source_key()
+            .ok_or("Exact ASR revision required for recovery")?;
+        let session = self
+            .state
+            .lock()
+            .await
+            .indexed_speech
+            .get(&NativeSpeechKind::Asr)
+            .cloned()
+            .ok_or("There is no indexed ASR session to recover")?;
         session.check(&model.model_id, revision)?;
         let mut attempt = session.begin_asr_recovery();
         let result = async {
-            let prepared = self.prepare_indexed_speech(NativeSpeechKind::Asr, &model.model_id, revision)
-                .await?.ok_or("Selected ASR worker is unavailable for recovery")?;
-            let (worker, _) = self.launch_prepared_worker(
-                prepared.model, &prepared.request, prepared.execution.backend,
-                prepared.execution.gpu_luid.as_deref(), None,
-            ).await?;
+            let prepared = self
+                .prepare_indexed_speech(NativeSpeechKind::Asr, &model.model_id, revision)
+                .await?
+                .ok_or("Selected ASR worker is unavailable for recovery")?;
+            let (worker, _) = self
+                .launch_prepared_worker(
+                    prepared.model,
+                    &prepared.request,
+                    prepared.execution.backend,
+                    prepared.execution.gpu_luid.as_deref(),
+                    None,
+                )
+                .await?;
             let generation = worker.snapshot().session_id;
             session.replace_asr_worker(worker).await?;
             Ok::<_, String>(generation)
-        }.await;
+        }
+        .await;
         match result {
-            Ok(generation) => { attempt.recovered_with(generation); Ok(()) }
-            Err(error) => { attempt.failed(); Err(error) }
+            Ok(generation) => {
+                attempt.recovered_with(generation);
+                Ok(())
+            }
+            Err(error) => {
+                attempt.failed();
+                Err(error)
+            }
         }
     }
 
     pub(crate) async fn transcribe_speech_stream(
-        &self, permit: &ServiceInferencePermit<'_>, model: &crate::settings::SpeechModelReference,
-        input: mpsc::Receiver<super::speech::AsrStreamInput>, partial: &watch::Sender<String>, stop: &CancellationToken,
+        &self,
+        permit: &ServiceInferencePermit<'_>,
+        model: &crate::settings::SpeechModelReference,
+        input: mpsc::Receiver<super::speech::AsrStreamInput>,
+        partial: &watch::Sender<String>,
+        stop: &CancellationToken,
     ) -> Result<super::speech::Transcript, crate::audio::session::SpeechSessionError> {
         use crate::audio::session::SpeechSessionError as Error;
-        if !permit.authorizes(self.registry.as_ref(), AiService::Asr) { return Err(Error::Asr("Inference permit does not belong to ASR owner".into())); }
-        let revision = model.source_key().ok_or_else(|| Error::Asr("Exact ASR revision required".into()))?;
-        let session = self.state.lock().await.indexed_speech.get(&NativeSpeechKind::Asr).cloned().ok_or_else(|| Error::Asr("No active indexed ASR session".into()))?;
-        session.transcribe_stream(&model.model_id, revision, input, partial, stop).await
+        if !permit.authorizes(self.registry.as_ref(), AiService::Asr) {
+            return Err(Error::Asr(
+                "Inference permit does not belong to ASR owner".into(),
+            ));
+        }
+        let revision = model
+            .source_key()
+            .ok_or_else(|| Error::Asr("Exact ASR revision required".into()))?;
+        let session = self
+            .state
+            .lock()
+            .await
+            .indexed_speech
+            .get(&NativeSpeechKind::Asr)
+            .cloned()
+            .ok_or_else(|| Error::Asr("No active indexed ASR session".into()))?;
+        session
+            .transcribe_stream(&model.model_id, revision, input, partial, stop)
+            .await
     }
 
     pub(crate) async fn transcribe_speech(
@@ -3595,7 +4360,9 @@ impl AiHubNativeService {
                 .transcribe(model_id, manifest_sha256, wav, language)
                 .await;
         }
-        if !is_manifest_key(manifest_sha256) { return Err("Selected publisher ASR worker is not running".into()); }
+        if !is_manifest_key(manifest_sha256) {
+            return Err("Selected publisher ASR worker is not running".into());
+        }
         let session = {
             let state = self.state.lock().await;
             if self.stop.is_cancelled() {
@@ -3862,7 +4629,11 @@ impl AiHubNativeService {
 
     async fn cancel_download_if(&self, id: Option<Uuid>) -> bool {
         let state = self.state.lock().await;
-        if let Some(operation) = state.download.as_ref().filter(|operation| id.is_none_or(|id| operation.id() == id)) {
+        if let Some(operation) = state
+            .download
+            .as_ref()
+            .filter(|operation| id.is_none_or(|id| operation.id() == id))
+        {
             let admitted = self.download_status.send_if_modified(|status| {
                 if status.cancellation_target() != Some(operation.id()) {
                     return false;
@@ -3996,10 +4767,39 @@ mod tests {
         let owner = AiHubNativeService::new(root.clone());
         let cancel = CancellationToken::new();
         cancel.cancel();
-        let selection = WorkerRecipeSelection { package_id: "silero-tts".into(), archive_sha256: "a".repeat(64), model_ids: vec!["v5_ru".into()], include_rvc: true, replace_archive: None };
-        assert_eq!(owner.install_worker_package_cancellable(&selection.package_id, &selection.archive_sha256, None, &cancel).await.unwrap_err(), "Installation cancelled");
-        assert_eq!(owner.discover_recipe_rvc(selection.clone(), "stale", &cancel).await.unwrap_err(), "Installation cancelled");
-        assert_eq!(owner.install_reviewed_worker_recipe(selection, "stale", false, &cancel, None).await.unwrap_err(), "Installation cancelled");
+        let selection = WorkerRecipeSelection {
+            package_id: "silero-tts".into(),
+            archive_sha256: "a".repeat(64),
+            model_ids: vec!["v5_ru".into()],
+            include_rvc: true,
+            replace_archive: None,
+        };
+        assert_eq!(
+            owner
+                .install_worker_package_cancellable(
+                    &selection.package_id,
+                    &selection.archive_sha256,
+                    None,
+                    &cancel
+                )
+                .await
+                .unwrap_err(),
+            "Installation cancelled"
+        );
+        assert_eq!(
+            owner
+                .discover_recipe_rvc(selection.clone(), "stale", &cancel)
+                .await
+                .unwrap_err(),
+            "Installation cancelled"
+        );
+        assert_eq!(
+            owner
+                .install_reviewed_worker_recipe(selection, "stale", false, &cancel, None)
+                .await
+                .unwrap_err(),
+            "Installation cancelled"
+        );
         assert!(!root.exists());
         assert!(owner.download_snapshot().operation_id.is_none());
     }
@@ -4010,13 +4810,25 @@ mod tests {
         let root = std::env::temp_dir().join(format!("recipe-review-{}", Uuid::new_v4()));
         let owner = AiHubNativeService::new(root.clone());
         let packages = native_worker_package::bundled_index().unwrap();
-        let package = packages.iter().find(|p| p.package_id == "silero-tts").unwrap();
-        let selection = WorkerRecipeSelection { package_id: package.package_id.clone(), archive_sha256: package.archive.sha256.clone(), model_ids: vec!["v3_en".into(), "v5_ru".into()], include_rvc: true, replace_archive: None };
+        let package = packages
+            .iter()
+            .find(|p| p.package_id == "silero-tts")
+            .unwrap();
+        let selection = WorkerRecipeSelection {
+            package_id: package.package_id.clone(),
+            archive_sha256: package.archive.sha256.clone(),
+            model_ids: vec!["v3_en".into(), "v5_ru".into()],
+            include_rvc: true,
+            replace_archive: None,
+        };
         assert!(owner.preview_worker_recipe(selection).await.is_err());
         let catalog = owner.indexed_catalog().await.unwrap();
         assert!(catalog.packages.is_empty());
         assert_eq!(catalog.discovered.len(), packages.len());
-        assert!(!root.exists(), "review must not create installation directories");
+        assert!(
+            !root.exists(),
+            "review must not create installation directories"
+        );
     }
 
     use super::*;
@@ -4075,7 +4887,11 @@ mod tests {
         let root = std::env::temp_dir().join(format!("native-observe-{}", Uuid::new_v4()));
         let owner = AiHubNativeService::new(root.clone());
         let snapshot = owner.auxiliary_runtime_snapshot();
-        for service in [AiService::Embedding, AiService::Reranker, AiService::VoiceConversion] {
+        for service in [
+            AiService::Embedding,
+            AiService::Reranker,
+            AiService::VoiceConversion,
+        ] {
             assert_eq!(snapshot.services[&service].phase, RuntimePhase::Stopped);
         }
         assert!(!snapshot.services.contains_key(&AiService::Beats));
@@ -4084,7 +4900,8 @@ mod tests {
         let state = owner.state.lock().await;
         assert_eq!(owner.auxiliary_runtime_snapshot(), snapshot);
         drop(state);
-        drop(rvc); drop(transition);
+        drop(rvc);
+        drop(transition);
         owner.shutdown().await;
         assert!(owner.auxiliary_runtime_snapshot().services.is_empty());
         assert!(!root.exists());
@@ -4105,35 +4922,56 @@ mod tests {
 
     #[tokio::test]
     async fn download_cancel_targets_exact_operation_and_late_progress_cannot_rearm_it() {
-        async fn start(owner: &Arc<AiHubNativeService>) -> (Uuid, tokio::sync::oneshot::Sender<()>) {
+        async fn start(
+            owner: &Arc<AiHubNativeService>,
+        ) -> (Uuid, tokio::sync::oneshot::Sender<()>) {
             let mut state = owner.state.lock().await;
             assert!(state.download.is_none());
-            let permit = owner.installation.begin(InstallationTarget {
-                kind: InstallComponentKind::Bundle,
-                service: None,
-                module_id: "fixture".into(),
-                revision: "ab".repeat(32),
-                component: "package".into(),
-            }).unwrap();
+            let permit = owner
+                .installation
+                .begin(InstallationTarget {
+                    kind: InstallComponentKind::Bundle,
+                    service: None,
+                    module_id: "fixture".into(),
+                    revision: "ab".repeat(32),
+                    component: "package".into(),
+                })
+                .unwrap();
             let (events, receiver) = mpsc::unbounded_channel();
             let (release, hold) = tokio::sync::oneshot::channel();
-            let operation = NativeDownloadOperation::spawn(NativeDownloadControl {
-                id: permit.operation(), cancellation: permit.cancellation().clone(), events,
-            }, |cancel, progress| async move {
-                cancel.cancelled().await;
-                progress.send(super::super::native_https::NativeTransferProgress {
-                    phase: NativeTransferPhase::Downloading,
-                    transferred_bytes: 7,
-                    planned_bytes: Some(20),
-                }).unwrap();
-                let _ = hold.await;
-                Err(NativeHttpsError::Canceled)
-            });
-            (owner.track_download(&mut state, permit, operation, receiver), release)
+            let operation = NativeDownloadOperation::spawn(
+                NativeDownloadControl {
+                    id: permit.operation(),
+                    cancellation: permit.cancellation().clone(),
+                    events,
+                },
+                |cancel, progress| async move {
+                    cancel.cancelled().await;
+                    progress
+                        .send(super::super::native_https::NativeTransferProgress {
+                            phase: NativeTransferPhase::Downloading,
+                            transferred_bytes: 7,
+                            planned_bytes: Some(20),
+                        })
+                        .unwrap();
+                    let _ = hold.await;
+                    Err(NativeHttpsError::Canceled)
+                },
+            );
+            (
+                owner.track_download(&mut state, permit, operation, receiver),
+                release,
+            )
         }
-        async fn wait(owner: &AiHubNativeService, predicate: impl Fn(&NativeDownloadStatus) -> bool) {
+        async fn wait(
+            owner: &AiHubNativeService,
+            predicate: impl Fn(&NativeDownloadStatus) -> bool,
+        ) {
             let mut updates = owner.observe_download();
-            tokio::time::timeout(Duration::from_secs(5), updates.wait_for(predicate)).await.unwrap().unwrap();
+            tokio::time::timeout(Duration::from_secs(5), updates.wait_for(predicate))
+                .await
+                .unwrap()
+                .unwrap();
         }
         let root = std::env::temp_dir().join(format!("native-cancel-scope-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
@@ -4157,10 +4995,16 @@ mod tests {
         let before = owner.download_snapshot();
         assert!(!owner.cancel_download_at(first).await);
         assert_eq!(owner.download_snapshot().revision, before.revision);
-        assert_eq!(owner.download_snapshot().cancellation_target(), Some(second));
+        assert_eq!(
+            owner.download_snapshot().cancellation_target(),
+            Some(second)
+        );
         assert!(owner.cancel_download_at(second).await);
         release.send(()).unwrap();
-        wait(&owner, |s| s.operation_id == Some(second) && s.succeeded == Some(false)).await;
+        wait(&owner, |s| {
+            s.operation_id == Some(second) && s.succeeded == Some(false)
+        })
+        .await;
         assert!(!owner.cancel_download_at(second).await);
         owner.shutdown().await;
         std::fs::remove_dir_all(root).unwrap();

@@ -18,9 +18,12 @@ impl<T: Send + 'static> FileWork<T> {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
                 .unwrap_or_else(|_| Err("Filesystem task panicked".into()));
             if send.send(outcome).is_ok() {
-                if let Some(handle) = wake { handle.wake(); }
+                if let Some(handle) = wake {
+                    handle.wake();
+                }
             }
-        }).map_err(|e| e.to_string())?;
+        })
+        .map_err(|e| e.to_string())?;
         Ok(Self { result })
     }
 
@@ -28,7 +31,9 @@ impl<T: Send + 'static> FileWork<T> {
         match self.result.try_recv() {
             Ok(outcome) => Some(outcome),
             Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => Some(Err("Filesystem task ended without a result".into())),
+            Err(TryRecvError::Disconnected) => {
+                Some(Err("Filesystem task ended without a result".into()))
+            }
         }
     }
 }

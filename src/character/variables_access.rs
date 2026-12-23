@@ -82,7 +82,8 @@ pub(crate) fn edit_variables_snapshot(
         }
     }
     if !merged.is_empty() {
-        crate::timeline::character_projection::validate_character_variables(&merged).map_err(TimelineError::Invalid)?;
+        crate::timeline::character_projection::validate_character_variables(&merged)
+            .map_err(TimelineError::Invalid)?;
     }
     if !added.is_empty() {
         timeline.append_character_variable_changes(

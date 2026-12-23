@@ -12,17 +12,33 @@ fn operation_kind_ticket_and_live_progress_are_independent() {
     let mut ui = BeatCacheUi::default();
     let refresh = Uuid::new_v4();
     let index = Uuid::new_v4();
-    let first = BatchSummary { scanned: 1, ..Default::default() };
-    let second = BatchSummary { scanned: 2, generated: 1, ..Default::default() };
+    let first = BatchSummary {
+        scanned: 1,
+        ..Default::default()
+    };
+    let second = BatchSummary {
+        scanned: 2,
+        generated: 1,
+        ..Default::default()
+    };
     assert!(ui.begin(refresh, false));
     assert!(!ui.begin(index, true));
-    assert_eq!(ui.observe_progress(refresh, first), ProgressChange::Unchanged);
+    assert_eq!(
+        ui.observe_progress(refresh, first),
+        ProgressChange::Unchanged
+    );
     assert!(!ui.finish(refresh, Some(Ok(first)), Err("wrong kind".into())));
     assert!(ui.finish(refresh, None, Err("fixture".into())));
     assert!(ui.begin(index, true));
     let epoch = ui.epoch();
-    assert_eq!(ui.observe_progress(refresh, first), ProgressChange::Unchanged);
-    assert_eq!(ui.observe_progress(index, first), ProgressChange::Structural);
+    assert_eq!(
+        ui.observe_progress(refresh, first),
+        ProgressChange::Unchanged
+    );
+    assert_eq!(
+        ui.observe_progress(index, first),
+        ProgressChange::Structural
+    );
     assert_eq!(ui.observe_progress(index, first), ProgressChange::Unchanged);
     assert_eq!(ui.observe_progress(index, second), ProgressChange::Live);
     assert_eq!(ui.epoch(), epoch);

@@ -1,10 +1,5 @@
 use std::{
-    collections::VecDeque,
-    io,
-    net::SocketAddr,
-    num::NonZeroUsize,
-    sync::Arc,
-    time::Duration,
+    collections::VecDeque, io, net::SocketAddr, num::NonZeroUsize, sync::Arc, time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
@@ -29,9 +24,8 @@ use crate::{
         PresenterWrite,
     },
     request::{
-        DiagnosticLookupError, DiagnosticScope, DiagnosticSection, InitiateRequest,
-        ReactRequest, ReplyRequest, RequestHandle, RequestId,
-        RequestSnapshot, RequestSource, SubmitError,
+        DiagnosticLookupError, DiagnosticScope, DiagnosticSection, InitiateRequest, ReactRequest,
+        ReplyRequest, RequestHandle, RequestId, RequestSnapshot, RequestSource, SubmitError,
     },
     runtime::{self, ApiBindings},
     settings::{SettingsError, VoiceSettings, Volume},
@@ -69,7 +63,8 @@ struct ServerState {
 }
 impl ServerState {
     fn change(&self, edit: impl FnOnce(&mut ServerSnapshot)) {
-        self.updates.send_modify(|snapshot| edit(Arc::make_mut(snapshot)));
+        self.updates
+            .send_modify(|snapshot| edit(Arc::make_mut(snapshot)));
     }
 }
 
@@ -606,7 +601,12 @@ async fn client(
     let (read, write) = stream.into_split();
     let mut reader = BufReader::new(read);
     let (outbound, messages) = mpsc::channel::<Value>(config.outbound_capacity.get());
-    let writer = tokio::spawn(write_messages(write, messages, stop.clone(), config.write_timeout));
+    let writer = tokio::spawn(write_messages(
+        write,
+        messages,
+        stop.clone(),
+        config.write_timeout,
+    ));
     let mut observers = JoinSet::new();
     let mut receipts: VecDeque<Receipt> = VecDeque::new();
     let result = async {
@@ -1084,7 +1084,10 @@ async fn client(
     drop(outbound);
     let written = writer.await.map_err(io::Error::other)?;
     // A write timeout cancels the client, so an interrupted send must not hide its cause.
-    if written.as_ref().is_err_and(|error| error.kind() == io::ErrorKind::TimedOut) {
+    if written
+        .as_ref()
+        .is_err_and(|error| error.kind() == io::ErrorKind::TimedOut)
+    {
         written
     } else {
         result.and(written)

@@ -1,7 +1,11 @@
 //! Application-bound update operations. The desktop schedules work and presents receipts;
 //! the publisher, data root, admission and cancellation belong to this capability.
 
-use std::{future::Future, sync::{Arc, Mutex as StateMutex}, time::Duration};
+use std::{
+    future::Future,
+    sync::{Arc, Mutex as StateMutex},
+    time::Duration,
+};
 
 use thiserror::Error;
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -58,8 +62,13 @@ pub struct ApplicationPreparedUpdate {
 
 impl ApplicationPreparedUpdate {
     pub fn schedule(self) -> Result<u32, ApplicationUpdateError> {
-        let mut slot = self.prepared.lock().expect("prepared update state poisoned");
-        if self.lifetime.is_cancelled() { return Err(ApplicationUpdateError::Stopped); }
+        let mut slot = self
+            .prepared
+            .lock()
+            .expect("prepared update state poisoned");
+        if self.lifetime.is_cancelled() {
+            return Err(ApplicationUpdateError::Stopped);
+        }
         if !slot.as_ref().is_some_and(|entry| entry.id == self.id) {
             return Err(ApplicationUpdateError::PreparationExpired);
         }
@@ -74,7 +83,10 @@ impl ApplicationPreparedUpdate {
 
 impl Drop for ApplicationPreparedUpdate {
     fn drop(&mut self) {
-        let mut slot = self.prepared.lock().unwrap_or_else(|error| error.into_inner());
+        let mut slot = self
+            .prepared
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         if slot.as_ref().is_some_and(|entry| entry.id == self.id) {
             drop(slot.take());
         }
@@ -82,23 +94,58 @@ impl Drop for ApplicationPreparedUpdate {
 }
 
 impl ApplicationUpdater {
-    pub(crate) fn new(root: PortableDataRoot, repository: String, lifetime: CancellationToken) -> Self {
-        Self { root, repository: repository.into(), lifetime, admission: Arc::new(Mutex::new(())), prepared: Arc::new(StateMutex::new(None)) }
+    pub(crate) fn new(
+        root: PortableDataRoot,
+        repository: String,
+        lifetime: CancellationToken,
+    ) -> Self {
+        Self {
+            root,
+            repository: repository.into(),
+            lifetime,
+            admission: Arc::new(Mutex::new(())),
+            prepared: Arc::new(StateMutex::new(None)),
+        }
     }
 
-    pub(super) fn admit(&self, caller: &CancellationToken) -> Result<OwnedMutexGuard<()>, ApplicationUpdateError> {
-        if self.lifetime.is_cancelled() { return Err(ApplicationUpdateError::Stopped); }
-        if caller.is_cancelled() { return Err(ApplicationUpdateError::Cancelled); }
-        let admission = self.admission.clone().try_lock_owned().map_err(|_| ApplicationUpdateError::Busy)?;
-        if self.lifetime.is_cancelled() { return Err(ApplicationUpdateError::Stopped); }
-        if caller.is_cancelled() { return Err(ApplicationUpdateError::Cancelled); }
-        if self.prepared.lock().expect("prepared update state poisoned").is_some() {
+    pub(super) fn admit(
+        &self,
+        caller: &CancellationToken,
+    ) -> Result<OwnedMutexGuard<()>, ApplicationUpdateError> {
+        if self.lifetime.is_cancelled() {
+            return Err(ApplicationUpdateError::Stopped);
+        }
+        if caller.is_cancelled() {
+            return Err(ApplicationUpdateError::Cancelled);
+        }
+        let admission = self
+            .admission
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| ApplicationUpdateError::Busy)?;
+        if self.lifetime.is_cancelled() {
+            return Err(ApplicationUpdateError::Stopped);
+        }
+        if caller.is_cancelled() {
+            return Err(ApplicationUpdateError::Cancelled);
+        }
+        if self
+            .prepared
+            .lock()
+            .expect("prepared update state poisoned")
+            .is_some()
+        {
             return Err(ApplicationUpdateError::Busy);
         }
         Ok(admission)
     }
 
-    async fn run<T, E, F, Fut>(&self, caller: &CancellationToken, deadline: Duration, work: F) -> Result<T, ApplicationUpdateError>
+    async fn run<T, E, F, Fut>(
+        &self,
+        caller: &CancellationToken,
+        deadline: Duration,
+        work: F,
+    ) -> Result<T, ApplicationUpdateError>
     where
         E: Into<ApplicationUpdateError>,
         F: FnOnce(CancellationToken) -> Fut,
@@ -122,7 +169,10 @@ impl ApplicationUpdater {
         Err(interrupted)
     }
 
-    pub async fn check(&self, caller: &CancellationToken) -> Result<NativeUpdateResult, ApplicationUpdateError> {
+    pub async fn check(
+        &self,
+        caller: &CancellationToken,
+    ) -> Result<NativeUpdateResult, ApplicationUpdateError> {
         let _admission = self.admit(caller)?;
         self.run(caller, Duration::from_secs(18), |cancel| async move {
             tokio::select! {
@@ -130,39 +180,83 @@ impl ApplicationUpdater {
                 _ = cancel.cancelled() => Err(UpdateError::Cancelled),
                 result = check::check_native_update(&self.repository) => result,
             }
-        }).await
+        })
+        .await
     }
 
-    pub async fn download(&self, caller: &CancellationToken) -> Result<NativeDownloadResult, ApplicationUpdateError> {
+    pub async fn download(
+        &self,
+        caller: &CancellationToken,
+    ) -> Result<NativeDownloadResult, ApplicationUpdateError> {
         let _admission = self.admit(caller)?;
         self.run(caller, Duration::from_secs(180), |cancel| async move {
             check::download_native_update(&self.repository, &self.root, &cancel).await
-        }).await
+        })
+        .await
     }
 
-    pub async fn prepare(&self, review: &NativeDownloadResult, caller: &CancellationToken) -> Result<ApplicationPreparedUpdate, ApplicationUpdateError> {
+    pub async fn prepare(
+        &self,
+        review: &NativeDownloadResult,
+        caller: &CancellationToken,
+    ) -> Result<ApplicationPreparedUpdate, ApplicationUpdateError> {
         let admission = self.admit(caller)?;
-        let prepared = self.run(caller, Duration::from_secs(180), |cancel| async move {
-            install::prepare_reviewed_native_update(&self.repository, &self.root, review, &cancel).await
-        }).await?;
+        let prepared = self
+            .run(caller, Duration::from_secs(180), |cancel| async move {
+                install::prepare_reviewed_native_update(
+                    &self.repository,
+                    &self.root,
+                    review,
+                    &cancel,
+                )
+                .await
+            })
+            .await?;
         self.register_prepared(prepared, caller, admission)
     }
 
-    pub(super) fn register_prepared(&self, prepared: PreparedNativeUpdate, caller: &CancellationToken, _admission: OwnedMutexGuard<()>) -> Result<ApplicationPreparedUpdate, ApplicationUpdateError> {
-        if self.lifetime.is_cancelled() { prepared.discard()?; return Err(ApplicationUpdateError::Stopped); }
-        if caller.is_cancelled() { prepared.discard()?; return Err(ApplicationUpdateError::Cancelled); }
+    pub(super) fn register_prepared(
+        &self,
+        prepared: PreparedNativeUpdate,
+        caller: &CancellationToken,
+        _admission: OwnedMutexGuard<()>,
+    ) -> Result<ApplicationPreparedUpdate, ApplicationUpdateError> {
+        if self.lifetime.is_cancelled() {
+            prepared.discard()?;
+            return Err(ApplicationUpdateError::Stopped);
+        }
+        if caller.is_cancelled() {
+            prepared.discard()?;
+            return Err(ApplicationUpdateError::Cancelled);
+        }
         let id = Uuid::new_v4();
-        let mut slot = self.prepared.lock().expect("prepared update state poisoned");
+        let mut slot = self
+            .prepared
+            .lock()
+            .expect("prepared update state poisoned");
         debug_assert!(slot.is_none());
-        *slot = Some(PreparedSlot { id, update: prepared, caller: caller.clone() });
-        Ok(ApplicationPreparedUpdate { id, prepared: self.prepared.clone(), lifetime: self.lifetime.clone() })
+        *slot = Some(PreparedSlot {
+            id,
+            update: prepared,
+            caller: caller.clone(),
+        });
+        Ok(ApplicationPreparedUpdate {
+            id,
+            prepared: self.prepared.clone(),
+            lifetime: self.lifetime.clone(),
+        })
     }
 
     pub(crate) async fn shutdown(&self) -> Result<(), ApplicationUpdateError> {
         self.lifetime.cancel();
         let _admission = self.admission.lock().await;
-        let mut slot = self.prepared.lock().expect("prepared update state poisoned");
-        if let Some(entry) = slot.take() { entry.update.discard()?; }
+        let mut slot = self
+            .prepared
+            .lock()
+            .expect("prepared update state poisoned");
+        if let Some(entry) = slot.take() {
+            entry.update.discard()?;
+        }
         Ok(())
     }
 }
@@ -182,14 +276,35 @@ mod tests {
         let owner = fixture(stop.clone());
         let caller = CancellationToken::new();
         let active = owner.admit(&caller).unwrap();
-        assert!(matches!(owner.clone().check(&caller).await, Err(ApplicationUpdateError::Busy)));
+        assert!(matches!(
+            owner.clone().check(&caller).await,
+            Err(ApplicationUpdateError::Busy)
+        ));
         drop(active);
-        let cancelled = CancellationToken::new(); cancelled.cancel();
-        assert!(matches!(owner.download(&cancelled).await, Err(ApplicationUpdateError::Cancelled)));
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert!(matches!(
+            owner.download(&cancelled).await,
+            Err(ApplicationUpdateError::Cancelled)
+        ));
         stop.cancel();
-        assert!(matches!(owner.check(&caller).await, Err(ApplicationUpdateError::Stopped)));
-        assert!(matches!(owner.download(&caller).await, Err(ApplicationUpdateError::Stopped)));
-        assert!(matches!(owner.prepare(&NativeDownloadResult::NotEligible(NativeUpdateResult::NotPublished), &caller).await, Err(ApplicationUpdateError::Stopped)));
+        assert!(matches!(
+            owner.check(&caller).await,
+            Err(ApplicationUpdateError::Stopped)
+        ));
+        assert!(matches!(
+            owner.download(&caller).await,
+            Err(ApplicationUpdateError::Stopped)
+        ));
+        assert!(matches!(
+            owner
+                .prepare(
+                    &NativeDownloadResult::NotEligible(NativeUpdateResult::NotPublished),
+                    &caller
+                )
+                .await,
+            Err(ApplicationUpdateError::Stopped)
+        ));
         assert!(fixture(CancellationToken::new()).admit(&caller).is_ok());
     }
 
@@ -202,7 +317,10 @@ mod tests {
         let task = tokio::spawn(async move { retained.shutdown().await });
         owner.lifetime.cancelled().await;
         assert!(!task.is_finished());
-        assert!(matches!(owner.admit(&caller), Err(ApplicationUpdateError::Stopped)));
+        assert!(matches!(
+            owner.admit(&caller),
+            Err(ApplicationUpdateError::Stopped)
+        ));
         drop(admission);
         task.await.unwrap().unwrap();
     }
@@ -217,15 +335,23 @@ mod tests {
             let cleaned = AtomicBool::new(false);
             let cleaned_ref = &cleaned;
             let stop_ref = &stop;
-            let result = owner.run(&caller, Duration::from_millis(10), |cancel| async move {
-                if shutdown { stop_ref.cancel(); }
-                cancel.cancelled().await;
-                tokio::task::yield_now().await;
-                cleaned_ref.store(true, Ordering::SeqCst);
-                Err::<(), _>(UpdateError::Cancelled)
-            }).await;
+            let result = owner
+                .run(&caller, Duration::from_millis(10), |cancel| async move {
+                    if shutdown {
+                        stop_ref.cancel();
+                    }
+                    cancel.cancelled().await;
+                    tokio::task::yield_now().await;
+                    cleaned_ref.store(true, Ordering::SeqCst);
+                    Err::<(), _>(UpdateError::Cancelled)
+                })
+                .await;
             assert!(cleaned.load(Ordering::SeqCst));
-            assert!(if shutdown { matches!(result, Err(ApplicationUpdateError::Stopped)) } else { matches!(result, Err(ApplicationUpdateError::Timeout)) });
+            assert!(if shutdown {
+                matches!(result, Err(ApplicationUpdateError::Stopped))
+            } else {
+                matches!(result, Err(ApplicationUpdateError::Timeout))
+            });
         }
     }
 }

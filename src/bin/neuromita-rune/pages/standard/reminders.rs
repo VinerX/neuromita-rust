@@ -1,12 +1,15 @@
-use super::{local, note, sk, models_toggle, State, El, col, row, ModelsEdit, StandardSurface};
+use super::{El, ModelsEdit, StandardSurface, State, col, local, models_toggle, note, row, sk};
 use crate::desktop::{features::reminders::PolicyEdit, standard_state::ReminderIntent};
-use neuromita::{reminders::{AmbiguousPolicy, NonexistentPolicy}, settings::RemindersSettings};
+use neuromita::{
+    reminders::{AmbiguousPolicy, NonexistentPolicy},
+    settings::RemindersSettings,
+};
 
 pub(super) fn view(s: &State, values: &RemindersSettings) -> El {
-    let ready=s.standard_editable();
-    let stamp=s.standard_stamp(StandardSurface::Reminders);
-    let read=s.reminder_read(values);
-    let binding=read.binding;
+    let ready = s.standard_editable();
+    let stamp = s.standard_stamp(StandardSurface::Reminders);
+    let read = s.reminder_read(values);
+    let binding = read.binding;
     col().gap(8.0)
         .child(models_toggle(s,"reminders-enabled",local(s,"Включить напоминания","Enable reminders"),values.enabled,true,ModelsEdit::Reminders(PolicyEdit::Enabled{observed:values.enabled})))
         .child(sk::field_row(local(s,"Часовой пояс (IANA)","Time zone (IANA)"),sk::line_edit_opt(read.zone,"reminders-zone","IANA","Europe/Moscow".into(),read.editable,move|s:&mut State|s.reminder_editor(binding))))

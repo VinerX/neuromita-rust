@@ -77,7 +77,8 @@ pub fn publish_with_preflight(
         .and_then(|_| file.sync_all())
         .and_then(|_| before_publish());
     drop(file);
-    let publication = prepublish.and_then(|_| crate::portable::file_publication::publish_staged(&temp, path, false));
+    let publication = prepublish
+        .and_then(|_| crate::portable::file_publication::publish_staged(&temp, path, false));
     publication.or_else(|error| match std::fs::remove_file(&temp) {
         Ok(()) => Err(error),
         Err(cleanup) => Err(io::Error::other(format!(

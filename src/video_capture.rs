@@ -20,7 +20,9 @@ pub struct CameraDevice {
 }
 
 impl CameraDevice {
-    pub fn id(&self) -> &str { &self.input }
+    pub fn id(&self) -> &str {
+        &self.input
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,7 +34,10 @@ pub enum VideoSource {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CaptureKind { Screen, Webcam }
+pub enum CaptureKind {
+    Screen,
+    Webcam,
+}
 
 impl CaptureKind {
     pub fn allowed(self, settings: &crate::settings::CaptureSettings) -> bool {
@@ -43,7 +48,11 @@ impl CaptureKind {
     }
 
     pub fn check(self, settings: &crate::settings::CaptureSettings) -> Result<(), CaptureError> {
-        if self.allowed(settings) { Ok(()) } else { Err(CaptureError::Disabled) }
+        if self.allowed(settings) {
+            Ok(())
+        } else {
+            Err(CaptureError::Disabled)
+        }
     }
 }
 
@@ -186,8 +195,16 @@ impl VideoCapture {
             ],
         };
         let (interval_ms, quality, size) = match source {
-            VideoSource::Camera(_) => (settings.camera.interval_ms, settings.camera.jpeg_quality, settings.camera.size),
-            _ => (settings.interval_ms, settings.jpeg_quality, settings.screen_size),
+            VideoSource::Camera(_) => (
+                settings.camera.interval_ms,
+                settings.camera.jpeg_quality,
+                settings.camera.size,
+            ),
+            _ => (
+                settings.interval_ms,
+                settings.jpeg_quality,
+                settings.screen_size,
+            ),
         };
         let mut frames = Vec::with_capacity(usize::from(count));
         let interval = Duration::from_millis(u64::from(interval_ms.clamp(100, 60_000)));
@@ -220,7 +237,10 @@ impl VideoCapture {
     ) -> Result<CapturedJpeg, CaptureError> {
         let quality = 31_u32 - u32::from(quality.min(100)) * 29 / 100;
         let mut args = input.to_vec();
-        let scale = format!("scale=w='min(iw,{})':h='min(ih,{})':force_original_aspect_ratio=decrease:force_divisible_by=2", size.width, size.height);
+        let scale = format!(
+            "scale=w='min(iw,{})':h='min(ih,{})':force_original_aspect_ratio=decrease:force_divisible_by=2",
+            size.width, size.height
+        );
         args.extend(
             [
                 "-an",
@@ -353,17 +373,38 @@ mod tests {
 
     #[tokio::test]
     async fn manual_capture_permissions_gate_only_the_selected_source() {
-        let capture = VideoCapture { binary: PathBuf::from("nonexistent-neuromita-test-capture-executable") };
-        let camera = VideoSource::Camera(CameraDevice { name: "fixture".into(), input: "fixture".into() });
+        let capture = VideoCapture {
+            binary: PathBuf::from("nonexistent-neuromita-test-capture-executable"),
+        };
+        let camera = VideoSource::Camera(CameraDevice {
+            name: "fixture".into(),
+            input: "fixture".into(),
+        });
         let stop = CancellationToken::new();
         let mut settings = crate::settings::AppSettings::initial_profile().capture;
         settings.screen_allowed = false;
-        assert!(matches!(capture.capture(&VideoSource::Screen, 1, &settings, &stop).await, Err(CaptureError::Disabled)));
-        assert!(matches!(capture.capture(&camera, 0, &settings, &stop).await, Err(CaptureError::InvalidCount)));
+        assert!(matches!(
+            capture
+                .capture(&VideoSource::Screen, 1, &settings, &stop)
+                .await,
+            Err(CaptureError::Disabled)
+        ));
+        assert!(matches!(
+            capture.capture(&camera, 0, &settings, &stop).await,
+            Err(CaptureError::InvalidCount)
+        ));
         settings.screen_allowed = true;
         settings.webcam_allowed = false;
-        assert!(matches!(capture.capture(&camera, 1, &settings, &stop).await, Err(CaptureError::Disabled)));
-        assert!(matches!(capture.capture(&VideoSource::Screen, 0, &settings, &stop).await, Err(CaptureError::InvalidCount)));
+        assert!(matches!(
+            capture.capture(&camera, 1, &settings, &stop).await,
+            Err(CaptureError::Disabled)
+        ));
+        assert!(matches!(
+            capture
+                .capture(&VideoSource::Screen, 0, &settings, &stop)
+                .await,
+            Err(CaptureError::InvalidCount)
+        ));
         assert!(!settings.game_camera.enabled);
     }
 

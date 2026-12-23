@@ -7,7 +7,10 @@ use crate::identity::{CharacterId, EventId};
 
 use super::{
     SessionTimeline,
-    domain::{AppendGuard, EventDraft, EventKind, TimelineAssetRef, TimelineError, TimelineFact, TimelineMessagePart},
+    domain::{
+        AppendGuard, EventDraft, EventKind, TimelineAssetRef, TimelineError, TimelineFact,
+        TimelineMessagePart,
+    },
     selection::TimelineAdmission,
 };
 
@@ -41,9 +44,14 @@ impl SessionTimeline {
     ) -> Result<TimelineFact, TimelineError> {
         self.assert_admission(observation.character, admission)?;
         let mut parts = vec![TimelineMessagePart::Text {
-            text: "[Your eyes (in-game camera)] These frames show your own view of the game world.".into(),
+            text: "[Your eyes (in-game camera)] These frames show your own view of the game world."
+                .into(),
         }];
-        let times = observation.frames.iter().map(|frame| frame.captured_at_unix_ms).collect::<Option<Vec<_>>>();
+        let times = observation
+            .frames
+            .iter()
+            .map(|frame| frame.captured_at_unix_ms)
+            .collect::<Option<Vec<_>>>();
         for frame in observation.frames {
             parts.push(TimelineMessagePart::Image { asset: frame.asset });
         }
@@ -60,13 +68,20 @@ impl SessionTimeline {
         if let Some(times) = times {
             provenance["captured_at_unix_ms"] = json!(times);
         }
-        draft.payload.insert("message".into(), json!({
-            "content": parts,
-            "provenance": provenance
-        }));
+        draft.payload.insert(
+            "message".into(),
+            json!({
+                "content": parts,
+                "provenance": provenance
+            }),
+        );
         match self.store.event(self.branch, draft.id) {
             Ok(old) if old.draft.same_intent(&draft) => {
-                let epoch = self.store.context_epoch_at(self.branch, observation.character, Some(old.sequence))?;
+                let epoch = self.store.context_epoch_at(
+                    self.branch,
+                    observation.character,
+                    Some(old.sequence),
+                )?;
                 if epoch != admission.context_epoch {
                     return Err(TimelineError::ConcurrentWrite);
                 }
@@ -89,6 +104,8 @@ impl SessionTimeline {
                 accepted_reply_revision: None,
             },
         )?;
-        facts.into_iter().next().ok_or(TimelineError::Invalid("camera observation must commit one fact"))
+        facts.into_iter().next().ok_or(TimelineError::Invalid(
+            "camera observation must commit one fact",
+        ))
     }
 }

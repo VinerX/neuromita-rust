@@ -80,11 +80,19 @@ impl<'a> MediaTasks<'a> {
     ) {
         if origin.selection() != selected {
             #[cfg(feature = "rune-ui")]
-            publish(Update::ChatSpeechReceipt(ticket, origin, Err("Speech selection changed".into())));
+            publish(Update::ChatSpeechReceipt(
+                ticket,
+                origin,
+                Err("Speech selection changed".into()),
+            ));
             return;
         }
         #[cfg(feature = "rune-ui")]
-        let result = self.api.selection.set_vad_capture_at(origin.selection(), expected, enabled).await;
+        let result = self
+            .api
+            .selection
+            .set_vad_capture_at(origin.selection(), expected, enabled)
+            .await;
         #[cfg(not(feature = "rune-ui"))]
         let result = if enabled {
             self.api
@@ -96,7 +104,9 @@ impl<'a> MediaTasks<'a> {
             Ok(())
         };
         #[cfg(not(feature = "rune-ui"))]
-        if let Err(error) = result { publish(Update::ChatError(origin, error)); }
+        if let Err(error) = result {
+            publish(Update::ChatError(origin, error));
+        }
         publish(Update::speech_session(self.api.speech.observation()));
         #[cfg(feature = "rune-ui")]
         publish(Update::ChatSpeechReceipt(ticket, origin, result));
@@ -112,11 +122,24 @@ impl<'a> MediaTasks<'a> {
     }
 
     #[cfg(feature = "rune-ui")]
-    pub(super) async fn speech_push_to_talk(&mut self, intent: super::contracts::SpeechHold, publish: &impl Fn(Update)) {
+    pub(super) async fn speech_push_to_talk(
+        &mut self,
+        intent: super::contracts::SpeechHold,
+        publish: &impl Fn(Update),
+    ) {
         use super::contracts::SpeechHold;
         match intent {
-            SpeechHold::Begin { hold, origin, session } => {
-                if let Err(error) = self.api.selection.begin_speech_hold(origin.selection(), session, hold).await {
+            SpeechHold::Begin {
+                hold,
+                origin,
+                session,
+            } => {
+                if let Err(error) = self
+                    .api
+                    .selection
+                    .begin_speech_hold(origin.selection(), session, hold)
+                    .await
+                {
                     publish(Update::AdminError(error));
                 }
                 publish(Update::speech_session(self.api.speech.observation()));

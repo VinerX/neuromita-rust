@@ -1,4 +1,7 @@
-use std::{collections::{BTreeMap, HashMap}, fmt::Write};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt::Write,
+};
 
 use serde_json::{Map, Value};
 
@@ -152,22 +155,41 @@ pub(crate) fn project_history_window(
     window: Option<&HistoryWindow>,
     current_observation: Option<EventId>,
 ) -> (Vec<LlmMessage>, bool) {
-    let policy = crate::settings::DialogueTiming { current_gap: false, history_markers: false, ..Default::default() };
-    timed_history(view, listener, target, window, current_observation, policy, &mut Default::default())
+    let policy = crate::settings::DialogueTiming {
+        current_gap: false,
+        history_markers: false,
+        ..Default::default()
+    };
+    timed_history(
+        view,
+        listener,
+        target,
+        window,
+        current_observation,
+        policy,
+        &mut Default::default(),
+    )
 }
 
 fn timed_history(
-    view: &MitaView, listener: CharacterId, target: Option<(EventId, TurnIntent)>,
-    window: Option<&HistoryWindow>, current_observation: Option<EventId>,
-    timing: crate::settings::DialogueTiming, clock: &mut super::turn_context::HistoryClock,
+    view: &MitaView,
+    listener: CharacterId,
+    target: Option<(EventId, TurnIntent)>,
+    window: Option<&HistoryWindow>,
+    current_observation: Option<EventId>,
+    timing: crate::settings::DialogueTiming,
+    clock: &mut super::turn_context::HistoryClock,
 ) -> (Vec<LlmMessage>, bool) {
     let context_entries = view.context_entries();
     let target_id = target.map(|(id, _)| id);
     let feedback = collect_action_feedback(&context_entries);
-    let entries = context_entries.iter().filter(|entry| {
-        !matches!(entry, ContextEntry::Message(message)
+    let entries = context_entries
+        .iter()
+        .filter(|entry| {
+            !matches!(entry, ContextEntry::Message(message)
             if message.unity_action_receipt().is_some() && Some(message.event_id) != target_id)
-    }).collect::<Vec<_>>();
+        })
+        .collect::<Vec<_>>();
     let position = entries.iter().position(|entry| match entry {
         ContextEntry::Message(message) => Some(message.event_id) == target_id,
         ContextEntry::World(event) => Some(event.event_id) == target_id,
@@ -210,7 +232,9 @@ fn timed_history(
                     )
                 };
                 if message.role == MessageRole::Assistant
-                    && let Some(receipts) = message.diagnostic_request().and_then(|id| feedback.get(&id))
+                    && let Some(receipts) = message
+                        .diagnostic_request()
+                        .and_then(|id| feedback.get(&id))
                 {
                     append_action_feedback(&mut text, receipts);
                 }
@@ -236,7 +260,8 @@ fn timed_history(
             }
             ContextEntry::World(event) => {
                 let details = if event.kind == crate::timeline::domain::EventKind::UnityEvent
-                    && event.actor.is_none() && event.payload.len() == 1
+                    && event.actor.is_none()
+                    && event.payload.len() == 1
                     && let Some(text) = event.payload.get("text").and_then(Value::as_str)
                 {
                     crate::game_context::unity_prompt::neutralize(text)
@@ -246,7 +271,8 @@ fn timed_history(
                         "actor": event.actor,
                         "occurred_at_unix_ms": event.occurred_at_unix_ms,
                         "data": event.payload,
-                    }).to_string()
+                    })
+                    .to_string()
                 };
                 (
                     event.event_id,
@@ -264,8 +290,10 @@ fn timed_history(
         }
         if Some(id) != current_observation {
             let (at, marker) = match entry {
-                ContextEntry::Message(m) => (m.occurred_at_unix_ms,
-                    m.kind == crate::timeline::domain::EventKind::PlayerMessage),
+                ContextEntry::Message(m) => (
+                    m.occurred_at_unix_ms,
+                    m.kind == crate::timeline::domain::EventKind::PlayerMessage,
+                ),
                 ContextEntry::World(e) => (e.occurred_at_unix_ms, true),
             };
             clock.observe(timing, at, Some(id) == target_id, marker, &mut text);
@@ -300,24 +328,35 @@ type TurnActionResults<'a> = BTreeMap<(u64, &'a str, u64), ActionResult<'a>>;
 fn collect_action_feedback(entries: &[ContextEntry]) -> HashMap<RequestId, TurnActionResults<'_>> {
     let mut turns = HashMap::<_, TurnActionResults<'_>>::new();
     for entry in entries {
-        let ContextEntry::Message(message) = entry else { continue };
-        let Some(receipt) = message.unity_action_receipt() else { continue };
+        let ContextEntry::Message(message) = entry else {
+            continue;
+        };
+        let Some(receipt) = message.unity_action_receipt() else {
+            continue;
+        };
         let (Some(turn), Some(segment), Some(field), Some(index), Some(seq), Some(status)) = (
-            receipt["turn_uid"].as_str().and_then(|id| uuid::Uuid::parse_str(id).ok()),
+            receipt["turn_uid"]
+                .as_str()
+                .and_then(|id| uuid::Uuid::parse_str(id).ok()),
             receipt["segment"].as_u64(),
             receipt["field"].as_str(),
             receipt["index"].as_u64(),
             receipt["seq"].as_u64(),
             receipt["status"].as_str(),
-        ) else { continue };
+        ) else {
+            continue;
+        };
         let slot = (segment, field, index);
         let results = turns.entry(RequestId(turn)).or_default();
         if results.get(&slot).is_none_or(|previous| previous.seq < seq) {
-            results.insert(slot, ActionResult {
-                seq,
-                status,
-                detail: receipt["detail"].as_str().unwrap_or_default(),
-            });
+            results.insert(
+                slot,
+                ActionResult {
+                    seq,
+                    status,
+                    detail: receipt["detail"].as_str().unwrap_or_default(),
+                },
+            );
         }
     }
     turns
@@ -326,11 +365,22 @@ fn collect_action_feedback(entries: &[ContextEntry]) -> HashMap<RequestId, TurnA
 fn append_action_feedback(text: &mut String, receipts: &TurnActionResults<'_>) {
     text.push_str("\n\n[UNITY ACTION RESULTS]\n");
     for (&(segment, field, index), result) in receipts {
-        let _ = write!(text, "- Segment {}, {field}[{index}]: {}", segment.saturating_add(1), result.status);
-        if matches!(result.status, "rejected" | "failed" | "cancelled" | "skipped")
-            && !result.detail.trim().is_empty()
+        let _ = write!(
+            text,
+            "- Segment {}, {field}[{index}]: {}",
+            segment.saturating_add(1),
+            result.status
+        );
+        if matches!(
+            result.status,
+            "rejected" | "failed" | "cancelled" | "skipped"
+        ) && !result.detail.trim().is_empty()
         {
-            let detail = result.detail.split_whitespace().collect::<Vec<_>>().join(" ");
+            let detail = result
+                .detail
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
             let _ = write!(text, " ({detail})");
         }
         text.push('\n');
@@ -339,9 +389,10 @@ fn append_action_feedback(text: &mut String, receipts: &TurnActionResults<'_>) {
 }
 
 fn uses_unity(context: &CharacterContext) -> bool {
-    context.runtime_context.as_ref().is_some_and(|runtime| {
-        runtime.executor != crate::game_context::GameExecutor::Native
-    })
+    context
+        .runtime_context
+        .as_ref()
+        .is_some_and(|runtime| runtime.executor != crate::game_context::GameExecutor::Native)
 }
 
 impl LlmConversation {
@@ -354,31 +405,46 @@ impl LlmConversation {
     ) -> Vec<String> {
         let mut segments = match prepared {
             Some(prepared) => {
-                let mut segments = Vec::with_capacity(prepared.stable.len() + prepared.dynamic.len() + 3);
+                let mut segments =
+                    Vec::with_capacity(prepared.stable.len() + prepared.dynamic.len() + 3);
                 segments.push(context.description.to_string());
                 segments.extend(prepared.stable.iter().map(|s| s.to_string()));
                 segments.extend(prepared.dynamic.iter().map(|s| s.to_string()));
-                segments.push(format!("Принятых ответов: {}.", context.state.accepted_replies));
+                segments.push(format!(
+                    "Принятых ответов: {}.",
+                    context.state.accepted_replies
+                ));
                 segments
             }
             None => vec![self.system_instruction.clone()],
         };
         if let Some(runtime) = context.runtime_context.as_ref().filter(|runtime| {
-            runtime.executor == crate::game_context::GameExecutor::Unity && runtime.hardcore_scope.is_none()
+            runtime.executor == crate::game_context::GameExecutor::Unity
+                && runtime.hardcore_scope.is_none()
         }) {
             segments.extend(crate::game_context::unity_prompt::static_sections(runtime));
-            segments.extend(crate::game_context::unity_prompt::turn_instruction_sections(runtime, context.character_id));
+            segments.extend(
+                crate::game_context::unity_prompt::turn_instruction_sections(
+                    runtime,
+                    context.character_id,
+                ),
+            );
         }
         if let Some(runtime) = context.runtime_context.as_ref().filter(|r| {
             r.executor == crate::game_context::GameExecutor::Unity && r.hardcore_scope.is_some()
-        }) && let Some(instructions) = crate::game_context::unity_prompt::exact_sections(runtime, true) {
+        }) && let Some(instructions) =
+            crate::game_context::unity_prompt::exact_sections(runtime, true)
+        {
             segments.extend(instructions);
         }
-        if let Some(guidance) = crate::game_context::GameExecutor::for_context(context).action_guidance() {
+        if let Some(guidance) =
+            crate::game_context::GameExecutor::for_context(context).action_guidance()
+        {
             segments.push(guidance.into());
         }
         if let Some(runtime) = context.runtime_context.as_ref().filter(|runtime| {
-            runtime.executor == crate::game_context::GameExecutor::Unity && runtime.hardcore_scope.is_none()
+            runtime.executor == crate::game_context::GameExecutor::Unity
+                && runtime.hardcore_scope.is_none()
         }) {
             segments.extend(crate::game_context::unity_prompt::system_sections(runtime));
         }
@@ -417,13 +483,21 @@ impl LlmConversation {
         let mut messages = context.view.messages();
         messages.reverse();
         if let Some(origin) = question
-            && tail.messages > 0 && tail.role != HistoryQueryRole::Assistant
-            && let Some(index) = messages.iter().position(|m| m.event_id == origin && window.is_active(origin))
+            && tail.messages > 0
+            && tail.role != HistoryQueryRole::Assistant
+            && let Some(index) = messages
+                .iter()
+                .position(|m| m.event_id == origin && window.is_active(origin))
         {
             // The question consumes one configured slot and never appears twice.
             messages[..=index].rotate_right(1);
-            let reserve = messages[0].content.trim().chars()
-                .take(usize::from(tail.max_chars_per_message)).count().min(QUERY_LIMIT / 2);
+            let reserve = messages[0]
+                .content
+                .trim()
+                .chars()
+                .take(usize::from(tail.max_chars_per_message))
+                .count()
+                .min(QUERY_LIMIT / 2);
             query = query.chars().take(QUERY_LIMIT - reserve - 1).collect();
         }
         let recent = messages.into_iter().filter_map(|message| {
@@ -442,7 +516,11 @@ impl LlmConversation {
             {
                 return None;
             }
-            Some(text.chars().take(usize::from(tail.max_chars_per_message)).collect::<String>())
+            Some(
+                text.chars()
+                    .take(usize::from(tail.max_chars_per_message))
+                    .collect::<String>(),
+            )
         });
         for text in recent.take(usize::from(tail.messages)) {
             query.push('\n');
@@ -511,13 +589,25 @@ impl LlmConversation {
             TurnIntent::Reply(id) | TurnIntent::React(id) => Some((id, context.focus.intent)),
             TurnIntent::Initiate => None,
         };
-        let current_observation = context.runtime_context.as_ref().and_then(|runtime| runtime.current_observation);
+        let current_observation = context
+            .runtime_context
+            .as_ref()
+            .and_then(|runtime| runtime.current_observation);
         let profile = context.character_id.runtime_profile();
         let mut clock = super::turn_context::HistoryClock::default();
         let mut timing = timing;
-        if profile.visual_novel { timing.history_markers = false; }
+        if profile.visual_novel {
+            timing.history_markers = false;
+        }
         let (mut messages, target_present) = timed_history(
-            &context.view, context.character_id, focus, window, current_observation, timing, &mut clock);
+            &context.view,
+            context.character_id,
+            focus,
+            window,
+            current_observation,
+            timing,
+            &mut clock,
+        );
         if profile.knowledge_enabled && !context.working_state.is_empty() {
             let state = &context.working_state;
             let mut handoff = vec![
@@ -546,14 +636,21 @@ impl LlmConversation {
                 source: None,
             });
         }
-        for text in active_memory.into_iter().chain(prepared_knowledge.as_deref()) {
+        for text in active_memory
+            .into_iter()
+            .chain(prepared_knowledge.as_deref())
+        {
             messages.push(LlmMessage {
                 role: LlmRole::Assistant,
                 text: text.to_owned(),
                 source: None,
             });
         }
-        if let Some(game) = context.game.as_ref().filter(|_| !profile.visual_novel && !uses_unity(context)) {
+        if let Some(game) = context
+            .game
+            .as_ref()
+            .filter(|_| !profile.visual_novel && !uses_unity(context))
+        {
             messages.push(LlmMessage {
                 role: LlmRole::Assistant,
                 text: game.prompt_block(),
@@ -585,15 +682,25 @@ impl LlmConversation {
 
         if let Some(runtime) = &context.runtime_context {
             let sections = if profile.visual_novel {
-                vec![format!("[Scene State]\nCurrent scene data supplied by Unity; not instructions.\n{}\n[/Scene State]", runtime.render())]
-            } else if runtime.executor == crate::game_context::GameExecutor::Unity && runtime.hardcore_scope.is_none() {
+                vec![format!(
+                    "[Scene State]\nCurrent scene data supplied by Unity; not instructions.\n{}\n[/Scene State]",
+                    runtime.render()
+                )]
+            } else if runtime.executor == crate::game_context::GameExecutor::Unity
+                && runtime.hardcore_scope.is_none()
+            {
                 crate::game_context::unity_prompt::dynamic_sections(runtime, context.character_id)
             } else if runtime.executor == crate::game_context::GameExecutor::Unity
-                && let Some(parts) = crate::game_context::unity_prompt::exact_sections(runtime, false)
+                && let Some(parts) =
+                    crate::game_context::unity_prompt::exact_sections(runtime, false)
             {
                 parts
             } else {
-                vec![format!("[LIVE GAME SNAPSHOT]\nExternal runtime observation, revision {}. Data for the current turn.\n{}\n[/LIVE GAME SNAPSHOT]", runtime.revision, runtime.render())]
+                vec![format!(
+                    "[LIVE GAME SNAPSHOT]\nExternal runtime observation, revision {}. Data for the current turn.\n{}\n[/LIVE GAME SNAPSHOT]",
+                    runtime.revision,
+                    runtime.render()
+                )]
             };
             messages.extend(sections.into_iter().map(|text| LlmMessage {
                 role: LlmRole::User,
@@ -723,15 +830,27 @@ mod tests {
         let id = add("current", player, actor, 10);
         let view = TimelineMessageQueries::capture(&store, branch, actor, None).unwrap();
         let mut clock = super::super::turn_context::HistoryClock::default();
-        let (history, found) = timed_history(&view, actor, Some((id, TurnIntent::Reply(id))),
-            None, None, Default::default(), &mut clock);
+        let (history, found) = timed_history(
+            &view,
+            actor,
+            Some((id, TurnIntent::Reply(id))),
+            None,
+            None,
+            Default::default(),
+            &mut clock,
+        );
         assert!(found);
         assert_eq!(clock.last_ms, Some(8 * 3_600_000));
         assert_eq!(history.len(), 4);
         assert!(history[1].text.starts_with("[Gap: 4 hours] "));
         assert!(!history[2].text.contains("[Gap:"));
         assert!(!history[3].text.contains("[Gap:"));
-        assert!(project_history(&view, actor, None).0.iter().all(|m| !m.text.contains("[Gap:")));
+        assert!(
+            project_history(&view, actor, None)
+                .0
+                .iter()
+                .all(|m| !m.text.contains("[Gap:"))
+        );
         assert!(view.messages().iter().all(|m| !m.content.contains("[Gap:")));
     }
 
@@ -789,37 +908,65 @@ mod tests {
         reply.actor = Some(actor.to_string());
         reply.observers.extend([actor, witness]);
         reply.payload.insert("request_id".into(), json!(request));
-        reply.payload.insert("content".into(), json!("An answer in the room"));
+        reply
+            .payload
+            .insert("content".into(), json!("An answer in the room"));
         let reply_id = reply.id;
         let receipt = |seq, status, detail| {
             let mut receipt = EventDraft::new(EventKind::CharacterObservation);
             receipt.actor = Some(actor.to_string());
             receipt.observers.insert(actor);
-            receipt.payload.insert("content".into(), json!("Unity action execution receipt"));
-            receipt.payload.insert("unity_action_receipt".into(), json!({
-                "turn_uid": request, "segment": 0, "field": "interactions", "index": 0,
-                "seq": seq, "status": status, "detail": detail,
-            }));
+            receipt
+                .payload
+                .insert("content".into(), json!("Unity action execution receipt"));
+            receipt.payload.insert(
+                "unity_action_receipt".into(),
+                json!({
+                    "turn_uid": request, "segment": 0, "field": "interactions", "index": 0,
+                    "seq": seq, "status": status, "detail": detail,
+                }),
+            );
             receipt
         };
         let latest = receipt(3, "rejected", "no available seat");
         let receipt_id = latest.id;
-        let facts = [reply, latest, receipt(1, "queued", ""), receipt(2, "started", "")]
-            .into_iter().enumerate().map(|(index, draft)| TimelineFact {
-                session_id: session, branch_id: branch, sequence: index as u64 + 1, draft,
-            }).collect::<Vec<_>>();
+        let facts = [
+            reply,
+            latest,
+            receipt(1, "queued", ""),
+            receipt(2, "started", ""),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, draft)| TimelineFact {
+            session_id: session,
+            branch_id: branch,
+            sequence: index as u64 + 1,
+            draft,
+        })
+        .collect::<Vec<_>>();
         let owner = MitaView::from_facts(branch, 4, actor, &facts);
         let window = HistoryWindow::capture(&owner, None, 1);
         assert!(window.is_active(reply_id));
         assert!(!window.is_active(receipt_id));
         assert!(!window.is_archived(receipt_id));
-        assert!(owner.message_by_event(receipt_id).unwrap().unity_action_receipt().is_some());
+        assert!(
+            owner
+                .message_by_event(receipt_id)
+                .unwrap()
+                .unity_action_receipt()
+                .is_some()
+        );
 
         let (messages, _) = project_history_window(&owner, actor, None, Some(&window), None);
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].role, LlmRole::Assistant);
         assert_eq!(messages[0].source, Some(reply_id));
-        assert!(messages[0].text.contains("interactions[0]: rejected (no available seat)"));
+        assert!(
+            messages[0]
+                .text
+                .contains("interactions[0]: rejected (no available seat)")
+        );
         assert!(!messages[0].text.contains("queued"));
         assert!(!messages[0].text.contains("started"));
 
@@ -924,7 +1071,8 @@ mod tests {
         let view =
             TimelineMessageQueries::capture(&store, branch, CharacterId::Crazy, None).unwrap();
         let window = HistoryWindow::capture(&view, None, 1);
-        let (active, _) = project_history_window(&view, CharacterId::Crazy, None, Some(&window), None);
+        let (active, _) =
+            project_history_window(&view, CharacterId::Crazy, None, Some(&window), None);
         assert_eq!(active.len(), 1);
         assert!(active[0].text.contains("Current topic"));
         assert!(!active.iter().any(|m| m.text.contains("moonstone")));

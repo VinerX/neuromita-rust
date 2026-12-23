@@ -142,13 +142,23 @@ impl PresetCatalog {
                 .cloned(),
             match id {
                 Some(id) => self.materialize(&state, id).map(|mut model| {
-                    if let (Some(model), Some(vision)) = (&mut model, state.stored.assignments.vision) {
+                    if let (Some(model), Some(vision)) =
+                        (&mut model, state.stored.assignments.vision)
+                    {
                         // Never route images through the fallback list of another provider.
-                        let template = state.runtime.get(&vision).map(|p| p.template().clone())
-                            .or_else(|| state.stored.entries.get(&vision)
-                                .and_then(|r| r.definition.materialize(self.credentials.as_ref()).ok()));
+                        let template = state
+                            .runtime
+                            .get(&vision)
+                            .map(|p| p.template().clone())
+                            .or_else(|| {
+                                state.stored.entries.get(&vision).and_then(|r| {
+                                    r.definition.materialize(self.credentials.as_ref()).ok()
+                                })
+                            });
                         model.vision = Some(crate::generation::vision::VisionRoute::new(
-                            template, self.observe(), state.revision,
+                            template,
+                            self.observe(),
+                            state.revision,
                         ));
                     }
                     model

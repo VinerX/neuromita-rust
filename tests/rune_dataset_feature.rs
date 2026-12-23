@@ -4,7 +4,9 @@
 #[path = "../src/bin/desktop-common/contracts/dataset.rs"]
 pub mod dataset_contract;
 mod desktop_common {
-    pub mod contracts { pub use crate::dataset_contract as dataset; }
+    pub mod contracts {
+        pub use crate::dataset_contract as dataset;
+    }
 }
 #[allow(dead_code)]
 mod desktop {

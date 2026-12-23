@@ -1,8 +1,13 @@
 //! Navigation and command adapter for the Presenter-owned release feed.
-use super::{settings_state::Tab, state::{Page, State}, features::releases::Surface, shell_route::{Mount, MountLease}};
-use neuromita::{settings::SettingsArea, presentation::ReleaseLoadState, releases::ReleaseRecord};
-use crate::desktop_common::contracts::Command;
 pub(super) use super::features::releases::ReleaseUi;
+use super::{
+    features::releases::Surface,
+    settings_state::Tab,
+    shell_route::{Mount, MountLease},
+    state::{Page, State},
+};
+use crate::desktop_common::contracts::Command;
+use neuromita::{presentation::ReleaseLoadState, releases::ReleaseRecord, settings::SettingsArea};
 
 fn surface_mount(surface: Surface) -> Mount {
     match surface {
@@ -19,7 +24,12 @@ pub(super) struct ReleaseBinding {
     details_revision: u64,
 }
 
-pub(super) enum ReleaseIntent<'a> { Toggle(&'a str), Open(&'a str), Refresh, BrowseAll }
+pub(super) enum ReleaseIntent<'a> {
+    Toggle(&'a str),
+    Open(&'a str),
+    Refresh,
+    BrowseAll,
+}
 
 pub(super) struct ReleaseRead<'a> {
     pub binding: ReleaseBinding,
@@ -47,34 +57,63 @@ impl State {
         let records = &snapshot.records;
         let count = records.len().min(surface.limit());
         Some(ReleaseRead {
-            binding: ReleaseBinding { mount, surface, details_revision: ui.details_epoch() },
-            state: &snapshot.state, records: &records[..count],
-            expanded: if surface == Surface::Full { ui.expanded() } else { None },
+            binding: ReleaseBinding {
+                mount,
+                surface,
+                details_revision: ui.details_epoch(),
+            },
+            state: &snapshot.state,
+            records: &records[..count],
+            expanded: if surface == Surface::Full {
+                ui.expanded()
+            } else {
+                None
+            },
             can_refresh: surface != Surface::Home && self.engine_live() && ui.can_refresh(),
             can_browse: self.can_browse_releases(surface),
         })
     }
 
     fn can_browse_releases(&self, surface: Surface) -> bool {
-        match surface { Surface::Home => true, Surface::Updates => self.preview || self.engine_live(), Surface::Full => false }
+        match surface {
+            Surface::Home => true,
+            Surface::Updates => self.preview || self.engine_live(),
+            Surface::Full => false,
+        }
     }
 
-    pub(super) fn release_intent(&mut self, binding: ReleaseBinding, intent: ReleaseIntent<'_>, tx: &mut rune::Tx) {
+    pub(super) fn release_intent(
+        &mut self,
+        binding: ReleaseBinding,
+        intent: ReleaseIntent<'_>,
+        tx: &mut rune::Tx,
+    ) {
         if !self.admits_mount(binding.mount) || self.release_surface() != Some(binding.surface) {
-            tx.live_only(); return;
+            tx.live_only();
+            return;
         }
         match intent {
             ReleaseIntent::Toggle(id) if binding.surface == Surface::Full => {
-                if !self.release_ui.toggle(binding.details_revision, id) { tx.live_only(); }
+                if !self.release_ui.toggle(binding.details_revision, id) {
+                    tx.live_only();
+                }
             }
             ReleaseIntent::Open(id) => {
-                if let Some(url) = self.release_ui.url(binding.surface, id) { let _ = tx.open_url(url); }
+                if let Some(url) = self.release_ui.url(binding.surface, id) {
+                    let _ = tx.open_url(url);
+                }
                 tx.live_only();
             }
-            ReleaseIntent::Refresh if binding.surface != Surface::Home && self.engine_live() && self.release_ui.can_refresh() => {
+            ReleaseIntent::Refresh
+                if binding.surface != Surface::Home
+                    && self.engine_live()
+                    && self.release_ui.can_refresh() =>
+            {
                 self.dispatch(Command::RefreshReleases);
             }
-            ReleaseIntent::BrowseAll if self.can_browse_releases(binding.surface) => self.navigate(Page::Releases),
+            ReleaseIntent::BrowseAll if self.can_browse_releases(binding.surface) => {
+                self.navigate(Page::Releases)
+            }
             _ => tx.live_only(),
         }
     }
@@ -82,8 +121,8 @@ impl State {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::state::Connection;
+    use super::*;
     use neuromita::presentation::ReleasesSnapshot;
     use std::sync::Arc;
 
@@ -101,12 +140,24 @@ mod tests {
         assert!(s.release_read(Surface::Updates).is_none());
         s.release_intent(old, ReleaseIntent::Refresh, &mut tx);
         s.release_intent(home, ReleaseIntent::Refresh, &mut tx);
-        s.release_ui.observe(Arc::new(ReleasesSnapshot { state: ReleaseLoadState::Loading, closed: false, records: Arc::from([]) }));
+        s.release_ui.observe(Arc::new(ReleasesSnapshot {
+            state: ReleaseLoadState::Loading,
+            closed: false,
+            records: Arc::from([]),
+        }));
         s.release_intent(current, ReleaseIntent::Refresh, &mut tx);
-        s.release_ui.observe(Arc::new(ReleasesSnapshot { state: ReleaseLoadState::Ready, closed: true, records: Arc::from([]) }));
+        s.release_ui.observe(Arc::new(ReleasesSnapshot {
+            state: ReleaseLoadState::Ready,
+            closed: true,
+            records: Arc::from([]),
+        }));
         s.release_intent(current, ReleaseIntent::Refresh, &mut tx);
         assert!(rx.try_recv().is_err());
-        s.release_ui.observe(Arc::new(ReleasesSnapshot { state: ReleaseLoadState::Ready, closed: false, records: Arc::from([]) }));
+        s.release_ui.observe(Arc::new(ReleasesSnapshot {
+            state: ReleaseLoadState::Ready,
+            closed: false,
+            records: Arc::from([]),
+        }));
         s.release_intent(current, ReleaseIntent::Refresh, &mut tx);
         assert!(matches!(rx.try_recv(), Ok(Command::RefreshReleases)));
     }

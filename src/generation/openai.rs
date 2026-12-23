@@ -1,4 +1,3 @@
-use crate::generation::structured::ResponseMode;
 use super::{
     CredentialReference, GenerationError, GenerationInput, GenerationObserver, GenerationProvider,
     MessageTransform, PreparedRequest, PromptMessage, PromptRole, ProviderFuture, ProviderKind,
@@ -6,6 +5,7 @@ use super::{
     http::{NativeCall, NativeEvent, ResponseMetadata, StreamUpdate, send_json, send_sse},
     transforms::{TrackedPrompt, apply_tracked_transforms},
 };
+use crate::generation::structured::ResponseMode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -66,7 +66,13 @@ fn default_retries() -> u8 {
 impl OpenAiProtocol {
     pub fn id(self) -> &'static str {
         match self {
-            Self::Compatible | Self::ProxyApi | Self::Groq | Self::Together | Self::Chutes | Self::KodikRouter | Self::Ollama => "openai_compatible_default",
+            Self::Compatible
+            | Self::ProxyApi
+            | Self::Groq
+            | Self::Together
+            | Self::Chutes
+            | Self::KodikRouter
+            | Self::Ollama => "openai_compatible_default",
             Self::Mistral => "mistral_default",
             Self::OpenRouter => "openrouter_default",
             Self::Aiio => "aiio_default",
@@ -112,7 +118,8 @@ impl OpenAiProtocol {
                 _ => JsonOutput::Schema,
             },
             reasoning_enabled: None,
-            routing: (self == Self::OpenRouter).then(super::openrouter_routing::OpenRouterRouting::default),
+            routing: (self == Self::OpenRouter)
+                .then(super::openrouter_routing::OpenRouterRouting::default),
             stream: false,
             max_retries: default_retries(),
         }
@@ -213,7 +220,11 @@ impl OpenAiTemplate {
         )
         .map_err(|error| invalid(&error.to_string()))?;
         let options = &definition.options;
-        if let Some(parameters) = &options.parameters { parameters.compile(super::parameter_schema::Dialect::from_protocol(super::PresetProtocol::OpenAi(definition.protocol)))?; }
+        if let Some(parameters) = &options.parameters {
+            parameters.compile(super::parameter_schema::Dialect::from_protocol(
+                super::PresetProtocol::OpenAi(definition.protocol),
+            ))?;
+        }
         if options
             .top_p
             .is_some_and(|v| !v.is_finite() || !(0.0..=1.0).contains(&v))
@@ -307,8 +318,13 @@ impl OpenAiProvider {
             })?;
             media.attach_tracked(&prompt, contents, dialect)?;
         }
-        let encoded = EncodedRequest { prompt, body, media_present: media.is_some() };
-        self.send_encoded(encoded, template, mode, None, input.retries, observer).await
+        let encoded = EncodedRequest {
+            prompt,
+            body,
+            media_present: media.is_some(),
+        };
+        self.send_encoded(encoded, template, mode, None, input.retries, observer)
+            .await
     }
 
     async fn send_encoded(
@@ -320,7 +336,11 @@ impl OpenAiProvider {
         policy: crate::settings::DialogueRetries,
         observer: &mut dyn GenerationObserver,
     ) -> Result<StructuredResponse, GenerationError> {
-        let EncodedRequest { prompt, body, media_present } = encoded;
+        let EncodedRequest {
+            prompt,
+            body,
+            media_present,
+        } = encoded;
         let payload = serde_json::to_string(&body)
             .map_err(|_| GenerationError::Response("cannot encode provider request".into()))?;
         let config = &template.definition;
@@ -330,8 +350,10 @@ impl OpenAiProvider {
             dialect: config.protocol.dialect().into(),
             model: config.model.as_str().into(),
             endpoint: template.endpoint.as_str().into(),
-            temperature: body["temperature"].as_f64().map(|v|v as f32),
-            max_output_tokens: ["max_tokens","max_output_tokens","max_completion_tokens"].into_iter().find_map(|k|body[k].as_u64().and_then(|v|u32::try_from(v).ok())),
+            temperature: body["temperature"].as_f64().map(|v| v as f32),
+            max_output_tokens: ["max_tokens", "max_output_tokens", "max_completion_tokens"]
+                .into_iter()
+                .find_map(|k| body[k].as_u64().and_then(|v| u32::try_from(v).ok())),
             prompt: prompt
                 .iter()
                 .map(TrackedPrompt::message)
@@ -359,7 +381,14 @@ impl OpenAiProvider {
                 .header("X-Title", "NeuroMita");
         }
         match tokio::time::timeout(Duration::from_millis(config.timeout_ms), async {
-            let result = if permission.is_none() && config.options.stream && config.options.parameters.as_ref().is_none_or(|p|p.streaming()) {
+            let result = if permission.is_none()
+                && config.options.stream
+                && config
+                    .options
+                    .parameters
+                    .as_ref()
+                    .is_none_or(|p| p.streaming())
+            {
                 let result = send_sse(
                     request,
                     super::http::RetryPlan::new(config.options.max_retries, policy),
@@ -394,9 +423,13 @@ impl OpenAiProvider {
                     )),
                 }
             } else {
-                let bytes = send_json(permission, request, super::http::RetryPlan::new(config.options.max_retries, policy), observer, |bytes| {
-                    observe(bytes, config.protocol)
-                })
+                let bytes = send_json(
+                    permission,
+                    request,
+                    super::http::RetryPlan::new(config.options.max_retries, policy),
+                    observer,
+                    |bytes| observe(bytes, config.protocol),
+                )
                 .await?;
                 decode(&bytes, config.protocol, mode)
             };
@@ -434,7 +467,11 @@ fn encode_virtual(messages: &[PromptMessage], template: &mut OpenAiTemplate) -> 
         super::provider::ResponseContract::TextOnly,
         &[],
     );
-    EncodedRequest { prompt, body, media_present: false }
+    EncodedRequest {
+        prompt,
+        body,
+        media_present: false,
+    }
 }
 
 impl GenerationProvider for OpenAiProvider {
@@ -451,7 +488,9 @@ impl GenerationProvider for OpenAiProvider {
             };
             let config = &template.definition;
             super::VirtualPrompt::check_parameters(
-                config.protocol.template_id(), &config.model, config.options.parameters.as_ref(),
+                config.protocol.template_id(),
+                &config.model,
+                config.options.parameters.as_ref(),
             )?;
             let mut encoded = encode_virtual(prompt.messages(), &mut template);
             if let Some(frame) = prompt.frame {
@@ -462,11 +501,23 @@ impl GenerationProvider for OpenAiProvider {
                 } else {
                     super::live_multimodal::LiveDialect::OpenAiChat
                 };
-                frame.attach(encoded.body[key].as_array_mut().ok_or_else(||
-                    GenerationError::Response("invalid caption prompt container".into()))?, dialect)?;
+                frame.attach(
+                    encoded.body[key].as_array_mut().ok_or_else(|| {
+                        GenerationError::Response("invalid caption prompt container".into())
+                    })?,
+                    dialect,
+                )?;
                 encoded.media_present = true;
             }
-            self.send_encoded(encoded, template, ResponseMode::Speech, Some(prompt), Default::default(), observer).await
+            self.send_encoded(
+                encoded,
+                template,
+                ResponseMode::Speech,
+                Some(prompt),
+                Default::default(),
+                observer,
+            )
+            .await
         })
     }
 
@@ -513,7 +564,11 @@ fn encode<'a>(
 ) -> (Vec<TrackedPrompt>, Value) {
     let contract = contract.into();
     let parameters = config.options.parameters.as_ref();
-    let output = if parameters.is_some_and(|p| !p.structured()) { JsonOutput::Prompt } else { config.options.output };
+    let output = if parameters.is_some_and(|p| !p.structured()) {
+        JsonOutput::Prompt
+    } else {
+        config.options.output
+    };
     if output != JsonOutput::Schema {
         let index = prompt
             .iter()
@@ -548,9 +603,20 @@ fn encode<'a>(
     // OpenRouter's trailing-system rule is independent of the routing toggle.
     // Do not transform the base prompt as if it were the final wire message
     // when an already completed native tool exchange will be appended.
-    if config.protocol == OpenAiProtocol::OpenRouter && native_history.is_empty()
-        && config.options.routing.as_ref().is_none_or(|r| r.tail_system_to_user) {
-        prompt = apply_tracked_transforms(prompt, &[MessageTransform::TrailingSystemToUserPrefix { tag: "[SYSTEM INFO]".into() }]);
+    if config.protocol == OpenAiProtocol::OpenRouter
+        && native_history.is_empty()
+        && config
+            .options
+            .routing
+            .as_ref()
+            .is_none_or(|r| r.tail_system_to_user)
+    {
+        prompt = apply_tracked_transforms(
+            prompt,
+            &[MessageTransform::TrailingSystemToUserPrefix {
+                tag: "[SYSTEM INFO]".into(),
+            }],
+        );
     }
     let responses = config.protocol == OpenAiProtocol::Responses;
     let messages = prompt.iter().map(|m| if responses { json!({"role":role(m.role),"content":[{"type": if m.role == PromptRole::Assistant {"output_text"} else {"input_text"},"text":m.text()}]}) } else { json!({"role":role(m.role),"content":m.text()}) }).collect::<Vec<_>>();
@@ -572,7 +638,11 @@ fn encode<'a>(
         }
     }
     body[if responses { "input" } else { "messages" }] = messages.into();
-    let definitions = if parameters.is_none_or(|p|p.native_tools()) { contract.definitions() } else { Vec::new() };
+    let definitions = if parameters.is_none_or(|p| p.native_tools()) {
+        contract.definitions()
+    } else {
+        Vec::new()
+    };
     if !definitions.is_empty() {
         body["tools"] = Value::Array(
             definitions
@@ -596,32 +666,33 @@ fn encode<'a>(
     }
     let options = &config.options;
     if config.protocol == OpenAiProtocol::OpenRouter
-        && let Some(provider) = options.routing.as_ref().and_then(|r| r.provider_object()) {
+        && let Some(provider) = options.routing.as_ref().and_then(|r| r.provider_object())
+    {
         body["provider"] = provider;
     }
     if parameters.is_none() {
-    if options.send_temperature {
-        body["temperature"] = config.temperature.into();
-    }
-    if options.send_max_output_tokens {
-        body[if responses {
-            "max_output_tokens"
-        } else {
-            "max_tokens"
-        }] = config.max_output_tokens.into();
-    }
-    if let Some(value) = options.top_p {
-        body["top_p"] = value.into();
-    }
-    if let Some(value) = options.presence_penalty {
-        body["presence_penalty"] = value.into();
-    }
-    if let Some(value) = options.frequency_penalty {
-        body["frequency_penalty"] = value.into();
-    }
-    if let Some(value) = options.reasoning_enabled {
-        body["reasoning"] = json!({"enabled":value});
-    }
+        if options.send_temperature {
+            body["temperature"] = config.temperature.into();
+        }
+        if options.send_max_output_tokens {
+            body[if responses {
+                "max_output_tokens"
+            } else {
+                "max_tokens"
+            }] = config.max_output_tokens.into();
+        }
+        if let Some(value) = options.top_p {
+            body["top_p"] = value.into();
+        }
+        if let Some(value) = options.presence_penalty {
+            body["presence_penalty"] = value.into();
+        }
+        if let Some(value) = options.frequency_penalty {
+            body["frequency_penalty"] = value.into();
+        }
+        if let Some(value) = options.reasoning_enabled {
+            body["reasoning"] = json!({"enabled":value});
+        }
     }
     let format = match output {
         JsonOutput::Schema => Some(if responses {
@@ -640,7 +711,14 @@ fn encode<'a>(
         }
     }
     if let Some(parameters) = parameters {
-        super::parameter_schema::merge(&mut body, parameters.compile(super::parameter_schema::Dialect::from_protocol(super::PresetProtocol::OpenAi(config.protocol))).expect("validated parameter document"));
+        super::parameter_schema::merge(
+            &mut body,
+            parameters
+                .compile(super::parameter_schema::Dialect::from_protocol(
+                    super::PresetProtocol::OpenAi(config.protocol),
+                ))
+                .expect("validated parameter document"),
+        );
     }
     (prompt, body)
 }
@@ -761,7 +839,8 @@ fn stream_event(data: &str, protocol: OpenAiProtocol) -> Result<StreamUpdate, Ge
                         input_tokens: usage["input_tokens"].as_u64(),
                         output_tokens: usage["output_tokens"].as_u64(),
                         total_tokens: usage["total_tokens"].as_u64(),
-                        cached_input_tokens: usage["input_tokens_details"]["cached_tokens"].as_u64(),
+                        cached_input_tokens: usage["input_tokens_details"]["cached_tokens"]
+                            .as_u64(),
                     });
             }
             Some(
@@ -939,7 +1018,12 @@ fn observe(bytes: &[u8], protocol: OpenAiProtocol) -> ResponseMetadata {
             }]
             .as_u64(),
             total_tokens: usage["total_tokens"].as_u64(),
-            cached_input_tokens: usage[if responses { "input_tokens_details" } else { "prompt_tokens_details" }]["cached_tokens"].as_u64(),
+            cached_input_tokens: usage[if responses {
+                "input_tokens_details"
+            } else {
+                "prompt_tokens_details"
+            }]["cached_tokens"]
+                .as_u64(),
         }),
     }
 }
@@ -1008,18 +1092,37 @@ mod tests {
                 options.output = output;
                 options.stream = true;
                 let definition = OpenAiPresetDefinition {
-                    protocol, endpoint: "https://fixture.invalid/".into(), model: "fixture".into(),
-                    credential: None, temperature: 0.2, max_output_tokens: 128,
-                    timeout_ms: 100, options, transforms: vec![],
+                    protocol,
+                    endpoint: "https://fixture.invalid/".into(),
+                    model: "fixture".into(),
+                    credential: None,
+                    temperature: 0.2,
+                    max_output_tokens: 128,
+                    timeout_ms: 100,
+                    options,
+                    transforms: vec![],
                 };
                 let mut template = OpenAiTemplate::new(definition, None).unwrap();
-                let input = [PromptMessage { role: PromptRole::User, text: "hello".into() }];
+                let input = [PromptMessage {
+                    role: PromptRole::User,
+                    text: "hello".into(),
+                }];
                 let request = encode_virtual(&input, &mut template);
                 assert!(!request.media_present);
                 assert_eq!(request.body["stream"], false);
                 let body = request.body.to_string();
-                assert!(body.contains("hello") && body.contains("segments") && body.contains("target"));
-                for key in ["tools", "tool_choice", "tool_call", "memory_add", "intents", "reminder", "animations"] {
+                assert!(
+                    body.contains("hello") && body.contains("segments") && body.contains("target")
+                );
+                for key in [
+                    "tools",
+                    "tool_choice",
+                    "tool_call",
+                    "memory_add",
+                    "intents",
+                    "reminder",
+                    "animations",
+                ] {
                     assert!(!body.contains(key), "{key} in {body}");
                 }
             }
@@ -1030,63 +1133,190 @@ mod tests {
     fn openrouter_routing_is_protocol_owned_and_tail_rule_is_independent() {
         use super::super::openrouter_routing::{OpenRouterRouting, ProviderSort};
         let protocol = OpenAiProtocol::OpenRouter;
-        let mut config = OpenAiPresetDefinition { protocol, endpoint: "https://example.invalid/v1/chat/completions".into(), model: "test".into(), credential: None, temperature: 0.7, max_output_tokens: 300, timeout_ms: 1000, options: protocol.options(), transforms: Vec::new() };
-        let prompt = || [(PromptRole::System,"instruction"),(PromptRole::User,"hello"),(PromptRole::System,"current context")].into_iter().map(|(role,text)| PromptMessage { role,text:text.into() }).collect();
+        let mut config = OpenAiPresetDefinition {
+            protocol,
+            endpoint: "https://example.invalid/v1/chat/completions".into(),
+            model: "test".into(),
+            credential: None,
+            temperature: 0.7,
+            max_output_tokens: 300,
+            timeout_ms: 1000,
+            options: protocol.options(),
+            transforms: Vec::new(),
+        };
+        let prompt = || {
+            [
+                (PromptRole::System, "instruction"),
+                (PromptRole::User, "hello"),
+                (PromptRole::System, "current context"),
+            ]
+            .into_iter()
+            .map(|(role, text)| PromptMessage {
+                role,
+                text: text.into(),
+            })
+            .collect()
+        };
         let tools = super::super::ToolSettings::default();
-        let (_,body) = encode(prompt(),vec![None;3],&config,super::super::tools::ToolAvailability::for_settings(&tools),&[]);
+        let (_, body) = encode(
+            prompt(),
+            vec![None; 3],
+            &config,
+            super::super::tools::ToolAvailability::for_settings(&tools),
+            &[],
+        );
         assert!(body.get("provider").is_none());
-        assert_eq!(body["messages"].as_array().unwrap().last().unwrap(), &json!({"role":"user","content":"[SYSTEM INFO] current context"}));
-        config.options.routing = Some(OpenRouterRouting { enabled: true, tail_system_to_user: false, order: vec!["together".into()], sort: Some(ProviderSort::Throughput), ..Default::default() });
-        let (_,body) = encode(prompt(),vec![None;3],&config,super::super::tools::ToolAvailability::for_settings(&tools),&[]);
-        assert_eq!(body["provider"],json!({"allow_fallbacks":false,"require_parameters":false,"zdr":false,"order":["together"],"sort":"throughput"}));
-        assert_eq!(body["messages"].as_array().unwrap().last().unwrap()["role"],"system");
+        assert_eq!(
+            body["messages"].as_array().unwrap().last().unwrap(),
+            &json!({"role":"user","content":"[SYSTEM INFO] current context"})
+        );
+        config.options.routing = Some(OpenRouterRouting {
+            enabled: true,
+            tail_system_to_user: false,
+            order: vec!["together".into()],
+            sort: Some(ProviderSort::Throughput),
+            ..Default::default()
+        });
+        let (_, body) = encode(
+            prompt(),
+            vec![None; 3],
+            &config,
+            super::super::tools::ToolAvailability::for_settings(&tools),
+            &[],
+        );
+        assert_eq!(
+            body["provider"],
+            json!({"allow_fallbacks":false,"require_parameters":false,"zdr":false,"order":["together"],"sort":"throughput"})
+        );
+        assert_eq!(
+            body["messages"].as_array().unwrap().last().unwrap()["role"],
+            "system"
+        );
         config.protocol = OpenAiProtocol::Compatible;
-        assert!(OpenAiTemplate::new(config.clone(),None).is_err());
-        let (_,body) = encode(prompt(),vec![None;3],&config,super::super::tools::ToolAvailability::for_settings(&tools),&[]);
+        assert!(OpenAiTemplate::new(config.clone(), None).is_err());
+        let (_, body) = encode(
+            prompt(),
+            vec![None; 3],
+            &config,
+            super::super::tools::ToolAvailability::for_settings(&tools),
+            &[],
+        );
         assert!(body.get("provider").is_none());
     }
 
     #[test]
     fn edited_pipeline_reopens_and_changes_encoded_messages() {
-        use crate::generation::{JsonPresetRepository, ApplicationPresetCredentials, PresetCatalog, PresetCredentials, PresetConnectionEdit, PresetGenerationEdit, PresetProtocol, PresetDefinition, PresetRecord, SecretKey, MessageTransformKind};
+        use crate::generation::{
+            ApplicationPresetCredentials, JsonPresetRepository, MessageTransformKind,
+            PresetCatalog, PresetConnectionEdit, PresetCredentials, PresetDefinition,
+            PresetGenerationEdit, PresetProtocol, PresetRecord, SecretKey,
+        };
         use std::{collections::BTreeMap, sync::Arc};
         let root = std::env::temp_dir().join(format!("preset-pipeline-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
         let repository = Arc::new(JsonPresetRepository::new(root.join("presets.json")));
         let credentials = Arc::new(ApplicationPresetCredentials::new(root.join("keys.json")));
-        let credential = credentials.store(&SecretKey::new("fixture-secret")).unwrap();
-        let catalog = PresetCatalog::open(BTreeMap::new(), repository.clone(), credentials.clone()).unwrap();
+        let credential = credentials
+            .store(&SecretKey::new("fixture-secret"))
+            .unwrap();
+        let catalog =
+            PresetCatalog::open(BTreeMap::new(), repository.clone(), credentials.clone()).unwrap();
         let def = OpenAiPresetDefinition {
             protocol: OpenAiProtocol::Ollama,
             endpoint: "http://127.0.0.1:11434/v1/chat/completions".into(),
-            model: "test".into(), credential: Some(credential.clone()), temperature: 0.7,
-            max_output_tokens: 3000, timeout_ms: 1000, options: OpenAiProtocol::Ollama.options(), transforms: Vec::new(),
+            model: "test".into(),
+            credential: Some(credential.clone()),
+            temperature: 0.7,
+            max_output_tokens: 3000,
+            timeout_ms: 1000,
+            options: OpenAiProtocol::Ollama.options(),
+            transforms: Vec::new(),
         };
-        let id = catalog.create(PresetRecord { resilience: Default::default(), name: "local".into(), definition: PresetDefinition::OpenAi(def.clone()) }).unwrap();
+        let id = catalog
+            .create(PresetRecord {
+                resilience: Default::default(),
+                name: "local".into(),
+                definition: PresetDefinition::OpenAi(def.clone()),
+            })
+            .unwrap();
         let revision = catalog.observe().borrow().revision;
-        let pipeline = vec![MessageTransform::SystemToUserPrefix { tag: "CUSTOM".into() }, MessageTransformKind::EnsureAlternatingRoles.instantiate()];
-        let edit = || PresetConnectionEdit { resilience: None, key: None, name: "local".into(), connection: Some(PresetGenerationEdit { parameters: None, routing: None,
-            protocol: PresetProtocol::OpenAi(def.protocol), transforms: Some(pipeline.clone()), advanced: None,
-            send_temperature: def.options.send_temperature, send_max_output_tokens: def.options.send_max_output_tokens,
-            stream: def.options.stream, max_retries: def.options.max_retries, endpoint: def.endpoint.clone(), model: def.model.clone(),
-            credential: def.credential.clone(), temperature: def.temperature, max_output_tokens: def.max_output_tokens, timeout_ms: def.timeout_ms,
-        }) };
-        assert!(catalog.update_connection_checked(id, Some(revision+1), edit()).is_err());
-        catalog.update_connection_checked(id, Some(revision), edit()).unwrap();
+        let pipeline = vec![
+            MessageTransform::SystemToUserPrefix {
+                tag: "CUSTOM".into(),
+            },
+            MessageTransformKind::EnsureAlternatingRoles.instantiate(),
+        ];
+        let edit = || PresetConnectionEdit {
+            resilience: None,
+            key: None,
+            name: "local".into(),
+            connection: Some(PresetGenerationEdit {
+                parameters: None,
+                routing: None,
+                protocol: PresetProtocol::OpenAi(def.protocol),
+                transforms: Some(pipeline.clone()),
+                advanced: None,
+                send_temperature: def.options.send_temperature,
+                send_max_output_tokens: def.options.send_max_output_tokens,
+                stream: def.options.stream,
+                max_retries: def.options.max_retries,
+                endpoint: def.endpoint.clone(),
+                model: def.model.clone(),
+                credential: def.credential.clone(),
+                temperature: def.temperature,
+                max_output_tokens: def.max_output_tokens,
+                timeout_ms: def.timeout_ms,
+            }),
+        };
+        assert!(
+            catalog
+                .update_connection_checked(id, Some(revision + 1), edit())
+                .is_err()
+        );
+        catalog
+            .update_connection_checked(id, Some(revision), edit())
+            .unwrap();
         drop(catalog);
         let reopened = PresetCatalog::open(BTreeMap::new(), repository, credentials).unwrap();
         let preset = reopened.get(id).unwrap().unwrap();
-        let ProviderTemplate::OpenAi(template) = preset.template() else { panic!("wrong transport") };
+        let ProviderTemplate::OpenAi(template) = preset.template() else {
+            panic!("wrong transport")
+        };
         assert_eq!(template.definition.transforms, pipeline);
         assert_eq!(template.definition.credential.as_ref(), Some(&credential));
         assert_eq!(template.key.as_deref(), Some("fixture-secret"));
-        assert!(!std::fs::read_to_string(root.join("presets.json")).unwrap().contains("fixture-secret"));
-        let prompt = [(PromptRole::System,"instruction"),(PromptRole::User,"hello"),(PromptRole::User,"world")].into_iter().map(|(role,text)| PromptMessage { role,text:text.into() }).collect();
-        let (_,body) = encode(prompt,vec![None;3],&template.definition,super::super::tools::ToolAvailability::for_settings(&super::super::ToolSettings::default()),&[]);
+        assert!(
+            !std::fs::read_to_string(root.join("presets.json"))
+                .unwrap()
+                .contains("fixture-secret")
+        );
+        let prompt = [
+            (PromptRole::System, "instruction"),
+            (PromptRole::User, "hello"),
+            (PromptRole::User, "world"),
+        ]
+        .into_iter()
+        .map(|(role, text)| PromptMessage {
+            role,
+            text: text.into(),
+        })
+        .collect();
+        let (_, body) = encode(
+            prompt,
+            vec![None; 3],
+            &template.definition,
+            super::super::tools::ToolAvailability::for_settings(
+                &super::super::ToolSettings::default(),
+            ),
+            &[],
+        );
         let messages = body["messages"].as_array().unwrap();
-        assert_eq!(messages.len(),1);
-        assert_eq!(messages[0]["role"],"user");
-        assert_eq!(messages[0]["content"],"CUSTOM instruction\n\nhello\n\nworld");
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["role"], "user");
+        assert_eq!(
+            messages[0]["content"],
+            "CUSTOM instruction\n\nhello\n\nworld"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1121,7 +1351,9 @@ mod tests {
             prompt,
             vec![None; 3],
             &def,
-            super::super::tools::ToolAvailability::for_settings(&crate::generation::ToolSettings::default()),
+            super::super::tools::ToolAvailability::for_settings(
+                &crate::generation::ToolSettings::default(),
+            ),
             &[],
         );
         assert_eq!(transformed[0].text(), "stable");
@@ -1134,13 +1366,30 @@ mod tests {
 
     #[test]
     fn game_master_observation_allows_silent_intents_only_with_explicit_segments() {
-        let reply = |text: &str| serde_json::to_vec(&json!({"choices":[{"finish_reason":"stop",
-            "message":{"content":text}}]})).unwrap();
-        let valid = reply(r#"{"segments":[{"text":"","intents":[{"type":"dialogue.broadcast_system_message","payload":{"message":"Guide"}}]}]}"#);
+        let reply = |text: &str| {
+            serde_json::to_vec(&json!({"choices":[{"finish_reason":"stop",
+            "message":{"content":text}}]}))
+            .unwrap()
+        };
+        let valid = reply(
+            r#"{"segments":[{"text":"","intents":[{"type":"dialogue.broadcast_system_message","payload":{"message":"Guide"}}]}]}"#,
+        );
         assert!(decode(&valid, OpenAiProtocol::Compatible, ResponseMode::Speech).is_err());
-        let control = decode(&valid, OpenAiProtocol::Compatible, ResponseMode::GameMasterObservation).unwrap();
+        let control = decode(
+            &valid,
+            OpenAiProtocol::Compatible,
+            ResponseMode::GameMasterObservation,
+        )
+        .unwrap();
         assert_eq!(control.segments[0].intents[0].payload["message"], "Guide");
-        assert!(decode(&reply("{}"), OpenAiProtocol::Compatible, ResponseMode::GameMasterObservation).is_err());
+        assert!(
+            decode(
+                &reply("{}"),
+                OpenAiProtocol::Compatible,
+                ResponseMode::GameMasterObservation
+            )
+            .is_err()
+        );
     }
 
     #[test]

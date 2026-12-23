@@ -210,27 +210,38 @@ async fn archived_messages_cannot_supply_their_own_search_terms() {
     let (tx, mut calls) = mpsc::unbounded_channel();
     let app = ApplicationLifecycle::start(config(tx)).await.unwrap();
     let previous = SettingsApi::snapshot::<HistoryGenerationSettings>().unwrap();
-    SettingsApi::replace(previous.revision, HistoryGenerationSettings {
-        mode: HistoryGenerationMode::Keyword,
-        active_messages: 1,
-        max_results: 1,
-        query_tail: None,
-        ..previous.value
-    }).unwrap();
-    let publish = |text: &str| ChatApi::publish_message(
-        CharacterId::Crazy, UserInput::new(text.into()).unwrap(),
-    ).unwrap();
+    SettingsApi::replace(
+        previous.revision,
+        HistoryGenerationSettings {
+            mode: HistoryGenerationMode::Keyword,
+            active_messages: 1,
+            max_results: 1,
+            query_tail: None,
+            ..previous.value
+        },
+    )
+    .unwrap();
+    let publish = |text: &str| {
+        ChatApi::publish_message(CharacterId::Crazy, UserInput::new(text.into()).unwrap()).unwrap()
+    };
     let target = publish("Orchid growing in the garden");
     let other = publish("Jasmine tea sugar cinnamon kettle");
     let focus = publish("Orchid");
     let request = ChatApi::reply(ReplyRequest::new(
-        CharacterId::Crazy, focus, RequestSource::Presenter,
-    )).unwrap();
+        CharacterId::Crazy,
+        focus,
+        RequestSource::Presenter,
+    ))
+    .unwrap();
     let call = next_call(&mut calls).await;
     let evidence = call.input.prepared_knowledge.clone().unwrap_or_default();
     call.reply.send("Confirmed".into()).unwrap();
     assert!(matches!(
-        timeout(Duration::from_secs(5), request.wait()).await.unwrap().unwrap().state,
+        timeout(Duration::from_secs(5), request.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
         RequestState::Finished(RequestOutcome::Success(_))
     ));
     app.shutdown().await.unwrap();
@@ -257,16 +268,23 @@ async fn configured_query_tail_selects_archived_evidence_from_active_dialogue_ro
     ] {
         ChatApi::publish_message(character, UserInput::new(text.into()).unwrap()).unwrap();
     }
-    let cue = ChatApi::publish_message(
-        character,
-        UserInput::new("Aquamarine".into()).unwrap(),
-    )
-    .unwrap();
-    let request = ChatApi::reply(ReplyRequest::new(character, cue, RequestSource::Presenter))
+    let cue =
+        ChatApi::publish_message(character, UserInput::new("Aquamarine".into()).unwrap()).unwrap();
+    let request =
+        ChatApi::reply(ReplyRequest::new(character, cue, RequestSource::Presenter)).unwrap();
+    next_call(&mut calls)
+        .await
+        .reply
+        .send("Cardamom".into())
         .unwrap();
-    next_call(&mut calls).await.reply.send("Cardamom".into()).unwrap();
-    let finished = timeout(Duration::from_secs(5), request.wait()).await.unwrap().unwrap();
-    assert!(matches!(finished.state, RequestState::Finished(RequestOutcome::Success(_))));
+    let finished = timeout(Duration::from_secs(5), request.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        finished.state,
+        RequestState::Finished(RequestOutcome::Success(_))
+    ));
 
     for (role, messages, max_chars, finds_player, finds_mita) in [
         (HistoryQueryRole::Player, 1, 1200, true, false),
@@ -275,21 +293,46 @@ async fn configured_query_tail_selects_archived_evidence_from_active_dialogue_ro
         (HistoryQueryRole::Conversation, 0, 1200, false, false),
     ] {
         let settings = SettingsApi::snapshot::<HistoryGenerationSettings>().unwrap();
-        SettingsApi::replace(settings.revision, HistoryGenerationSettings {
-            mode: HistoryGenerationMode::Keyword,
-            query_tail: Some(HistoryQueryTail { role, messages, max_chars_per_message: max_chars }),
-            ..settings.value
-        }).unwrap();
+        SettingsApi::replace(
+            settings.revision,
+            HistoryGenerationSettings {
+                mode: HistoryGenerationMode::Keyword,
+                query_tail: Some(HistoryQueryTail {
+                    role,
+                    messages,
+                    max_chars_per_message: max_chars,
+                }),
+                ..settings.value
+            },
+        )
+        .unwrap();
         let request = ChatApi::initiate(InitiateRequest::new(
-            character, "Remind me", RequestSource::Presenter,
-        )).unwrap();
+            character,
+            "Remind me",
+            RequestSource::Presenter,
+        ))
+        .unwrap();
         let call = next_call(&mut calls).await;
         let evidence = call.input.prepared_knowledge.as_deref().unwrap_or("");
-        assert_eq!(evidence.contains("hidden under the bench"), finds_player, "{role:?}: {evidence}");
-        assert_eq!(evidence.contains("stored in the cupboard"), finds_mita, "{role:?}: {evidence}");
+        assert_eq!(
+            evidence.contains("hidden under the bench"),
+            finds_player,
+            "{role:?}: {evidence}"
+        );
+        assert_eq!(
+            evidence.contains("stored in the cupboard"),
+            finds_mita,
+            "{role:?}: {evidence}"
+        );
         call.reply.send("Understood".into()).unwrap();
-        let finished = timeout(Duration::from_secs(5), request.wait()).await.unwrap().unwrap();
-        assert!(matches!(finished.state, RequestState::Finished(RequestOutcome::Success(_))));
+        let finished = timeout(Duration::from_secs(5), request.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            finished.state,
+            RequestState::Finished(RequestOutcome::Success(_))
+        ));
     }
     app.shutdown().await.unwrap();
 }
@@ -326,7 +369,9 @@ async fn vector_generation_requires_backend_and_does_not_silently_fall_back() {
     assert!(
         matches!(
             finished.state,
-            RequestState::Finished(RequestOutcome::TextGenerationFailed(GenerationError::Retrieval(_)))
+            RequestState::Finished(RequestOutcome::TextGenerationFailed(
+                GenerationError::Retrieval(_)
+            ))
         ),
         "{:?}",
         finished.state
@@ -341,7 +386,10 @@ async fn vector_generation_requires_backend_and_does_not_silently_fall_back() {
     let record = diagnostics.request(request.id()).unwrap();
     assert!(matches!(
         record.trace.view().outcome,
-        Some(DiagnosticOutcome::Failed { stage: FailureStage::ContextRetrieval, .. })
+        Some(DiagnosticOutcome::Failed {
+            stage: FailureStage::ContextRetrieval,
+            ..
+        })
     ));
     app.shutdown().await.unwrap();
 }
@@ -355,35 +403,74 @@ async fn python_profile_limits_reach_the_provider_across_lexical_routes() {
         ChatApi::publish_message(
             CharacterId::Crazy,
             UserInput::new(format!("jasmine garden {index}")).unwrap(),
-        ).unwrap();
+        )
+        .unwrap();
     }
     let previous = SettingsApi::snapshot::<HistoryGenerationSettings>().unwrap();
-    SettingsApi::replace(previous.revision, HistoryGenerationSettings {
-        active_messages: 35, limit_without_retrieval: true, ..previous.value
-    }).unwrap();
+    SettingsApi::replace(
+        previous.revision,
+        HistoryGenerationSettings {
+            active_messages: 35,
+            limit_without_retrieval: true,
+            ..previous.value
+        },
+    )
+    .unwrap();
     let handle = ChatApi::initiate(InitiateRequest::new(
-        CharacterId::Crazy, "jasmine", RequestSource::Presenter,
-    )).unwrap();
+        CharacterId::Crazy,
+        "jasmine",
+        RequestSource::Presenter,
+    ))
+    .unwrap();
     let call = next_call(&mut calls).await;
-    assert_eq!(call.input.history_window.as_ref().unwrap().archived_count(), 50);
-    assert!(!call.input.prepared_knowledge.as_deref().unwrap_or("").contains("event="));
+    assert_eq!(
+        call.input.history_window.as_ref().unwrap().archived_count(),
+        50
+    );
+    assert!(
+        !call
+            .input
+            .prepared_knowledge
+            .as_deref()
+            .unwrap_or("")
+            .contains("event=")
+    );
     call.reply.send("Confirmed".into()).unwrap();
     handle.wait().await.unwrap();
     for mode in [HistoryGenerationMode::Keyword, HistoryGenerationMode::Fts] {
         for limit in [8, 20, 50, 75] {
             let previous = SettingsApi::snapshot::<HistoryGenerationSettings>().unwrap();
-            SettingsApi::replace(previous.revision, HistoryGenerationSettings {
-                mode, active_messages: 1, max_results: limit, ..previous.value
-            }).unwrap();
+            SettingsApi::replace(
+                previous.revision,
+                HistoryGenerationSettings {
+                    mode,
+                    active_messages: 1,
+                    max_results: limit,
+                    ..previous.value
+                },
+            )
+            .unwrap();
             let handle = ChatApi::initiate(InitiateRequest::new(
-                CharacterId::Crazy, "jasmine", RequestSource::Presenter,
-            )).unwrap();
+                CharacterId::Crazy,
+                "jasmine",
+                RequestSource::Presenter,
+            ))
+            .unwrap();
             let call = next_call(&mut calls).await;
             let evidence = call.input.prepared_knowledge.as_deref().unwrap_or("");
-            let count = evidence.lines().filter(|line| line.starts_with("event=")).count();
+            let count = evidence
+                .lines()
+                .filter(|line| line.starts_with("event="))
+                .count();
             call.reply.send("Confirmed".into()).unwrap();
-            let finished = timeout(Duration::from_secs(5), handle.wait()).await.unwrap().unwrap();
-            assert!(matches!(finished.state, RequestState::Finished(RequestOutcome::Success(_))));
+            let finished = timeout(Duration::from_secs(5), handle.wait())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                finished.state,
+                RequestState::Finished(RequestOutcome::Success(_))
+            ));
             assert_eq!(count, usize::from(limit), "{mode:?}");
         }
     }
@@ -860,7 +947,8 @@ async fn fts_generation_fuses_memory_and_archived_history_without_keyword_fallba
         RequestState::Finished(RequestOutcome::Success(_))
     ));
     use neuromita::knowledge::history_selection::{Decision, HistoryRoute, Selection};
-    let scope = neuromita::request::DiagnosticScope::owner(CharacterId::Crazy, RequestSource::Presenter);
+    let scope =
+        neuromita::request::DiagnosticScope::owner(CharacterId::Crazy, RequestSource::Presenter);
     let diagnostics = ChatApi::diagnostics_for(scope).unwrap();
     let record = diagnostics.request(request.id()).unwrap();
     let context = record.trace.view().context.unwrap();
@@ -1210,37 +1298,62 @@ async fn separate_vector_memory_and_keyword_history_do_not_claim_a_joint_ranking
     let app = ApplicationLifecycle::start(application).await.unwrap();
     let owner = CharacterApi::get(CharacterId::Crazy).unwrap();
     let record = MemoryRecord::fact(MemoryId::new(), MemoryPriority::High, "Orchid on the shelf");
-    owner.edit_memories(
-        owner.memories().await.unwrap(),
-        vec![MemoryCommand::ImportRecord { record }],
-    ).await.unwrap();
+    owner
+        .edit_memories(
+            owner.memories().await.unwrap(),
+            vec![MemoryCommand::ImportRecord { record }],
+        )
+        .await
+        .unwrap();
     let archived = ChatApi::publish_message(
-        CharacterId::Crazy, UserInput::new("Orchid in the garden".into()).unwrap(),
-    ).unwrap();
-    let focus = ChatApi::publish_message(
-        CharacterId::Crazy, UserInput::new("Orchid".into()).unwrap(),
-    ).unwrap();
+        CharacterId::Crazy,
+        UserInput::new("Orchid in the garden".into()).unwrap(),
+    )
+    .unwrap();
+    let focus =
+        ChatApi::publish_message(CharacterId::Crazy, UserInput::new("Orchid".into()).unwrap())
+            .unwrap();
     let settings = SettingsApi::snapshot::<HistoryGenerationSettings>().unwrap();
-    SettingsApi::replace(settings.revision, HistoryGenerationSettings {
-        mode: HistoryGenerationMode::Keyword,
-        active_messages: 1,
-        ..settings.value
-    }).unwrap();
+    SettingsApi::replace(
+        settings.revision,
+        HistoryGenerationSettings {
+            mode: HistoryGenerationMode::Keyword,
+            active_messages: 1,
+            ..settings.value
+        },
+    )
+    .unwrap();
     let request = ChatApi::reply(ReplyRequest::new(
-        CharacterId::Crazy, focus, RequestSource::Presenter,
-    )).unwrap();
+        CharacterId::Crazy,
+        focus,
+        RequestSource::Presenter,
+    ))
+    .unwrap();
     let call = next_call(&mut calls).await;
     let evidence = call.input.prepared_knowledge.clone().unwrap_or_default();
     call.reply.send("Confirmed".into()).unwrap();
-    let done = timeout(Duration::from_secs(5), request.wait()).await.unwrap().unwrap();
-    let scope = neuromita::request::DiagnosticScope::owner(CharacterId::Crazy, RequestSource::Presenter);
-    let record = ChatApi::diagnostics_for(scope).unwrap().request(request.id()).unwrap();
+    let done = timeout(Duration::from_secs(5), request.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    let scope =
+        neuromita::request::DiagnosticScope::owner(CharacterId::Crazy, RequestSource::Presenter);
+    let record = ChatApi::diagnostics_for(scope)
+        .unwrap()
+        .request(request.id())
+        .unwrap();
     let context = record.trace.view().context.unwrap();
     app.shutdown().await.unwrap();
-    assert!(matches!(done.state, RequestState::Finished(RequestOutcome::Success(_))));
+    assert!(matches!(
+        done.state,
+        RequestState::Finished(RequestOutcome::Success(_))
+    ));
     assert!(evidence.contains("Orchid on the shelf"), "{evidence}");
     assert!(evidence.contains(&archived.0.to_string()), "{evidence}");
-    assert_eq!(embedding.queries.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        embedding.queries.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
     assert_eq!(context.history_route, Some(HistoryRoute::Separate));
     assert!(context.history_selection.is_none());
 }
@@ -1338,7 +1451,8 @@ async fn joint_vector_generation_uses_one_embedding_query_and_one_cross_source_r
         RequestState::Finished(RequestOutcome::Success(_))
     ));
     use neuromita::knowledge::history_selection::{Decision, HistoryRoute, Selection};
-    let scope = neuromita::request::DiagnosticScope::owner(CharacterId::Crazy, RequestSource::Presenter);
+    let scope =
+        neuromita::request::DiagnosticScope::owner(CharacterId::Crazy, RequestSource::Presenter);
     let diagnostics = ChatApi::diagnostics_for(scope).unwrap();
     let record = diagnostics.request(request.id()).unwrap();
     let context = record.trace.view().context.unwrap();
@@ -1475,7 +1589,10 @@ async fn joint_fusion_one_budget_reranker_selects_history_over_memory_and_reject
             ));
         }
         use neuromita::knowledge::history_selection::{Decision, HistoryRoute};
-        let scope = neuromita::request::DiagnosticScope::owner(CharacterId::Crazy, RequestSource::Presenter);
+        let scope = neuromita::request::DiagnosticScope::owner(
+            CharacterId::Crazy,
+            RequestSource::Presenter,
+        );
         let diagnostics = ChatApi::diagnostics_for(scope).unwrap();
         let record = diagnostics.request(request.id()).unwrap();
         let context = record.trace.view().context.unwrap();
@@ -1487,8 +1604,14 @@ async fn joint_fusion_one_budget_reranker_selects_history_over_memory_and_reject
             assert_eq!(trace.candidates.len(), 2);
             let chosen = &trace.candidates[0];
             let rejected = &trace.candidates[1];
-            assert_eq!((chosen.id, chosen.decision), (archived.0, Decision::Included));
-            assert_eq!((rejected.id, rejected.decision), (memory_id.0, Decision::Limit));
+            assert_eq!(
+                (chosen.id, chosen.decision),
+                (archived.0, Decision::Included)
+            );
+            assert_eq!(
+                (rejected.id, rejected.decision),
+                (memory_id.0, Decision::Limit)
+            );
         }
         assert_eq!(embedding.queries.load(Ordering::SeqCst), 1);
         assert_eq!(rerank.calls.load(Ordering::SeqCst), 1);
@@ -2820,13 +2943,24 @@ async fn only_accepted_scoped_history_survives_short_followups_and_expires() {
     let app = ApplicationLifecycle::start(config(tx)).await.unwrap();
     let character = CharacterId::Crazy;
     let settings = SettingsApi::snapshot::<HistoryGenerationSettings>().unwrap();
-    SettingsApi::replace(settings.revision, HistoryGenerationSettings {
-        mode: HistoryGenerationMode::Keyword,
-        active_messages: 1,
-        query_tail: Some(HistoryQueryTail { messages: 0, ..Default::default() }),
-        ..settings.value
-    }).unwrap();
-    ChatApi::publish_message(character, UserInput::new("Aquamarine private location".into()).unwrap()).unwrap();
+    SettingsApi::replace(
+        settings.revision,
+        HistoryGenerationSettings {
+            mode: HistoryGenerationMode::Keyword,
+            active_messages: 1,
+            query_tail: Some(HistoryQueryTail {
+                messages: 0,
+                ..Default::default()
+            }),
+            ..settings.value
+        },
+    )
+    .unwrap();
+    ChatApi::publish_message(
+        character,
+        UserInput::new("Aquamarine private location".into()).unwrap(),
+    )
+    .unwrap();
     for (actor, text, expected) in [
         (character, "Aquamarine", true),
         (CharacterId::Kind, "А потом?", false),
@@ -2839,13 +2973,24 @@ async fn only_accepted_scoped_history_survives_short_followups_and_expires() {
         (character, "Go on", false),
     ] {
         let cue = ChatApi::publish_message(actor, UserInput::new(text.into()).unwrap()).unwrap();
-        let request = ChatApi::reply(ReplyRequest::new(actor, cue, RequestSource::Presenter)).unwrap();
+        let request =
+            ChatApi::reply(ReplyRequest::new(actor, cue, RequestSource::Presenter)).unwrap();
         let call = next_call(&mut calls).await;
         let evidence = call.input.prepared_knowledge.as_deref().unwrap_or("");
-        assert_eq!(evidence.contains("private location"), expected, "{actor:?} {text}: {evidence}");
+        assert_eq!(
+            evidence.contains("private location"),
+            expected,
+            "{actor:?} {text}: {evidence}"
+        );
         call.reply.send("OK".into()).unwrap();
-        let finished = timeout(Duration::from_secs(5), request.wait()).await.unwrap().unwrap();
-        assert!(matches!(finished.state, RequestState::Finished(RequestOutcome::Success(_))));
+        let finished = timeout(Duration::from_secs(5), request.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            finished.state,
+            RequestState::Finished(RequestOutcome::Success(_))
+        ));
     }
     app.shutdown().await.unwrap();
 }
@@ -2863,30 +3008,74 @@ async fn followup_resolves_live_memory_and_drops_deleted_source() {
     let owner = CharacterApi::get(character).unwrap();
     let id = MemoryId::new();
     let settings = SettingsApi::snapshot::<HistoryGenerationSettings>().unwrap();
-    SettingsApi::replace(settings.revision, HistoryGenerationSettings {
-        mode: HistoryGenerationMode::Fts,
-        active_messages: 8,
-        query_tail: Some(HistoryQueryTail { messages: 0, ..Default::default() }),
-        ..settings.value
-    }).unwrap();
+    SettingsApi::replace(
+        settings.revision,
+        HistoryGenerationSettings {
+            mode: HistoryGenerationMode::Fts,
+            active_messages: 8,
+            query_tail: Some(HistoryQueryTail {
+                messages: 0,
+                ..Default::default()
+            }),
+            ..settings.value
+        },
+    )
+    .unwrap();
     for (command, text, original, updated) in [
-        (MemoryCommand::ImportRecord { record: MemoryRecord::fact(
-            id, MemoryPriority::Critical, "Orchid original account",
-        ) }, "Orchid", true, false),
-        (MemoryCommand::Update { id, priority: None, content: "Updated account".into() },
-            "Почему она так сделала?", false, true),
-        (MemoryCommand::SoftDelete { id }, "What happened next?", false, false),
+        (
+            MemoryCommand::ImportRecord {
+                record: MemoryRecord::fact(id, MemoryPriority::Critical, "Orchid original account"),
+            },
+            "Orchid",
+            true,
+            false,
+        ),
+        (
+            MemoryCommand::Update {
+                id,
+                priority: None,
+                content: "Updated account".into(),
+            },
+            "Почему она так сделала?",
+            false,
+            true,
+        ),
+        (
+            MemoryCommand::SoftDelete { id },
+            "What happened next?",
+            false,
+            false,
+        ),
     ] {
-        owner.edit_memories(owner.memories().await.unwrap(), vec![command]).await.unwrap();
-        let cue = ChatApi::publish_message(character, UserInput::new(text.into()).unwrap()).unwrap();
-        let request = ChatApi::reply(ReplyRequest::new(character, cue, RequestSource::Presenter)).unwrap();
+        owner
+            .edit_memories(owner.memories().await.unwrap(), vec![command])
+            .await
+            .unwrap();
+        let cue =
+            ChatApi::publish_message(character, UserInput::new(text.into()).unwrap()).unwrap();
+        let request =
+            ChatApi::reply(ReplyRequest::new(character, cue, RequestSource::Presenter)).unwrap();
         let call = next_call(&mut calls).await;
         let evidence = call.input.prepared_knowledge.as_deref().unwrap_or("");
-        assert_eq!(evidence.contains("original account"), original, "{text}: {evidence}");
-        assert_eq!(evidence.contains("Updated account"), updated, "{text}: {evidence}");
+        assert_eq!(
+            evidence.contains("original account"),
+            original,
+            "{text}: {evidence}"
+        );
+        assert_eq!(
+            evidence.contains("Updated account"),
+            updated,
+            "{text}: {evidence}"
+        );
         call.reply.send("OK".into()).unwrap();
-        let finished = timeout(Duration::from_secs(5), request.wait()).await.unwrap().unwrap();
-        assert!(matches!(finished.state, RequestState::Finished(RequestOutcome::Success(_))));
+        let finished = timeout(Duration::from_secs(5), request.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            finished.state,
+            RequestState::Finished(RequestOutcome::Success(_))
+        ));
     }
     app.shutdown().await.unwrap();
 }
@@ -2898,35 +3087,73 @@ async fn topic_is_invalidated_by_reselection_and_reset_drops_late_provider() {
     let app = ApplicationLifecycle::start(config(tx)).await.unwrap();
     let character = CharacterId::Crazy;
     let settings = SettingsApi::snapshot::<HistoryGenerationSettings>().unwrap();
-    SettingsApi::replace(settings.revision, HistoryGenerationSettings {
-        mode: HistoryGenerationMode::Keyword,
-        active_messages: 1,
-        query_tail: Some(HistoryQueryTail { messages: 0, ..Default::default() }),
-        ..settings.value
-    }).unwrap();
-    ChatApi::publish_message(character, UserInput::new("Quartz hidden location".into()).unwrap()).unwrap();
+    SettingsApi::replace(
+        settings.revision,
+        HistoryGenerationSettings {
+            mode: HistoryGenerationMode::Keyword,
+            active_messages: 1,
+            query_tail: Some(HistoryQueryTail {
+                messages: 0,
+                ..Default::default()
+            }),
+            ..settings.value
+        },
+    )
+    .unwrap();
+    ChatApi::publish_message(
+        character,
+        UserInput::new("Quartz hidden location".into()).unwrap(),
+    )
+    .unwrap();
     for (index, (text, expected)) in [
-        ("Quartz", true), ("А потом?", false), ("Quartz", true),
-        ("А потом?", true), ("Tell me more", false),
-    ].into_iter().enumerate() {
+        ("Quartz", true),
+        ("А потом?", false),
+        ("Quartz", true),
+        ("А потом?", true),
+        ("Tell me more", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         if index == 1 {
             let selection = app.timeline_selection();
-            app.select_timeline_branch(selection.branch_id, selection).unwrap();
+            app.select_timeline_branch(selection.branch_id, selection)
+                .unwrap();
         }
-        let cue = ChatApi::publish_message(character, UserInput::new(text.into()).unwrap()).unwrap();
-        let request = ChatApi::reply(ReplyRequest::new(character, cue, RequestSource::Presenter)).unwrap();
+        let cue =
+            ChatApi::publish_message(character, UserInput::new(text.into()).unwrap()).unwrap();
+        let request =
+            ChatApi::reply(ReplyRequest::new(character, cue, RequestSource::Presenter)).unwrap();
         let call = next_call(&mut calls).await;
         let evidence = call.input.prepared_knowledge.as_deref().unwrap_or("");
-        assert_eq!(evidence.contains("hidden location"), expected, "turn {index}: {evidence}");
+        assert_eq!(
+            evidence.contains("hidden location"),
+            expected,
+            "turn {index}: {evidence}"
+        );
         if index == 3 {
-            app.reset_character_context(app.timeline_selection(), character, neuromita::timeline::EventId::new()).unwrap();
-            let finished = timeout(Duration::from_secs(5), request.wait()).await.unwrap().unwrap();
+            app.reset_character_context(
+                app.timeline_selection(),
+                character,
+                neuromita::timeline::EventId::new(),
+            )
+            .unwrap();
+            let finished = timeout(Duration::from_secs(5), request.wait())
+                .await
+                .unwrap()
+                .unwrap();
             assert!(matches!(finished.state, RequestState::Cancelled));
             assert!(call.reply.send("stale".into()).is_err());
         } else {
             call.reply.send("OK".into()).unwrap();
-            let finished = timeout(Duration::from_secs(5), request.wait()).await.unwrap().unwrap();
-            assert!(matches!(finished.state, RequestState::Finished(RequestOutcome::Success(_))));
+            let finished = timeout(Duration::from_secs(5), request.wait())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                finished.state,
+                RequestState::Finished(RequestOutcome::Success(_))
+            ));
         }
     }
     app.shutdown().await.unwrap();
@@ -2944,8 +3171,14 @@ fn continuity_defaults_keep_old_history_profiles_roundtrippable() {
     assert_eq!(policy.continuity.max_records, 4);
     assert_eq!(policy.continuity.decay_percent, 70);
     for (turns, records, decay, valid) in [
-        (1, 1, 10, true), (20, 8, 95, true), (0, 1, 70, false), (21, 1, 70, false),
-        (4, 0, 70, false), (4, 9, 70, false), (4, 4, 9, false), (4, 4, 96, false),
+        (1, 1, 10, true),
+        (20, 8, 95, true),
+        (0, 1, 70, false),
+        (21, 1, 70, false),
+        (4, 0, 70, false),
+        (4, 9, 70, false),
+        (4, 4, 9, false),
+        (4, 4, 96, false),
     ] {
         policy.continuity.turns = turns;
         policy.continuity.max_records = records;
@@ -2960,14 +3193,22 @@ async fn continuity_limits_decay_and_opt_out_apply_to_live_replies() {
     let (tx, mut calls) = mpsc::unbounded_channel();
     let app = ApplicationLifecycle::start(config(tx)).await.unwrap();
     let actor = CharacterId::Crazy;
-    for text in ["Beryl Jade Agate location one", "Beryl Jade Agate location two", "Beryl Jade Agate location three", "Beryl Jade Agate location four"] {
+    for text in [
+        "Beryl Jade Agate location one",
+        "Beryl Jade Agate location two",
+        "Beryl Jade Agate location three",
+        "Beryl Jade Agate location four",
+    ] {
         ChatApi::publish_message(actor, UserInput::new(text.into()).unwrap()).unwrap();
     }
     let snapshot = SettingsApi::snapshot::<HistoryGenerationSettings>().unwrap();
     let mut policy = HistoryGenerationSettings {
         mode: HistoryGenerationMode::Keyword,
         active_messages: 1,
-        query_tail: Some(HistoryQueryTail { messages: 0, ..Default::default() }),
+        query_tail: Some(HistoryQueryTail {
+            messages: 0,
+            ..Default::default()
+        }),
         ..snapshot.value
     };
     policy.continuity.max_records = 3;
@@ -2975,20 +3216,41 @@ async fn continuity_limits_decay_and_opt_out_apply_to_live_replies() {
     policy.continuity.turns = 3;
     SettingsApi::replace(snapshot.revision, policy).unwrap();
     for (i, (text, count)) in [
-        ("Beryl", 4), ("А потом?", 2), ("Дальше?", 1), ("Go on", 0),
-        ("Jade", 4), ("Tell me more", 0), ("Agate", 4), ("Продолжи", 0),
-    ].into_iter().enumerate() {
+        ("Beryl", 4),
+        ("А потом?", 2),
+        ("Дальше?", 1),
+        ("Go on", 0),
+        ("Jade", 4),
+        ("Tell me more", 0),
+        ("Agate", 4),
+        ("Продолжи", 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         if i == 5 {
-            SettingsApi::edit::<HistoryGenerationSettings>(|s| s.continuity.enabled = false).unwrap();
+            SettingsApi::edit::<HistoryGenerationSettings>(|s| s.continuity.enabled = false)
+                .unwrap();
         }
         let cue = ChatApi::publish_message(actor, UserInput::new(text.into()).unwrap()).unwrap();
-        let request = ChatApi::reply(ReplyRequest::new(actor, cue, RequestSource::Presenter)).unwrap();
+        let request =
+            ChatApi::reply(ReplyRequest::new(actor, cue, RequestSource::Presenter)).unwrap();
         let call = next_call(&mut calls).await;
         let evidence = call.input.prepared_knowledge.as_deref().unwrap_or("");
-        assert_eq!(evidence.matches("Beryl Jade Agate location").count(), count, "step {i}: {evidence}");
+        assert_eq!(
+            evidence.matches("Beryl Jade Agate location").count(),
+            count,
+            "step {i}: {evidence}"
+        );
         call.reply.send("OK".into()).unwrap();
-        let finished = timeout(Duration::from_secs(5), request.wait()).await.unwrap().unwrap();
-        assert!(matches!(finished.state, RequestState::Finished(RequestOutcome::Success(_))));
+        let finished = timeout(Duration::from_secs(5), request.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            finished.state,
+            RequestState::Finished(RequestOutcome::Success(_))
+        ));
     }
     app.shutdown().await.unwrap();
 }
@@ -3006,34 +3268,99 @@ async fn followup_uses_original_question_for_new_facts_within_the_authorized_tai
     let actor = CharacterId::Kind;
     let owner = CharacterApi::get(actor).unwrap();
     for (mode, role, count, enabled, subject, expected) in [
-        (HistoryGenerationMode::Keyword, HistoryQueryRole::Conversation, 1, true, "Кварцит", true),
-        (HistoryGenerationMode::Fts, HistoryQueryRole::Player, 1, true, "Амазонит", true),
-        (HistoryGenerationMode::Keyword, HistoryQueryRole::Assistant, 1, true, "Малахит", false),
-        (HistoryGenerationMode::Fts, HistoryQueryRole::Conversation, 0, true, "Селенит", false),
-        (HistoryGenerationMode::Keyword, HistoryQueryRole::Conversation, 1, false, "Аметист", false),
+        (
+            HistoryGenerationMode::Keyword,
+            HistoryQueryRole::Conversation,
+            1,
+            true,
+            "Кварцит",
+            true,
+        ),
+        (
+            HistoryGenerationMode::Fts,
+            HistoryQueryRole::Player,
+            1,
+            true,
+            "Амазонит",
+            true,
+        ),
+        (
+            HistoryGenerationMode::Keyword,
+            HistoryQueryRole::Assistant,
+            1,
+            true,
+            "Малахит",
+            false,
+        ),
+        (
+            HistoryGenerationMode::Fts,
+            HistoryQueryRole::Conversation,
+            0,
+            true,
+            "Селенит",
+            false,
+        ),
+        (
+            HistoryGenerationMode::Keyword,
+            HistoryQueryRole::Conversation,
+            1,
+            false,
+            "Аметист",
+            false,
+        ),
     ] {
         SettingsApi::edit::<HistoryGenerationSettings>(|settings| {
             settings.mode = mode;
             settings.active_messages = 16;
-            settings.query_tail = Some(HistoryQueryTail { messages: count, role, ..Default::default() });
+            settings.query_tail = Some(HistoryQueryTail {
+                messages: count,
+                role,
+                ..Default::default()
+            });
             settings.continuity.enabled = enabled;
             settings.continuity.turns = 3;
-        }).unwrap();
+        })
+        .unwrap();
         let fact = format!("{subject} — найденный минерал");
-        for (index, text) in [subject, "А потом?", "Tell me more", "Дальше?"].into_iter().enumerate() {
+        for (index, text) in [subject, "А потом?", "Tell me more", "Дальше?"]
+            .into_iter()
+            .enumerate()
+        {
             if index == 2 {
-                owner.edit_memories(owner.memories().await.unwrap(), vec![MemoryCommand::ImportRecord {
-                    record: MemoryRecord::fact(MemoryId::new(), MemoryPriority::Critical, fact.clone()),
-                }]).await.unwrap();
+                owner
+                    .edit_memories(
+                        owner.memories().await.unwrap(),
+                        vec![MemoryCommand::ImportRecord {
+                            record: MemoryRecord::fact(
+                                MemoryId::new(),
+                                MemoryPriority::Critical,
+                                fact.clone(),
+                            ),
+                        }],
+                    )
+                    .await
+                    .unwrap();
             }
-            let cue = ChatApi::publish_message(actor, UserInput::new(text.into()).unwrap()).unwrap();
-            let request = ChatApi::reply(ReplyRequest::new(actor, cue, RequestSource::Presenter)).unwrap();
+            let cue =
+                ChatApi::publish_message(actor, UserInput::new(text.into()).unwrap()).unwrap();
+            let request =
+                ChatApi::reply(ReplyRequest::new(actor, cue, RequestSource::Presenter)).unwrap();
             let call = next_call(&mut calls).await;
             let evidence = call.input.prepared_knowledge.as_deref().unwrap_or("");
-            assert_eq!(evidence.contains(&fact), index == 2 && expected, "{subject} {text}: {evidence}");
+            assert_eq!(
+                evidence.contains(&fact),
+                index == 2 && expected,
+                "{subject} {text}: {evidence}"
+            );
             call.reply.send("OK".into()).unwrap();
-            let done = timeout(Duration::from_secs(5), request.wait()).await.unwrap().unwrap();
-            assert!(matches!(done.state, RequestState::Finished(RequestOutcome::Success(_))));
+            let done = timeout(Duration::from_secs(5), request.wait())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                done.state,
+                RequestState::Finished(RequestOutcome::Success(_))
+            ));
         }
     }
     app.shutdown().await.unwrap();
@@ -3058,43 +3385,85 @@ async fn graph_topic_does_not_resume_after_roundtrip_to_a_checkpoint_fork() {
         let mut repo = SqliteTimelineRepository::open(&database).unwrap();
         repo.create_session(session, root).unwrap();
         let mut checkpoint = EventDraft::new(EventKind::Checkpoint);
-        checkpoint.payload.insert("snapshot".into(), serde_json::json!({"state": "before"}));
+        checkpoint
+            .payload
+            .insert("snapshot".into(), serde_json::json!({"state": "before"}));
         let id = checkpoint.id;
-        repo.append(root, 0, "checkpoint", serde_json::json!({}), vec![checkpoint]).unwrap();
+        repo.append(
+            root,
+            0,
+            "checkpoint",
+            serde_json::json!({}),
+            vec![checkpoint],
+        )
+        .unwrap();
         repo.fork(root, id, child).unwrap();
     }
     let (tx, mut calls) = mpsc::unbounded_channel();
     let mut application = config(tx);
-    application.timeline = TimelineConfig::Sqlite { database: database.clone(), session, root };
+    application.timeline = TimelineConfig::Sqlite {
+        database: database.clone(),
+        session,
+        root,
+    };
     let app = ApplicationLifecycle::start(application).await.unwrap();
     let actor = CharacterId::Kind;
     let owner = CharacterApi::get(actor).unwrap();
-    owner.edit_memories(owner.memories().await.unwrap(), vec![
-        MemoryCommand::LinkEntities(MemoryRelation {
-            subject: "Zircon".into(), predicate: "near".into(), object: "Amber".into(),
-        }),
-    ]).await.unwrap();
+    owner
+        .edit_memories(
+            owner.memories().await.unwrap(),
+            vec![MemoryCommand::LinkEntities(MemoryRelation {
+                subject: "Zircon".into(),
+                predicate: "near".into(),
+                object: "Amber".into(),
+            })],
+        )
+        .await
+        .unwrap();
     SettingsApi::edit::<HistoryGenerationSettings>(|s| {
         s.mode = HistoryGenerationMode::Keyword;
         s.active_messages = 32;
-        s.query_tail = Some(HistoryQueryTail { messages: 0, ..Default::default() });
-    }).unwrap();
+        s.query_tail = Some(HistoryQueryTail {
+            messages: 0,
+            ..Default::default()
+        });
+    })
+    .unwrap();
     for (index, (text, expected)) in [
-        ("Zircon", true), ("Go on", true), ("Tell me more", false), ("Zircon", true),
-    ].into_iter().enumerate() {
+        ("Zircon", true),
+        ("Go on", true),
+        ("Tell me more", false),
+        ("Zircon", true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         if index == 2 {
-            let other = app.select_timeline_branch(child, app.timeline_selection()).unwrap();
+            let other = app
+                .select_timeline_branch(child, app.timeline_selection())
+                .unwrap();
             assert_eq!(other.branch_id, child);
             app.select_timeline_branch(root, other).unwrap();
         }
         let cue = ChatApi::publish_message(actor, UserInput::new(text.into()).unwrap()).unwrap();
-        let request = ChatApi::reply(ReplyRequest::new(actor, cue, RequestSource::Presenter)).unwrap();
+        let request =
+            ChatApi::reply(ReplyRequest::new(actor, cue, RequestSource::Presenter)).unwrap();
         let call = next_call(&mut calls).await;
         let evidence = call.input.prepared_knowledge.as_deref().unwrap_or_default();
-        assert_eq!(evidence.contains("Zircon -> near -> Amber"), expected, "{index}: {evidence}");
+        assert_eq!(
+            evidence.contains("Zircon -> near -> Amber"),
+            expected,
+            "{index}: {evidence}"
+        );
         call.reply.send("OK".into()).unwrap();
-        let done = timeout(Duration::from_secs(5), request.wait()).await.unwrap().unwrap();
-        assert!(matches!(done.state, RequestState::Finished(RequestOutcome::Success(_))));
+        let done = timeout(Duration::from_secs(5), request.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            done.state,
+            RequestState::Finished(RequestOutcome::Success(_))
+        ));
     }
     drop(owner);
     app.shutdown().await.unwrap();
@@ -3116,51 +3485,89 @@ async fn graph_followups_share_the_record_budget_and_stop_on_reselection() {
         let mut application = config(tx);
         if mode == HistoryGenerationMode::Fusion {
             application.knowledge = KnowledgeRetrieval::semantic_fusion(
-                Arc::new(SemanticMemoryRetriever::new(Arc::new(JointEmbedding::new()), 32).unwrap()),
+                Arc::new(
+                    SemanticMemoryRetriever::new(Arc::new(JointEmbedding::new()), 32).unwrap(),
+                ),
                 FusionMode::Union,
-            ).unwrap();
+            )
+            .unwrap();
         }
         let app = ApplicationLifecycle::start(application).await.unwrap();
         let actor = CharacterId::Kind;
         let owner = CharacterApi::get(actor).unwrap();
         let mut commands = vec![MemoryCommand::Add {
-            priority: MemoryPriority::High, content: "Zircon mineral specimen".into(),
+            priority: MemoryPriority::High,
+            content: "Zircon mineral specimen".into(),
         }];
         for object in ["Amber", "Beryl", "Coral"] {
             commands.push(MemoryCommand::LinkEntities(MemoryRelation {
-                subject: "Zircon".into(), predicate: "near".into(), object: object.into(),
+                subject: "Zircon".into(),
+                predicate: "near".into(),
+                object: object.into(),
             }));
         }
-        owner.edit_memories(owner.memories().await.unwrap(), commands).await.unwrap();
+        owner
+            .edit_memories(owner.memories().await.unwrap(), commands)
+            .await
+            .unwrap();
         SettingsApi::edit::<HistoryGenerationSettings>(|s| {
             s.mode = mode;
             s.active_messages = 32;
-            s.query_tail = Some(HistoryQueryTail { messages: 0, ..Default::default() });
+            s.query_tail = Some(HistoryQueryTail {
+                messages: 0,
+                ..Default::default()
+            });
             s.continuity.max_records = 2;
             s.continuity.decay_percent = 90;
-        }).unwrap();
+        })
+        .unwrap();
         for (index, (text, links)) in [
-            ("Zircon", 3), ("А потом?", 1), ("Zircon", 3), ("Tell me more", 0),
-            ("Zircon", 3), ("Go on", 0),
-        ].into_iter().enumerate() {
+            ("Zircon", 3),
+            ("А потом?", 1),
+            ("Zircon", 3),
+            ("Tell me more", 0),
+            ("Zircon", 3),
+            ("Go on", 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             if index == 3 {
                 let selection = app.timeline_selection();
-                app.select_timeline_branch(selection.branch_id, selection).unwrap();
+                app.select_timeline_branch(selection.branch_id, selection)
+                    .unwrap();
             }
             if index == 5 {
-                SettingsApi::edit::<HistoryGenerationSettings>(|s| s.continuity.enabled = false).unwrap();
+                SettingsApi::edit::<HistoryGenerationSettings>(|s| s.continuity.enabled = false)
+                    .unwrap();
             }
-            let cue = ChatApi::publish_message(actor, UserInput::new(text.into()).unwrap()).unwrap();
-            let request = ChatApi::reply(ReplyRequest::new(actor, cue, RequestSource::Presenter)).unwrap();
+            let cue =
+                ChatApi::publish_message(actor, UserInput::new(text.into()).unwrap()).unwrap();
+            let request =
+                ChatApi::reply(ReplyRequest::new(actor, cue, RequestSource::Presenter)).unwrap();
             let call = next_call(&mut calls).await;
             let evidence = call.input.prepared_knowledge.as_deref().unwrap_or("");
-            assert_eq!(evidence.matches("Zircon -> near ->").count(), links, "{mode:?} {index}: {evidence}");
+            assert_eq!(
+                evidence.matches("Zircon -> near ->").count(),
+                links,
+                "{mode:?} {index}: {evidence}"
+            );
             if index == 1 {
-                assert_eq!(evidence.matches("mineral specimen").count(), 1, "{mode:?}: {evidence}");
+                assert_eq!(
+                    evidence.matches("mineral specimen").count(),
+                    1,
+                    "{mode:?}: {evidence}"
+                );
             }
             call.reply.send("OK".into()).unwrap();
-            let done = timeout(Duration::from_secs(5), request.wait()).await.unwrap().unwrap();
-            assert!(matches!(done.state, RequestState::Finished(RequestOutcome::Success(_))));
+            let done = timeout(Duration::from_secs(5), request.wait())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                done.state,
+                RequestState::Finished(RequestOutcome::Success(_))
+            ));
         }
         app.shutdown().await.unwrap();
     }
@@ -3177,44 +3584,98 @@ async fn graph_followups_decay_expire_and_recheck_the_current_projection() {
     let app = ApplicationLifecycle::start(config(tx)).await.unwrap();
     let actor = CharacterId::Kind;
     let owner = CharacterApi::get(actor).unwrap();
-    let added = owner.edit_memories(owner.memories().await.unwrap(), vec![MemoryCommand::Add {
-        priority: MemoryPriority::Normal, content: "Geological notes".into(),
-    }]).await.unwrap();
+    let added = owner
+        .edit_memories(
+            owner.memories().await.unwrap(),
+            vec![MemoryCommand::Add {
+                priority: MemoryPriority::Normal,
+                content: "Geological notes".into(),
+            }],
+        )
+        .await
+        .unwrap();
     let source = added.snapshot.records()[0].id;
     let revision = added.snapshot.source_revision(source).unwrap();
-    let edges = |n: usize| (0..n).map(|i| MemoryRelation {
-        subject: "Zircon".into(), predicate: "near".into(), object: format!("Location{i}"),
-    }).collect();
-    owner.edit_memories(added.snapshot, vec![MemoryCommand::ReplaceExtractedRelations {
-        source, expected_revision: revision, relations: edges(4),
-    }]).await.unwrap();
+    let edges = |n: usize| {
+        (0..n)
+            .map(|i| MemoryRelation {
+                subject: "Zircon".into(),
+                predicate: "near".into(),
+                object: format!("Location{i}"),
+            })
+            .collect()
+    };
+    owner
+        .edit_memories(
+            added.snapshot,
+            vec![MemoryCommand::ReplaceExtractedRelations {
+                source,
+                expected_revision: revision,
+                relations: edges(4),
+            }],
+        )
+        .await
+        .unwrap();
     SettingsApi::edit::<HistoryGenerationSettings>(|s| {
         s.mode = HistoryGenerationMode::Keyword;
         s.active_messages = 32;
-        s.query_tail = Some(HistoryQueryTail { messages: 0, ..Default::default() });
+        s.query_tail = Some(HistoryQueryTail {
+            messages: 0,
+            ..Default::default()
+        });
         s.continuity.max_records = 3;
         s.continuity.decay_percent = 50;
         s.continuity.turns = 3;
-    }).unwrap();
+    })
+    .unwrap();
     for (i, (speaker, text, count)) in [
-        (actor, "Zircon", 4), (actor, "А потом?", 2), (actor, "Дальше?", 1),
-        (actor, "Go on", 0), (actor, "Zircon", 4), (CharacterId::Crazy, "А потом?", 0),
-        (actor, "Tell me more", 2), (actor, "Other subject", 0), (actor, "Go on", 0),
-        (actor, "Zircon", 4), (actor, "Tell me more", 0),
-    ].into_iter().enumerate() {
+        (actor, "Zircon", 4),
+        (actor, "А потом?", 2),
+        (actor, "Дальше?", 1),
+        (actor, "Go on", 0),
+        (actor, "Zircon", 4),
+        (CharacterId::Crazy, "А потом?", 0),
+        (actor, "Tell me more", 2),
+        (actor, "Other subject", 0),
+        (actor, "Go on", 0),
+        (actor, "Zircon", 4),
+        (actor, "Tell me more", 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         if i == 10 {
-            owner.edit_memories(owner.memories().await.unwrap(), vec![MemoryCommand::ReplaceExtractedRelations {
-                source, expected_revision: revision, relations: Vec::new(),
-            }]).await.unwrap();
+            owner
+                .edit_memories(
+                    owner.memories().await.unwrap(),
+                    vec![MemoryCommand::ReplaceExtractedRelations {
+                        source,
+                        expected_revision: revision,
+                        relations: Vec::new(),
+                    }],
+                )
+                .await
+                .unwrap();
         }
         let cue = ChatApi::publish_message(speaker, UserInput::new(text.into()).unwrap()).unwrap();
-        let request = ChatApi::reply(ReplyRequest::new(speaker, cue, RequestSource::Presenter)).unwrap();
+        let request =
+            ChatApi::reply(ReplyRequest::new(speaker, cue, RequestSource::Presenter)).unwrap();
         let call = next_call(&mut calls).await;
         let evidence = call.input.prepared_knowledge.as_deref().unwrap_or("");
-        assert_eq!(evidence.matches("Zircon -> near -> Location").count(), count, "step {i}: {evidence}");
+        assert_eq!(
+            evidence.matches("Zircon -> near -> Location").count(),
+            count,
+            "step {i}: {evidence}"
+        );
         call.reply.send("OK".into()).unwrap();
-        let done = timeout(Duration::from_secs(5), request.wait()).await.unwrap().unwrap();
-        assert!(matches!(done.state, RequestState::Finished(RequestOutcome::Success(_))));
+        let done = timeout(Duration::from_secs(5), request.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            done.state,
+            RequestState::Finished(RequestOutcome::Success(_))
+        ));
     }
     app.shutdown().await.unwrap();
 }
@@ -3232,37 +3693,73 @@ async fn bilingual_names_reach_memory_entities_and_relations_without_exposing_ot
     let owner = CharacterApi::get(actor).unwrap();
     let mut tag = MemoryRecord::fact(MemoryId::new(), MemoryPriority::Normal, "Hidden notebook");
     tag.entities = vec!["Cappie".into()];
-    owner.edit_memories(owner.memories().await.unwrap(), vec![
-        MemoryCommand::ImportRecord { record: tag },
-        MemoryCommand::ImportRecord { record: MemoryRecord::fact(
-            MemoryId::new(), MemoryPriority::Normal, "Мила вернула книгу",
-        )},
-        MemoryCommand::LinkEntities(MemoryRelation {
-            subject: "Cappie".into(), predicate: "owns".into(), object: "Compass".into(),
-        }),
-    ]).await.unwrap();
+    owner
+        .edit_memories(
+            owner.memories().await.unwrap(),
+            vec![
+                MemoryCommand::ImportRecord { record: tag },
+                MemoryCommand::ImportRecord {
+                    record: MemoryRecord::fact(
+                        MemoryId::new(),
+                        MemoryPriority::Normal,
+                        "Мила вернула книгу",
+                    ),
+                },
+                MemoryCommand::LinkEntities(MemoryRelation {
+                    subject: "Cappie".into(),
+                    predicate: "owns".into(),
+                    object: "Compass".into(),
+                }),
+            ],
+        )
+        .await
+        .unwrap();
     for mode in [HistoryGenerationMode::Keyword, HistoryGenerationMode::Fts] {
         SettingsApi::edit::<HistoryGenerationSettings>(|settings| {
             settings.mode = mode;
             settings.active_messages = 16;
-            settings.query_tail = Some(HistoryQueryTail { messages: 0, ..Default::default() });
-        }).unwrap();
+            settings.query_tail = Some(HistoryQueryTail {
+                messages: 0,
+                ..Default::default()
+            });
+        })
+        .unwrap();
         for (speaker, query, notebook, book) in [
             (actor, "С Кепочкой", true, false),
             (actor, "Mila", false, true),
             (actor, "Милан", false, false),
             (CharacterId::Crazy, "С Кепочкой", false, false),
         ] {
-            let cue = ChatApi::publish_message(speaker, UserInput::new(query.into()).unwrap()).unwrap();
-            let request = ChatApi::reply(ReplyRequest::new(speaker, cue, RequestSource::Presenter)).unwrap();
+            let cue =
+                ChatApi::publish_message(speaker, UserInput::new(query.into()).unwrap()).unwrap();
+            let request =
+                ChatApi::reply(ReplyRequest::new(speaker, cue, RequestSource::Presenter)).unwrap();
             let call = next_call(&mut calls).await;
             let evidence = call.input.prepared_knowledge.as_deref().unwrap_or("");
-            assert_eq!(evidence.contains("Hidden notebook"), notebook, "{query}: {evidence}");
-            assert_eq!(evidence.contains("Cappie -> owns -> Compass"), notebook, "{query}: {evidence}");
-            assert_eq!(evidence.contains("Мила вернула книгу"), book, "{query}: {evidence}");
+            assert_eq!(
+                evidence.contains("Hidden notebook"),
+                notebook,
+                "{query}: {evidence}"
+            );
+            assert_eq!(
+                evidence.contains("Cappie -> owns -> Compass"),
+                notebook,
+                "{query}: {evidence}"
+            );
+            assert_eq!(
+                evidence.contains("Мила вернула книгу"),
+                book,
+                "{query}: {evidence}"
+            );
             call.reply.send("OK".into()).unwrap();
-            let done = timeout(Duration::from_secs(5), request.wait()).await.unwrap().unwrap();
-            assert!(matches!(done.state, RequestState::Finished(RequestOutcome::Success(_))));
+            let done = timeout(Duration::from_secs(5), request.wait())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                done.state,
+                RequestState::Finished(RequestOutcome::Success(_))
+            ));
         }
     }
     app.shutdown().await.unwrap();

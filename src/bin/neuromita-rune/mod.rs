@@ -1,51 +1,51 @@
 mod api_models;
 mod api_parameters;
-mod api_state;
 mod api_resilience;
 mod api_routing;
-mod features;
+mod api_state;
 mod assets;
-mod components;
-mod characters_state;
 mod character_data;
-mod character_memory;
-mod character_memory_graph;
 mod character_history_actions;
 mod character_inspector;
+mod character_memory;
+mod character_memory_graph;
+mod characters_state;
+mod components;
 mod engine_state;
+mod features;
 mod file_work;
-mod hub_fixture;
-mod game_windows;
-mod game_generation;
 mod gallery_state;
+mod game_generation;
+mod game_windows;
 mod guide_window;
+mod hub_fixture;
 mod hub_state;
-mod model_catalog;
 mod image_policy;
-mod options;
-#[cfg(test)]
-mod paint_probe;
-mod numeric_policy;
-mod resource_state;
-mod release_state;
-mod log_state;
 mod log_document;
 mod log_reader;
-mod pages;
+mod log_state;
+mod model_catalog;
+mod numeric_policy;
+mod options;
 mod page_registry;
+mod pages;
+#[cfg(test)]
+mod paint_probe;
+mod ptt_hold;
+mod release_state;
+mod resource_state;
+mod sandbox_diagnostics;
+mod sandbox_messages;
+mod sandbox_state;
+mod sandbox_thumbnails;
 mod settings_kit;
 mod settings_state;
-mod sandbox_messages;
-mod timeline_record;
-mod sandbox_thumbnails;
-mod sandbox_state;
-mod sandbox_diagnostics;
+mod shell_route;
 mod standard_state;
 mod state;
-mod shell_route;
-mod ptt_hold;
 mod strings;
 mod theme;
+mod timeline_record;
 mod translations;
 mod voice_state;
 mod wiki_state;
@@ -74,7 +74,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         mount => mount.page().expect("main shell mount"),
     };
     let (page, standalone) = page_registry::render(mounted, s, !cx.is_reduced_motion());
-    if standalone { page } else { rune_kit::root(shell(s, page), std::iter::empty()) }
+    if standalone {
+        page
+    } else {
+        rune_kit::root(shell(s, page), std::iter::empty())
+    }
 }
 
 fn shell(s: &State, page: El) -> El {
@@ -87,24 +91,35 @@ fn shell_with_footer(s: &State, page: El, footer: Option<El>) -> El {
         .w_full()
         .h_full()
         .fill(c(BACKGROUND))
-        .child(rune::memo("sidebar", (s.page.key(), s.locale.as_str()), || components::sidebar(s, page_registry::navigation())))
+        .child(rune::memo(
+            "sidebar",
+            (s.page.key(), s.locale.as_str()),
+            || components::sidebar(s, page_registry::navigation()),
+        ))
         .child(el().w(1.0).h_full().fill(c(BORDER)))
         .child(
-            rune::col().key("page-host")
+            rune::col()
+                .key("page-host")
                 .grow(1.0)
                 .min_w(0.0)
                 .h_full()
                 .clip_rounded(0.0)
                 .dissolve()
-                .child(navigation_content(format!("active-page-{}", s.page.key()), page)
-                    .grow(1.0).fill(c(BACKGROUND)))
+                .child(
+                    navigation_content(format!("active-page-{}", s.page.key()), page)
+                        .grow(1.0)
+                        .fill(c(BACKGROUND)),
+                )
                 .children(footer),
         )
 }
 
 fn navigation_content(key: String, content: El) -> El {
     let fade = rune::Curve::tween(0.22, rune::Easing::EASE_IN_OUT);
-    el().key(key).w_full().min_w(0.0).min_h(0.0)
+    el().key(key)
+        .w_full()
+        .min_w(0.0)
+        .min_h(0.0)
         .transition(rune::Transition::opacity())
         .transition_motion(fade, fade)
         .child(content)
@@ -113,7 +128,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     page_registry::validate_builtin().map_err(std::io::Error::other)?;
     let options = options::Options::parse(std::env::args().skip(1).collect())?;
     let logging = neuromita::diagnostics::init().map_err(std::io::Error::other)?;
-    let log_file=options.data.as_ref().map(|root|logging.attach(root)).transpose()?;
+    let log_file = options
+        .data
+        .as_ref()
+        .map(|root| logging.attach(root))
+        .transpose()?;
     neuromita::diagnostics::boundary(Boundary::GuiStart, Outcome::Started);
     let onboarding = match &options.data {
         Some(root) => onboarding::startup_state(root.path())?,
@@ -149,7 +168,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             ("about", |s| s.navigate(Page::About)),
             ("settings", |s| s.navigate(Page::Settings)),
             ("api-models", |s| {
-                s.navigate_settings(settings_state::Tab::Section(neuromita::settings::SettingsArea::Api));
+                s.navigate_settings(settings_state::Tab::Section(
+                    neuromita::settings::SettingsArea::Api,
+                ));
                 s.api_ui.show_probe(Ok(api_models::preview_models()));
             }),
             ("english", |s| s.change_language(LocaleId::english())),
@@ -161,13 +182,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             ("guide", |s| s.onboarding.requires_guide = true),
         ];
     }
-    let fonts=spec.fonts;
+    let fonts = spec.fonts;
     let mut app = App::new(spec).wheel_line(36.0);
     let handle = app.handle();
     #[cfg(target_os = "windows")]
     handle.set_color_scheme(rune::ColorScheme::Dark);
-    let windows=game_windows::Windows::register(&mut app,handle.clone(),fonts);
-    let guide_window=guide_window::GuideWindow::register(&mut app,handle.clone(),fonts);
+    let windows = game_windows::Windows::register(&mut app, handle.clone(), fonts);
+    let guide_window = guide_window::GuideWindow::register(&mut app, handle.clone(), fonts);
     let args = options.rune_args.clone();
     let ready = handle.clone();
     let mut readiness_attempted = false;

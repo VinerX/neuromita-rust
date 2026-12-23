@@ -65,15 +65,24 @@ impl PromptFolderPresenter {
             .catalog
             .as_ref()
             .ok_or("prompt catalog is unavailable")?;
-        let profile = self.settings.characters.profile(character).map_err(|e| e.to_string())?;
+        let profile = self
+            .settings
+            .characters
+            .profile(character)
+            .map_err(|e| e.to_string())?;
         let selected = profile.settings().prompt_set.as_deref();
         let character_root = catalog.root().join(character.to_string());
         let folder = if selected.is_none()
-            && catalog.list(character).map_err(|e| e.to_string())?.is_empty()
+            && catalog
+                .list(character)
+                .map_err(|e| e.to_string())?
+                .is_empty()
         {
             character_root
         } else {
-            let name = catalog.resolve_set(character, selected).map_err(|e| e.to_string())?;
+            let name = catalog
+                .resolve_set(character, selected)
+                .map_err(|e| e.to_string())?;
             character_root.join(name)
         };
         std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;

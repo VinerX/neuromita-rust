@@ -146,7 +146,10 @@ impl<G: VoiceGate> SpeechSegmenter<G> {
         if !self.utterance {
             // Retain the confirming frames even if the configured pre-roll is
             // zero. The same admission applies to automatic and armed capture.
-            let keep = self.config.pre_roll_frames.max(self.config.start_voice_frames);
+            let keep = self
+                .config
+                .pre_roll_frames
+                .max(self.config.start_voice_frames);
             if self.pre_roll.len() == keep {
                 self.pre_roll.pop_front();
             }
@@ -168,12 +171,16 @@ impl<G: VoiceGate> SpeechSegmenter<G> {
         if self.active.len() >= self.config.max_segment_frames * FRAME_SAMPLES {
             // A transport boundary is not the end of the user turn.
             self.continues = true;
-            return Some(SpeechSegment { samples: std::mem::take(&mut self.active) });
+            return Some(SpeechSegment {
+                samples: std::mem::take(&mut self.active),
+            });
         }
         None
     }
 
-    pub(super) fn continues(&self) -> bool { self.continues }
+    pub(super) fn continues(&self) -> bool {
+        self.continues
+    }
 
     pub(super) fn discard_failed_utterance(&mut self) {
         let discard = self.utterance;
@@ -182,7 +189,9 @@ impl<G: VoiceGate> SpeechSegmenter<G> {
     }
 
     pub(super) fn observe_discarded(&mut self, frame: &MonoPcm16Frame) {
-        if self.config.mode == SpeechMode::PushToTalk && !self.pressed { return; }
+        if self.config.mode == SpeechMode::PushToTalk && !self.pressed {
+            return;
+        }
         if self.gate.inspect(frame).speech {
             self.discard_until_silence = true;
             self.silence_run = 0;
@@ -194,14 +203,19 @@ impl<G: VoiceGate> SpeechSegmenter<G> {
         }
     }
 
-    pub(super) fn is_pressed(&self) -> bool { self.pressed }
+    pub(super) fn is_pressed(&self) -> bool {
+        self.pressed
+    }
 
     pub(super) fn pending_samples(&self) -> &[i16] {
         &self.active
     }
 
     pub(super) fn streaming_bounds(&self) -> (usize, usize) {
-        (self.config.min_segment_frames * FRAME_SAMPLES, self.config.max_segment_frames * FRAME_SAMPLES)
+        (
+            self.config.min_segment_frames * FRAME_SAMPLES,
+            self.config.max_segment_frames * FRAME_SAMPLES,
+        )
     }
 
     pub(super) fn pre_roll_samples(&self) -> usize {
@@ -367,8 +381,16 @@ mod tests {
         assert!(segmenter.process([-1; FRAME_SAMPLES]).is_none());
         let final_clip = segmenter.set_pressed(false).unwrap();
         assert_eq!(final_clip.samples.len(), 3 * FRAME_SAMPLES);
-        assert!(final_clip.samples[FRAME_SAMPLES..2 * FRAME_SAMPLES].iter().all(|&x| x == 1));
-        assert!(final_clip.samples[2 * FRAME_SAMPLES..].iter().all(|&x| x == -1));
+        assert!(
+            final_clip.samples[FRAME_SAMPLES..2 * FRAME_SAMPLES]
+                .iter()
+                .all(|&x| x == 1)
+        );
+        assert!(
+            final_clip.samples[2 * FRAME_SAMPLES..]
+                .iter()
+                .all(|&x| x == -1)
+        );
         assert!(segmenter.process([2; FRAME_SAMPLES]).is_none());
         segmenter.set_pressed(true);
         assert!(segmenter.process([0; FRAME_SAMPLES]).is_none());

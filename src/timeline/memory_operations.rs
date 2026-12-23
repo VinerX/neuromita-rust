@@ -74,13 +74,28 @@ impl SessionTimeline {
             context: Some((character, expected_context_epoch, None)),
             accepted_reply_revision: None,
         };
-        let command = json!({"character": character.to_string(), "expected_head": expected_anchor.through});
+        let command =
+            json!({"character": character.to_string(), "expected_head": expected_anchor.through});
         if scope.is_some() {
             let key = format!("prompt-seed:{character}:{}", uuid::Uuid::new_v4());
-            self.store.append_guarded(self.branch, expected_anchor.through, &key, command, drafts, guard)?;
+            self.store.append_guarded(
+                self.branch,
+                expected_anchor.through,
+                &key,
+                command,
+                drafts,
+                guard,
+            )?;
         } else {
             let key = format!("character-memory-edit:{character}:{}", uuid::Uuid::new_v4());
-            self.store.append_sandbox(self.branch, expected_anchor.through, &key, command, drafts, guard)?;
+            self.store.append_sandbox(
+                self.branch,
+                expected_anchor.through,
+                &key,
+                command,
+                drafts,
+                guard,
+            )?;
         }
         self.notify_memory_changed(character);
         Ok(())

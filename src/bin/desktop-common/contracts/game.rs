@@ -1,6 +1,10 @@
 //! Explicit window binding, operation ticket and owner observation for native game windows.
+use neuromita::{
+    character::CharacterId,
+    games::{GameId, GamePosition, UserGameCommand},
+    presentation::{ChessAction, GameSnapshot},
+};
 use std::sync::{Arc, Weak};
-use neuromita::{character::CharacterId, games::{GameId, GamePosition, UserGameCommand}, presentation::{ChessAction, GameSnapshot}};
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,17 +21,27 @@ pub struct WatchOwner(Arc<()>);
 #[derive(Debug)]
 pub struct WatchLease(Weak<()>);
 impl WatchOwner {
-    pub fn lease(&self) -> WatchLease { WatchLease(Arc::downgrade(&self.0)) }
+    pub fn lease(&self) -> WatchLease {
+        WatchLease(Arc::downgrade(&self.0))
+    }
 }
 impl WatchLease {
-    pub fn live(&self) -> bool { self.0.strong_count() != 0 }
+    pub fn live(&self) -> bool {
+        self.0.strong_count() != 0
+    }
 }
 
 #[derive(Debug)]
 pub enum Action {
     Inspect(WatchLease),
-    Chess { at: GamePosition, action: ChessAction },
-    SeaBattle { at: GamePosition, action: UserGameCommand },
+    Chess {
+        at: GamePosition,
+        action: ChessAction,
+    },
+    SeaBattle {
+        at: GamePosition,
+        action: UserGameCommand,
+    },
 }
 
 #[derive(Debug)]
@@ -38,8 +52,14 @@ pub struct Request {
 }
 
 pub enum Completion {
-    Applied { snapshot: Arc<GameSnapshot>, warning: Option<String> },
-    Failed { error: String, current: Option<Arc<GameSnapshot>> },
+    Applied {
+        snapshot: Arc<GameSnapshot>,
+        warning: Option<String>,
+    },
+    Failed {
+        error: String,
+        current: Option<Arc<GameSnapshot>>,
+    },
 }
 
 pub enum Observation {

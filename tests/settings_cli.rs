@@ -254,7 +254,12 @@ fn python_cli_preview_is_read_only_then_import_is_reversible_and_repeated_import
     let imported = JsonSettingsRepository::new(target.clone()).load().unwrap();
     assert_eq!(imported.revision, starting.revision + 1);
     assert_eq!(imported.settings.voice.volume, Volume::new(45).unwrap());
-    assert!(serde_json::to_value(&imported.settings).unwrap().get("presets").is_none());
+    assert!(
+        serde_json::to_value(&imported.settings)
+            .unwrap()
+            .get("presets")
+            .is_none()
+    );
     assert_eq!(
         fs::read_dir(&directory.path)
             .unwrap()
@@ -444,13 +449,45 @@ fn portable_preview_is_read_only_and_export_cannot_replace_the_source() {
     let directory = TempDir::new();
     let store = directory.path("settings.json");
     let profile = directory.path("profile.json");
-    JsonSettingsRepository::new(store.clone()).save(&stored(5, 65)).unwrap();
+    JsonSettingsRepository::new(store.clone())
+        .save(&stored(5, 65))
+        .unwrap();
     let before = fs::read(&store).unwrap();
     let source = store.to_str().unwrap();
     let output = profile.to_str().unwrap();
-    assert!(!run(&["settings","export","--source",source,"--destination",source]).status.success());
-    assert!(run(&["settings","export","--source",source,"--destination",output]).status.success());
-    let preview = run(&["settings","import","--source",output,"--destination",source,"--preview"]);
+    assert!(
+        !run(&[
+            "settings",
+            "export",
+            "--source",
+            source,
+            "--destination",
+            source
+        ])
+        .status
+        .success()
+    );
+    assert!(
+        run(&[
+            "settings",
+            "export",
+            "--source",
+            source,
+            "--destination",
+            output
+        ])
+        .status
+        .success()
+    );
+    let preview = run(&[
+        "settings",
+        "import",
+        "--source",
+        output,
+        "--destination",
+        source,
+        "--preview",
+    ]);
     assert!(preview.status.success(), "{}", stderr(&preview));
     assert!(stdout(&preview).contains("No component list"));
     assert_eq!(fs::read(store).unwrap(), before);

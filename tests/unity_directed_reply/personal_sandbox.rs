@@ -115,15 +115,26 @@ async fn personal_chat_survives_game_reconnect_and_restart_without_touching_hard
         "kind":"select_branch", "operation_id":uid(), "expected_branch_id":iron["active_branch_id"],
         "snapshot":snapshot("CappieHouse","c"), "target_branch_id":sandbox["active_branch_id"],
         "expected_target_session_id":sandbox["active_session_id"]
-    })).await;
+    }))
+    .await;
     let active = &game.app.presenter().conversation;
     let common = active.snapshot(kind).await.unwrap();
     assert!(!common.hardcore && !common.read_only);
     assert_eq!(common.at, private_fence.at);
-    assert!(common.messages.iter().any(|m| m.content == "SandboxOnlyAnswer"));
+    assert!(
+        common
+            .messages
+            .iter()
+            .any(|m| m.content == "SandboxOnlyAnswer")
+    );
     let saved = active.saved_hardcore(kind).unwrap();
     assert!(saved.hardcore && saved.read_only);
-    assert!(saved.messages.iter().all(|m| !m.content.contains("SandboxSecret")));
+    assert!(
+        saved
+            .messages
+            .iter()
+            .all(|m| !m.content.contains("SandboxSecret"))
+    );
     assert_eq!(active.current_fence().unwrap().at, common.at);
     assert!(!db.0.join("timeline.sqlite.personal.sqlite3").exists());
     game.stop().await;

@@ -2,12 +2,16 @@
 //! Catalog and application-scoped operations are supplied by the composition boundary.
 use crate::desktop::model_catalog::{Backend, Card, Key, Model, ModelCatalog, Package, Receipt};
 use neuromita::{
-    ai_runtime::{AiService, native_model::NativeBackend, native_worker_package::WorkerBackendDependency,
-        native_worker_weights::WorkerModelRequest},
+    ai_runtime::{
+        AiService, native_model::NativeBackend, native_worker_package::WorkerBackendDependency,
+        native_worker_weights::WorkerModelRequest,
+    },
     character::CharacterId,
     presentation::ai_hub_catalog::SpeechHubResourceState,
-    settings::{InferenceParameter, SileroVoice, SpeechModelReference, WorkerInferenceEdit,
-        WorkerVoiceConversionEdit, silero_speakers},
+    settings::{
+        InferenceParameter, SileroVoice, SpeechModelReference, WorkerInferenceEdit,
+        WorkerVoiceConversionEdit, silero_speakers,
+    },
 };
 use rune::TextEdit;
 use std::{collections::BTreeMap, path::PathBuf};
@@ -23,7 +27,14 @@ pub enum Category {
     Voices,
 }
 impl Category {
-    pub const ALL: [Self; 6] = [Self::Tts, Self::Asr, Self::Runtime, Self::Rag, Self::Voices, Self::Other];
+    pub const ALL: [Self; 6] = [
+        Self::Tts,
+        Self::Asr,
+        Self::Runtime,
+        Self::Rag,
+        Self::Voices,
+        Self::Other,
+    ];
     pub fn key(self) -> &'static str {
         match self {
             Self::Tts => "tts",
@@ -41,8 +52,15 @@ impl Category {
 #[derive(Clone)]
 pub enum Confirm {
     Package(Key),
-    Remove { key: Key, model: Option<String> },
-    CancelRecipe { key: Key, ticket: uuid::Uuid, return_to_recipe: bool },
+    Remove {
+        key: Key,
+        model: Option<String>,
+    },
+    CancelRecipe {
+        key: Key,
+        ticket: uuid::Uuid,
+        return_to_recipe: bool,
+    },
     VoiceSet(neuromita::ai_runtime::voice_set_distribution::VoiceSetInstallPlan),
     Runtime(WorkerBackendDependency),
     Execution,
@@ -76,9 +94,15 @@ pub struct DetailScope {
 }
 
 impl DetailScope {
-    pub fn package(&self) -> Option<&Key> { self.package.as_ref() }
-    pub fn model(&self) -> Option<&str> { self.model.as_deref() }
-    pub fn tab(&self) -> DetailTab { self.tab }
+    pub fn package(&self) -> Option<&Key> {
+        self.package.as_ref()
+    }
+    pub fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+    pub fn tab(&self) -> DetailTab {
+        self.tab
+    }
 }
 
 pub struct HubBrowser {
@@ -131,10 +155,23 @@ impl Default for HubBrowser {
 
 impl HubBrowser {
     fn invalidate_detail(&mut self) {
-        self.detail_revision = self.detail_revision.checked_add(1).expect("Hub detail revision exhausted");
+        self.detail_revision = self
+            .detail_revision
+            .checked_add(1)
+            .expect("Hub detail revision exhausted");
     }
     fn retire_detail_confirmation(&mut self) {
-        if matches!(self.confirmation, Some(Confirm::Execution | Confirm::Discard | Confirm::Model(_) | Confirm::Character(_) | Confirm::Runtime(_) | Confirm::Remove { .. })) {
+        if matches!(
+            self.confirmation,
+            Some(
+                Confirm::Execution
+                    | Confirm::Discard
+                    | Confirm::Model(_)
+                    | Confirm::Character(_)
+                    | Confirm::Runtime(_)
+                    | Confirm::Remove { .. }
+            )
+        ) {
             self.confirmation = None;
         }
     }
@@ -153,32 +190,59 @@ impl HubBrowser {
         self.parameters.clear();
         self.conversion_draft.clear();
     }
-    pub fn category(&self) -> Category { self.category }
+    pub fn category(&self) -> Category {
+        self.category
+    }
     pub fn set_category(&mut self, category: Category) {
         if self.category != category {
             self.category = category;
             self.invalidate_detail();
         }
     }
-    pub fn search(&self) -> &TextEdit { &self.search }
-    pub fn search_mut(&mut self) -> &mut TextEdit { &mut self.search }
-    pub fn installed_only(&self) -> bool { self.installed_only }
-    pub fn toggle_installed_only(&mut self) { self.installed_only = !self.installed_only; self.invalidate_detail(); }
-    pub fn selected(&self) -> Option<&Key> { self.selected.as_ref() }
-    pub fn model_id(&self) -> Option<&str> { self.model.as_deref() }
-    pub fn backend_id(&self) -> Option<NativeBackend> { self.backend }
-    pub fn gpu_id(&self) -> Option<&str> { self.gpu.as_deref() }
-    pub fn confirmation(&self) -> Option<&Confirm> { self.confirmation.as_ref() }
+    pub fn search(&self) -> &TextEdit {
+        &self.search
+    }
+    pub fn search_mut(&mut self) -> &mut TextEdit {
+        &mut self.search
+    }
+    pub fn installed_only(&self) -> bool {
+        self.installed_only
+    }
+    pub fn toggle_installed_only(&mut self) {
+        self.installed_only = !self.installed_only;
+        self.invalidate_detail();
+    }
+    pub fn selected(&self) -> Option<&Key> {
+        self.selected.as_ref()
+    }
+    pub fn model_id(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+    pub fn backend_id(&self) -> Option<NativeBackend> {
+        self.backend
+    }
+    pub fn gpu_id(&self) -> Option<&str> {
+        self.gpu.as_deref()
+    }
+    pub fn confirmation(&self) -> Option<&Confirm> {
+        self.confirmation.as_ref()
+    }
     pub fn set_confirmation(&mut self, next: Option<Confirm>) {
-        if self.confirmation.is_some() || next.is_some() { self.invalidate_detail(); }
+        if self.confirmation.is_some() || next.is_some() {
+            self.invalidate_detail();
+        }
         self.confirmation = next;
     }
     pub fn take_confirmation(&mut self) -> Option<Confirm> {
         let current = self.confirmation.take();
-        if current.is_some() { self.invalidate_detail(); }
+        if current.is_some() {
+            self.invalidate_detail();
+        }
         current
     }
-    pub fn detail_tab(&self) -> DetailTab { self.detail_tab }
+    pub fn detail_tab(&self) -> DetailTab {
+        self.detail_tab
+    }
     pub fn set_detail_tab(&mut self, tab: DetailTab) {
         if self.detail_tab != tab || self.detail_menu.is_some() {
             self.invalidate_detail();
@@ -186,40 +250,81 @@ impl HubBrowser {
             self.detail_menu = None;
         }
     }
-    pub fn detail_menu(&self) -> Option<DetailMenu> { self.detail_menu }
+    pub fn detail_menu(&self) -> Option<DetailMenu> {
+        self.detail_menu
+    }
     pub fn set_detail_menu(&mut self, menu: Option<DetailMenu>) {
         if self.detail_menu != menu {
             self.invalidate_detail();
             self.detail_menu = menu;
         }
     }
-    pub fn show_files(&self) -> bool { self.show_files }
+    pub fn show_files(&self) -> bool {
+        self.show_files
+    }
     pub fn toggle_show_files(&mut self) {
         self.show_files = !self.show_files;
         self.invalidate_detail();
     }
-    pub fn paths(&self) -> &BTreeMap<String, PathBuf> { &self.paths }
-    pub fn parameters(&self) -> &BTreeMap<InferenceParameter, TextEdit> { &self.parameters }
-    pub fn parameter_edit(&mut self, locked: bool, scope: &DetailScope, key: InferenceParameter) -> Option<&mut TextEdit> {
-        if !self.admits_detail(locked, scope) || self.detail_tab != DetailTab::Parameters { return None; }
+    pub fn paths(&self) -> &BTreeMap<String, PathBuf> {
+        &self.paths
+    }
+    pub fn parameters(&self) -> &BTreeMap<InferenceParameter, TextEdit> {
+        &self.parameters
+    }
+    pub fn parameter_edit(
+        &mut self,
+        locked: bool,
+        scope: &DetailScope,
+        key: InferenceParameter,
+    ) -> Option<&mut TextEdit> {
+        if !self.admits_detail(locked, scope) || self.detail_tab != DetailTab::Parameters {
+            return None;
+        }
         self.parameters.get_mut(&key)
     }
     #[cfg(test)]
-    pub fn fixture_parameter_mut(&mut self, key: InferenceParameter) -> Option<&mut TextEdit> { self.parameters.get_mut(&key) }
-    pub fn voice_character(&self) -> CharacterId { self.voice_character }
-    pub fn voice_speaker(&self) -> Option<&str> { self.voice_speaker.as_deref() }
-    pub fn voice_pitch(&self) -> &TextEdit { &self.voice_pitch }
-    pub fn pitch_edit(&mut self, catalog: &ModelCatalog, locked: bool, scope: &DetailScope) -> Option<&mut TextEdit> {
-        if !self.admits_detail(locked, scope) || self.detail_tab != DetailTab::Parameters
-            || !self.package(catalog).is_some_and(|p| p.key.package_id == "silero-tts") || self.model(catalog).is_none() {
+    pub fn fixture_parameter_mut(&mut self, key: InferenceParameter) -> Option<&mut TextEdit> {
+        self.parameters.get_mut(&key)
+    }
+    pub fn voice_character(&self) -> CharacterId {
+        self.voice_character
+    }
+    pub fn voice_speaker(&self) -> Option<&str> {
+        self.voice_speaker.as_deref()
+    }
+    pub fn voice_pitch(&self) -> &TextEdit {
+        &self.voice_pitch
+    }
+    pub fn pitch_edit(
+        &mut self,
+        catalog: &ModelCatalog,
+        locked: bool,
+        scope: &DetailScope,
+    ) -> Option<&mut TextEdit> {
+        if !self.admits_detail(locked, scope)
+            || self.detail_tab != DetailTab::Parameters
+            || !self
+                .package(catalog)
+                .is_some_and(|p| p.key.package_id == "silero-tts")
+            || self.model(catalog).is_none()
+        {
             return None;
         }
         Some(&mut self.voice_pitch)
     }
-    pub fn review_bytes(&self) -> Option<u64> { self.review.as_ref().map(|(_, bytes)| *bytes) }
-    pub fn presentation_revision(&self) -> u64 { self.detail_revision }
-    pub fn set_review(&mut self, review: Option<(WorkerModelRequest, u64)>) { self.review = review; }
-    pub fn clear_conversion_draft(&mut self) { self.conversion_draft.clear(); }
+    pub fn review_bytes(&self) -> Option<u64> {
+        self.review.as_ref().map(|(_, bytes)| *bytes)
+    }
+    pub fn presentation_revision(&self) -> u64 {
+        self.detail_revision
+    }
+    pub fn set_review(&mut self, review: Option<(WorkerModelRequest, u64)>) {
+        self.review = review;
+    }
+    pub fn clear_conversion_draft(&mut self) {
+        self.conversion_draft.clear();
+    }
     pub fn dismiss_surface(&mut self) {
         self.invalidate_detail();
         self.detail_menu = None;
@@ -267,60 +372,133 @@ impl HubBrowser {
         let mut edits = Vec::new();
         for (&k, text) in &self.parameters {
             let (min, max, _) = k.range();
-            let value = text.text.parse::<i32>().ok().filter(|v| (min..=max).contains(v)).ok_or(())?;
+            let value = text
+                .text
+                .parse::<i32>()
+                .ok()
+                .filter(|v| (min..=max).contains(v))
+                .ok_or(())?;
             if value != m.inference.value(k) {
                 edits.push(WorkerInferenceEdit::Parameter(k, value));
             }
         }
         if p.key.package_id == "silero-tts" {
-            let speaker = self.voice_speaker.clone().filter(|v| silero_speakers(&m.id).contains(v)).ok_or(())?;
-            let pitch = self.voice_pitch.text.parse::<i32>().ok().filter(|v| (-24..=24).contains(v)).ok_or(())?;
+            let speaker = self
+                .voice_speaker
+                .clone()
+                .filter(|v| silero_speakers(&m.id).contains(v))
+                .ok_or(())?;
+            let pitch = self
+                .voice_pitch
+                .text
+                .parse::<i32>()
+                .ok()
+                .filter(|v| (-24..=24).contains(v))
+                .ok_or(())?;
             let voice = SileroVoice { speaker, pitch };
             if voice != m.inference.voice(&m.id, self.voice_character) {
-                edits.push(WorkerInferenceEdit::SileroVoice(self.voice_character, voice));
+                edits.push(WorkerInferenceEdit::SileroVoice(
+                    self.voice_character,
+                    voice,
+                ));
             }
         }
         Ok(edits)
     }
 
     pub fn voice_conversion_enabled(&self, receipt: &Receipt) -> bool {
-        self.conversion_draft.get(&receipt.reference.package_id).copied().unwrap_or(receipt.rvc_enabled)
+        self.conversion_draft
+            .get(&receipt.reference.package_id)
+            .copied()
+            .unwrap_or(receipt.rvc_enabled)
     }
 
-    pub fn toggle_voice_conversion(&mut self, catalog: &ModelCatalog, locked: bool, revision: &str) {
-        if locked { return; }
-        let Some(receipt) = self.model(catalog).and_then(|m| m.receipts.iter().find(|r| r.service == AiService::Tts && r.reference.package_id == revision && !r.rvc_required)) else { return; };
+    pub fn toggle_voice_conversion(
+        &mut self,
+        catalog: &ModelCatalog,
+        locked: bool,
+        revision: &str,
+    ) {
+        if locked {
+            return;
+        }
+        let Some(receipt) = self.model(catalog).and_then(|m| {
+            m.receipts.iter().find(|r| {
+                r.service == AiService::Tts && r.reference.package_id == revision && !r.rvc_required
+            })
+        }) else {
+            return;
+        };
         let enabled = !self.voice_conversion_enabled(receipt);
-        if enabled && !receipt.rvc_available { return; }
-        if enabled == receipt.rvc_enabled { self.conversion_draft.remove(revision); }
-        else { self.conversion_draft.insert(revision.into(), enabled); }
+        if enabled && !receipt.rvc_available {
+            return;
+        }
+        if enabled == receipt.rvc_enabled {
+            self.conversion_draft.remove(revision);
+        } else {
+            self.conversion_draft.insert(revision.into(), enabled);
+        }
         self.invalidate_detail();
     }
 
-    pub fn conversion_edits(&self, catalog: &ModelCatalog) -> Result<Vec<WorkerVoiceConversionEdit>, ()> {
+    pub fn conversion_edits(
+        &self,
+        catalog: &ModelCatalog,
+    ) -> Result<Vec<WorkerVoiceConversionEdit>, ()> {
         let model = self.model(catalog).ok_or(())?;
-        self.conversion_draft.iter().filter_map(|(revision, &enabled)| {
-            let Some(receipt) = model.receipts.iter().find(|r| r.service == AiService::Tts && r.reference.package_id == *revision && !r.rvc_required) else { return Some(Err(())); };
-            if enabled && !receipt.rvc_available { return Some(Err(())); }
-            (enabled != receipt.rvc_enabled).then(|| Ok(WorkerVoiceConversionEdit {
-                model: SpeechModelReference::rust(&receipt.reference.model_id, revision), enabled,
-            }))
-        }).collect()
+        self.conversion_draft
+            .iter()
+            .filter_map(|(revision, &enabled)| {
+                let Some(receipt) = model.receipts.iter().find(|r| {
+                    r.service == AiService::Tts
+                        && r.reference.package_id == *revision
+                        && !r.rvc_required
+                }) else {
+                    return Some(Err(()));
+                };
+                if enabled && !receipt.rvc_available {
+                    return Some(Err(()));
+                }
+                (enabled != receipt.rvc_enabled).then(|| {
+                    Ok(WorkerVoiceConversionEdit {
+                        model: SpeechModelReference::rust(&receipt.reference.model_id, revision),
+                        enabled,
+                    })
+                })
+            })
+            .collect()
     }
 
     pub fn can_save(&self, catalog: &ModelCatalog, busy: bool) -> bool {
         !busy
             && self.package(catalog).is_some_and(|p| p.verified)
-            && self.inference_edits(catalog).is_ok_and(|edits| self.conversion_edits(catalog).is_ok_and(|conversions| self.dirty_execution(catalog) || !edits.is_empty() || !conversions.is_empty()))
-            && (!self.dirty_execution(catalog) || self.backend(catalog).is_some_and(|b| {
-                b.available && b.missing.is_none()
-                    && (!b.gpu || b.adapters.is_empty() || self.gpu.as_ref().is_some_and(|id| b.adapters.iter().any(|(a, _)| a == id)))
-            }))
+            && self.inference_edits(catalog).is_ok_and(|edits| {
+                self.conversion_edits(catalog).is_ok_and(|conversions| {
+                    self.dirty_execution(catalog) || !edits.is_empty() || !conversions.is_empty()
+                })
+            })
+            && (!self.dirty_execution(catalog)
+                || self.backend(catalog).is_some_and(|b| {
+                    b.available
+                        && b.missing.is_none()
+                        && (!b.gpu
+                            || b.adapters.is_empty()
+                            || self
+                                .gpu
+                                .as_ref()
+                                .is_some_and(|id| b.adapters.iter().any(|(a, _)| a == id)))
+                }))
     }
 
-    fn default_gpu(p: &Package, backend: Option<NativeBackend>, saved: Option<&str>) -> Option<String> {
+    fn default_gpu(
+        p: &Package,
+        backend: Option<NativeBackend>,
+        saved: Option<&str>,
+    ) -> Option<String> {
         let b = p.backends.iter().find(|b| Some(b.id) == backend && b.gpu)?;
-        saved.filter(|id| b.adapters.iter().any(|(a, _)| a == id)).map(str::to_owned)
+        saved
+            .filter(|id| b.adapters.iter().any(|(a, _)| a == id))
+            .map(str::to_owned)
             .or_else(|| b.adapters.first().map(|(id, _)| id.clone()))
     }
 
@@ -429,7 +607,9 @@ impl HubBrowser {
     pub fn select_package(&mut self, catalog: &ModelCatalog, key: Key) {
         self.selected = Some(key);
         self.detail_tab = DetailTab::Parameters;
-        let model = self.package(catalog).and_then(|p| p.preferred_model.clone());
+        let model = self
+            .package(catalog)
+            .and_then(|p| p.preferred_model.clone());
         self.reset_draft(catalog, model);
     }
 
@@ -451,12 +631,25 @@ impl HubBrowser {
     /// Reconcile selection against the new authoritative catalog, preserving drafts for unchanged models.
     /// Return true when the old presentation was replaced by a current package.
     pub fn reconcile_catalog(&mut self, catalog: &ModelCatalog) -> bool {
-        let Some(key) = self.selected.clone() else { return false; };
-        if self.package(catalog).is_none() && !catalog.cards().iter().any(|c| c.key.as_ref() == Some(&key)) {
-            if let Some(current) = catalog.packages().iter().find(|p| p.key.package_id == key.package_id) {
-                let model = self.model.clone().filter(|id| current.models.iter().any(|m| &m.id == id));
+        let Some(key) = self.selected.clone() else {
+            return false;
+        };
+        if self.package(catalog).is_none()
+            && !catalog.cards().iter().any(|c| c.key.as_ref() == Some(&key))
+        {
+            if let Some(current) = catalog
+                .packages()
+                .iter()
+                .find(|p| p.key.package_id == key.package_id)
+            {
+                let model = self
+                    .model
+                    .clone()
+                    .filter(|id| current.models.iter().any(|m| &m.id == id));
                 self.select_package(catalog, current.key.clone());
-                if model.is_some() { self.reset_draft(catalog, model); }
+                if model.is_some() {
+                    self.reset_draft(catalog, model);
+                }
                 return true;
             }
             self.clear_selection();
@@ -471,12 +664,20 @@ impl HubBrowser {
         if self.selected() == Some(&key) && self.model(catalog).is_none() {
             self.select_package(catalog, key);
             true
-        } else { false }
+        } else {
+            false
+        }
     }
 
     pub fn detail_scope(&self) -> DetailScope {
-        DetailScope { revision: self.detail_revision, package: self.selected.clone(), model: self.model.clone(), backend: self.backend,
-            character: self.voice_character, tab: self.detail_tab }
+        DetailScope {
+            revision: self.detail_revision,
+            package: self.selected.clone(),
+            model: self.model.clone(),
+            backend: self.backend,
+            character: self.voice_character,
+            tab: self.detail_tab,
+        }
     }
 
     pub fn admits_detail(&self, locked: bool, scope: &DetailScope) -> bool {
@@ -484,24 +685,48 @@ impl HubBrowser {
     }
 
     pub fn matches_detail(&self, scope: &DetailScope) -> bool {
-        self.detail_revision == scope.revision && self.selected == scope.package && self.model == scope.model
-            && self.backend == scope.backend && self.voice_character == scope.character && self.detail_tab == scope.tab
+        self.detail_revision == scope.revision
+            && self.selected == scope.package
+            && self.model == scope.model
+            && self.backend == scope.backend
+            && self.voice_character == scope.character
+            && self.detail_tab == scope.tab
     }
 
     pub fn choose_gpu(&mut self, catalog: &ModelCatalog, locked: bool, id: &str) {
-        if !locked && self.backend(catalog).is_some_and(|b| b.available && b.gpu && b.adapters.iter().any(|(a, _)| a == id)) {
+        if !locked
+            && self
+                .backend(catalog)
+                .is_some_and(|b| b.available && b.gpu && b.adapters.iter().any(|(a, _)| a == id))
+        {
             self.gpu = Some(id.to_owned());
         }
     }
 
     pub fn choose_speaker(&mut self, catalog: &ModelCatalog, locked: bool, id: &str) {
-        if !locked && self.model(catalog).is_some_and(|m| silero_speakers(&m.id).iter().any(|speaker| speaker == id)) {
+        if !locked
+            && self
+                .model(catalog)
+                .is_some_and(|m| silero_speakers(&m.id).iter().any(|speaker| speaker == id))
+        {
             self.voice_speaker = Some(id.to_owned());
         }
     }
 
-    pub fn request_backend_install(&mut self, catalog: &ModelCatalog, locked: bool, backend: NativeBackend, dependency: WorkerBackendDependency) {
-        if !locked && self.package(catalog).is_some_and(|p| p.backends.iter().any(|b| b.id == backend && b.available && b.missing == Some(dependency))) {
+    pub fn request_backend_install(
+        &mut self,
+        catalog: &ModelCatalog,
+        locked: bool,
+        backend: NativeBackend,
+        dependency: WorkerBackendDependency,
+    ) {
+        if !locked
+            && self.package(catalog).is_some_and(|p| {
+                p.backends
+                    .iter()
+                    .any(|b| b.id == backend && b.available && b.missing == Some(dependency))
+            })
+        {
             self.set_detail_menu(None);
             self.set_confirmation(Some(Confirm::Runtime(dependency)));
         }
@@ -510,21 +735,29 @@ impl HubBrowser {
     pub fn choose_backend(&mut self, catalog: &ModelCatalog, locked: bool, id: NativeBackend) {
         if !locked
             && self.backend != Some(id)
-            && self
-                .package(catalog)
-                .is_some_and(|p| p.backends.iter().any(|b| b.id == id && b.available && b.missing.is_none()))
+            && self.package(catalog).is_some_and(|p| {
+                p.backends
+                    .iter()
+                    .any(|b| b.id == id && b.available && b.missing.is_none())
+            })
         {
             self.invalidate_detail();
             self.backend = Some(id);
-            self.gpu = self.package(catalog).and_then(|p| Self::default_gpu(p, Some(id), None));
+            self.gpu = self
+                .package(catalog)
+                .and_then(|p| Self::default_gpu(p, Some(id), None));
         }
     }
 
-    pub fn change_artifact(&mut self, busy: bool, key: &Key, model: &str, arg: String, path: Option<PathBuf>) {
-        if self.selected.as_ref() == Some(key)
-            && self.model.as_deref() == Some(model)
-            && !busy
-        {
+    pub fn change_artifact(
+        &mut self,
+        busy: bool,
+        key: &Key,
+        model: &str,
+        arg: String,
+        path: Option<PathBuf>,
+    ) {
+        if self.selected.as_ref() == Some(key) && self.model.as_deref() == Some(model) && !busy {
             self.invalidate_detail();
             self.review = None;
             if let Some(path) = path {
@@ -561,5 +794,7 @@ impl HubBrowser {
         }
     }
     #[cfg(test)]
-    pub fn fixture_gpu(&mut self, gpu: Option<String>) { self.gpu = gpu; }
+    pub fn fixture_gpu(&mut self, gpu: Option<String>) {
+        self.gpu = gpu;
+    }
 }

@@ -231,7 +231,15 @@ struct WorkerStderr {
 
 impl Default for WorkerStderr {
     fn default() -> Self {
-        Self { line: [0; STDERR_MARKER_LIMIT], len: 0, discarded: false, matched: 0, unknown: 0, latest: None, last_failure: None }
+        Self {
+            line: [0; STDERR_MARKER_LIMIT],
+            len: 0,
+            discarded: false,
+            matched: 0,
+            unknown: 0,
+            latest: None,
+            last_failure: None,
+        }
     }
 }
 
@@ -252,7 +260,9 @@ impl WorkerStderr {
     fn finish_line(&mut self) {
         let line = &self.line[..self.len];
         let line = line.strip_suffix(b"\r").unwrap_or(line);
-        let marker = if self.discarded { None } else {
+        let marker = if self.discarded {
+            None
+        } else {
             match line {
                 b"NEUROMITA_WORKER_DIAG_V1 ready" => Some("ready"),
                 b"NEUROMITA_WORKER_DIAG_V1 load_started" => Some("load_started"),
@@ -289,7 +299,9 @@ async fn drain_worker_stderr(mut stderr: ChildStderr, summary: Arc<Mutex<WorkerS
         match stderr.read(&mut buffer).await {
             Ok(0) | Err(_) => {
                 if let Ok(mut summary) = summary.lock() {
-                    if summary.len > 0 { summary.finish_line(); }
+                    if summary.len > 0 {
+                        summary.finish_line();
+                    }
                 }
                 break;
             }
@@ -336,12 +348,26 @@ async fn exchange(
         return Err(NativeModelError::Protocol);
     }
     if !response.ok || response.error.is_some() {
-        let detail = response.error.as_deref().map(str::trim).filter(|error| !error.is_empty())
+        let detail = response
+            .error
+            .as_deref()
+            .map(str::trim)
+            .filter(|error| !error.is_empty())
             .unwrap_or("worker returned no error details")
-            .chars().take(MAX_WORKER_ERROR_CHARS)
-            .map(|character| if character.is_control() { ' ' } else { character })
+            .chars()
+            .take(MAX_WORKER_ERROR_CHARS)
+            .map(|character| {
+                if character.is_control() {
+                    ' '
+                } else {
+                    character
+                }
+            })
             .collect();
-        return Err(NativeModelError::Remote { operation: command, detail });
+        return Err(NativeModelError::Remote {
+            operation: command,
+            detail,
+        });
     }
     Ok(response.result)
 }
@@ -382,16 +408,22 @@ fn worker_deadline(
 ) -> Duration {
     match (command, contract) {
         ("precompile", _) => WORKER_PRECOMPILE_DEADLINE,
-        ("stream_start" | "stream_push" | "stream_finish" | "stream_cancel", _) =>
-            request_timeout.min(Duration::from_secs(10)),
+        ("stream_start" | "stream_push" | "stream_finish" | "stream_cancel", _) => {
+            request_timeout.min(Duration::from_secs(10))
+        }
         // Semantic startup can include GPU initialization and cold weight reads.
-        ("capabilities" | "load" | "warmup", Some(VendorWorkerContract::Semantic)) =>
-            super::native_service::INDEXED_WORKER_START_DEADLINE,
+        ("capabilities" | "load" | "warmup", Some(VendorWorkerContract::Semantic)) => {
+            super::native_service::INDEXED_WORKER_START_DEADLINE
+        }
         ("warmup", Some(VendorWorkerContract::Rvc))
-        | ("warmup" | "infer", Some(VendorWorkerContract::F5)) =>
-            request_timeout.max(Duration::from_secs(180)),
-        ("warmup" | "infer", Some(VendorWorkerContract::FishSpeech)) if backend == NativeBackend::Trt =>
-            request_timeout.max(Duration::from_secs(180)),
+        | ("warmup" | "infer", Some(VendorWorkerContract::F5)) => {
+            request_timeout.max(Duration::from_secs(180))
+        }
+        ("warmup" | "infer", Some(VendorWorkerContract::FishSpeech))
+            if backend == NativeBackend::Trt =>
+        {
+            request_timeout.max(Duration::from_secs(180))
+        }
         _ => request_timeout,
     }
 }
@@ -399,9 +431,13 @@ fn worker_deadline(
 #[test]
 fn semantic_startup_uses_worker_budget_without_extending_inference() {
     let ordinary = Duration::from_secs(45);
-    let deadline = |cmd, contract| worker_deadline(cmd, Some(contract), NativeBackend::Cpu, ordinary);
+    let deadline =
+        |cmd, contract| worker_deadline(cmd, Some(contract), NativeBackend::Cpu, ordinary);
     for command in ["capabilities", "load", "warmup"] {
-        assert_eq!(deadline(command, VendorWorkerContract::Semantic), super::native_service::INDEXED_WORKER_START_DEADLINE);
+        assert_eq!(
+            deadline(command, VendorWorkerContract::Semantic),
+            super::native_service::INDEXED_WORKER_START_DEADLINE
+        );
         assert_eq!(deadline(command, VendorWorkerContract::Silero), ordinary);
     }
     for command in ["infer", "status", "shutdown"] {
@@ -436,31 +472,76 @@ impl VendorWorkerContract {
     }
 }
 
-fn gigaam_asr_capabilities(caps: &Value) -> Result<(super::speech::AsrCapabilities, bool), NativeModelError> {
+fn gigaam_asr_capabilities(
+    caps: &Value,
+) -> Result<(super::speech::AsrCapabilities, bool), NativeModelError> {
     use super::speech::{AsrCapabilities, AsrStreamingCapability};
-    let capability = caps.get("gigaam_capability").filter(|value| !value.is_null());
-    if capability.is_some_and(|value| !value.is_object()) { return Err(NativeModelError::Protocol); }
-    let Some(stream) = capability.and_then(|value| value.get("streaming")).filter(|value| !value.is_null()) else {
-        return Ok((AsrCapabilities::default(), false));
-    };
-    if stream["pcm_format"] != "f32le" || stream["sample_rate_hz"] != 16_000 || stream["channels"] != 1 || stream["max_active_streams"] != 1 {
+    let capability = caps
+        .get("gigaam_capability")
+        .filter(|value| !value.is_null());
+    if capability.is_some_and(|value| !value.is_object()) {
         return Err(NativeModelError::Protocol);
     }
-    let bytes = stream["max_packet_bytes"].as_u64().filter(|n| *n >= 4 && *n <= 8 * 1024 * 1024 && n % 4 == 0).ok_or(NativeModelError::Protocol)?;
-    let samples = stream["max_utterance_samples"].as_u64().filter(|n| *n >= bytes / 4 && *n <= 16_000 * 600).ok_or(NativeModelError::Protocol)?;
+    let Some(stream) = capability
+        .and_then(|value| value.get("streaming"))
+        .filter(|value| !value.is_null())
+    else {
+        return Ok((AsrCapabilities::default(), false));
+    };
+    if stream["pcm_format"] != "f32le"
+        || stream["sample_rate_hz"] != 16_000
+        || stream["channels"] != 1
+        || stream["max_active_streams"] != 1
+    {
+        return Err(NativeModelError::Protocol);
+    }
+    let bytes = stream["max_packet_bytes"]
+        .as_u64()
+        .filter(|n| *n >= 4 && *n <= 8 * 1024 * 1024 && n % 4 == 0)
+        .ok_or(NativeModelError::Protocol)?;
+    let samples = stream["max_utterance_samples"]
+        .as_u64()
+        .filter(|n| *n >= bytes / 4 && *n <= 16_000 * 600)
+        .ok_or(NativeModelError::Protocol)?;
     let inline_pcm = match stream.get("packet_transport") {
         None => false,
-        Some(value) if value.as_str() == Some(INLINE_PCM_TRANSPORT) && bytes / 4 <= MAX_INLINE_PCM_SAMPLES => true,
+        Some(value)
+            if value.as_str() == Some(INLINE_PCM_TRANSPORT)
+                && bytes / 4 <= MAX_INLINE_PCM_SAMPLES =>
+        {
+            true
+        }
         Some(_) => return Err(NativeModelError::Protocol),
     };
-    Ok((AsrCapabilities { streaming: Some(AsrStreamingCapability { sample_rate_hz: 16_000, max_packet_samples: (bytes / 4) as usize, max_utterance_samples: samples as usize }) }, inline_pcm))
+    Ok((
+        AsrCapabilities {
+            streaming: Some(AsrStreamingCapability {
+                sample_rate_hz: 16_000,
+                max_packet_samples: (bytes / 4) as usize,
+                max_utterance_samples: samples as usize,
+            }),
+        },
+        inline_pcm,
+    ))
 }
 
 #[cfg(test)]
 #[test]
 fn gigaam_streaming_capability_is_attested_not_inferred_from_version() {
-    assert!(gigaam_asr_capabilities(&json!({"model_id":"gigaam_v4_rnnt"})).unwrap().0.streaming.is_none());
-    assert!(gigaam_asr_capabilities(&json!({"gigaam_capability":{"streaming":null}})).unwrap().0.streaming.is_none());
+    assert!(
+        gigaam_asr_capabilities(&json!({"model_id":"gigaam_v4_rnnt"}))
+            .unwrap()
+            .0
+            .streaming
+            .is_none()
+    );
+    assert!(
+        gigaam_asr_capabilities(&json!({"gigaam_capability":{"streaming":null}}))
+            .unwrap()
+            .0
+            .streaming
+            .is_none()
+    );
     let mut caps = json!({"model_id":"arbitrary","gigaam_capability":{"streaming":{"pcm_format":"f32le","sample_rate_hz":16000,"channels":1,"max_packet_bytes":640000,"max_utterance_samples":4800000,"max_active_streams":1}}});
     let (legacy, inline) = gigaam_asr_capabilities(&caps).unwrap();
     assert_eq!(legacy.streaming.unwrap().max_packet_samples, 160000);
@@ -565,8 +646,11 @@ impl NativeModelProcess {
                 Ok((capability, inline_pcm)) => {
                     process.inline_asr_pcm = inline_pcm;
                     Some(capability)
-                },
-                Err(error) => { process.invalidate(NativeFailure::Protocol).await; return Err(error); }
+                }
+                Err(error) => {
+                    process.invalidate(NativeFailure::Protocol).await;
+                    return Err(error);
+                }
             },
             _ => None,
         };
@@ -581,9 +665,20 @@ impl NativeModelProcess {
         self.inline_asr_pcm
     }
 
-    pub(super) async fn asr_stream_command(&mut self, command: &'static str, payload: Value) -> Result<Value, NativeModelError> {
-        if self.phase != NativePhase::Ready || !self.asr_capabilities.is_some_and(|caps| caps.streaming.is_some())
-            || !matches!(command, "stream_start" | "stream_push" | "stream_finish" | "stream_cancel") {
+    pub(super) async fn asr_stream_command(
+        &mut self,
+        command: &'static str,
+        payload: Value,
+    ) -> Result<Value, NativeModelError> {
+        if self.phase != NativePhase::Ready
+            || !self
+                .asr_capabilities
+                .is_some_and(|caps| caps.streaming.is_some())
+            || !matches!(
+                command,
+                "stream_start" | "stream_push" | "stream_finish" | "stream_cancel"
+            )
+        {
             return Err(NativeModelError::Phase);
         }
         self.request(command, payload).await
@@ -657,9 +752,12 @@ impl NativeModelProcess {
             return Err(NativeModelError::Phase);
         }
         if !matches!(self.vendor_contract, Some(VendorWorkerContract::FishSpeech))
-            || self.launch.backend != NativeBackend::Trt || !self.precompile_profiles
+            || self.launch.backend != NativeBackend::Trt
+            || !self.precompile_profiles
         {
-            return Err(NativeModelError::Invalid("worker does not support TensorRT profile precompilation"));
+            return Err(NativeModelError::Invalid(
+                "worker does not support TensorRT profile precompilation",
+            ));
         }
         self.request("precompile", payload).await
     }
@@ -707,9 +805,13 @@ impl NativeModelProcess {
         if self.child.try_wait()?.is_none() {
             self.child.start_kill()?;
             let deadline = Duration::from_secs(2);
-            timeout(deadline, self.child.wait())
-                .await
-                .map_err(|_| NativeModelError::Timeout { operation: "terminate", deadline, stage: "exit" })??;
+            timeout(deadline, self.child.wait()).await.map_err(|_| {
+                NativeModelError::Timeout {
+                    operation: "terminate",
+                    deadline,
+                    stage: "exit",
+                }
+            })??;
         }
         Ok(())
     }
@@ -725,7 +827,11 @@ impl NativeModelProcess {
         let _ = timeout(Duration::from_secs(2), self.child.wait()).await;
     }
 
-    async fn request(&mut self, command: &'static str, payload: Value) -> Result<Value, NativeModelError> {
+    async fn request(
+        &mut self,
+        command: &'static str,
+        payload: Value,
+    ) -> Result<Value, NativeModelError> {
         if self.phase == NativePhase::Failed || self.phase == NativePhase::Stopped {
             return Err(NativeModelError::Phase);
         }
@@ -757,28 +863,55 @@ impl NativeModelProcess {
             MAX_FRAME_BYTES
         };
         let deadline = worker_deadline(
-            command, self.vendor_contract, self.launch.backend, self.launch.request_timeout,
+            command,
+            self.vendor_contract,
+            self.launch.backend,
+            self.launch.request_timeout,
         );
         let request_id = Uuid::new_v4();
         let started = Instant::now();
         let mut stage = "start";
-        let packet_index = command.starts_with("stream_").then(|| payload["packet_index"].as_u64()).flatten();
-        let stream_id = command.starts_with("stream_").then(|| {
-            payload["stream_id"].as_str().and_then(|id| Uuid::parse_str(id).ok())
-        }).flatten();
-        let pcm_transport = (command == "stream_push").then_some(
-            if self.inline_asr_pcm { INLINE_PCM_TRANSPORT } else { "snapshot_f32le_v1" },
-        );
+        let packet_index = command
+            .starts_with("stream_")
+            .then(|| payload["packet_index"].as_u64())
+            .flatten();
+        let stream_id = command
+            .starts_with("stream_")
+            .then(|| {
+                payload["stream_id"]
+                    .as_str()
+                    .and_then(|id| Uuid::parse_str(id).ok())
+            })
+            .flatten();
+        let pcm_transport = (command == "stream_push").then_some(if self.inline_asr_pcm {
+            INLINE_PCM_TRANSPORT
+        } else {
+            "snapshot_f32le_v1"
+        });
         let markers_before = self.stderr.lock().map(|s| s.matched).unwrap_or_default();
         let span = tracing::debug_span!(target: WORKER_LOG_TARGET, "worker_request",
             session_id = %self.session_id, %request_id, model = %self.launch.model_id,
             backend = self.launch.backend.as_str(), command, ?stream_id, ?packet_index, ?pcm_transport, deadline_ms = deadline.as_millis() as u64);
         use tracing::Instrument as _;
-        let result = timeout(deadline,
-            exchange(&mut self.stdin, &mut self.stdout, command, payload, limit, request_id, &mut stage))
-            .instrument(span)
-            .await
-            .unwrap_or(Err(NativeModelError::Timeout { operation: command, deadline, stage }));
+        let result = timeout(
+            deadline,
+            exchange(
+                &mut self.stdin,
+                &mut self.stdout,
+                command,
+                payload,
+                limit,
+                request_id,
+                &mut stage,
+            ),
+        )
+        .instrument(span)
+        .await
+        .unwrap_or(Err(NativeModelError::Timeout {
+            operation: command,
+            deadline,
+            stage,
+        }));
         let elapsed_ms = started.elapsed().as_millis() as u64;
         match result {
             Ok(value) => {
@@ -788,11 +921,24 @@ impl NativeModelProcess {
             }
             Err(error) => {
                 let cause = NativeFailure::from_error(&error);
-                let pre_termination_exit_code = self.child.try_wait().ok().flatten().and_then(|status| status.code());
+                let pre_termination_exit_code = self
+                    .child
+                    .try_wait()
+                    .ok()
+                    .flatten()
+                    .and_then(|status| status.code());
                 self.invalidate(cause).await;
-                let termination_exit_code = self.child.try_wait().ok().flatten().and_then(|status| status.code());
-                let (stderr_latest, stderr_failure, stderr_markers, stderr_unknown) = self.stderr.lock()
-                    .map(|s| (s.latest, s.last_failure, s.matched, s.unknown)).unwrap_or_default();
+                let termination_exit_code = self
+                    .child
+                    .try_wait()
+                    .ok()
+                    .flatten()
+                    .and_then(|status| status.code());
+                let (stderr_latest, stderr_failure, stderr_markers, stderr_unknown) = self
+                    .stderr
+                    .lock()
+                    .map(|s| (s.latest, s.last_failure, s.matched, s.unknown))
+                    .unwrap_or_default();
                 let (io_kind, os_code) = match &error {
                     NativeModelError::Io(io) => (Some(io.kind()), io.raw_os_error()),
                     _ => (None, None),
@@ -995,7 +1141,11 @@ impl NativeModelProcess {
             }
         })
         .await
-        .unwrap_or(Err(NativeModelError::Timeout { operation: "shutdown", deadline: grace, stage: "shutdown" }));
+        .unwrap_or(Err(NativeModelError::Timeout {
+            operation: "shutdown",
+            deadline: grace,
+            stage: "shutdown",
+        }));
         match result {
             Ok(()) => {
                 self.phase = NativePhase::Stopped;

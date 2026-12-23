@@ -133,14 +133,26 @@ fn validate(source: VisualSource, frame: &ImageInput<'_>) -> Result<(), VisualVa
         "image/png" => ImageFormat::Png,
         "image/gif" => ImageFormat::Gif,
         "image/webp" => ImageFormat::WebP,
-        _ => return Err(VisualValidationError::Invalid("unsupported media type".into())),
+        _ => {
+            return Err(VisualValidationError::Invalid(
+                "unsupported media type".into(),
+            ));
+        }
     };
     match (source, format) {
-        (VisualSource::File, _) | (_, ImageFormat::Jpeg) | (VisualSource::Easel, ImageFormat::Png) => {}
+        (VisualSource::File, _)
+        | (_, ImageFormat::Jpeg)
+        | (VisualSource::Easel, ImageFormat::Png) => {}
         (VisualSource::Easel, _) => {
-            return Err(VisualValidationError::Invalid("easel drawing must be JPEG or PNG".into()));
+            return Err(VisualValidationError::Invalid(
+                "easel drawing must be JPEG or PNG".into(),
+            ));
         }
-        _ => return Err(VisualValidationError::Invalid("capture must be JPEG".into())),
+        _ => {
+            return Err(VisualValidationError::Invalid(
+                "capture must be JPEG".into(),
+            ));
+        }
     }
     if image::guess_format(frame.bytes).ok() != Some(format) {
         return Err(VisualValidationError::Invalid(

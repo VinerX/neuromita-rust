@@ -48,7 +48,11 @@ impl Selection {
     fn from_profile(settings: &crate::settings::AppSettings, service: AiService) -> Self {
         let mut selection = Self::read(&settings.speech, service);
         selection.execution = selection.model.as_ref().and_then(|model| {
-            settings.native_workers.for_package(model.worker_id()?)?.get(&model.model_id).copied()
+            settings
+                .native_workers
+                .for_package(model.worker_id()?)?
+                .get(&model.model_id)
+                .copied()
         });
         selection
     }
@@ -163,7 +167,10 @@ impl LiveSpeechRuntime {
     }
 
     async fn publish_worker(
-        &self, service: AiService, worker: &NativeModelSnapshot, revision: String,
+        &self,
+        service: AiService,
+        worker: &NativeModelSnapshot,
+        revision: String,
         recovery: Option<super::runtime_status::RecoveryAttempts>,
     ) {
         let mut status = ServiceRuntimeStatus::from_native(worker, Some(revision.clone()));
@@ -178,7 +185,8 @@ impl LiveSpeechRuntime {
     async fn retire(&self, service: AiService) -> Result<(), String> {
         if let Some(active) = self.registry.active(service).map_err(|e| e.to_string())? {
             let revision = active
-                .model.source_key()
+                .model
+                .source_key()
                 .ok_or("Active model revision missing")?;
             self.native
                 .deactivate_exact_for_service(Self::kind(service), &active.model.model_id, revision)
@@ -197,8 +205,7 @@ impl LiveSpeechRuntime {
         if model.worker_id().is_none() {
             self.native.refresh().await?;
         }
-        let revision = model.source_key()
-            .ok_or("Native model revision missing")?;
+        let revision = model.source_key().ok_or("Native model revision missing")?;
         let expected = ServiceModel {
             service,
             model: model.clone(),
@@ -222,7 +229,9 @@ impl LiveSpeechRuntime {
             }
         }
         self.retire(service).await?;
-        let launch = self.native.activate_exact_for_service(Self::kind(service), &model.model_id, revision);
+        let launch =
+            self.native
+                .activate_exact_for_service(Self::kind(service), &model.model_id, revision);
         if model.worker_id().is_none() {
             return launch.await;
         }
@@ -232,7 +241,8 @@ impl LiveSpeechRuntime {
             expected.content = None;
             loop {
                 let snapshot = updates.borrow_and_update().clone();
-                if snapshot.closed || Selection::from_profile(&snapshot.values, service) != expected {
+                if snapshot.closed || Selection::from_profile(&snapshot.values, service) != expected
+                {
                     return;
                 }
                 if updates.changed().await.is_err() {
@@ -265,7 +275,10 @@ impl LiveSpeechRuntime {
         if stop.is_cancelled() {
             return;
         }
-        desired.content = desired.model.as_ref().and_then(|model| self.native.selected_worker_content(model));
+        desired.content = desired
+            .model
+            .as_ref()
+            .and_then(|model| self.native.selected_worker_content(model));
         let active = self.registry.active(service);
         let disabled_worker =
             !desired.requested && active.as_ref().is_ok_and(|active| active.is_some());
@@ -295,7 +308,10 @@ impl LiveSpeechRuntime {
                         })
                     }
                     Ok(Some(active)) if active == expected => match self.retire(service).await {
-                        Ok(()) => self.activate(service, model, &desired, owner).await.map(Some),
+                        Ok(()) => self
+                            .activate(service, model, &desired, owner)
+                            .await
+                            .map(Some),
                         Err(error) => Err(error),
                     },
                     Ok(Some(_)) => self.retire(service).await.map(|_| None),
@@ -317,11 +333,16 @@ impl LiveSpeechRuntime {
                 });
                 if execution_changed || (explicit && service == AiService::Asr) {
                     match self.retire(service).await {
-                        Ok(()) => self.activate(service, model, &desired, owner).await.map(Some),
+                        Ok(()) => self
+                            .activate(service, model, &desired, owner)
+                            .await
+                            .map(Some),
                         Err(error) => Err(error),
                     }
                 } else {
-                    self.activate(service, model, &desired, owner).await.map(Some)
+                    self.activate(service, model, &desired, owner)
+                        .await
+                        .map(Some)
                 }
             }
             Ok(None) => self.retire(service).await.map(|_| None),
@@ -335,7 +356,10 @@ impl LiveSpeechRuntime {
         };
         let current = owner.snapshot_all().ok().map(|snapshot| {
             let mut current = Selection::from_profile(&snapshot.values, service);
-            current.content = current.model.as_ref().and_then(|model| self.native.selected_worker_content(model));
+            current.content = current
+                .model
+                .as_ref()
+                .and_then(|model| self.native.selected_worker_content(model));
             current
         });
         if stop.is_cancelled() || current.as_ref() != Some(&desired) {
@@ -355,16 +379,19 @@ impl LiveSpeechRuntime {
             return;
         }
         match result {
-            Ok(Some(worker)) => self.publish_worker(
-                service,
-                &worker,
-                desired
-                    .model
-                    .as_ref()
-                    .and_then(|model| model.source_key().map(str::to_owned))
-                    .expect("validated revision"),
-                None,
-            ).await,
+            Ok(Some(worker)) => {
+                self.publish_worker(
+                    service,
+                    &worker,
+                    desired
+                        .model
+                        .as_ref()
+                        .and_then(|model| model.source_key().map(str::to_owned))
+                        .expect("validated revision"),
+                    None,
+                )
+                .await
+            }
             Ok(None) => self.set_status(service, ServiceRuntimeStatus::default()),
             Err(error) => {
                 // Failed desired selection cannot leave a different generation available to inference.
@@ -399,15 +426,22 @@ impl LiveSpeechRuntime {
                 if let Some(session) = snapshot.service_workers.into_iter().find(|session| {
                     session.service == Self::kind(service)
                         && session.choice.model_id == model.model_id
-                        && self.registry.active(service).is_ok_and(|active| active.is_some_and(|active| active.model == *model))
+                        && self
+                            .registry
+                            .active(service)
+                            .is_ok_and(|active| active.is_some_and(|active| active.model == *model))
                 }) && let Some(worker) = session.worker
                 {
                     self.publish_worker(
                         service,
                         &worker,
-                        model.source_key().map(str::to_owned).expect("validated revision"),
+                        model
+                            .source_key()
+                            .map(str::to_owned)
+                            .expect("validated revision"),
                         session.recovery,
-                    ).await;
+                    )
+                    .await;
                 } else if self.snapshot().service(service).phase == RuntimePhase::ModelReady {
                     self.set_status(
                         service,
@@ -438,8 +472,22 @@ pub(crate) async fn watch_speech_settings(
     stop: CancellationToken,
 ) {
     tokio::join!(
-        watch_service(&runtime, AiService::Tts, &owner, &capture, updates.clone(), &stop),
-        watch_service(&runtime, AiService::Asr, &owner, &capture, updates.clone(), &stop),
+        watch_service(
+            &runtime,
+            AiService::Tts,
+            &owner,
+            &capture,
+            updates.clone(),
+            &stop
+        ),
+        watch_service(
+            &runtime,
+            AiService::Asr,
+            &owner,
+            &capture,
+            updates.clone(),
+            &stop
+        ),
         async {
             let mut rvc_updates = updates;
             let mut poll = tokio::time::interval(Duration::from_secs(3));
@@ -481,14 +529,22 @@ async fn watch_service(
             break;
         }
         if service == AiService::Asr {
-            let current_asr = (&settings.values.speech.asr, &settings.values.speech.asr_model_options);
-            if previous_asr.as_ref().is_some_and(|(asr, options)| asr != current_asr.0 || options != current_asr.1) {
+            let current_asr = (
+                &settings.values.speech.asr,
+                &settings.values.speech.asr_model_options,
+            );
+            if previous_asr
+                .as_ref()
+                .is_some_and(|(asr, options)| asr != current_asr.0 || options != current_asr.1)
+            {
                 capture.lock().await.stop().await;
             }
             previous_asr = Some((current_asr.0.clone(), current_asr.1.clone()));
         }
         let desired = Selection::from_profile(&settings.values, service);
-        runtime.reconcile_service(service, desired, owner, capture, stop, false).await;
+        runtime
+            .reconcile_service(service, desired, owner, capture, stop, false)
+            .await;
         tokio::select! {
             biased;
             _ = stop.cancelled() => break,
@@ -564,76 +620,156 @@ mod tests {
     async fn presenter_observation_follows_owner_and_clears_on_drop() {
         let root = std::env::temp_dir().join(format!("runtime-observer-{}", uuid::Uuid::new_v4()));
         let native = AiHubNativeService::new(root);
-        let live = Arc::new(LiveSpeechRuntime::new(native.clone(), ServiceWorkerRegistry::new()));
+        let live = Arc::new(LiveSpeechRuntime::new(
+            native.clone(),
+            ServiceWorkerRegistry::new(),
+        ));
         let presenter = crate::presentation::RuntimeStatePresenter::new(Arc::downgrade(&live));
         let mut observed = presenter.observe();
         assert_eq!(observed.sample(), Some(RuntimeSnapshot::default()));
-        let status = ServiceRuntimeStatus { phase: RuntimePhase::Starting, pending_model: Some("fixture".into()), ..Default::default() };
+        let status = ServiceRuntimeStatus {
+            phase: RuntimePhase::Starting,
+            pending_model: Some("fixture".into()),
+            ..Default::default()
+        };
         live.set_status(AiService::Asr, status.clone());
         assert_eq!(observed.changed().await.service(AiService::Asr), status);
         assert_eq!(observed.sample(), None);
-        live.set_status(AiService::Asr, ServiceRuntimeStatus { phase: RuntimePhase::Failed, last_error: Some("fixture".into()), ..Default::default() });
+        live.set_status(
+            AiService::Asr,
+            ServiceRuntimeStatus {
+                phase: RuntimePhase::Failed,
+                last_error: Some("fixture".into()),
+                ..Default::default()
+            },
+        );
         assert!(observed.sample().is_some());
-        assert!(tokio::time::timeout(std::time::Duration::from_millis(10), observed.changed()).await.is_err());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), observed.changed())
+                .await
+                .is_err()
+        );
         drop(live);
         assert_eq!(observed.changed().await, RuntimeSnapshot::default());
-        assert!(tokio::time::timeout(std::time::Duration::from_millis(10), observed.changed()).await.is_err());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), observed.changed())
+                .await
+                .is_err()
+        );
         native.shutdown().await;
     }
 
     #[tokio::test]
     async fn presenter_receives_only_current_worker_recovery_receipts() {
-        use crate::ai_runtime::{native_model::{NativeBackend, NativeFailure, NativePhase}, runtime_status::RecoveryAttempts};
+        use crate::ai_runtime::{
+            native_model::{NativeBackend, NativeFailure, NativePhase},
+            runtime_status::RecoveryAttempts,
+        };
         let root = std::env::temp_dir().join(format!("runtime-recovery-{}", uuid::Uuid::new_v4()));
         let native = AiHubNativeService::new(root);
-        let live = Arc::new(LiveSpeechRuntime::new(native.clone(), ServiceWorkerRegistry::new()));
+        let live = Arc::new(LiveSpeechRuntime::new(
+            native.clone(),
+            ServiceWorkerRegistry::new(),
+        ));
         let presenter = crate::presentation::RuntimeStatePresenter::new(Arc::downgrade(&live));
         let mut observed = presenter.observe();
         assert_eq!(observed.sample(), Some(RuntimeSnapshot::default()));
         let failed_id = uuid::Uuid::new_v4();
         let replacement_id = uuid::Uuid::new_v4();
         let mut worker = NativeModelSnapshot {
-            model_id: "fixture".into(), backend: NativeBackend::Cpu, session_id: failed_id,
-            phase: NativePhase::Failed, last_failure: Some(NativeFailure::Timeout),
+            model_id: "fixture".into(),
+            backend: NativeBackend::Cpu,
+            session_id: failed_id,
+            phase: NativePhase::Failed,
+            last_failure: Some(NativeFailure::Timeout),
         };
-        let count = RecoveryAttempts { generation: failed_id, attempted: 1, maximum: 1, exhausted: true };
-        live.publish_worker(AiService::Asr, &worker, "fixture".into(), Some(count.clone())).await;
+        let count = RecoveryAttempts {
+            generation: failed_id,
+            attempted: 1,
+            maximum: 1,
+            exhausted: true,
+        };
+        live.publish_worker(
+            AiService::Asr,
+            &worker,
+            "fixture".into(),
+            Some(count.clone()),
+        )
+        .await;
         let observed_failed = observed.changed().await.service(AiService::Asr);
         assert_eq!(observed_failed.generation, Some(failed_id));
         assert_eq!(observed_failed.recovery, Some(count.clone()));
         worker.session_id = replacement_id;
         worker.phase = NativePhase::Ready;
         worker.last_failure = None;
-        live.publish_worker(AiService::Asr, &worker, "fixture".into(), Some(count)).await;
+        live.publish_worker(AiService::Asr, &worker, "fixture".into(), Some(count))
+            .await;
         let observed_new = observed.changed().await.service(AiService::Asr);
         assert_eq!(observed_new.generation, Some(replacement_id));
         assert_eq!(observed_new.recovery, None);
-        let healthy = RecoveryAttempts { generation: replacement_id, attempted: 1, maximum: 1, exhausted: false };
-        live.publish_worker(AiService::Asr, &worker, "fixture".into(), Some(healthy.clone())).await;
-        assert_eq!(observed.changed().await.service(AiService::Asr).recovery, Some(healthy));
+        let healthy = RecoveryAttempts {
+            generation: replacement_id,
+            attempted: 1,
+            maximum: 1,
+            exhausted: false,
+        };
+        live.publish_worker(
+            AiService::Asr,
+            &worker,
+            "fixture".into(),
+            Some(healthy.clone()),
+        )
+        .await;
+        assert_eq!(
+            observed.changed().await.service(AiService::Asr).recovery,
+            Some(healthy)
+        );
         native.shutdown().await;
     }
 
     #[tokio::test]
     async fn stale_model_selection_cannot_restore_an_old_worker() {
-        use crate::settings::{AppSettings, MemorySettingsRepository, SettingsConfig, SettingsLifecycle, SettingsSource};
+        use crate::settings::{
+            AppSettings, MemorySettingsRepository, SettingsConfig, SettingsLifecycle,
+            SettingsSource,
+        };
 
         let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
             source: SettingsSource::initial(AppSettings::initial_profile()),
             repository: Arc::new(MemorySettingsRepository::new()),
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         let owner = lifecycle.owner();
         let old_tts = SpeechModelReference::rust("old", "f5-tts");
         let new_tts = SpeechModelReference::rust("new", "silero-tts");
         let asr = SpeechModelReference::rust("fixture", "gigaam-v3");
 
-        owner.commit_speech_selection(AiService::Tts, None, Some(old_tts.clone()), None).unwrap();
-        owner.commit_speech_selection(AiService::Tts, Some(old_tts.clone()), Some(new_tts.clone()), None).unwrap();
-        owner.commit_speech_selection(AiService::Asr, None, Some(asr.clone()), None).unwrap();
-        assert!(owner.commit_speech_selection(AiService::Tts, None, Some(old_tts), None).is_err());
+        owner
+            .commit_speech_selection(AiService::Tts, None, Some(old_tts.clone()), None)
+            .unwrap();
+        owner
+            .commit_speech_selection(
+                AiService::Tts,
+                Some(old_tts.clone()),
+                Some(new_tts.clone()),
+                None,
+            )
+            .unwrap();
+        owner
+            .commit_speech_selection(AiService::Asr, None, Some(asr.clone()), None)
+            .unwrap();
+        assert!(
+            owner
+                .commit_speech_selection(AiService::Tts, None, Some(old_tts), None)
+                .is_err()
+        );
 
         let snapshot = owner.snapshot_all().unwrap();
-        assert_eq!(snapshot.values.speech.model_for(AiService::Tts), Some(new_tts));
+        assert_eq!(
+            snapshot.values.speech.model_for(AiService::Tts),
+            Some(new_tts)
+        );
         assert_eq!(snapshot.values.speech.model_for(AiService::Asr), Some(asr));
     }
 
@@ -664,21 +800,42 @@ mod tests {
 
     #[test]
     fn execution_preferences_are_scoped_to_the_selected_worker() {
-        use crate::settings::{AppSettings, WorkerExecutionPreference};
         use crate::ai_runtime::native_model::NativeBackend;
+        use crate::settings::{AppSettings, WorkerExecutionPreference};
         let mut settings = AppSettings::initial_profile();
         settings.speech.tts.enabled = true;
         settings.speech.tts.backend = TtsBackend::Local;
-        settings.speech.select_model(AiService::Tts, Some(SpeechModelReference::rust("shared", "silero-tts"))).unwrap();
-        let cpu = WorkerExecutionPreference { backend: NativeBackend::Cpu, gpu: None };
-        let cuda = WorkerExecutionPreference { backend: NativeBackend::Cuda, gpu: None };
-        settings.native_workers.set("silero-tts".into(), "shared".into(), cpu);
+        settings
+            .speech
+            .select_model(
+                AiService::Tts,
+                Some(SpeechModelReference::rust("shared", "silero-tts")),
+            )
+            .unwrap();
+        let cpu = WorkerExecutionPreference {
+            backend: NativeBackend::Cpu,
+            gpu: None,
+        };
+        let cuda = WorkerExecutionPreference {
+            backend: NativeBackend::Cuda,
+            gpu: None,
+        };
+        settings
+            .native_workers
+            .set("silero-tts".into(), "shared".into(), cpu);
         let before = Selection::from_profile(&settings, AiService::Tts);
         assert_eq!(before.execution, Some(cpu));
-        settings.native_workers.set("f5-tts".into(), "shared".into(), cuda);
+        settings
+            .native_workers
+            .set("f5-tts".into(), "shared".into(), cuda);
         assert_eq!(Selection::from_profile(&settings, AiService::Tts), before);
-        settings.native_workers.set("silero-tts".into(), "shared".into(), cuda);
-        assert_eq!(Selection::from_profile(&settings, AiService::Tts).execution, Some(cuda));
+        settings
+            .native_workers
+            .set("silero-tts".into(), "shared".into(), cuda);
+        assert_eq!(
+            Selection::from_profile(&settings, AiService::Tts).execution,
+            Some(cuda)
+        );
     }
 
     #[test]

@@ -210,7 +210,10 @@ fn asset_versions(assets: &str, source: &GithubReleaseSource) -> Vec<([u32; 3], 
     versions
 }
 
-async fn discover(repository: &str, stop: &CancellationToken) -> Result<Vec<VendorRelease>, NativeHttpsError> {
+async fn discover(
+    repository: &str,
+    stop: &CancellationToken,
+) -> Result<Vec<VendorRelease>, NativeHttpsError> {
     let pull = async {
         let pages = Client::builder()
             .redirect(redirects(repository, false))
@@ -237,7 +240,10 @@ async fn discover(repository: &str, stop: &CancellationToken) -> Result<Vec<Vend
                     && *tag != ".."
             })
             .ok_or(NativeHttpsError::Invalid("unexpected latest release URL"))?;
-        let source = GithubReleaseSource { repository: repository.into(), tag: tag.into() };
+        let source = GithubReleaseSource {
+            repository: repository.into(),
+            tag: tag.into(),
+        };
         let expanded = format!("{GITHUB}{release_path}expanded_assets/{tag}");
         let (_, assets) = get_document(&pages, &expanded, 1024 * 1024).await?;
         let assets = std::str::from_utf8(&assets)
@@ -263,7 +269,11 @@ pub(super) fn asset_url(tag: &str, name: &str) -> String {
 }
 
 impl VendorRelease {
-    fn parse(bytes: &[u8], source: GithubReleaseSource, version: &str) -> Result<Self, NativeHttpsError> {
+    fn parse(
+        bytes: &[u8],
+        source: GithubReleaseSource,
+        version: &str,
+    ) -> Result<Self, NativeHttpsError> {
         let plan: ReleasePlan = serde_json::from_slice(bytes)?;
         let prefix = format!("{PREFIX}{version}-windows-x64-flex");
         let weights = Url::parse(&plan.weights.url)
@@ -593,13 +603,16 @@ mod tests {
         .into_iter()
         .map(|url| format!(r#"<a href="{}">"#, &url[GITHUB.len()..]))
         .collect::<String>();
-        let versions = asset_versions(&assets, &GithubReleaseSource {
-            repository: WORKER_REPOSITORY.into(),
-            tag: "latest".into(),
-        })
-            .into_iter()
-            .map(|(_, v)| v)
-            .collect::<Vec<_>>();
+        let versions = asset_versions(
+            &assets,
+            &GithubReleaseSource {
+                repository: WORKER_REPOSITORY.into(),
+                tag: "latest".into(),
+            },
+        )
+        .into_iter()
+        .map(|(_, v)| v)
+        .collect::<Vec<_>>();
         assert_eq!(versions, ["1.10.0", "1.2.0"]);
     }
 }

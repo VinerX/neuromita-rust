@@ -23,9 +23,17 @@ pub(super) fn apply(
     files: &mut BTreeMap<PathBuf, Arc<str>>,
 ) -> Result<(), PromptError> {
     for line in [
-        ORIGINALS, LORE_ORIGINALS, ROLEPLAY_ORIGINALS, WORLD_ORIGINALS, ROOM_ORIGINALS,
-        SECRET_ORIGINALS, KNOWLEDGE_ORIGINALS,
-    ].into_iter().flat_map(str::lines) {
+        ORIGINALS,
+        LORE_ORIGINALS,
+        ROLEPLAY_ORIGINALS,
+        WORLD_ORIGINALS,
+        ROOM_ORIGINALS,
+        SECRET_ORIGINALS,
+        KNOWLEDGE_ORIGINALS,
+    ]
+    .into_iter()
+    .flat_map(str::lines)
+    {
         let (expected, path) = line.split_once("  ").expect("bundled prompt fingerprint");
         let Some(current) = files.get_mut(&root.join(path)) else {
             continue;
@@ -50,19 +58,23 @@ pub(super) fn apply(
         let (_, path) = line.split_once("  ").expect("bundled prompt fingerprint");
         let character = path.split('/').next().unwrap();
         let shared = format!("Common/CharacterSeeds/{character}.script");
-        if files.get(&root.join(path)).is_some_and(|text|
-            text.lines().any(|line| line.trim() == format!("RUN ../../../{shared}")))
-            && !files.contains_key(&root.join(&shared))
+        if files.get(&root.join(path)).is_some_and(|text| {
+            text.lines()
+                .any(|line| line.trim() == format!("RUN ../../../{shared}"))
+        }) && !files.contains_key(&root.join(&shared))
         {
             files.insert(root.join(&shared), super::portable_bundle::source(&shared)?);
         }
     }
     let lore = "Common/InitialMemories/cartridges_and_exploits.script";
     if !files.contains_key(&root.join(lore))
-        && files.get(&root.join("Common/world_knowledge.script"))
-            .is_some_and(|text| text.lines().any(|line| {
-                line.trim() == "RUN ./InitialMemories/cartridges_and_exploits.script"
-            }))
+        && files
+            .get(&root.join("Common/world_knowledge.script"))
+            .is_some_and(|text| {
+                text.lines().any(|line| {
+                    line.trim() == "RUN ./InitialMemories/cartridges_and_exploits.script"
+                })
+            })
     {
         files.insert(root.join(lore), super::portable_bundle::source(lore)?);
     }
@@ -72,7 +84,10 @@ pub(super) fn apply(
         && !files.contains_key(&root.join(reaction))
         && current == &super::portable_bundle::source(main)?
     {
-        files.insert(root.join(reaction), super::portable_bundle::source(reaction)?);
+        files.insert(
+            root.join(reaction),
+            super::portable_bundle::source(reaction)?,
+        );
     }
     if files.len() > MAX_SNAPSHOT_FILES
         || files
@@ -99,8 +114,10 @@ mod tests {
         let mut files = BTreeMap::new();
         apply(root, &mut files).unwrap();
         assert!(!files.contains_key(&lore));
-        files.insert(root.join("Common/world_knowledge.script"),
-            Arc::from("RUN ./InitialMemories/cartridges_and_exploits.script"));
+        files.insert(
+            root.join("Common/world_knowledge.script"),
+            Arc::from("RUN ./InitialMemories/cartridges_and_exploits.script"),
+        );
         apply(root, &mut files).unwrap();
         assert!(files.contains_key(&lore));
         files.insert(lore.clone(), Arc::from("custom lore"));
@@ -113,7 +130,10 @@ mod tests {
         let root = Path::new("Prompts");
         let main = "TwoD/Default/main_template.txt";
         let reaction = root.join("TwoD/Default/react_template.txt");
-        let mut files = BTreeMap::from([(root.join(main), super::super::portable_bundle::source(main).unwrap())]);
+        let mut files = BTreeMap::from([(
+            root.join(main),
+            super::super::portable_bundle::source(main).unwrap(),
+        )]);
         apply(root, &mut files).unwrap();
         assert!(files[&reaction].contains("game_link_reaction"));
         files.insert(reaction.clone(), Arc::from("custom reaction"));
@@ -130,22 +150,41 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lore-upgrade-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let catalog = PromptCatalog::open_portable(&dir).unwrap();
-        let seed = catalog.root().join("Kind/Default/Scripts/character_seed.script");
+        let seed = catalog
+            .root()
+            .join("Kind/Default/Scripts/character_seed.script");
         let text = std::fs::read_to_string(&seed).unwrap();
-        let old = text.split("RUN ../../../Common/CharacterSeeds/").next().unwrap().trim_end();
+        let old = text
+            .split("RUN ../../../Common/CharacterSeeds/")
+            .next()
+            .unwrap()
+            .trim_end();
         std::fs::write(&seed, old).unwrap();
         let shared = catalog.root().join("Common/CharacterSeeds/Kind.script");
         std::fs::remove_file(&shared).unwrap();
         let render = || {
-            let snapshot = catalog.capture(CharacterId::Kind, Some("Default")).unwrap().unwrap();
+            let snapshot = catalog
+                .capture(CharacterId::Kind, Some("Default"))
+                .unwrap()
+                .unwrap();
             let mut vars = BTreeMap::new();
             vars.insert("SEED_CHARACTER_MEMORIES".into(), serde_json::json!(true));
-            snapshot.render_turn(vars, "main_template.txt", RoleplayMode::Off).unwrap().0.initialization
+            snapshot
+                .render_turn(vars, "main_template.txt", RoleplayMode::Off)
+                .unwrap()
+                .0
+                .initialization
         };
-        let dated = |items: &[crate::prompts::PromptInitializationDeclaration]| items.iter()
-            .filter(|item| matches!(item, crate::prompts::PromptInitializationDeclaration::Memory {
+        let dated = |items: &[crate::prompts::PromptInitializationDeclaration]| {
+            items
+                .iter()
+                .filter(|item| {
+                    matches!(item, crate::prompts::PromptInitializationDeclaration::Memory {
                 days_before_start: Some(_), rag_only: true, content, ..
-            } if !content.contains("AGE_BEFORE_START"))).count();
+            } if !content.contains("AGE_BEFORE_START"))
+                })
+                .count()
+        };
         assert_eq!(dated(&render()), 10);
         assert_eq!(std::fs::read_to_string(&seed).unwrap(), old);
         assert!(!shared.exists());

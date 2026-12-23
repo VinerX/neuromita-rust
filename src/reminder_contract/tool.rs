@@ -237,8 +237,8 @@ fn parse_time(value: &str) -> Result<NaiveTime, ReminderError> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::time::TimeZone;
+    use super::*;
 
     fn now() -> UtcInstant {
         UtcInstant::parse_rfc3339("2026-11-03T09:00:00Z").unwrap()

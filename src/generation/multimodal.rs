@@ -97,7 +97,8 @@ impl MediaBudget {
         event: EventId,
         reference: &crate::timeline::domain::TimelineAssetRef,
     ) -> Result<String, MultimodalError> {
-        self.read_image(store, view, event, reference, None).map(|(_, data)| data)
+        self.read_image(store, view, event, reference, None)
+            .map(|(_, data)| data)
     }
 
     fn read_image<'a>(
@@ -129,7 +130,9 @@ impl MediaBudget {
 
 // Work on a bounded copy only. Re-encoding must never increase the media budget.
 fn history_jpeg(bytes: &[u8], quality: u8) -> Option<Vec<u8>> {
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(8192);
     limits.max_image_height = Some(8192);
@@ -138,7 +141,8 @@ fn history_jpeg(bytes: &[u8], quality: u8) -> Option<Vec<u8>> {
     let rgb = reader.decode().ok()?.into_rgb8();
     let mut jpeg = Vec::new();
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, quality)
-        .encode_image(&rgb).ok()?;
+        .encode_image(&rgb)
+        .ok()?;
     (jpeg.len() < bytes.len()).then_some(jpeg)
 }
 
@@ -200,8 +204,13 @@ fn gemini_content_pairs(
                         ) {
                             return Err(MultimodalError::Unsupported);
                         }
-                        let (mime, data) = budget.read_image(assets, view, message.event_id, &asset,
-                            qualities.get(&message.event_id).copied())?;
+                        let (mime, data) = budget.read_image(
+                            assets,
+                            view,
+                            message.event_id,
+                            &asset,
+                            qualities.get(&message.event_id).copied(),
+                        )?;
                         json!({"inlineData": {"mimeType":mime, "data":data}})
                     }
                     TimelineMessagePart::Audio { asset } => {
@@ -233,10 +242,12 @@ pub fn openai_contents(
     assets: &TimelineAssetStore,
     dialect: OpenAiImageDialect,
 ) -> Result<Vec<Value>, MultimodalError> {
-    Ok(openai_content_pairs(view, assets, dialect, None, &HashMap::new())?
-        .into_iter()
-        .map(|(_, content)| content)
-        .collect())
+    Ok(
+        openai_content_pairs(view, assets, dialect, None, &HashMap::new())?
+            .into_iter()
+            .map(|(_, content)| content)
+            .collect(),
+    )
 }
 
 pub(crate) fn openai_selected_contents(

@@ -1,14 +1,14 @@
-use neuromita::localization::i18n;
 use super::super::{
     components::{error_message, scoped_combobox},
     features::{local_voice::Toggle as VoiceToggle, standard_controls::ControlEdit},
-    standard_state::StandardSurface,
     settings_kit as sk,
     settings_state::Tab,
-    state::{Page, State, SettingsNavigation},
+    standard_state::StandardSurface,
+    state::{Page, SettingsNavigation, State},
     strings as tr,
     theme::*,
 };
+use neuromita::localization::i18n;
 use neuromita::{
     ai_runtime::AiService,
     settings::{AppSettings, PersistenceState, SettingsArea, TtsBackend},
@@ -58,86 +58,122 @@ fn tab_scroll_button(s: &State, nav: &SettingsNavigation, next: bool) -> El {
 fn tabs(s: &State, nav: &SettingsNavigation) -> El {
     let active = nav.active;
     let lease = nav.lease;
-    rune::memo("settings-tab-chrome", (active.key(), nav.visible_mask, s.locale.as_str(), nav.scroll.identity(), lease.epoch()), || {
-        let offset = nav.scroll.clone();
-        let wheel = offset.clone();
-        use rune_kit::headless::{TabActivation, TabItem, Tabs};
-        let selected_index = nav.visible_tabs().position(|t| t == active);
-        let strip = Tabs::new("settings-navigation")
-            .label(s.t(tr::page_settings_title()))
-            .activation(TabActivation::Manual)
-            .selected_opt(selected_index)
-            .tablist(row().key("settings-tabs").w_full().h(42.0).gap(3.0).px(10.0).justify_center())
-            .tabs(nav.visible_tabs().map(|tab| {
-                let title = s.t(tab.title());
-                let selected = active == tab;
-                let item = row()
-                    .key(format!("settings-tab-{}", tab.key()))
-                    .focus_ring(2.0, 1.0, c(ACCENT))
-                    .h(42.0)
-                    .px(14.0)
-                    .items_center()
-                    .gap(6.0)
-                    .hover_fill(c(SETTINGS_BUTTON_HOVER))
-                    .child(el().w(20.0).center().child(sk::static_glyph(
-                        tab_icon(tab),
-                        14.0,
-                        if selected { TEXT } else { MUTED },
-                    )))
-                    .child(label(
-                        title.clone(),
-                        12.0,
-                        if selected { 700.0 } else { 600.0 },
-                        if selected { TEXT } else { MUTED },
-                    ))
-                    .child(
-                        el().pin(Some(0.0), None, Some(0.0), Some(0.0))
-                            .h(2.0)
-                            .fill(c(if selected { ACCENT } else { TRANSPARENT })),
-                    );
-                let mut native = TabItem::new(tab.key(), title).trigger(item);
-                if selected { native = native.controls("settings-section-content"); }
-                native
-            }))
-            .on_select(move |s: &mut State, _, key| {
-                if let Some(tab) = Tab::all().find(|t| t.key() == key) { s.settings_tab_intent(lease, tab); }
-            }).build_tablist();
-        col()
-            .w_full()
-            .gap(0.0)
-            .child(
-                row().w_full().items_center().gap(4.0)
-                .child(tab_scroll_button(s, nav, false))
-                .child(el().key("settings-tab-viewport")
-                    .grow(1.0)
-                    .h(42.0)
-                    .min_w(0.0)
-                    .scroll_x()
-                    .on_layout_tx(move |s: &mut State, _, tx| {
-                        if s.admits_mount(lease) {
-                            tx.scroll_into_view(&format!("settings-tab-{}", active.key()));
-                        }
-                        tx.live_only();
-                    })
-                    .scroll_edge_fade(22.0)
-                    .on_scroll_offset(move |position| offset.set(position))
-                    .on_wheel_any(move |event, tx| {
-                        if event.dx != 0.0 || event.dy == 0.0 || event.mods.ctrl {
-                            return false;
-                        }
-                        let Some(position) = wheel.read() else { return false; };
-                        if position.max[0] <= 0.0 {
-                            return false;
-                        }
-                        tx.scroll_to_x("settings-tab-viewport", position.offset[0] + event.dy);
-                        tx.live_only();
-                        true
-                    })
-                    .child(strip))
-                .child(tab_scroll_button(s, nav, true)),
-            )
-            .child(el().w_full().h(1.0).fill(c(SETTINGS_BUTTON_BORDER)))
-    })
+    rune::memo(
+        "settings-tab-chrome",
+        (
+            active.key(),
+            nav.visible_mask,
+            s.locale.as_str(),
+            nav.scroll.identity(),
+            lease.epoch(),
+        ),
+        || {
+            let offset = nav.scroll.clone();
+            let wheel = offset.clone();
+            use rune_kit::headless::{TabActivation, TabItem, Tabs};
+            let selected_index = nav.visible_tabs().position(|t| t == active);
+            let strip = Tabs::new("settings-navigation")
+                .label(s.t(tr::page_settings_title()))
+                .activation(TabActivation::Manual)
+                .selected_opt(selected_index)
+                .tablist(
+                    row()
+                        .key("settings-tabs")
+                        .w_full()
+                        .h(42.0)
+                        .gap(3.0)
+                        .px(10.0)
+                        .justify_center(),
+                )
+                .tabs(nav.visible_tabs().map(|tab| {
+                    let title = s.t(tab.title());
+                    let selected = active == tab;
+                    let item = row()
+                        .key(format!("settings-tab-{}", tab.key()))
+                        .focus_ring(2.0, 1.0, c(ACCENT))
+                        .h(42.0)
+                        .px(14.0)
+                        .items_center()
+                        .gap(6.0)
+                        .hover_fill(c(SETTINGS_BUTTON_HOVER))
+                        .child(el().w(20.0).center().child(sk::static_glyph(
+                            tab_icon(tab),
+                            14.0,
+                            if selected { TEXT } else { MUTED },
+                        )))
+                        .child(label(
+                            title.clone(),
+                            12.0,
+                            if selected { 700.0 } else { 600.0 },
+                            if selected { TEXT } else { MUTED },
+                        ))
+                        .child(
+                            el().pin(Some(0.0), None, Some(0.0), Some(0.0))
+                                .h(2.0)
+                                .fill(c(if selected { ACCENT } else { TRANSPARENT })),
+                        );
+                    let mut native = TabItem::new(tab.key(), title).trigger(item);
+                    if selected {
+                        native = native.controls("settings-section-content");
+                    }
+                    native
+                }))
+                .on_select(move |s: &mut State, _, key| {
+                    if let Some(tab) = Tab::all().find(|t| t.key() == key) {
+                        s.settings_tab_intent(lease, tab);
+                    }
+                })
+                .build_tablist();
+            col()
+                .w_full()
+                .gap(0.0)
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .gap(4.0)
+                        .child(tab_scroll_button(s, nav, false))
+                        .child(
+                            el().key("settings-tab-viewport")
+                                .grow(1.0)
+                                .h(42.0)
+                                .min_w(0.0)
+                                .scroll_x()
+                                .on_layout_tx(move |s: &mut State, _, tx| {
+                                    if s.admits_mount(lease) {
+                                        tx.scroll_into_view(&format!(
+                                            "settings-tab-{}",
+                                            active.key()
+                                        ));
+                                    }
+                                    tx.live_only();
+                                })
+                                .scroll_edge_fade(22.0)
+                                .on_scroll_offset(move |position| offset.set(position))
+                                .on_wheel_any(move |event, tx| {
+                                    if event.dx != 0.0 || event.dy == 0.0 || event.mods.ctrl {
+                                        return false;
+                                    }
+                                    let Some(position) = wheel.read() else {
+                                        return false;
+                                    };
+                                    if position.max[0] <= 0.0 {
+                                        return false;
+                                    }
+                                    tx.scroll_to_x(
+                                        "settings-tab-viewport",
+                                        position.offset[0] + event.dy,
+                                    );
+                                    tx.live_only();
+                                    true
+                                })
+                                .child(strip),
+                        )
+                        .child(tab_scroll_button(s, nav, true)),
+                )
+                .child(el().w_full().h(1.0).fill(c(SETTINGS_BUTTON_BORDER)))
+        },
+    )
 }
 pub(super) fn structured_display(s: &State, v: &AppSettings, key_prefix: &str) -> El {
     use neuromita::settings::StructuredDisplayMode as Mode;
@@ -145,35 +181,131 @@ pub(super) fn structured_display(s: &State, v: &AppSettings, key_prefix: &str) -
     let enabled = s.standard_editable() && binding.is_some();
     let observed = v.interface.structured_display;
     let expanded = v.interface.chat_presentation.structured_expanded_by_default;
-    let expanded_label = s.t(i18n("rune.display.expanded", "Разворачивать детали ответа по умолчанию"));
-    col().w_full().gap(6.0)
-        .child(sk::ink(s.t(i18n("rune.display.structured", "Структурированный вывод"))))
-        .child(row().w_full().gap(6.0).children([(Mode::Off,"off",s.t(i18n("rune.display.mode-off", "Выключен"))),(Mode::Brief,"brief",s.t(i18n("rune.display.mode-brief", "Кратко"))),(Mode::Json,"json",s.t(i18n("rune.display.mode-json", "JSON")))].into_iter().map(|(mode,key,title)|
-            sk::button_enabled(&format!("{prefix}-{key}", prefix = key_prefix),title,None,v.interface.structured_display==mode,enabled, |visual| visual
-                .grow(1.0).min_w(0.0)).on_press(move |s:&mut State|s.chat_visibility_at(binding,ControlEdit::Structured{observed,desired:mode})).build())))
-        .child(row().w_full().min_h(26.0).items_center().gap(10.0)
-            .child(col().grow(1.0).min_w(0.0).child(sk::ink(expanded_label.clone()).wrap()))
-            .child(sk::switch_control(
-                &format!("{key_prefix}-expanded"), expanded_label, expanded,
-                enabled && observed != Mode::Off,
-                move |s| s.chat_visibility_at(binding, ControlEdit::StructuredExpanded { observed: expanded }),
-            )))
+    let expanded_label = s.t(i18n(
+        "rune.display.expanded",
+        "Разворачивать детали ответа по умолчанию",
+    ));
+    col()
+        .w_full()
+        .gap(6.0)
+        .child(sk::ink(
+            s.t(i18n("rune.display.structured", "Структурированный вывод")),
+        ))
+        .child(
+            row().w_full().gap(6.0).children(
+                [
+                    (
+                        Mode::Off,
+                        "off",
+                        s.t(i18n("rune.display.mode-off", "Выключен")),
+                    ),
+                    (
+                        Mode::Brief,
+                        "brief",
+                        s.t(i18n("rune.display.mode-brief", "Кратко")),
+                    ),
+                    (
+                        Mode::Json,
+                        "json",
+                        s.t(i18n("rune.display.mode-json", "JSON")),
+                    ),
+                ]
+                .into_iter()
+                .map(|(mode, key, title)| {
+                    sk::button_enabled(
+                        &format!("{prefix}-{key}", prefix = key_prefix),
+                        title,
+                        None,
+                        v.interface.structured_display == mode,
+                        enabled,
+                        |visual| visual.grow(1.0).min_w(0.0),
+                    )
+                    .on_press(move |s: &mut State| {
+                        s.chat_visibility_at(
+                            binding,
+                            ControlEdit::Structured {
+                                observed,
+                                desired: mode,
+                            },
+                        )
+                    })
+                    .build()
+                }),
+            ),
+        )
+        .child(
+            row()
+                .w_full()
+                .min_h(26.0)
+                .items_center()
+                .gap(10.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(sk::ink(expanded_label.clone()).wrap()),
+                )
+                .child(sk::switch_control(
+                    &format!("{key_prefix}-expanded"),
+                    expanded_label,
+                    expanded,
+                    enabled && observed != Mode::Off,
+                    move |s| {
+                        s.chat_visibility_at(
+                            binding,
+                            ControlEdit::StructuredExpanded { observed: expanded },
+                        )
+                    },
+                )),
+        )
 }
 
 pub(super) fn chat_visibility(s: &State, v: &AppSettings, key: &str, timestamps: bool) -> El {
-    let presentation=v.interface.chat_presentation;
-    let ru=s.locale.as_str()=="ru";
-    let (title,on,action)=if timestamps {
-        let observed=presentation.show_timestamps;
-        (if ru{"Показывать метки времени"}else{"Show timestamps"},observed,ControlEdit::ChatTimestamps{observed})
+    let presentation = v.interface.chat_presentation;
+    let ru = s.locale.as_str() == "ru";
+    let (title, on, action) = if timestamps {
+        let observed = presentation.show_timestamps;
+        (
+            if ru {
+                "Показывать метки времени"
+            } else {
+                "Show timestamps"
+            },
+            observed,
+            ControlEdit::ChatTimestamps { observed },
+        )
     } else {
-        let observed=presentation.show_system_messages;
-        (if ru{"Показывать системные сообщения"}else{"Show system messages"},observed,ControlEdit::ChatSystem{observed})
+        let observed = presentation.show_system_messages;
+        (
+            if ru {
+                "Показывать системные сообщения"
+            } else {
+                "Show system messages"
+            },
+            observed,
+            ControlEdit::ChatSystem { observed },
+        )
     };
-    let binding=s.chat_visibility_binding();
-    row().w_full().min_h(26.0).items_center().gap(10.0)
-        .child(col().grow(1.0).min_w(0.0).gap(2.0).child(sk::ink(title).wrap()))
-        .child(sk::switch_control(key,title.into(),on,s.standard_editable()&&binding.is_some(),move|s|s.chat_visibility_at(binding,action)))
+    let binding = s.chat_visibility_binding();
+    row()
+        .w_full()
+        .min_h(26.0)
+        .items_center()
+        .gap(10.0)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(sk::ink(title).wrap()),
+        )
+        .child(sk::switch_control(
+            key,
+            title.into(),
+            on,
+            s.standard_editable() && binding.is_some(),
+            move |s| s.chat_visibility_at(binding, action),
+        ))
 }
 
 fn general(s: &State, v: &AppSettings) -> El {
@@ -188,7 +320,11 @@ fn general(s: &State, v: &AppSettings) -> El {
             s,
             &format!("settings-visible-{}", tab.key()),
             s.t(tab.title()),
-            None,on,true,StandardSurface::Visibility,ControlEdit::Visibility{area,observed:on},
+            None,
+            on,
+            true,
+            StandardSurface::Visibility,
+            ControlEdit::Visibility { area, observed: on },
         ));
     }
     let saved = match s.settings.as_ref().map(|v| &v.persistence) {
@@ -234,7 +370,12 @@ fn general(s: &State, v: &AppSettings) -> El {
                 "settings-hide-private",
                 s.t(tr::ref_settings_general_hide_private()),
                 Some(s.t(tr::ref_settings_general_hide_private_note())),
-                v.interface.hide_private,true,StandardSurface::Privacy,ControlEdit::HidePrivate{observed:v.interface.hide_private},
+                v.interface.hide_private,
+                true,
+                StandardSurface::Privacy,
+                ControlEdit::HidePrivate {
+                    observed: v.interface.hide_private,
+                },
             ),
         ))
         .child(super::super::state::profile::panel(s))
@@ -246,9 +387,12 @@ fn general(s: &State, v: &AppSettings) -> El {
             '\u{e55d}',
             false,
             match &s.connection {
-                super::super::state::Connection::Connected(address) => col().gap(6.0)
+                super::super::state::Connection::Connected(address) => col()
+                    .gap(6.0)
                     .child(sk::ink(format!("LocalControl · {address}")))
-                    .child(sk::hint(format!("neuromita agent --addr {address} inspect features"))),
+                    .child(sk::hint(format!(
+                        "neuromita agent --addr {address} inspect features"
+                    ))),
                 _ => sk::hint(s.t(tr::settings_ipc_offline())),
             },
         ))
@@ -265,19 +409,47 @@ fn general(s: &State, v: &AppSettings) -> El {
                     s,
                     "settings-general-launcher-voice",
                     s.t(tr::ref_settings_voice_launcher()),
-                    None,v.voice.in_launcher,true,StandardSurface::Chat,ControlEdit::ChatVoice{observed:v.voice.in_launcher},
+                    None,
+                    v.voice.in_launcher,
+                    true,
+                    StandardSurface::Chat,
+                    ControlEdit::ChatVoice {
+                        observed: v.voice.in_launcher,
+                    },
                 ))
                 .child(super::standard::control_toggle(
                     s,
                     "settings-general-game-voice",
                     s.t(tr::ref_settings_voice_game()),
-                    None,v.voice.in_game,true,StandardSurface::Chat,ControlEdit::GameVoice{observed:v.voice.in_game},
+                    None,
+                    v.voice.in_game,
+                    true,
+                    StandardSurface::Chat,
+                    ControlEdit::GameVoice {
+                        observed: v.voice.in_game,
+                    },
                 ))
-                .child(super::standard::number(s,super::super::standard_state::Number::ChatFont,if s.locale.as_str()=="ru" {"Размер шрифта чата".into()} else {"Chat font size".into()}))
-                .child(super::standard::number(s,super::super::standard_state::Number::BubbleWidth,if s.locale.as_str()=="ru" {"Макс. ширина пузыря (0 = без ограничения)".into()} else {"Max bubble width (0 = unlimited)".into()}))
-                .child(chat_visibility(s,v,"settings-chat-timestamps",true))
-                .child(chat_visibility(s,v,"settings-chat-system",false))
-                .child(structured_display(s,v,"settings-structured")),
+                .child(super::standard::number(
+                    s,
+                    super::super::standard_state::Number::ChatFont,
+                    if s.locale.as_str() == "ru" {
+                        "Размер шрифта чата".into()
+                    } else {
+                        "Chat font size".into()
+                    },
+                ))
+                .child(super::standard::number(
+                    s,
+                    super::super::standard_state::Number::BubbleWidth,
+                    if s.locale.as_str() == "ru" {
+                        "Макс. ширина пузыря (0 = без ограничения)".into()
+                    } else {
+                        "Max bubble width (0 = unlimited)".into()
+                    },
+                ))
+                .child(chat_visibility(s, v, "settings-chat-timestamps", true))
+                .child(chat_visibility(s, v, "settings-chat-system", false))
+                .child(structured_display(s, v, "settings-structured")),
         ))
         .child(sk::collapsible(
             s,
@@ -302,7 +474,8 @@ fn general(s: &State, v: &AppSettings) -> El {
                 ))
                 .child(sk::value_row(
                     s.t(tr::ref_settings_preset_active()),
-                    s.character_active_preset().map_or_else(|| "—".into(), |id| format!("#{}", id.0)),
+                    s.character_active_preset()
+                        .map_or_else(|| "—".into(), |id| format!("#{}", id.0)),
                 ))
                 .child(sk::value_row(s.t(tr::ref_settings_saved_state()), saved)),
         ))
@@ -331,18 +504,34 @@ fn language(s: &State, layer: &mut Vec<El>) -> El {
         .map(|(id, name)| format!("{} — {name}", id.as_str().to_uppercase()))
         .unwrap_or_else(|| s.locale.as_str().into());
     let trigger = sk::field_trigger(s, "language-value-trigger", current, None).w_full();
-    let Some(read)=s.language_picker_read() else { return el(); };
-    let binding=read.binding;
-    let selector=scoped_combobox::View {
-        key:"settings-language", title:"Язык / Language".into(),
-        search:s.t(tr::asr_search_languages()), empty:s.t(tr::hub_empty_filter()),
-        current:Some(s.locale.as_str().into()), options:choices, trigger,
-        width:360.0, max_height:280.0, disabled:!read.enabled, render_option:None,
-    }.build(read.picker, move|s:&mut State|s.language_picker_at(binding), move|s:&mut State,id,_| {
-        if let Some((locale,_))=options.iter().find(|(locale,_)|locale.as_str()==id) {
-            s.choose_language_at(binding,locale.clone());
-        }
-    },&kit(),layer);
+    let Some(read) = s.language_picker_read() else {
+        return el();
+    };
+    let binding = read.binding;
+    let selector = scoped_combobox::View {
+        key: "settings-language",
+        title: "Язык / Language".into(),
+        search: s.t(tr::asr_search_languages()),
+        empty: s.t(tr::hub_empty_filter()),
+        current: Some(s.locale.as_str().into()),
+        options: choices,
+        trigger,
+        width: 360.0,
+        max_height: 280.0,
+        disabled: !read.enabled,
+        render_option: None,
+    }
+    .build(
+        read.picker,
+        move |s: &mut State| s.language_picker_at(binding),
+        move |s: &mut State, id, _| {
+            if let Some((locale, _)) = options.iter().find(|(locale, _)| locale.as_str() == id) {
+                s.choose_language_at(binding, locale.clone());
+            }
+        },
+        &kit(),
+        layer,
+    );
     col()
         .w_full()
         .gap(12.0)
@@ -379,7 +568,11 @@ fn language(s: &State, layer: &mut Vec<El>) -> El {
                         std::convert::identity,
                     )
                     .disabled(folder_binding.is_none())
-                    .on_press(move |s: &mut State| { if let Some(binding) = &folder_binding { s.open_translations_folder_at(binding); } })
+                    .on_press(move |s: &mut State| {
+                        if let Some(binding) = &folder_binding {
+                            s.open_translations_folder_at(binding);
+                        }
+                    })
                     .build(),
                 )
                 .children(translations.startup_error.map(|error| {
@@ -416,7 +609,12 @@ fn voice_sets(s: &State, v: &AppSettings, layer: &mut Vec<El>) -> El {
     } else if pending.is_some() {
         sk::busy_field_trigger("settings-voice-set-value-trigger", shown, None)
     } else {
-        let value = if s.model_catalog().voice_inventory().as_ref().is_some_and(Result::is_err) {
+        let value = if s
+            .model_catalog()
+            .voice_inventory()
+            .as_ref()
+            .is_some_and(Result::is_err)
+        {
             s.t(tr::settings_choices_unavailable())
         } else {
             shown
@@ -433,50 +631,84 @@ fn voice_sets(s: &State, v: &AppSettings, layer: &mut Vec<El>) -> El {
         .child(sk::hint(title.clone()))
         .child(
             scoped_combobox::View {
-                key: "settings-voice-set", title, current, options: opts, trigger,
-                width: 360.0, max_height: 280.0,
+                key: "settings-voice-set",
+                title,
+                current,
+                options: opts,
+                trigger,
+                width: 360.0,
+                max_height: 280.0,
                 disabled: !s.voice_set_picker_enabled(scope),
-                search: s.t(tr::asr_search_generic()), empty: s.t(tr::hub_empty_filter()),
+                search: s.t(tr::asr_search_generic()),
+                empty: s.t(tr::hub_empty_filter()),
                 render_option: None,
-            }.build(s.voice_set_picker(),
+            }
+            .build(
+                s.voice_set_picker(),
                 move |s: &mut State| s.voice_set_picker_at(scope),
                 move |s: &mut State, id, _| s.choose_voice_set_at(scope, id),
-                &kit(), layer),
+                &kit(),
+                layer,
+            ),
         )
 }
 fn voice_toggle(s: &State, v: &AppSettings, key: &str, title: String, field: VoiceToggle) -> El {
     let scope = s.voice_scope();
     let on = field.value(v);
-    row().w_full().min_h(26.0).items_center().gap(10.0)
-        .child(col().grow(1.0).min_w(0.0).gap(2.0).child(sk::ink(title.clone()).wrap()))
-        .child(sk::switch_control(key, title, on, scope.is_some(), move |s| s.toggle_voice_at(scope, field, on)))
+    row()
+        .w_full()
+        .min_h(26.0)
+        .items_center()
+        .gap(10.0)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(sk::ink(title.clone()).wrap()),
+        )
+        .child(sk::switch_control(
+            key,
+            title,
+            on,
+            scope.is_some(),
+            move |s| s.toggle_voice_at(scope, field, on),
+        ))
 }
 fn voice(s: &State, v: &AppSettings, layer: &mut Vec<El>, animate: bool) -> El {
     let p = &v.speech.tts;
     let (wide_toolbar, two_columns) = rune::memo::layout_with("settings-scroll-voice", |r| {
         let width = r[2] - 12.0;
         (width >= 850.0, width >= 1050.0)
-    }).unwrap_or((true, true));
+    })
+    .unwrap_or((true, true));
     let enabled_hint = s.t(if p.enabled {
         tr::ref_voice_on()
     } else {
         tr::ref_voice_off()
     });
     let use_title = s.t(tr::ref_voice_enabled());
-    use rune_kit::headless::{RadioGroup,RadioItem};
+    use rune_kit::headless::{RadioGroup, RadioItem};
     let scope = s.voice_scope();
     let navigation_scope = s.voice_surface_scope();
     let methods = RadioGroup::new("settings-voice-methods")
-        .label(if s.locale.as_str()=="ru" {"Способ озвучки"} else {"Voice backend"})
+        .label(if s.locale.as_str() == "ru" {
+            "Способ озвучки"
+        } else {
+            "Voice backend"
+        })
         .orientation(rune::Orientation::Horizontal)
         .disabled(scope.is_none())
-        .container(row().key("settings-voice-methods")
-        .size(332.0, 46.0)
-        .padding(4.0)
-        .gap(4.0)
-        .radius(11.0)
-        .fill(c(SETTINGS_FIELD))
-        .border(1.0, c(SETTINGS_BORDER)))
+        .container(
+            row()
+                .key("settings-voice-methods")
+                .size(332.0, 46.0)
+                .padding(4.0)
+                .gap(4.0)
+                .radius(11.0)
+                .fill(c(SETTINGS_FIELD))
+                .border(1.0, c(SETTINGS_BORDER)),
+        )
         .items(
             [
                 (
@@ -496,36 +728,43 @@ fn voice(s: &State, v: &AppSettings, layer: &mut Vec<El>, animate: bool) -> El {
             .into_iter()
             .map(|(backend, key, title, icon)| {
                 let selected = p.backend == backend;
-                RadioItem::new(key,title.clone()).checked(selected).visual(row()
-                    .key(format!("settings-backend-{key}"))
-                    .grow(1.0)
-                    .min_w(match backend {
-                        TtsBackend::Telegram => 104.0,
-                        TtsBackend::Local => 120.0,
-                        TtsBackend::Api => 76.0,
-                    })
-                    .px(12.0)
-                    .h(36.0)
-                    .radius(8.0)
-                    .items_center()
-                    .justify_center()
-                    .gap(7.0)
-                    .fill(c(if selected { ACCENT } else { TRANSPARENT }))
-                    .hover_fill(c(SETTINGS_BUTTON_HOVER))
-                    .child(sk::glyph(icon, 13.0, if selected { TEXT } else { MUTED }))
-                    .child(label(
-                        title,
-                        12.0,
-                        if selected { 700.0 } else { 500.0 },
-                        if selected { TEXT } else { MUTED },
-                    ))
+                RadioItem::new(key, title.clone()).checked(selected).visual(
+                    row()
+                        .key(format!("settings-backend-{key}"))
+                        .grow(1.0)
+                        .min_w(match backend {
+                            TtsBackend::Telegram => 104.0,
+                            TtsBackend::Local => 120.0,
+                            TtsBackend::Api => 76.0,
+                        })
+                        .px(12.0)
+                        .h(36.0)
+                        .radius(8.0)
+                        .items_center()
+                        .justify_center()
+                        .gap(7.0)
+                        .fill(c(if selected { ACCENT } else { TRANSPARENT }))
+                        .hover_fill(c(SETTINGS_BUTTON_HOVER))
+                        .child(sk::glyph(icon, 13.0, if selected { TEXT } else { MUTED }))
+                        .child(label(
+                            title,
+                            12.0,
+                            if selected { 700.0 } else { 500.0 },
+                            if selected { TEXT } else { MUTED },
+                        )),
                 )
             }),
         )
-        .on_select(move |s:&mut State,_,id| {
-            let backend=match id {"telegram"=>TtsBackend::Telegram,"local"=>TtsBackend::Local,"api"=>TtsBackend::Api,_=>return};
+        .on_select(move |s: &mut State, _, id| {
+            let backend = match id {
+                "telegram" => TtsBackend::Telegram,
+                "local" => TtsBackend::Local,
+                "api" => TtsBackend::Api,
+                _ => return,
+            };
             s.choose_voice_backend_at(scope, backend);
-        }).build();
+        })
+        .build();
     let status =
         sk::status_pill("settings-voice-enabled-status", enabled_hint.clone(), MUTED).w(240.0);
     let toolbar = row()
@@ -534,8 +773,13 @@ fn voice(s: &State, v: &AppSettings, layer: &mut Vec<El>, animate: bool) -> El {
         .gap(12.0)
         .child({
             let on = p.enabled;
-            sk::switch_control("settings-tts-enabled", use_title.clone(), on, scope.is_some(),
-                move |s| s.toggle_voice_at(scope, VoiceToggle::Enabled, on))
+            sk::switch_control(
+                "settings-tts-enabled",
+                use_title.clone(),
+                on,
+                scope.is_some(),
+                move |s| s.toggle_voice_at(scope, VoiceToggle::Enabled, on),
+            )
         })
         .child(
             col()
@@ -566,29 +810,49 @@ fn voice(s: &State, v: &AppSettings, layer: &mut Vec<El>, animate: bool) -> El {
                 '\u{f2db}',
                 false,
             ))
-            .child(crate::desktop::components::speech_model_picker::view(s, AiService::Tts, layer))
+            .child(crate::desktop::components::speech_model_picker::view(
+                s,
+                AiService::Tts,
+                layer,
+            ))
             .child(voice_sets(s, v, layer))
-            .child(voice_toggle(s, v, "settings-preload", s.t(tr::ref_voice_local_auto()), VoiceToggle::Preload))
-            .child(voice_toggle(s, v, "settings-lazy", s.t(tr::ref_voice_local_lazy()), VoiceToggle::LazyInit))
+            .child(voice_toggle(
+                s,
+                v,
+                "settings-preload",
+                s.t(tr::ref_voice_local_auto()),
+                VoiceToggle::Preload,
+            ))
+            .child(voice_toggle(
+                s,
+                v,
+                "settings-lazy",
+                s.t(tr::ref_voice_local_lazy()),
+                VoiceToggle::LazyInit,
+            ))
             .child(
                 sk::button_enabled(
                     "settings-restart-tts",
                     s.t(tr::ref_voice_local_restart()),
                     Some('\u{f021}'),
                     false,
-                    s.local_tts_start_enabled(scope, true), |visual| visual
-                .w_full())
-                .on_press(move |s: &mut State| s.start_local_tts_at(scope, true)).build(),
+                    s.local_tts_start_enabled(scope, true),
+                    |visual| visual.w_full(),
+                )
+                .on_press(move |s: &mut State| s.start_local_tts_at(scope, true))
+                .build(),
             )
             .child(
                 sk::button(
                     "settings-open-engine",
                     s.t(tr::ref_voice_local_engine()),
                     Some('\u{f2db}'),
-                    false, |visual| visual
-                .w_full())
+                    false,
+                    |visual| visual.w_full(),
+                )
                 .disabled(navigation_scope.is_none())
-                .on_press(move |s: &mut State| s.open_voice_engine_at(navigation_scope)).build(),
+                .on_press(move |s: &mut State| s.open_voice_engine_at(navigation_scope))
+                .build(),
             );
         let (message, color) = if ready {
             (s.t(tr::ref_voice_local_ready()), SUCCESS)
@@ -604,8 +868,11 @@ fn voice(s: &State, v: &AppSettings, layer: &mut Vec<El>, animate: bool) -> El {
             .as_ref()
             .map(|m| s.t(tr::ref_voice_active_model().arg("model", m.plugin_id.clone())))
             .unwrap_or_else(|| s.t(tr::settings_stopped()));
-        let mut diagnostics = crate::desktop::features::engine::WorkerDiagnostics::project(Some(phase));
-        if !ready && !starting { diagnostics.error = None; } // Already shown in the status pill.
+        let mut diagnostics =
+            crate::desktop::features::engine::WorkerDiagnostics::project(Some(phase));
+        if !ready && !starting {
+            diagnostics.error = None;
+        } // Already shown in the status pill.
         let right = sk::card("settings-runtime", 17.0, 9.0)
             .min_h(214.0)
             .child(sk::heading(
@@ -616,16 +883,22 @@ fn voice(s: &State, v: &AppSettings, layer: &mut Vec<El>, animate: bool) -> El {
             ))
             .child(sk::status_pill("settings-tts-status", message, color))
             .child(sk::hint(detail))
-            .children(crate::desktop::components::worker_diagnostics::lines(s, "tts-worker", diagnostics))
+            .children(crate::desktop::components::worker_diagnostics::lines(
+                s,
+                "tts-worker",
+                diagnostics,
+            ))
             .child(
                 sk::button_enabled(
                     "settings-start-worker",
                     s.t(tr::ref_voice_local_initialize()),
                     Some('\u{f04b}'),
                     true,
-                    s.local_tts_start_enabled(scope, false), |visual| visual
-                .w_full())
-                .on_press(move |s: &mut State| s.start_local_tts_at(scope, false)).build(),
+                    s.local_tts_start_enabled(scope, false),
+                    |visual| visual.w_full(),
+                )
+                .on_press(move |s: &mut State| s.start_local_tts_at(scope, false))
+                .build(),
             )
             .child(sk::hint(s.t(tr::ref_voice_local_model_hint())));
         (left, right)
@@ -664,7 +937,9 @@ fn voice(s: &State, v: &AppSettings, layer: &mut Vec<El>, animate: bool) -> El {
                         .hide_label()
                         .fill()
                         .value_text(format!("{value}%"))
-                        .on_change(move |s: &mut State, val, done| s.change_voice_volume_at(scope, val, done))
+                        .on_change(move |s: &mut State, val, done| {
+                            s.change_voice_volume_at(scope, val, done)
+                        })
                         .build(&k)
                         .disabled(scope.is_none()),
                 )
@@ -675,8 +950,17 @@ fn voice(s: &State, v: &AppSettings, layer: &mut Vec<El>, animate: bool) -> El {
                         .child(sk::ink(format!("{value}%"))),
                 ),
         )
-        .child(voice_toggle(s, v, "settings-chat-voice", s.t(tr::ref_voice_output_chat()), VoiceToggle::Launcher));
-    let mut right = col().key("settings-voice-runtime-column").gap(16.0).child(runtime_card);
+        .child(voice_toggle(
+            s,
+            v,
+            "settings-chat-voice",
+            s.t(tr::ref_voice_output_chat()),
+            VoiceToggle::Launcher,
+        ));
+    let mut right = col()
+        .key("settings-voice-runtime-column")
+        .gap(16.0)
+        .child(runtime_card);
     if p.backend != TtsBackend::Telegram {
         right = right.child(output);
     }
@@ -685,10 +969,25 @@ fn voice(s: &State, v: &AppSettings, layer: &mut Vec<El>, animate: bool) -> El {
             .w_full()
             .items_start()
             .gap(16.0)
-            .child(col().key("settings-voice-editor-column").grow(0.6).min_w(0.0).child(left))
+            .child(
+                col()
+                    .key("settings-voice-editor-column")
+                    .grow(0.6)
+                    .min_w(0.0)
+                    .child(left),
+            )
             .child(right.grow(0.4).min_w(0.0))
     } else {
-        col().w_full().gap(16.0).child(col().key("settings-voice-editor-column").w_full().child(left)).child(right.w_full())
+        col()
+            .w_full()
+            .gap(16.0)
+            .child(
+                col()
+                    .key("settings-voice-editor-column")
+                    .w_full()
+                    .child(left),
+            )
+            .child(right.w_full())
     };
     col()
         .w_full()
@@ -740,39 +1039,63 @@ fn section_header(s: &State, active: Tab) -> El {
             SettingsArea::Datasets => (active.title(), tr::standard_data_desc()),
         },
     };
-    el()
-        .key("settings-section-header")
+    el().key("settings-section-header")
         .w_full()
         .min_w(0.0)
-        .grid_columns(&[rune::GridTrack::new(0.0, 3.0), rune::GridTrack::new(0.0, 1.0)])
+        .grid_columns(&[
+            rune::GridTrack::new(0.0, 3.0),
+            rune::GridTrack::new(0.0, 1.0),
+        ])
         .gap(16.0)
         .items_center()
-        .child(rune::memo("settings-section-heading", (active.key(), s.locale.as_str()), || {
-            sk::heading(s.t(title), s.t(description), tab_icon(active), true)
-        }))
-        .child(sk::trailing_operation_feedback("settings-operation-feedback", operation_status(s, active)))
+        .child(rune::memo(
+            "settings-section-heading",
+            (active.key(), s.locale.as_str()),
+            || sk::heading(s.t(title), s.t(description), tab_icon(active), true),
+        ))
+        .child(sk::trailing_operation_feedback(
+            "settings-operation-feedback",
+            operation_status(s, active),
+        ))
 }
 fn operation_status(s: &State, active: Tab) -> Option<sk::HeaderFeedback> {
     let api = matches!(active, Tab::Section(SettingsArea::Api));
-    let api_error = api.then(|| s.api_ui.error.clone()).flatten()
+    let api_error = api
+        .then(|| s.api_ui.error.clone())
+        .flatten()
         .or_else(|| (api && s.api_ui.conflict()).then(|| s.t(tr::api_conflict())));
-    let persistence_error = s.settings.as_ref().and_then(|snapshot| {
-        match &snapshot.persistence {
+    let persistence_error = s
+        .settings
+        .as_ref()
+        .and_then(|snapshot| match &snapshot.persistence {
             PersistenceState::Failed { error, .. } => Some(error.to_string()),
             _ => None,
-        }
-    });
-    let errors = [error_message(s).map(str::to_owned), api_error, persistence_error]
-        .into_iter().flatten().fold(Vec::new(), |mut errors, error| {
-            if !errors.contains(&error) { errors.push(error); }
-            errors
         });
+    let errors = [
+        error_message(s).map(str::to_owned),
+        api_error,
+        persistence_error,
+    ]
+    .into_iter()
+    .flatten()
+    .fold(Vec::new(), |mut errors, error| {
+        if !errors.contains(&error) {
+            errors.push(error);
+        }
+        errors
+    });
     if !errors.is_empty() {
         return Some(sk::HeaderFeedback::Message(errors.join(" • "), DANGER));
     }
     if api && s.api_ui.busy() {
         return Some(sk::HeaderFeedback::Message(
-            s.t(if s.api_ui.checking().is_some() { tr::api_checking() } else { tr::api_saving() }), MUTED));
+            s.t(if s.api_ui.checking().is_some() {
+                tr::api_checking()
+            } else {
+                tr::api_saving()
+            }),
+            MUTED,
+        ));
     }
     if s.settings_save_pending() {
         return Some(sk::HeaderFeedback::Saving(s.t(tr::ref_settings_saving())));
@@ -781,61 +1104,99 @@ fn operation_status(s: &State, active: Tab) -> Option<sk::HeaderFeedback> {
 }
 
 fn page_header(s: &State, lease: super::super::shell_route::MountLease) -> El {
-    rune::memo("settings-page-header", (s.locale.as_str(), lease.epoch()), || {
-        let header = col()
-            .grow(1.0)
-            .min_w(0.0)
-            .gap(5.0)
-            .child(
-                row()
-                    .items_center()
-                    .gap(10.0)
-                    .h(32.0)
-                    .child(sk::glyph('\u{f013}', 22.0, SETTINGS_HERO_ICON))
-                    .child(label(s.t(Page::Settings.title()), 24.0, 800.0, TEXT)),
-            )
-            .child(label(s.t(tr::ref_settings_subtitle()), 12.0, 400.0, MUTED).wrap());
-        let buttons = row()
-            .items_center()
-            .gap(10.0)
-            .child(
-                sk::button(
-                    "settings-guide",
-                    s.t(tr::ref_sandbox_header_guide()),
-                    None,
-                    false, std::convert::identity)
-                .on_press(move |s: &mut State| { if s.admits_mount(lease) { s.open_guide(); } }).build(),
-            )
-            .child(
-                sk::button(
-                    "settings-wiki",
-                    s.t(tr::ref_sandbox_header_wiki()),
-                    None,
-                    false, std::convert::identity)
-                .on_press(move |s: &mut State| { if s.admits_mount(lease) { s.navigate(Page::Wiki); } }).build(),
-            )
-            .child(
-                sk::button(
-                    "settings-home",
-                    s.t(tr::ref_sandbox_header_home()),
-                    None,
-                    false, std::convert::identity)
-                .on_press(move |s: &mut State| { if s.admits_mount(lease) { s.navigate(Page::Home); } }).build(),
-            )
-            .child(
-                sk::button(
-                    "settings-updates",
-                    s.t(tr::ref_settings_open_updates()),
-                    None,
-                    true, std::convert::identity)
-                .on_press(|s: &mut State| s.select_settings_tab(Tab::Section(SettingsArea::Updates))).build(),
-            );
-        row().min_h(57.0).px(4.0).items_center().gap(18.0).child(header).child(buttons)
-    })
+    rune::memo(
+        "settings-page-header",
+        (s.locale.as_str(), lease.epoch()),
+        || {
+            let header = col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(5.0)
+                .child(
+                    row()
+                        .items_center()
+                        .gap(10.0)
+                        .h(32.0)
+                        .child(sk::glyph('\u{f013}', 22.0, SETTINGS_HERO_ICON))
+                        .child(label(s.t(Page::Settings.title()), 24.0, 800.0, TEXT)),
+                )
+                .child(label(s.t(tr::ref_settings_subtitle()), 12.0, 400.0, MUTED).wrap());
+            let buttons = row()
+                .items_center()
+                .gap(10.0)
+                .child(
+                    sk::button(
+                        "settings-guide",
+                        s.t(tr::ref_sandbox_header_guide()),
+                        None,
+                        false,
+                        std::convert::identity,
+                    )
+                    .on_press(move |s: &mut State| {
+                        if s.admits_mount(lease) {
+                            s.open_guide();
+                        }
+                    })
+                    .build(),
+                )
+                .child(
+                    sk::button(
+                        "settings-wiki",
+                        s.t(tr::ref_sandbox_header_wiki()),
+                        None,
+                        false,
+                        std::convert::identity,
+                    )
+                    .on_press(move |s: &mut State| {
+                        if s.admits_mount(lease) {
+                            s.navigate(Page::Wiki);
+                        }
+                    })
+                    .build(),
+                )
+                .child(
+                    sk::button(
+                        "settings-home",
+                        s.t(tr::ref_sandbox_header_home()),
+                        None,
+                        false,
+                        std::convert::identity,
+                    )
+                    .on_press(move |s: &mut State| {
+                        if s.admits_mount(lease) {
+                            s.navigate(Page::Home);
+                        }
+                    })
+                    .build(),
+                )
+                .child(
+                    sk::button(
+                        "settings-updates",
+                        s.t(tr::ref_settings_open_updates()),
+                        None,
+                        true,
+                        std::convert::identity,
+                    )
+                    .on_press(|s: &mut State| {
+                        s.select_settings_tab(Tab::Section(SettingsArea::Updates))
+                    })
+                    .build(),
+                );
+            row()
+                .min_h(57.0)
+                .px(4.0)
+                .items_center()
+                .gap(18.0)
+                .child(header)
+                .child(buttons)
+        },
+    )
 }
 
 pub fn view(s: &State, animate: bool) -> El {
-    let Some(nav) = s.settings_navigation() else { return el(); };
+    let Some(nav) = s.settings_navigation() else {
+        return el();
+    };
     let values = s.settings.as_ref().map(|s| &s.values);
     let active = nav.active;
     let mut layer = Vec::new();
@@ -849,11 +1210,14 @@ pub fn view(s: &State, animate: bool) -> El {
         (Tab::Section(SettingsArea::Asr), Some(v)) => super::asr::view(s, v, &mut layer),
         (Tab::Section(SettingsArea::Api), Some(_)) => super::api::view(s, &mut layer),
         (Tab::Section(SettingsArea::Characters), Some(_)) => super::characters::view(s, &mut layer),
-        (Tab::Section(SettingsArea::Games), Some(v)) => super::standard::game(s,v),
+        (Tab::Section(SettingsArea::Games), Some(v)) => super::standard::game(s, v),
         (Tab::Section(SettingsArea::Models), Some(v)) => super::standard::models(s, v, &mut layer),
-        (Tab::Section(SettingsArea::Images), Some(v)) => super::standard::images(s,v,&mut layer),
+        (Tab::Section(SettingsArea::Images), Some(v)) => super::standard::images(s, v, &mut layer),
         (Tab::Section(SettingsArea::Updates), Some(_)) => super::standard::updates(s),
-        (Tab::Section(SettingsArea::Datasets), Some(_)) => {super::standard::dataset::overlay(s,&mut layer);super::standard::data(s)},
+        (Tab::Section(SettingsArea::Datasets), Some(_)) => {
+            super::standard::dataset::overlay(s, &mut layer);
+            super::standard::data(s)
+        }
     };
     let mut workspace = col()
         .key("settings-workspace")
@@ -868,7 +1232,10 @@ pub fn view(s: &State, animate: bool) -> El {
         .gap(14.0)
         .child(tabs(s, &nav))
         .child(section_header(s, active));
-    let section = if matches!(active, Tab::Section(SettingsArea::Api | SettingsArea::Characters)) {
+    let section = if matches!(
+        active,
+        Tab::Section(SettingsArea::Api | SettingsArea::Characters)
+    ) {
         content
     } else {
         col()
@@ -880,8 +1247,21 @@ pub fn view(s: &State, animate: bool) -> El {
             .child(content)
     };
     workspace = workspace.child(
-        col().key("settings-section-content").role("tabpanel").labelled_by(format!("settings-tab-{}",active.key())).w_full().grow(1.0).min_h(0.0).dissolve()
-            .child(super::super::navigation_content(format!("settings-section-{}", active.key()), section).grow(1.0)),
+        col()
+            .key("settings-section-content")
+            .role("tabpanel")
+            .labelled_by(format!("settings-tab-{}", active.key()))
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .dissolve()
+            .child(
+                super::super::navigation_content(
+                    format!("settings-section-{}", active.key()),
+                    section,
+                )
+                .grow(1.0),
+            ),
     );
     let page = col()
         .key("page-settings")
@@ -891,9 +1271,7 @@ pub fn view(s: &State, animate: bool) -> El {
         .py(24.0)
         .gap(20.0)
         .fill(c(BACKGROUND))
-        .child(
-            page_header(s, nav.lease),
-        )
+        .child(page_header(s, nav.lease))
         .child(workspace);
     rune_kit::root(page, layer)
 }

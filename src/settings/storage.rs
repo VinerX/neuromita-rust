@@ -15,11 +15,11 @@ fn storage_error(error: std::io::Error) -> SettingsError {
     SettingsError::Storage(error.to_string())
 }
 
-use crate::portable::sha256_hex;
 use super::{
     AppSettings, PythonSettingsMigration, PythonSettingsPreview, SettingsError,
     SettingsImportFormat, SettingsInstanceLease, SettingsTransfer, SettingsTransferError,
 };
+use crate::portable::sha256_hex;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,7 +33,10 @@ pub trait SettingsRepository: Send + Sync + 'static {
     fn migrate(&self) -> Result<(), SettingsError>;
     fn load(&self) -> Result<StoredSettings, SettingsError>;
     fn save(&self, settings: &StoredSettings) -> Result<(), SettingsError>;
-    fn save_report(&self, settings: &StoredSettings) -> Result<PublicationDurability, SettingsError> {
+    fn save_report(
+        &self,
+        settings: &StoredSettings,
+    ) -> Result<PublicationDurability, SettingsError> {
         self.save(settings)?;
         Ok(PublicationDurability::PublishedDurabilityUnconfirmed(
             "settings repository does not report durability".into(),
@@ -79,7 +82,10 @@ impl SettingsRepository for MemorySettingsRepository {
         *self.value.lock().expect("settings storage poisoned") = Some(settings.clone());
         Ok(())
     }
-    fn save_report(&self, settings: &StoredSettings) -> Result<PublicationDurability, SettingsError> {
+    fn save_report(
+        &self,
+        settings: &StoredSettings,
+    ) -> Result<PublicationDurability, SettingsError> {
         self.save(settings)?;
         Ok(PublicationDurability::Durable)
     }
@@ -121,12 +127,26 @@ impl JsonSettingsRepository {
         self.export_profile(destination, false)
     }
 
-    pub fn export_profile(&self, destination: &Path, include_requirements: bool) -> Result<SettingsTransfer, SettingsError> {
-        if destination == self.path || (destination.exists() && std::fs::canonicalize(destination).map_err(storage_error)? == std::fs::canonicalize(&self.path).map_err(storage_error)?) {
-            return Err(SettingsError::Storage("profile must not overwrite the live store".into()));
+    pub fn export_profile(
+        &self,
+        destination: &Path,
+        include_requirements: bool,
+    ) -> Result<SettingsTransfer, SettingsError> {
+        if destination == self.path
+            || (destination.exists()
+                && std::fs::canonicalize(destination).map_err(storage_error)?
+                    == std::fs::canonicalize(&self.path).map_err(storage_error)?)
+        {
+            return Err(SettingsError::Storage(
+                "profile must not overwrite the live store".into(),
+            ));
         }
         let stored = self.load()?;
-        let transfer = if include_requirements { SettingsTransfer::with_requirements(stored)? } else { SettingsTransfer::portable(stored)? };
+        let transfer = if include_requirements {
+            SettingsTransfer::with_requirements(stored)?
+        } else {
+            SettingsTransfer::portable(stored)?
+        };
         atomic_write(destination, &transfer.encode()?)?;
         Ok(transfer)
     }
@@ -149,12 +169,21 @@ impl JsonSettingsRepository {
         // A missing destination has the restrictive default; a corrupt
         // destination cannot establish its local policy and must not be overwritten.
         let mut local = match std::fs::read(&self.path) {
-            Ok(local) => SettingsTransfer::decode_store(&local)?.into_stored().settings,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => AppSettings::initial_profile(),
+            Ok(local) => {
+                SettingsTransfer::decode_store(&local)?
+                    .into_stored()
+                    .settings
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                AppSettings::initial_profile()
+            }
             Err(error) => return Err(storage_error(error)),
         };
         imported.apply_preferences(&mut local);
-        let transfer = SettingsTransfer::new(StoredSettings {revision: imported.stored().revision, settings: local})?;
+        let transfer = SettingsTransfer::new(StoredSettings {
+            revision: imported.stored().revision,
+            settings: local,
+        })?;
         atomic_write(&self.path, &transfer.encode_store()?)?;
         Ok(transfer)
     }
@@ -175,7 +204,8 @@ impl JsonSettingsRepository {
         settings: &StoredSettings,
         lease: &SettingsInstanceLease,
     ) -> Result<(), SettingsError> {
-        self.save_with_owner_report(settings, lease).map(log_publication)
+        self.save_with_owner_report(settings, lease)
+            .map(log_publication)
     }
 
     fn save_with_owner_report(
@@ -403,7 +433,10 @@ impl SettingsRepository for JsonSettingsRepository {
     fn save(&self, settings: &StoredSettings) -> Result<(), SettingsError> {
         self.save_report(settings).map(log_publication)
     }
-    fn save_report(&self, settings: &StoredSettings) -> Result<PublicationDurability, SettingsError> {
+    fn save_report(
+        &self,
+        settings: &StoredSettings,
+    ) -> Result<PublicationDurability, SettingsError> {
         let _lease = self.maintenance_lock()?;
         let transfer = SettingsTransfer::new(settings.clone())?;
         atomic_write_report(&self.path, &transfer.encode_store()?)
@@ -443,7 +476,10 @@ impl SettingsRepository for LeasedJsonSettingsRepository {
         self.inner.save_with_owner(settings, &self.lease)
     }
 
-    fn save_report(&self, settings: &StoredSettings) -> Result<PublicationDurability, SettingsError> {
+    fn save_report(
+        &self,
+        settings: &StoredSettings,
+    ) -> Result<PublicationDurability, SettingsError> {
         self.inner.save_with_owner_report(settings, &self.lease)
     }
 }
@@ -585,20 +621,33 @@ mod tests {
 
     #[test]
     fn offline_profile_import_preserves_local_mcp_policy_and_defaults_when_absent() {
-        let root = std::env::temp_dir().join(format!("nm-settings-local-policy-{}", uuid::Uuid::new_v4()));
+        let root =
+            std::env::temp_dir().join(format!("nm-settings-local-policy-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let destination = root.join("settings.json");
         let repository = JsonSettingsRepository::new(destination.clone());
-        let mut imported = StoredSettings { revision: 9, settings: AppSettings::initial_profile() };
+        let mut imported = StoredSettings {
+            revision: 9,
+            settings: AppSettings::initial_profile(),
+        };
         imported.settings.mcp.endpoint = "http://127.0.0.1:8767/other".into();
         imported.settings.mcp.allow_content = true;
-        let bytes = SettingsTransfer::new(imported.clone()).unwrap().encode().unwrap();
+        let bytes = SettingsTransfer::new(imported.clone())
+            .unwrap()
+            .encode()
+            .unwrap();
         let merged = repository.import(&bytes).unwrap();
-        assert_eq!(merged.stored().settings.mcp, super::super::McpSettings::default());
+        assert_eq!(
+            merged.stored().settings.mcp,
+            super::super::McpSettings::default()
+        );
         let mut local = repository.load().unwrap();
         local.settings.mcp.endpoint = "http://127.0.0.1:8768/local".into();
         repository.save(&local).unwrap();
-        assert_eq!(repository.import(&bytes).unwrap().stored().settings.mcp, local.settings.mcp);
+        assert_eq!(
+            repository.import(&bytes).unwrap().stored().settings.mcp,
+            local.settings.mcp
+        );
         assert_eq!(repository.load().unwrap().settings.mcp, local.settings.mcp);
         std::fs::write(&destination, b"corrupt").unwrap();
         assert!(repository.import(&bytes).is_err());

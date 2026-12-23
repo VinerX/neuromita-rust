@@ -8,12 +8,12 @@ pub mod document_index;
 pub mod embedding;
 pub mod forgotten_recall;
 pub(crate) mod generation_fusion;
-pub mod history_selection;
 pub mod graph;
 pub mod graph_retrieval;
-pub mod history_generation;
 pub mod historical_recall;
+pub mod history_generation;
 pub mod history_retrieval;
+pub mod history_selection;
 pub mod history_window;
 pub mod maintenance;
 pub mod memory_context;
@@ -39,8 +39,8 @@ use crate::{
 use embedding::EmbeddingError;
 use forgotten_recall::{ForgottenRecall, MAX_RECALL_RESULTS};
 use memory_context::{
-    lexical_ranked_scoped, render_memory_islands,
-    render_ranked_memory_context_scoped, render_relation_context,
+    lexical_ranked_scoped, render_memory_islands, render_ranked_memory_context_scoped,
+    render_relation_context,
 };
 use retrieval_fusion::{FusionConfig, FusionMode, fuse};
 use semantic_memory::{
@@ -250,7 +250,8 @@ impl KnowledgeRetrieval {
         turn: crate::timeline::selection::TimelineTurn,
         trace: &mut history_selection::HistorySelection,
         progress: &(dyn Fn(history_selection::RetrievalStage) + Sync),
-    ) -> Result<generation_fusion::RenderedSelection, generation_fusion::GenerationFusionError> {
+    ) -> Result<generation_fusion::RenderedSelection, generation_fusion::GenerationFusionError>
+    {
         let KnowledgeMode::Semantic { retriever, fusion } = &self.mode else {
             return Err(generation_fusion::GenerationFusionError::InvalidEvidence);
         };
@@ -385,7 +386,8 @@ impl KnowledgeRetrieval {
         query: &str,
     ) -> Result<Option<String>, EmbeddingError> {
         self.select_with_relations_inner(character, memories, islands, relations, query, None)
-            .await.map(|result| result.text)
+            .await
+            .map(|result| result.text)
     }
 
     async fn select_with_relations_inner(
@@ -422,7 +424,8 @@ impl KnowledgeRetrieval {
         query: &str,
     ) -> Result<Option<String>, EmbeddingError> {
         self.select_with_islands_inner(character, memories, islands, query, None)
-            .await.map(|result| result.text)
+            .await
+            .map(|result| result.text)
     }
 
     async fn select_with_islands_inner(
@@ -467,7 +470,11 @@ impl KnowledgeRetrieval {
             (Some(islands), None) => Some(islands),
             (None, facts) => facts,
         };
-        Ok(generation_fusion::RenderedSelection { reservation, text, uses_archive: false })
+        Ok(generation_fusion::RenderedSelection {
+            reservation,
+            text,
+            uses_archive: false,
+        })
     }
 }
 

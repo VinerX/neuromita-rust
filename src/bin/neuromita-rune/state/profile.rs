@@ -1,7 +1,7 @@
 use super::State;
-use neuromita::localization::i18n;
 use crate::desktop::{settings_kit as sk, settings_state::Tab};
 use crate::desktop_common::contracts::{Command, ProfileAction, ProfileResult};
+use neuromita::localization::i18n;
 use neuromita::presentation::ai_hub_catalog::ComponentStatus;
 use rune::{El, FileDialogOptions, col};
 use uuid::Uuid;
@@ -130,26 +130,61 @@ pub(in crate::desktop) fn panel(s: &State) -> El {
     let title = s.t(i18n("rune.python.folder", "Выбрать папку Python"));
     body = body.child(sk::hint(s.t(i18n("rune.python.scope", "Выберите папку приложения или Settings. Переносятся совместимые настройки из settings.json. Пресеты, ключи, сеансы Telegram, устройства и история остаются без изменений."))));
     for (key, title, action) in [
-        ("profile-python", title, ProfileAction::PythonFolder as fn(std::path::PathBuf) -> ProfileAction),
-        ("profile-python-voice", s.t(i18n("rune.python.voice.folder", "Проверить параметры синтеза Python")), ProfileAction::PythonVoiceFolder),
-        ("profile-python-presets", s.t(i18n("rune.python.presets.folder", "Проверить API-пресеты Python")), ProfileAction::CatalogFolder),
+        (
+            "profile-python",
+            title,
+            ProfileAction::PythonFolder as fn(std::path::PathBuf) -> ProfileAction,
+        ),
+        (
+            "profile-python-voice",
+            s.t(i18n(
+                "rune.python.voice.folder",
+                "Проверить параметры синтеза Python",
+            )),
+            ProfileAction::PythonVoiceFolder,
+        ),
+        (
+            "profile-python-presets",
+            s.t(i18n(
+                "rune.python.presets.folder",
+                "Проверить API-пресеты Python",
+            )),
+            ProfileAction::CatalogFolder,
+        ),
     ] {
-        body = body.child(sk::button_enabled(key, title.clone(), None, false, enabled, |v| v.h(38.0))
-            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                if !current(s, epoch) || s.profile_ui.ticket.is_some() { return; }
-                let ticket = Uuid::new_v4();
-                s.profile_ui.ticket = Some(ticket);
-                tx.open_folder(FileDialogOptions { title: title.clone(), ..Default::default() },
-                    move |s: &mut State, result, _| {
-                        if s.profile_ui.ticket != Some(ticket) { return; }
-                        if !current(s, epoch) { s.profile_ui.ticket = None; return; }
-                        match result {
-                            Ok(Some(path)) => send(s, ticket, action(path)),
-                            Ok(None) => s.profile_ui.ticket = None,
-                            Err(error) => { s.profile_ui.finish(ticket, Err(error.to_string())); }
-                        }
-                    });
-            }).build());
+        body = body.child(
+            sk::button_enabled(key, title.clone(), None, false, enabled, |v| v.h(38.0))
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                    if !current(s, epoch) || s.profile_ui.ticket.is_some() {
+                        return;
+                    }
+                    let ticket = Uuid::new_v4();
+                    s.profile_ui.ticket = Some(ticket);
+                    tx.open_folder(
+                        FileDialogOptions {
+                            title: title.clone(),
+                            ..Default::default()
+                        },
+                        move |s: &mut State, result, _| {
+                            if s.profile_ui.ticket != Some(ticket) {
+                                return;
+                            }
+                            if !current(s, epoch) {
+                                s.profile_ui.ticket = None;
+                                return;
+                            }
+                            match result {
+                                Ok(Some(path)) => send(s, ticket, action(path)),
+                                Ok(None) => s.profile_ui.ticket = None,
+                                Err(error) => {
+                                    s.profile_ui.finish(ticket, Err(error.to_string()));
+                                }
+                            }
+                        },
+                    );
+                })
+                .build(),
+        );
     }
     if ui.ticket.is_some() {
         body = body.child(sk::hint(t("Обработка…", "Working…")));
@@ -158,58 +193,147 @@ pub(in crate::desktop) fn panel(s: &State) -> El {
         Some(Ok(result @ (ProfileResult::CatalogReview(_) | ProfileResult::CatalogApplied(_)))) => {
             let preview = ui.preview_id;
             let (label, actionable) = if let ProfileResult::CatalogReview(review) = result {
-                body = body.child(sk::hint(format!("{} · {} / {} / {}",
-                    s.t(i18n("rune.python.presets.summary", "Новые / несовместимые / с ключами")), review.added(), review.blocked(), review.keys())));
+                body = body.child(sk::hint(format!(
+                    "{} · {} / {} / {}",
+                    s.t(i18n(
+                        "rune.python.presets.summary",
+                        "Новые / несовместимые / с ключами"
+                    )),
+                    review.added(),
+                    review.blocked(),
+                    review.keys()
+                )));
                 for (source, target) in review.mapping() {
                     body = body.child(sk::hint(format!("Python #{source} → Rust #{}", target.0)));
                 }
-                if review.added() == 0 { body = body.child(sk::hint(s.t(i18n("rune.python.presets.same", "Все совместимые пресеты уже есть в Rust.")))); }
-                if review.keys() > 0 { body = body.child(sk::hint(s.t(i18n("rune.python.presets.note", "При импорте ключи новых пресетов сохранятся в локальном хранилище. Старые пресеты и их ключи сохранятся.")))); }
+                if review.added() == 0 {
+                    body = body.child(sk::hint(s.t(i18n(
+                        "rune.python.presets.same",
+                        "Все совместимые пресеты уже есть в Rust.",
+                    ))));
+                }
+                if review.keys() > 0 {
+                    body = body.child(sk::hint(s.t(i18n("rune.python.presets.note", "При импорте ключи новых пресетов сохранятся в локальном хранилище. Старые пресеты и их ключи сохранятся."))));
+                }
                 if review.skipped_routes() > 0 {
-                    body = body.child(sk::hint(format!("{} · {}", s.t(i18n("rune.python.presets.skipped", "Пропущено назначений")), review.skipped_routes())));
+                    body = body.child(sk::hint(format!(
+                        "{} · {}",
+                        s.t(i18n("rune.python.presets.skipped", "Пропущено назначений")),
+                        review.skipped_routes()
+                    )));
                 }
                 if let Some(active) = review.active() {
-                    body = body.child(sk::labeled_checkbox_for("python-preset-active",
-                        format!("{} #{}", s.t(i18n("rune.python.presets.active", "Сделать активным пресет Rust")), active.0),
-                        review.switch_active, enabled, move |s: &mut State| {
-                            if !current(s, epoch) || s.profile_ui.preview_id != preview || s.profile_ui.ticket.is_some() { return; }
-                            if let Some(Ok(ProfileResult::CatalogReview(r))) = &mut s.profile_ui.result {
+                    body = body.child(sk::labeled_checkbox_for(
+                        "python-preset-active",
+                        format!(
+                            "{} #{}",
+                            s.t(i18n(
+                                "rune.python.presets.active",
+                                "Сделать активным пресет Rust"
+                            )),
+                            active.0
+                        ),
+                        review.switch_active,
+                        enabled,
+                        move |s: &mut State| {
+                            if !current(s, epoch)
+                                || s.profile_ui.preview_id != preview
+                                || s.profile_ui.ticket.is_some()
+                            {
+                                return;
+                            }
+                            if let Some(Ok(ProfileResult::CatalogReview(r))) =
+                                &mut s.profile_ui.result
+                            {
                                 r.switch_active = !r.switch_active;
                             }
-                        }));
+                        },
+                    ));
                 }
                 if !review.assignments().is_empty() {
                     for (actor, target) in review.assignments() {
-                        body = body.child(sk::hint(format!("{} → Rust #{}", actor.as_str(), target.0)));
+                        body = body.child(sk::hint(format!(
+                            "{} → Rust #{}",
+                            actor.as_str(),
+                            target.0
+                        )));
                     }
-                    body = body.child(sk::labeled_checkbox_for("python-preset-actors",
-                        s.t(i18n("rune.python.presets.actors", "Заменить назначения для перечисленных персонажей во всех типах реплик")), review.assign_characters, enabled, move |s: &mut State| {
-                            if !current(s, epoch) || s.profile_ui.preview_id != preview || s.profile_ui.ticket.is_some() { return; }
-                            if let Some(Ok(ProfileResult::CatalogReview(r))) = &mut s.profile_ui.result {
+                    body = body.child(sk::labeled_checkbox_for(
+                        "python-preset-actors",
+                        s.t(i18n(
+                            "rune.python.presets.actors",
+                            "Заменить назначения для перечисленных персонажей во всех типах реплик",
+                        )),
+                        review.assign_characters,
+                        enabled,
+                        move |s: &mut State| {
+                            if !current(s, epoch)
+                                || s.profile_ui.preview_id != preview
+                                || s.profile_ui.ticket.is_some()
+                            {
+                                return;
+                            }
+                            if let Some(Ok(ProfileResult::CatalogReview(r))) =
+                                &mut s.profile_ui.result
+                            {
                                 r.assign_characters = !r.assign_characters;
                             }
-                        }));
+                        },
+                    ));
                 }
-                (s.t(i18n("rune.python.presets.apply", "Импортировать пресеты с ключами")), review.actionable())
+                (
+                    s.t(i18n(
+                        "rune.python.presets.apply",
+                        "Импортировать пресеты с ключами",
+                    )),
+                    review.actionable(),
+                )
             } else {
                 body = body.child(sk::hint(s.t(i18n("rune.python.presets.done", "Пресеты сохранены. Отмена доступна до изменения каталога или закрытия этого результата."))));
-                (s.t(i18n("rune.python.presets.undo", "Отменить импорт пресетов")), true)
+                (
+                    s.t(i18n("rune.python.presets.undo", "Отменить импорт пресетов")),
+                    true,
+                )
             };
-            body = body.child(sk::button_enabled("profile-python-presets-confirm", label, None, true,
-                enabled && actionable, |v| v.h(38.0)).on_press(move |s: &mut State| {
-                    if !current(s, epoch) || s.profile_ui.preview_id != preview
-                        || s.profile_ui.ticket.is_some() || !actionable { return; }
+            body = body.child(
+                sk::button_enabled(
+                    "profile-python-presets-confirm",
+                    label,
+                    None,
+                    true,
+                    enabled && actionable,
+                    |v| v.h(38.0),
+                )
+                .on_press(move |s: &mut State| {
+                    if !current(s, epoch)
+                        || s.profile_ui.preview_id != preview
+                        || s.profile_ui.ticket.is_some()
+                        || !actionable
+                    {
+                        return;
+                    }
                     let action = match s.profile_ui.result.take() {
-                        Some(Ok(ProfileResult::CatalogReview(review))) => ProfileAction::CatalogApply(review),
-                        Some(Ok(ProfileResult::CatalogApplied(undo))) => ProfileAction::CatalogUndo(undo),
+                        Some(Ok(ProfileResult::CatalogReview(review))) => {
+                            ProfileAction::CatalogApply(review)
+                        }
+                        Some(Ok(ProfileResult::CatalogApplied(undo))) => {
+                            ProfileAction::CatalogUndo(undo)
+                        }
                         _ => return,
                     };
                     let ticket = Uuid::new_v4();
                     s.profile_ui.ticket = Some(ticket);
                     send(s, ticket, action);
-                }).build());
+                })
+                .build(),
+            );
         }
-        Some(Ok(ProfileResult::CatalogReverted)) => body = body.child(sk::hint(s.t(i18n("rune.python.presets.restored", "Прежние пресеты и назначения восстановлены.")))),
+        Some(Ok(ProfileResult::CatalogReverted)) => {
+            body = body.child(sk::hint(s.t(i18n(
+                "rune.python.presets.restored",
+                "Прежние пресеты и назначения восстановлены.",
+            ))))
+        }
         Some(Ok(ProfileResult::Preview(revision, _, review))) => {
             let preview = ui.preview_id;
             if let Some(review) = review {
@@ -279,7 +403,11 @@ pub(in crate::desktop) fn panel(s: &State) -> El {
             let preview = ui.preview_id;
             let (revision, label, changed) = match result {
                 ProfileResult::PythonReview(review) => {
-                    body = body.child(sk::hint(format!("{} · {}", s.t(i18n("rune.python.included", "Совместимые параметры")), review.imported().len())));
+                    body = body.child(sk::hint(format!(
+                        "{} · {}",
+                        s.t(i18n("rune.python.included", "Совместимые параметры")),
+                        review.imported().len()
+                    )));
                     if review.is_voice() {
                         body = body.child(sk::hint(s.t(i18n("rune.python.voice.note", "Отметьте параметры F5, Fish Speech или дикторов Silero по языку и персонажу. Справа указаны текущее и новое значения. Для каждой модели выбирается один вариант Python. Синтез и RVC не включаются автоматически."))));
                     }
@@ -296,57 +424,141 @@ pub(in crate::desktop) fn panel(s: &State) -> El {
                     if keys().any(|k| k.starts_with("RAG_")) {
                         body = body.child(sk::hint(s.t(i18n("rune.python.review.rag", "RAG сохраняет текущий режим поиска Rust. Допустимо 1–75 результатов, 64–1200 символов на результат и 0–3 предыдущие реплики для поиска."))));
                     }
-                    let unchanged = review.skipped().iter().map(String::as_str).filter(|k| matches!(*k,
-                        "MEMORY_CAPACITY" | "MODEL_MESSAGE_LIMIT" | "RAG_MAX_RESULTS" | "RAG_CLIP_MAX_CHARS" | "RAG_QUERY_TAIL_MESSAGES" |
-                        "RAG_QUERY_TAIL_ROLE_FILTER" | "RAG_QUERY_TAIL_MAX_CHARS" | "RAG_QUERY_EMBED_MODE" |
-                        "RAG_ENABLED" | "RAG_SEARCH_HISTORY" | "RAG_SEARCH_MEMORY" | "RAG_SEARCH_GRAPH" |
-                        "RAG_VECTOR_SEARCH_ENABLED" | "VOICEOVER_METHOD" | "LOCAL_VOICE_LOAD_LAST"
-                    )).collect::<Vec<_>>();
+                    let unchanged = review
+                        .skipped()
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|k| {
+                            matches!(
+                                *k,
+                                "MEMORY_CAPACITY"
+                                    | "MODEL_MESSAGE_LIMIT"
+                                    | "RAG_MAX_RESULTS"
+                                    | "RAG_CLIP_MAX_CHARS"
+                                    | "RAG_QUERY_TAIL_MESSAGES"
+                                    | "RAG_QUERY_TAIL_ROLE_FILTER"
+                                    | "RAG_QUERY_TAIL_MAX_CHARS"
+                                    | "RAG_QUERY_EMBED_MODE"
+                                    | "RAG_ENABLED"
+                                    | "RAG_SEARCH_HISTORY"
+                                    | "RAG_SEARCH_MEMORY"
+                                    | "RAG_SEARCH_GRAPH"
+                                    | "RAG_VECTOR_SEARCH_ENABLED"
+                                    | "VOICEOVER_METHOD"
+                                    | "LOCAL_VOICE_LOAD_LAST"
+                            )
+                        })
+                        .collect::<Vec<_>>();
                     if !unchanged.is_empty() {
-                        body = body.child(sk::hint(format!("{} · {}", s.t(i18n("rune.python.review.unsupported", "Оставлены без изменений")), unchanged.join(", "))));
+                        body = body.child(sk::hint(format!(
+                            "{} · {}",
+                            s.t(i18n(
+                                "rune.python.review.unsupported",
+                                "Оставлены без изменений"
+                            )),
+                            unchanged.join(", ")
+                        )));
                     }
                     for (index, detail) in review.details().iter().enumerate() {
                         let on = review.selected(index);
-                        body = body.child(sk::labeled_checkbox_for(&format!("python-field-{index}"),
-                            detail.clone(), on, enabled, move |s: &mut State| {
-                                if !current(s, epoch) || s.profile_ui.preview_id != preview
-                                    || s.profile_ui.ticket.is_some() { return; }
-                                if let Some(Ok(ProfileResult::PythonReview(review))) = &mut s.profile_ui.result {
+                        body = body.child(sk::labeled_checkbox_for(
+                            &format!("python-field-{index}"),
+                            detail.clone(),
+                            on,
+                            enabled,
+                            move |s: &mut State| {
+                                if !current(s, epoch)
+                                    || s.profile_ui.preview_id != preview
+                                    || s.profile_ui.ticket.is_some()
+                                {
+                                    return;
+                                }
+                                if let Some(Ok(ProfileResult::PythonReview(review))) =
+                                    &mut s.profile_ui.result
+                                {
                                     review.select(index, !on);
                                 }
-                            }));
+                            },
+                        ));
                     }
-                    body = body.child(sk::hint(format!("{} · {}", s.t(i18n("rune.python.skipped", "Пропущено параметров")), review.skipped().len())));
+                    body = body.child(sk::hint(format!(
+                        "{} · {}",
+                        s.t(i18n("rune.python.skipped", "Пропущено параметров")),
+                        review.skipped().len()
+                    )));
                     if review.is_voice() && review.imported().is_empty() {
-                        body = body.child(sk::hint(s.t(i18n("rune.python.voice.empty", "Совместимых параметров синтеза не найдено."))));
-                    } else if !review.changed() { body = body.child(sk::hint(s.t(i18n("rune.python.same", "Нет выбранных изменений.")))); }
-                    (review.revision(), s.t(i18n("rune.python.apply", "Применить выбранный профиль")), review.changed())
+                        body = body.child(sk::hint(s.t(i18n(
+                            "rune.python.voice.empty",
+                            "Совместимых параметров синтеза не найдено.",
+                        ))));
+                    } else if !review.changed() {
+                        body = body.child(sk::hint(
+                            s.t(i18n("rune.python.same", "Нет выбранных изменений.")),
+                        ));
+                    }
+                    (
+                        review.revision(),
+                        s.t(i18n("rune.python.apply", "Применить выбранный профиль")),
+                        review.changed(),
+                    )
                 }
                 ProfileResult::PythonApplied(undo) => {
                     body = body.child(sk::hint(s.t(i18n("rune.python.done", "Настройки применены. Откат доступен до следующего изменения настроек или закрытия этого результата."))));
-                    (undo.revision(), s.t(i18n("rune.python.undo", "Отменить импорт")), true)
+                    (
+                        undo.revision(),
+                        s.t(i18n("rune.python.undo", "Отменить импорт")),
+                        true,
+                    )
                 }
                 _ => unreachable!(),
             };
             let fresh = s.settings.as_ref().is_some_and(|v| v.revision == revision);
-            if !fresh { body = body.child(sk::hint(s.t(i18n("rune.python.stale", "Настройки изменились. Повторите предпросмотр.")))); }
-            body = body.child(sk::button_enabled("profile-python-confirm", label, None, true,
-                enabled && fresh && changed, |v| v.h(38.0))
+            if !fresh {
+                body = body.child(sk::hint(s.t(i18n(
+                    "rune.python.stale",
+                    "Настройки изменились. Повторите предпросмотр.",
+                ))));
+            }
+            body = body.child(
+                sk::button_enabled(
+                    "profile-python-confirm",
+                    label,
+                    None,
+                    true,
+                    enabled && fresh && changed,
+                    |v| v.h(38.0),
+                )
                 .on_press(move |s: &mut State| {
-                    if !current(s, epoch) || s.profile_ui.ticket.is_some() || !changed
+                    if !current(s, epoch)
+                        || s.profile_ui.ticket.is_some()
+                        || !changed
                         || s.profile_ui.preview_id != preview
-                        || !s.settings.as_ref().is_some_and(|v| v.revision == revision) { return; }
+                        || !s.settings.as_ref().is_some_and(|v| v.revision == revision)
+                    {
+                        return;
+                    }
                     let action = match s.profile_ui.result.take() {
-                        Some(Ok(ProfileResult::PythonReview(review))) => ProfileAction::PythonApply(review),
-                        Some(Ok(ProfileResult::PythonApplied(undo))) => ProfileAction::PythonUndo(undo),
+                        Some(Ok(ProfileResult::PythonReview(review))) => {
+                            ProfileAction::PythonApply(review)
+                        }
+                        Some(Ok(ProfileResult::PythonApplied(undo))) => {
+                            ProfileAction::PythonUndo(undo)
+                        }
                         _ => return,
                     };
                     let ticket = Uuid::new_v4();
                     s.profile_ui.ticket = Some(ticket);
                     send(s, ticket, action);
-                }).build());
+                })
+                .build(),
+            );
         }
-        Some(Ok(ProfileResult::PythonReverted)) => body = body.child(sk::hint(s.t(i18n("rune.python.reverted", "Восстановлены предыдущие настройки.")))),
+        Some(Ok(ProfileResult::PythonReverted)) => {
+            body = body.child(sk::hint(s.t(i18n(
+                "rune.python.reverted",
+                "Восстановлены предыдущие настройки.",
+            ))))
+        }
         Some(Ok(ProfileResult::Applied)) => {
             body = body.child(sk::hint(t("Настройки сохранены", "Preferences saved")))
         }

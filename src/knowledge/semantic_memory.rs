@@ -712,7 +712,9 @@ impl SemanticMemoryRetriever {
     }
 
     pub(super) fn reranker(&self) -> Option<(&dyn RerankProvider, RerankPolicy)> {
-        self.reranker.as_ref().map(|(model, policy)| (model.as_ref(), *policy))
+        self.reranker
+            .as_ref()
+            .map(|(model, policy)| (model.as_ref(), *policy))
     }
 
     pub(super) fn embedding_provider(&self) -> &(dyn EmbeddingProvider + 'static) {
@@ -759,8 +761,12 @@ impl SemanticMemoryRetriever {
         turn: Option<TimelineTurn>,
     ) -> Result<(EmbeddingSpace, Vec<f64>, RetrievalCost, RetrievalBarrier), EmbeddingError> {
         let mut timing = Default::default();
-        let mut monitor = super::history_selection::RetrievalMonitor { timing: &mut timing, progress: &|_| {} };
-        self.score_monitored_documents(character, sources, query, turn, &mut monitor).await
+        let mut monitor = super::history_selection::RetrievalMonitor {
+            timing: &mut timing,
+            progress: &|_| {},
+        };
+        self.score_monitored_documents(character, sources, query, turn, &mut monitor)
+            .await
     }
 
     async fn score_monitored_documents(
@@ -851,8 +857,12 @@ impl SemanticMemoryRetriever {
         }
         let query_vector = {
             let _dispatch = self.admit_dispatch(turn, &evidence).await?;
-            monitor.measure(RetrievalStage::EmbeddingQuery,
-                self.provider.embed(EmbeddingPurpose::Query, query.clone())).await?
+            monitor
+                .measure(
+                    RetrievalStage::EmbeddingQuery,
+                    self.provider.embed(EmbeddingPurpose::Query, query.clone()),
+                )
+                .await?
         };
         self.authorize_dispatch(turn, &evidence).await?;
         cost.embedded_characters += query.chars().count();
@@ -881,7 +891,12 @@ impl SemanticMemoryRetriever {
                 texts.iter().map(|text| text.chars().count()).sum::<usize>();
             let fresh = {
                 let _dispatch = self.admit_dispatch(turn, &evidence).await?;
-                monitor.measure(RetrievalStage::EmbeddingDocuments, self.provider.embed_documents(texts)).await?
+                monitor
+                    .measure(
+                        RetrievalStage::EmbeddingDocuments,
+                        self.provider.embed_documents(texts),
+                    )
+                    .await?
             };
             self.authorize_dispatch(turn, &evidence).await?;
             cost.embedding_requests += self.provider.document_request_count(missing.len());

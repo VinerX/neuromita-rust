@@ -1037,8 +1037,14 @@ async fn indexed_worker_weights_install_and_start_through_mcp() {
             .await;
             wait_for_service_model(&app, model, Duration::from_secs(90)).await;
             if service == "tts" {
-                let audio = native.probe_routed_tts("Hello, world!", "en_0").await.unwrap();
-                assert!(audio.bytes.len() > 44, "Standalone Silero must produce audio without VoiceSet/RVC");
+                let audio = native
+                    .probe_routed_tts("Hello, world!", "en_0")
+                    .await
+                    .unwrap();
+                assert!(
+                    audio.bytes.len() > 44,
+                    "Standalone Silero must produce audio without VoiceSet/RVC"
+                );
             } else {
                 let transcript = native
                     .probe_routed_asr(include_bytes!("../../assets/eval/en-01.wav"))

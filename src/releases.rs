@@ -37,7 +37,10 @@ impl Default for GithubReleaseFeed {
 
 impl GithubReleaseFeed {
     pub(crate) fn new(repository: String) -> Self {
-        Self { repository, catalog: OnceCell::new() }
+        Self {
+            repository,
+            catalog: OnceCell::new(),
+        }
     }
 }
 

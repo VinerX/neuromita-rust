@@ -1,7 +1,7 @@
-use std::sync::Arc;
-use neuromita::video_capture::CapturedJpeg;
-use uuid::Uuid;
 use super::ChatOrigin;
+use neuromita::video_capture::CapturedJpeg;
+use std::sync::Arc;
+use uuid::Uuid;
 
 #[derive(Clone)]
 pub enum Action {
@@ -26,6 +26,9 @@ pub struct View {
 
 impl View {
     pub fn camera_index(&self, id: &str) -> Option<usize> {
-        self.camera_ids.iter().position(|candidate| candidate == id).filter(|&i| i < self.cameras.len())
+        self.camera_ids
+            .iter()
+            .position(|candidate| candidate == id)
+            .filter(|&i| i < self.cameras.len())
     }
 }

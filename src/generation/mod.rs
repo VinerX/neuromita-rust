@@ -6,19 +6,22 @@ mod effects;
 pub mod gemini;
 mod http;
 mod live_multimodal;
-mod vision;
-mod novel;
 pub mod multimodal;
+mod novel;
 pub mod openai;
 pub mod openrouter_routing;
 pub mod parameter_schema;
-mod presets;
 pub mod preset_probe;
+mod presets;
+mod vision;
 pub use credentials::{ApplicationPresetCredentials, CredentialReference, SecretKey};
 pub(crate) use presets::StoredPresets;
 mod provider;
 mod resilience;
-pub use resilience::{FallbackPreset, PresetResilience, PresetResilienceEdit, ReserveKeyEdit, MAX_RESERVE_KEYS, MAX_FALLBACKS};
+pub use resilience::{
+    FallbackPreset, MAX_FALLBACKS, MAX_RESERVE_KEYS, PresetResilience, PresetResilienceEdit,
+    ReserveKeyEdit,
+};
 pub mod python_import;
 mod structured;
 mod text_prompt;
@@ -27,11 +30,11 @@ mod transforms;
 mod web_tools;
 pub use effects::ResponseEffect;
 pub use presets::{
-    PresetAssignments, PythonCatalogReview, PythonCatalogUndo,
-    EnvironmentPresetCredentials, GeminiPresetDefinition, JsonPresetRepository, PresetCatalog,
-    PresetAdvancedEdit, PresetCatalogError, PresetCatalogSnapshot, PresetConnectionEdit, PresetCredentials,
-    PresetDefinition, PresetGenerationEdit, PresetId, PresetProtocol, PresetRecord,
-    PresetRepository, PresetTemplate,
+    EnvironmentPresetCredentials, GeminiPresetDefinition, JsonPresetRepository, PresetAdvancedEdit,
+    PresetAssignments, PresetCatalog, PresetCatalogError, PresetCatalogSnapshot,
+    PresetConnectionEdit, PresetCredentials, PresetDefinition, PresetGenerationEdit, PresetId,
+    PresetProtocol, PresetRecord, PresetRepository, PresetTemplate, PythonCatalogReview,
+    PythonCatalogUndo,
 };
 pub use structured::{
     ModelMemoryAddPolicy, RESPONSE_PROTOCOL_VERSION, ResponseSegment, SegmentIntent,
@@ -58,7 +61,10 @@ pub enum ProviderTemplate {
 
 impl ProviderTemplate {
     pub(crate) fn diagnostic_redaction_values(&self) -> Vec<String> {
-        match self { Self::Gemini(t) => t.diagnostic_redaction_values(), Self::OpenAi(t) => t.diagnostic_redaction_values() }
+        match self {
+            Self::Gemini(t) => t.diagnostic_redaction_values(),
+            Self::OpenAi(t) => t.diagnostic_redaction_values(),
+        }
     }
     pub fn model(&self) -> &str {
         match self {
@@ -88,10 +94,16 @@ pub struct GenerationPreset {
 
 impl GenerationPreset {
     pub fn new(template: ProviderTemplate) -> Self {
-        Self { groups: vec![resilience::AttemptGroup::single(template)], vision: None }
+        Self {
+            groups: vec![resilience::AttemptGroup::single(template)],
+            vision: None,
+        }
     }
     fn with_groups(groups: Vec<resilience::AttemptGroup>) -> Self {
-        Self { groups, vision: None }
+        Self {
+            groups,
+            vision: None,
+        }
     }
     fn attempts(&self) -> resilience::AttemptCursor {
         resilience::AttemptCursor::new(self.groups.clone())
@@ -100,6 +112,9 @@ impl GenerationPreset {
         self.groups[0].primary()
     }
     pub(crate) fn diagnostic_redaction_values(&self) -> Vec<String> {
-        self.groups.iter().flat_map(|g| g.redaction_values()).collect()
+        self.groups
+            .iter()
+            .flat_map(|g| g.redaction_values())
+            .collect()
     }
 }

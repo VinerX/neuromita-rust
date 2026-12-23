@@ -1,6 +1,5 @@
 use std::{
-    fs,
-    io,
+    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -81,17 +80,26 @@ impl FineTuneSettings {
     }
 
     /// All cooperating writers validate and publish under the same sidecar lock.
-    pub fn save_if_current(&self, path: &Path, expected: Option<&Self>) -> Result<(), FineTuneError> {
+    pub fn save_if_current(
+        &self,
+        path: &Path,
+        expected: Option<&Self>,
+    ) -> Result<(), FineTuneError> {
         let _lease = writer_lock(path).map_err(|error| io_error(path, error))?;
         self.save_locked(path, expected)
     }
 
     /// CLI retention is applied in the order configuration writes are committed.
     /// A failed retention operation does not roll back an already published file.
-    pub(super) fn save_and_apply_retention_if_current(&self, path: &Path, expected: &Self) -> Result<Result<RetentionOutcome, FineTuneError>, FineTuneError> {
+    pub(super) fn save_and_apply_retention_if_current(
+        &self,
+        path: &Path,
+        expected: &Self,
+    ) -> Result<Result<RetentionOutcome, FineTuneError>, FineTuneError> {
         let _lease = writer_lock(path).map_err(|error| io_error(path, error))?;
         self.save_locked(path, Some(expected))?;
-        Ok(FineTuneStore::open(self.data_dir.clone()).and_then(|store| store.enforce_retention(self.retention)))
+        Ok(FineTuneStore::open(self.data_dir.clone())
+            .and_then(|store| store.enforce_retention(self.retention)))
     }
 
     fn save_locked(&self, path: &Path, expected: Option<&Self>) -> Result<(), FineTuneError> {
@@ -106,7 +114,8 @@ impl FineTuneSettings {
             atomic_replace(path, &bytes)
         } else {
             atomic_create(path, &bytes)
-        }.map_err(|error| io_error(path, error))
+        }
+        .map_err(|error| io_error(path, error))
     }
 
     pub fn set_data_dir(&mut self, data_dir: PathBuf) -> Result<(), FineTuneError> {
@@ -134,7 +143,8 @@ mod tests {
         let root = std::env::temp_dir().join(format!("dataset-config-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
         let path = root.join("finetune.json");
-        let initial = FineTuneSettings::new(root.join("records"), false, Retention::Unlimited).unwrap();
+        let initial =
+            FineTuneSettings::new(root.join("records"), false, Retention::Unlimited).unwrap();
         FineTuneSettings::create_new(&path, &initial).unwrap();
         let mut desktop = initial.clone();
         desktop.enabled = true;
@@ -142,8 +152,14 @@ mod tests {
         cli.retention = Retention::limited(10).unwrap();
         let barrier = std::sync::Barrier::new(2);
         let (left, right) = std::thread::scope(|scope| {
-            let left = scope.spawn(|| { barrier.wait(); desktop.save_if_current(&path, Some(&initial)) });
-            let right = scope.spawn(|| { barrier.wait(); cli.save_if_current(&path, Some(&initial)) });
+            let left = scope.spawn(|| {
+                barrier.wait();
+                desktop.save_if_current(&path, Some(&initial))
+            });
+            let right = scope.spawn(|| {
+                barrier.wait();
+                cli.save_if_current(&path, Some(&initial))
+            });
             (left.join().unwrap(), right.join().unwrap())
         });
         let saved = FineTuneSettings::load(&path).unwrap();
@@ -152,11 +168,20 @@ mod tests {
             (Err(FineTuneError::SettingsChanged), Ok(())) => assert_eq!(saved, cli),
             result => panic!("expected one winner and one conflict: {result:?}"),
         }
-        assert!(matches!(initial.save_if_current(&path, Some(&initial)), Err(FineTuneError::SettingsChanged)));
-        assert!(matches!(FineTuneSettings::create_new(&path, &initial), Err(FineTuneError::SettingsChanged)));
+        assert!(matches!(
+            initial.save_if_current(&path, Some(&initial)),
+            Err(FineTuneError::SettingsChanged)
+        ));
+        assert!(matches!(
+            FineTuneSettings::create_new(&path, &initial),
+            Err(FineTuneError::SettingsChanged)
+        ));
         assert_eq!(FineTuneSettings::load(&path).unwrap(), saved);
         fs::write(&path, b"{broken").unwrap();
-        assert!(matches!(initial.save_if_current(&path, Some(&saved)), Err(FineTuneError::SettingsCorrupt(_))));
+        assert!(matches!(
+            initial.save_if_current(&path, Some(&saved)),
+            Err(FineTuneError::SettingsCorrupt(_))
+        ));
         assert_eq!(fs::read(&path).unwrap(), b"{broken");
         fs::remove_dir_all(root).unwrap();
     }

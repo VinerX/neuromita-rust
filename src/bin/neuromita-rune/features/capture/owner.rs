@@ -17,17 +17,24 @@ pub(in crate::desktop) struct CaptureFeature {
 }
 
 impl CaptureFeature {
-    pub fn view(&self) -> Option<&View> { self.view.as_ref() }
+    pub fn view(&self) -> Option<&View> {
+        self.view.as_ref()
+    }
     pub fn busy(&self) -> bool {
         self.pending.is_some() || self.view().is_some_and(|v| v.busy)
     }
     pub fn has_preview(&self) -> bool {
         self.view().is_some_and(|v| v.preview_id.is_some())
     }
-    pub fn action_revision(&self) -> u64 { self.action_revision }
+    pub fn action_revision(&self) -> u64 {
+        self.action_revision
+    }
 
     fn advance_action(&mut self) {
-        self.action_revision = self.action_revision.checked_add(1).expect("capture action revision exhausted");
+        self.action_revision = self
+            .action_revision
+            .checked_add(1)
+            .expect("capture action revision exhausted");
     }
 
     pub fn observe(&mut self, next: View, origin: Option<ChatOrigin>) -> Observation {
@@ -35,20 +42,28 @@ impl CaptureFeature {
             return Observation::Unchanged;
         }
         if self.view().is_some_and(|old| {
-            old.available == next.available && old.cameras == next.cameras
-                && old.camera_ids == next.camera_ids && old.camera_inventory == next.camera_inventory
-                && old.busy == next.busy && old.preview_id == next.preview_id
-                && old.preview_origin == next.preview_origin && old.status == next.status
-                && (Arc::ptr_eq(&old.frames, &next.frames) || (old.frames.is_empty() && next.frames.is_empty()))
+            old.available == next.available
+                && old.cameras == next.cameras
+                && old.camera_ids == next.camera_ids
+                && old.camera_inventory == next.camera_inventory
+                && old.busy == next.busy
+                && old.preview_id == next.preview_id
+                && old.preview_origin == next.preview_origin
+                && old.status == next.status
+                && (Arc::ptr_eq(&old.frames, &next.frames)
+                    || (old.frames.is_empty() && next.frames.is_empty()))
         }) {
             return Observation::Unchanged;
         }
         let preview_changed = self.view().and_then(|v| v.preview_id) != next.preview_id;
-        let action_changed = preview_changed || self.view().is_none_or(|old| {
-            old.busy != next.busy || old.preview_origin != next.preview_origin
-        });
+        let action_changed = preview_changed
+            || self.view().is_none_or(|old| {
+                old.busy != next.busy || old.preview_origin != next.preview_origin
+            });
         self.view = Some(next);
-        if action_changed { self.advance_action(); }
+        if action_changed {
+            self.advance_action();
+        }
         Observation::Changed { preview_changed }
     }
 
@@ -59,7 +74,9 @@ impl CaptureFeature {
     }
 
     pub fn finish(&mut self, ticket: Uuid, origin: ChatOrigin) -> bool {
-        if self.pending != Some((ticket, origin)) { return false; }
+        if self.pending != Some((ticket, origin)) {
+            return false;
+        }
         self.pending = None;
         self.advance_action();
         true
@@ -67,7 +84,10 @@ impl CaptureFeature {
 
     pub fn selection_changed(&mut self) {
         self.pending = None;
-        if self.view().is_some_and(|v| v.busy || v.preview_id.is_some()) {
+        if self
+            .view()
+            .is_some_and(|v| v.busy || v.preview_id.is_some())
+        {
             self.view = None;
         }
         self.advance_action();

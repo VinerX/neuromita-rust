@@ -8,10 +8,10 @@ use neuromita::{
     },
     migration::{Migration, MigrationError, StartupMigration},
     settings::{
-        AppSettings, JsonSettingsRepository, Language,
-        PythonSettingsMigration, RustSettingsMigration, SettingsApi, SettingsConfig, SettingsError,
-        SettingsImportFormat, SettingsRepository, SettingsSource, SettingsTransfer,
-        SettingsTransferError, StoredSettings, Volume,
+        AppSettings, JsonSettingsRepository, Language, PythonSettingsMigration,
+        RustSettingsMigration, SettingsApi, SettingsConfig, SettingsError, SettingsImportFormat,
+        SettingsRepository, SettingsSource, SettingsTransfer, SettingsTransferError,
+        StoredSettings, Volume,
     },
 };
 use serde_json::{Value, json};
@@ -56,9 +56,15 @@ fn strict_current_format_and_import_have_the_same_contract() {
         loaded
     );
     assert_eq!(
-        SettingsApi::prepare_import(SettingsImportFormat::Rust, &SettingsTransfer::portable(loaded.clone()).unwrap().encode().unwrap())
-            .unwrap()
-            .stored(),
+        SettingsApi::prepare_import(
+            SettingsImportFormat::Rust,
+            &SettingsTransfer::portable(loaded.clone())
+                .unwrap()
+                .encode()
+                .unwrap()
+        )
+        .unwrap()
+        .stored(),
         &loaded
     );
     assert_eq!(fs::read(&path).unwrap(), current);
@@ -216,7 +222,10 @@ async fn live_import_uses_cas_not_file_revision_and_updates_bindings_and_restart
     let live = record(9).settings;
     assert_eq!(SettingsApi::snapshot_all().unwrap().values, live);
     // Import cannot retarget the running catalog, even through the typed API.
-    assert_eq!(app.presenter().settings.presets.active.get(), Some(neuromita::generation::PresetId(0)));
+    assert_eq!(
+        app.presenter().settings.presets.active.get(),
+        Some(neuromita::generation::PresetId(0))
+    );
     let snapshot = SettingsApi::import(9, prepared.clone()).unwrap();
     assert_eq!(snapshot.revision, 10);
     assert_eq!(snapshot.values, imported.settings);
@@ -313,13 +322,19 @@ fn offline_cli_rejects_rust_envelope_as_python_without_modification() {
 
 #[test]
 fn empty_preset_selection_round_trips_without_consuming_an_id() {
-    use neuromita::generation::{PresetId, PresetAssignments};
+    use neuromita::generation::{PresetAssignments, PresetId};
 
     for active in [None, Some(PresetId(0)), Some(PresetId(u32::MAX))] {
-        let value = PresetAssignments { active, ..Default::default() };
+        let value = PresetAssignments {
+            active,
+            ..Default::default()
+        };
         let json = serde_json::to_value(&value).unwrap();
         assert_eq!(json["active"], serde_json::json!(active));
-        assert_eq!(serde_json::from_value::<PresetAssignments>(json).unwrap(), value);
+        assert_eq!(
+            serde_json::from_value::<PresetAssignments>(json).unwrap(),
+            value
+        );
     }
     assert!(serde_json::from_str::<PresetAssignments>("{}").is_err());
 }

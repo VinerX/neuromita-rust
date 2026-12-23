@@ -1,9 +1,9 @@
 //! Model parameters are a compact projection of the native catalog. All mutations retain Core admission.
 use super::{
-    ACCENT, ACCENT_SOFT, Align, BORDER, CONTROL, DANGER, El, MUTED, PANEL,
-    SETTINGS_BUTTON_HOVER, SETTINGS_FIELD, SETTINGS_FIELD_BORDER, SUBTLE, SUCCESS, ScrollSpec,
-    Side, State, TEXT, TRANSPARENT, body, button, c, col, divider, el, field, label, language_name,
-    mb, primary, primary_enabled, row, tr,
+    ACCENT, ACCENT_SOFT, Align, BORDER, CONTROL, DANGER, El, MUTED, PANEL, SETTINGS_BUTTON_HOVER,
+    SETTINGS_FIELD, SETTINGS_FIELD_BORDER, SUBTLE, SUCCESS, ScrollSpec, Side, State, TEXT,
+    TRANSPARENT, body, button, c, col, divider, el, field, label, language_name, mb, primary,
+    primary_enabled, row, tr,
 };
 use crate::desktop::{
     hub_state::{Confirm, DetailMenu, DetailTab},
@@ -41,8 +41,14 @@ fn backend_icon(s: &State, backend: neuromita::ai_runtime::native_model::NativeB
     if matches!(backend, Cuda | Trt) {
         return s.assets.icon("backend-nvidia", 17.0, "#76B900");
     }
-    let glyph = match backend { Wgpu => '\u{f1b3}', Onnx => '\u{f542}', _ => '\u{f2db}' };
-    el().size(17.0,17.0).center().child(sk::glyph(glyph, 13.0, MUTED))
+    let glyph = match backend {
+        Wgpu => '\u{f1b3}',
+        Onnx => '\u{f542}',
+        _ => '\u{f2db}',
+    };
+    el().size(17.0, 17.0)
+        .center()
+        .child(sk::glyph(glyph, 13.0, MUTED))
 }
 fn selector(
     s: &State,
@@ -76,15 +82,26 @@ fn selector(
         .border(1.0, c(SETTINGS_FIELD_BORDER))
         .hover_fill(c(SETTINGS_BUTTON_HOVER))
         .children(chosen.and_then(|o| o.backend).map(|b| backend_icon(s, b)))
-        .child(label(value, 13.0, 550.0, TEXT).grow(1.0).min_w(0.0).truncate())
+        .child(
+            label(value, 13.0, 550.0, TEXT)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
         .child(sk::glyph('\u{f078}', 10.0, MUTED));
-    let trigger = Button::new(visual).label(title.clone()).expanded(open)
-        .has_popup(rune::HasPopup::Dialog).controls(format!("{key}-menu")).disabled(!enabled)
+    let trigger = Button::new(visual)
+        .label(title.clone())
+        .expanded(open)
+        .has_popup(rune::HasPopup::Dialog)
+        .controls(format!("{key}-menu"))
+        .disabled(!enabled)
         .on_press(move |s: &mut State| {
             if s.hub_admits_detail(epoch, &toggle_scope) {
-                s.hub.set_detail_menu((s.hub.browser().detail_menu() != Some(menu)).then_some(menu));
+                s.hub
+                    .set_detail_menu((s.hub.browser().detail_menu() != Some(menu)).then_some(menu));
             }
-        }).build();
+        })
+        .build();
     if open {
         let choose_scope = scope.clone();
         let close_scope = scope.clone();
@@ -95,50 +112,138 @@ fn selector(
             if let Some((backend, dep)) = o.backend.zip(o.install) {
                 let install_scope = scope.clone();
                 let action_title = format!("{} {}", s.t(tr::hub_install()), o.title);
-                actions.push(row().key(format!("{key}-install-row-{}", backend.as_str()))
-                    .w_full().min_h(34.0).items_center().gap(8.0).px(8.0)
-                    .child(backend_icon(s, backend))
-                    .child(label(&o.title, 12.0, 500.0, TEXT).grow(1.0).min_w(0.0).wrap())
-                    .child(sk::button_enabled(&format!("{key}-install-{}", backend.as_str()), s.t(tr::hub_install()), None, false, true, |visual| visual
-                        .label(action_title).h(30.0)).on_press(move |s: &mut State| {
-                            if s.hub.browser().detail_menu() == Some(menu) && s.hub_admits_detail(epoch, &install_scope) {
-                                s.hub.request_backend_install(backend, dep);
-                            }
-                        }).build()));
+                actions.push(
+                    row()
+                        .key(format!("{key}-install-row-{}", backend.as_str()))
+                        .w_full()
+                        .min_h(34.0)
+                        .items_center()
+                        .gap(8.0)
+                        .px(8.0)
+                        .child(backend_icon(s, backend))
+                        .child(
+                            label(&o.title, 12.0, 500.0, TEXT)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .wrap(),
+                        )
+                        .child(
+                            sk::button_enabled(
+                                &format!("{key}-install-{}", backend.as_str()),
+                                s.t(tr::hub_install()),
+                                None,
+                                false,
+                                true,
+                                |visual| visual.label(action_title).h(30.0),
+                            )
+                            .on_press(move |s: &mut State| {
+                                if s.hub.browser().detail_menu() == Some(menu)
+                                    && s.hub_admits_detail(epoch, &install_scope)
+                                {
+                                    s.hub.request_backend_install(backend, dep);
+                                }
+                            })
+                            .build(),
+                        ),
+                );
             }
-            let visual = row().w_full().min_w(0.0).min_h(34.0).px(8.0).gap(8.0).items_center().radius(6.0)
+            let visual = row()
+                .w_full()
+                .min_w(0.0)
+                .min_h(34.0)
+                .px(8.0)
+                .gap(8.0)
+                .items_center()
+                .radius(6.0)
                 .fill(c(if checked { ACCENT_SOFT } else { TRANSPARENT }))
                 .focus_highlight(c(SETTINGS_BUTTON_HOVER))
                 .children(o.backend.map(|b| backend_icon(s, b)))
-                .child(label(&o.title, 12.0, if checked { 650.0 } else { 500.0 }, if o.enabled { TEXT } else { SUBTLE }).grow(1.0).min_w(0.0).wrap().a11y_hidden())
-                .children((!o.detail.is_empty()).then(|| label(&o.detail, 11.0, 400.0, MUTED).wrap().a11y_hidden()))
-                .child(el().w(14.0).h(16.0).center().children(checked.then(|| sk::glyph('\u{f00c}', 11.0, TEXT))).a11y_hidden());
-            let mut item = ListboxItem::new(o.id, o.title).selected(checked).disabled(!o.enabled).visual(visual);
-            if !o.detail.is_empty() { item = item.description(o.detail); }
+                .child(
+                    label(
+                        &o.title,
+                        12.0,
+                        if checked { 650.0 } else { 500.0 },
+                        if o.enabled { TEXT } else { SUBTLE },
+                    )
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap()
+                    .a11y_hidden(),
+                )
+                .children(
+                    (!o.detail.is_empty())
+                        .then(|| label(&o.detail, 11.0, 400.0, MUTED).wrap().a11y_hidden()),
+                )
+                .child(
+                    el().w(14.0)
+                        .h(16.0)
+                        .center()
+                        .children(checked.then(|| sk::glyph('\u{f00c}', 11.0, TEXT)))
+                        .a11y_hidden(),
+                );
+            let mut item = ListboxItem::new(o.id, o.title)
+                .selected(checked)
+                .disabled(!o.enabled)
+                .visual(visual);
+            if !o.detail.is_empty() {
+                item = item.description(o.detail);
+            }
             items.push(item);
         }
         let list = Listbox::new(format!("{key}-options"))
-            .label(&title).items(items).container(col().w_full().gap(2.0))
+            .label(&title)
+            .items(items)
+            .container(col().w_full().gap(2.0))
             .on_choose(move |s: &mut State, _, id| {
-                if s.hub.browser().detail_menu() == Some(menu) && s.hub_admits_detail(epoch, &choose_scope) {
+                if s.hub.browser().detail_menu() == Some(menu)
+                    && s.hub_admits_detail(epoch, &choose_scope)
+                {
                     s.hub.set_detail_menu(None);
                     choose(s, id);
                 }
-            }).build();
+            })
+            .build();
         let mut content = col().w_full().gap(5.0).child(list);
         if !actions.is_empty() {
-            content = content.child(divider()).child(col().key("runtime-install-actions")
-                .role("group").label(s.t(tr::hub_runtime_missing())).w_full().gap(2.0).children(actions));
+            content = content.child(divider()).child(
+                col()
+                    .key("runtime-install-actions")
+                    .role("group")
+                    .label(s.t(tr::hub_runtime_missing()))
+                    .w_full()
+                    .gap(2.0)
+                    .children(actions),
+            );
         }
         layer.push(
-            col().key(format!("{key}-menu")).role("dialog").label(&title)
-                .w(if menu == DetailMenu::Backend { 420.0 } else { width.max(220.0) })
-                .max_h(280.0).padding(5.0).radius(10.0).fill(c(PANEL)).border(1.0, c(BORDER))
+            col()
+                .key(format!("{key}-menu"))
+                .role("dialog")
+                .label(&title)
+                .w(if menu == DetailMenu::Backend {
+                    420.0
+                } else {
+                    width.max(220.0)
+                })
+                .max_h(280.0)
+                .padding(5.0)
+                .radius(10.0)
+                .fill(c(PANEL))
+                .border(1.0, c(BORDER))
                 .shadow(5.0, 20.0, c("#00000066"))
-                .child(col().w_full().shrink().min_h(0.0).scroll(ScrollSpec::default()).child(content))
+                .child(
+                    col()
+                        .w_full()
+                        .shrink()
+                        .min_h(0.0)
+                        .scroll(ScrollSpec::default())
+                        .child(content),
+                )
                 .focus_return(key)
                 .modal(true, move |s: &mut State| {
-                    if s.hub.browser().detail_menu() == Some(menu) && s.hub_admits_detail(epoch, &close_scope) {
+                    if s.hub.browser().detail_menu() == Some(menu)
+                        && s.hub_admits_detail(epoch, &close_scope)
+                    {
                         s.hub.set_detail_menu(None);
                     }
                 })
@@ -201,7 +306,9 @@ fn model_selector(s: &State, p: &Package, m: &Model, layer: &mut Vec<El>) -> El 
         })
         .collect();
     let update_available = s.hub.update_available(&p.key);
-    let install_target = (m.recipe_installable() && !update_available && !s.hub.verifying_install(&p.key)).then_some(m);
+    let install_target =
+        (m.recipe_installable() && !update_available && !s.hub.verifying_install(&p.key))
+            .then_some(m);
     let select = selector(
         s,
         DetailMenu::Model,
@@ -215,22 +322,49 @@ fn model_selector(s: &State, p: &Package, m: &Model, layer: &mut Vec<El>) -> El 
     );
     row()
         .key("hub-model-section")
-        .w_full().items_center().gap(10.0)
-        .child(col().grow(1.0).min_w(0.0).gap(3.0)
-            .child(label(s.t(tr::hub_model()), 13.0, 600.0, TEXT))
-            .children((!m.language.is_empty()).then(|| label(language_name(&m.language), 11.0, 500.0, MUTED))))
+        .w_full()
+        .items_center()
+        .gap(10.0)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(3.0)
+                .child(label(s.t(tr::hub_model()), 13.0, 600.0, TEXT))
+                .children(
+                    (!m.language.is_empty())
+                        .then(|| label(language_name(&m.language), 11.0, 500.0, MUTED)),
+                ),
+        )
         .child(select)
         .children(install_target.map(|target| {
-            let key = p.key.clone(); let model = target.id.clone();
-            let scope = s.hub.detail_scope(); let epoch = s.navigation_epoch();
-            primary_enabled("hub-model-install", s.t(tr::hub_install()), !s.hub.locked() && p.supported, |visual| visual
-                .h(34.0)).on_press(move |s: &mut State| { if s.hub_admits_detail(epoch, &scope) { s.hub_install_selected_model(key.clone(), model.clone()); } }).build()
+            let key = p.key.clone();
+            let model = target.id.clone();
+            let scope = s.hub.detail_scope();
+            let epoch = s.navigation_epoch();
+            primary_enabled(
+                "hub-model-install",
+                s.t(tr::hub_install()),
+                !s.hub.locked() && p.supported,
+                |visual| visual.h(34.0),
+            )
+            .on_press(move |s: &mut State| {
+                if s.hub_admits_detail(epoch, &scope) {
+                    s.hub_install_selected_model(key.clone(), model.clone());
+                }
+            })
+            .build()
         }))
-        .children((!m.readiness.weights_ready && !m.automatic_download).then(|| {
-            let reason = if s.locale.as_str() == "ru" { "Релиз не содержит ссылок для загрузки" } else { "Release has no download sources" };
-            label(reason,11.0,500.0,MUTED).wrap().max_w(160.0)
-        }))
-
+        .children(
+            (!m.readiness.weights_ready && !m.automatic_download).then(|| {
+                let reason = if s.locale.as_str() == "ru" {
+                    "Релиз не содержит ссылок для загрузки"
+                } else {
+                    "Release has no download sources"
+                };
+                label(reason, 11.0, 500.0, MUTED).wrap().max_w(160.0)
+            }),
+        )
 }
 fn receipt(s: &State, r: &Receipt) -> El {
     let name = match r.service {
@@ -242,7 +376,9 @@ fn receipt(s: &State, r: &Receipt) -> El {
         _ => "Worker",
     };
     let current = r.clone();
-    let scope = s.hub.detail_scope(); let conversion_scope = scope.clone(); let epoch = s.navigation_epoch();
+    let scope = s.hub.detail_scope();
+    let conversion_scope = scope.clone();
+    let epoch = s.navigation_epoch();
     let reload = matches!(r.service, AiService::Embedding | AiService::Reranker);
     let action = if r.selected && !reload {
         row()
@@ -258,9 +394,13 @@ fn receipt(s: &State, r: &Receipt) -> El {
             } else {
                 tr::hub_select()
             }),
-            r.selectable && !s.hub.locked(), |visual| visual
-        .h(34.0))
-        .on_press(move |s: &mut State| { s.hub_select_at(epoch, &scope, current.clone()); }).build()
+            r.selectable && !s.hub.locked(),
+            |visual| visual.h(34.0),
+        )
+        .on_press(move |s: &mut State| {
+            s.hub_select_at(epoch, &scope, current.clone());
+        })
+        .build()
     };
     let mut result = col().w_full().gap(8.0);
     if !matches!(r.service, AiService::Tts | AiService::Asr) {
@@ -293,66 +433,161 @@ fn receipt(s: &State, r: &Receipt) -> El {
                 title,
                 enabled,
                 !s.hub.locked(),
-                move |s| s.hub_toggle_conversion_at(epoch, &conversion_scope, &conversion_receipt, enabled),
+                move |s| {
+                    s.hub_toggle_conversion_at(
+                        epoch,
+                        &conversion_scope,
+                        &conversion_receipt,
+                        enabled,
+                    )
+                },
             ),
         ));
     }
     result
 }
 fn execution(s: &State, p: &Package, layer: &mut Vec<El>) -> El {
-    let options = p.backends.iter().map(|b| {
-        let mut o = OptionRow::new(b.id.as_str(), b.title());
-        o.backend = Some(b.id);
-        o.enabled = b.available && b.missing.is_none();
-        o.install = b.available.then_some(b.missing).flatten();
-        if b.missing.is_some() { o.detail = s.t(tr::hub_not_installed()); }
-        else if !b.available { o.detail = s.t(tr::hub_not_ready()); }
-        o
-    }).collect();
+    let options = p
+        .backends
+        .iter()
+        .map(|b| {
+            let mut o = OptionRow::new(b.id.as_str(), b.title());
+            o.backend = Some(b.id);
+            o.enabled = b.available && b.missing.is_none();
+            o.install = b.available.then_some(b.missing).flatten();
+            if b.missing.is_some() {
+                o.detail = s.t(tr::hub_not_installed());
+            } else if !b.available {
+                o.detail = s.t(tr::hub_not_ready());
+            }
+            o
+        })
+        .collect();
     let select = if p.backends.len() == 1 {
         let b = &p.backends[0];
-        row().items_center().gap(8.0).h(34.0).child(backend_icon(s, b.id)).child(label(b.title(), 13.0, 550.0, TEXT))
+        row()
+            .items_center()
+            .gap(8.0)
+            .h(34.0)
+            .child(backend_icon(s, b.id))
+            .child(label(b.title(), 13.0, 550.0, TEXT))
     } else {
-        selector(s, DetailMenu::Backend, "hub-backend", s.t(tr::hub_backend()), s.hub.browser().backend_id().map(|b| b.as_str()), options, 290.0, layer, |s, id| {
-            let backend = s.hub.package().and_then(|p| p.backends.iter().find(|b| b.id.as_str() == id)).map(|b| b.id);
-            if let Some(backend) = backend { s.hub.choose_backend(backend); }
-        })
+        selector(
+            s,
+            DetailMenu::Backend,
+            "hub-backend",
+            s.t(tr::hub_backend()),
+            s.hub.browser().backend_id().map(|b| b.as_str()),
+            options,
+            290.0,
+            layer,
+            |s, id| {
+                let backend = s
+                    .hub
+                    .package()
+                    .and_then(|p| p.backends.iter().find(|b| b.id.as_str() == id))
+                    .map(|b| b.id);
+                if let Some(backend) = backend {
+                    s.hub.choose_backend(backend);
+                }
+            },
+        )
     };
-    let mut result = group("hub-execution", s.t(tr::hub_execution())).child(line(s.t(tr::hub_backend()), None, select));
+    let mut result = group("hub-execution", s.t(tr::hub_execution())).child(line(
+        s.t(tr::hub_backend()),
+        None,
+        select,
+    ));
     if let Some(b) = s.hub.backend() {
         if b.gpu {
             let gpu = if !b.available {
-                label(s.t(tr::hub_gpu_unavailable()), 12.0, 450.0, DANGER).wrap().key("hub-gpu-unavailable")
+                label(s.t(tr::hub_gpu_unavailable()), 12.0, 450.0, DANGER)
+                    .wrap()
+                    .key("hub-gpu-unavailable")
             } else if b.adapters.is_empty() {
                 label(s.t(tr::hub_gpu_unselectable()), 12.0, 450.0, MUTED).wrap()
             } else if b.adapters.len() == 1 {
-                label(&b.adapters[0].1, 13.0, 550.0, TEXT).wrap().key("hub-gpu-fixed")
+                label(&b.adapters[0].1, 13.0, 550.0, TEXT)
+                    .wrap()
+                    .key("hub-gpu-fixed")
             } else {
-                selector(s, DetailMenu::Gpu, "hub-gpu", s.t(tr::hub_gpu()), s.hub.browser().gpu_id(), b.adapters.iter().map(|(id, name)| OptionRow::new(id, name)).collect(), 290.0, layer, |s, id| s.hub.choose_gpu(id))
+                selector(
+                    s,
+                    DetailMenu::Gpu,
+                    "hub-gpu",
+                    s.t(tr::hub_gpu()),
+                    s.hub.browser().gpu_id(),
+                    b.adapters
+                        .iter()
+                        .map(|(id, name)| OptionRow::new(id, name))
+                        .collect(),
+                    290.0,
+                    layer,
+                    |s, id| s.hub.choose_gpu(id),
+                )
             };
             result = result.child(line(s.t(tr::hub_gpu()), None, gpu).key("hub-gpu-section"));
         }
         if let Some(dep) = b.missing {
             let backend = b.id;
-            let scope = s.hub.detail_scope(); let epoch = s.navigation_epoch();
-            result = result.child(line(s.t(tr::hub_runtime_missing()), None,
-                primary_enabled("hub-runtime-install", s.t(tr::hub_install()), !s.hub.locked() && b.available, |visual| visual.h(34.0))
-                    .on_press(move |s: &mut State| { if s.hub_admits_detail(epoch, &scope) { s.hub.request_backend_install(backend, dep); } }).build()));
+            let scope = s.hub.detail_scope();
+            let epoch = s.navigation_epoch();
+            result = result.child(line(
+                s.t(tr::hub_runtime_missing()),
+                None,
+                primary_enabled(
+                    "hub-runtime-install",
+                    s.t(tr::hub_install()),
+                    !s.hub.locked() && b.available,
+                    |visual| visual.h(34.0),
+                )
+                .on_press(move |s: &mut State| {
+                    if s.hub_admits_detail(epoch, &scope) {
+                        s.hub.request_backend_install(backend, dep);
+                    }
+                })
+                .build(),
+            ));
         } else if !b.available {
             result = result.child(body(s.t(tr::hub_not_ready())).wrap());
         }
-    } else { result = result.child(body(s.t(tr::hub_no_backend()))); }
+    } else {
+        result = result.child(body(s.t(tr::hub_no_backend())));
+    }
     result
 }
 fn apply_settings(s: &State) -> El {
     let scope = s.hub.detail_scope();
     let epoch = s.navigation_epoch();
     let enabled = s.hub.can_save() && !s.hub.locked();
-    row().key("hub-apply-row").w_full().items_center().justify_end().gap(10.0)
-        .children((s.hub.inference_edits().is_err()).then(|| label(s.t(tr::hub_invalid_number()), 12.0, 400.0, DANGER).grow(1.0)))
-        .children((s.hub.inference_edits().is_ok() && s.hub.conversion_edits().is_err()).then(|| label(s.t(tr::hub_not_ready()), 12.0, 400.0, DANGER).grow(1.0)))
-        .child(primary_enabled("hub-save-execution", s.t(tr::hub_apply()), enabled, |visual| visual.h(34.0))
-            .on_press(move |s: &mut State| { if s.hub_admits_detail(epoch, &scope) && s.hub.can_save() { s.hub.set_confirmation(Some(Confirm::Execution)); } }).build())
+    row()
+        .key("hub-apply-row")
+        .w_full()
+        .items_center()
+        .justify_end()
+        .gap(10.0)
+        .children(
+            (s.hub.inference_edits().is_err())
+                .then(|| label(s.t(tr::hub_invalid_number()), 12.0, 400.0, DANGER).grow(1.0)),
+        )
+        .children(
+            (s.hub.inference_edits().is_ok() && s.hub.conversion_edits().is_err())
+                .then(|| label(s.t(tr::hub_not_ready()), 12.0, 400.0, DANGER).grow(1.0)),
+        )
+        .child(
+            primary_enabled(
+                "hub-save-execution",
+                s.t(tr::hub_apply()),
+                enabled,
+                |visual| visual.h(34.0),
+            )
+            .on_press(move |s: &mut State| {
+                if s.hub_admits_detail(epoch, &scope) && s.hub.can_save() {
+                    s.hub.set_confirmation(Some(Confirm::Execution));
+                }
+            })
+            .build(),
+        )
 }
 fn inference(s: &State, p: &Package, m: &Model, layer: &mut Vec<El>) -> Option<El> {
     if s.hub.browser().parameters().is_empty() && p.key.package_id != "silero-tts" {
@@ -369,9 +604,18 @@ fn inference(s: &State, p: &Package, m: &Model, layer: &mut Vec<El>) -> Option<E
         let (min, max, _) = k.range();
         let scope = s.hub.detail_scope();
         let epoch = s.navigation_epoch();
-        result = result.child(line(title.clone(), Some(format!("{min} – {max}")),
-            field(edit, title).key(format!("hub-param-{key}")).h(34.0).w(116.0).disabled(s.hub.locked())
-                .on_edit_opt(rune::edit_access_opt(move |s: &mut State| s.hub_parameter_edit(epoch, &scope, k)))));
+        result = result.child(line(
+            title.clone(),
+            Some(format!("{min} – {max}")),
+            field(edit, title)
+                .key(format!("hub-param-{key}"))
+                .h(34.0)
+                .w(116.0)
+                .disabled(s.hub.locked())
+                .on_edit_opt(rune::edit_access_opt(move |s: &mut State| {
+                    s.hub_parameter_edit(epoch, &scope, k)
+                })),
+        ));
     }
     if p.key.package_id == "silero-tts" {
         let character = selector(
@@ -412,8 +656,18 @@ fn inference(s: &State, p: &Package, m: &Model, layer: &mut Vec<El>) -> Option<E
         result = result
             .child(line(s.t(tr::hub_character()), None, character))
             .child(line(s.t(tr::hub_speaker()), None, speaker))
-            .child(line(s.t(tr::hub_pitch()), None, field(s.hub.browser().voice_pitch(), "0".into()).key("hub-pitch").h(34.0).w(116.0).disabled(s.hub.locked()).on_edit_opt(rune::edit_access_opt(move |s: &mut State| s.hub_pitch_edit(pitch_epoch, &pitch_scope)))));
-
+            .child(line(
+                s.t(tr::hub_pitch()),
+                None,
+                field(s.hub.browser().voice_pitch(), "0".into())
+                    .key("hub-pitch")
+                    .h(34.0)
+                    .w(116.0)
+                    .disabled(s.hub.locked())
+                    .on_edit_opt(rune::edit_access_opt(move |s: &mut State| {
+                        s.hub_pitch_edit(pitch_epoch, &pitch_scope)
+                    })),
+            ));
     }
     Some(result)
 }
@@ -428,17 +682,31 @@ fn weights(s: &State, p: &Package, m: &Model) -> El {
         return result
             .child(body(format!("{} · {}", s.t(tr::hub_package()), mb(p.bytes))).wrap())
             .child(
-                primary("hub-install-package", s.t(tr::hub_install_package()), std::convert::identity)
-                    .disabled(s.hub.locked() || !p.supported)
-                    .on_press(move |s: &mut State| {
-                        s.hub_open_recipe_at(epoch, &scope, key.clone());
-                    }).build(),
+                primary(
+                    "hub-install-package",
+                    s.t(tr::hub_install_package()),
+                    std::convert::identity,
+                )
+                .disabled(s.hub.locked() || !p.supported)
+                .on_press(move |s: &mut State| {
+                    s.hub_open_recipe_at(epoch, &scope, key.clone());
+                })
+                .build(),
             );
     }
     if !m.artifacts.is_empty() {
         result = result.child(
-            button("hub-show-files", s.t(tr::hub_weights_local()), std::convert::identity)
-                .on_press(move |s: &mut State| { if s.hub_detail_current(epoch, &scope) { s.hub.toggle_show_files(); } }).build(),
+            button(
+                "hub-show-files",
+                s.t(tr::hub_weights_local()),
+                std::convert::identity,
+            )
+            .on_press(move |s: &mut State| {
+                if s.hub_detail_current(epoch, &scope) {
+                    s.hub.toggle_show_files();
+                }
+            })
+            .build(),
         );
     }
     for (arg, required) in m
@@ -453,7 +721,10 @@ fn weights(s: &State, p: &Package, m: &Model) -> El {
         let arg_remove = arg.clone();
         let previous = s.hub.browser().paths().get(arg).cloned();
         let choose_previous = previous.clone();
-        let filename = previous.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+        let filename = previous
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
         let mut line = row()
             .items_center()
             .gap(8.0)
@@ -478,15 +749,35 @@ fn weights(s: &State, p: &Package, m: &Model) -> El {
                     .child(label(&filename, 11.0, 400.0, MUTED).truncate()),
             )
             .child(
-                button(&format!("hub-file-{arg}"), s.t(tr::hub_choose_file()), std::convert::identity)
-                    .disabled(s.hub.locked())
-                    .on_press(move |s: &mut State, tx: &mut rune::Tx| s.choose_hub_artifact(epoch, choose_scope.clone(), argument.clone(), choose_previous.clone(), tx)).build(),
+                button(
+                    &format!("hub-file-{arg}"),
+                    s.t(tr::hub_choose_file()),
+                    std::convert::identity,
+                )
+                .disabled(s.hub.locked())
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                    s.choose_hub_artifact(
+                        epoch,
+                        choose_scope.clone(),
+                        argument.clone(),
+                        choose_previous.clone(),
+                        tx,
+                    )
+                })
+                .build(),
             );
         if !filename.is_empty() {
             line = line.child(
-                button(&format!("hub-remove-{arg}"), s.t(tr::hub_remove_file()), std::convert::identity)
-                    .disabled(s.hub.locked())
-                    .on_press(move |s: &mut State, tx: &mut rune::Tx| s.remove_hub_artifact(epoch, &scope, &arg_remove, previous.as_ref(), tx)).build(),
+                button(
+                    &format!("hub-remove-{arg}"),
+                    s.t(tr::hub_remove_file()),
+                    std::convert::identity,
+                )
+                .disabled(s.hub.locked())
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                    s.remove_hub_artifact(epoch, &scope, &arg_remove, previous.as_ref(), tx)
+                })
+                .build(),
             );
         }
         result = result.child(line);
@@ -527,17 +818,29 @@ fn weights(s: &State, p: &Package, m: &Model) -> El {
                     s.t(tr::hub_weights_plan()),
                     None,
                     false,
-                    !s.hub.locked() && can_review, |visual| visual
-                .h(34.0))
-                .on_press(move |s: &mut State| { if s.hub_admits_detail(epoch, &review_scope) { s.hub_review_weights(); } }).build(),
+                    !s.hub.locked() && can_review,
+                    |visual| visual.h(34.0),
+                )
+                .on_press(move |s: &mut State| {
+                    if s.hub_admits_detail(epoch, &review_scope) {
+                        s.hub_review_weights();
+                    }
+                })
+                .build(),
             )
             .child(
                 primary_enabled(
                     "hub-install-weights",
                     s.t(tr::hub_weights_install()),
-                    !s.hub.locked() && s.hub.reviewed(), |visual| visual
-                .h(34.0))
-                .on_press(move |s: &mut State| { if s.hub_admits_detail(epoch, &install_scope) { s.hub_install_weights(); } }).build(),
+                    !s.hub.locked() && s.hub.reviewed(),
+                    |visual| visual.h(34.0),
+                )
+                .on_press(move |s: &mut State| {
+                    if s.hub_admits_detail(epoch, &install_scope) {
+                        s.hub_install_weights();
+                    }
+                })
+                .build(),
             ),
     )
 }
@@ -549,24 +852,66 @@ fn detail_tabs(s: &State) -> El {
     Tabs::new("hub-detail-navigation")
         .label(s.t(tr::hub_resources_tab()))
         .activation(TabActivation::Manual)
-        .selected(usize::from(s.hub.browser().detail_tab()==DetailTab::Resources))
-        .tablist(row().key("hub-detail-tabs").w_full().max_w(820.0).gap(4.0).items_center())
-        .tabs([
-            (DetailTab::Parameters,"hub-detail-parameters",s.t(tr::hub_open())),
-            (DetailTab::Resources,"hub-detail-resources",s.t(tr::hub_resources_tab())),
-        ].into_iter().map(|(value,key,title)| {
-            let active = s.hub.browser().detail_tab() == value;
-            let trigger = row().key(key).h(32.0).px(12.0).radius(7.0).center().focus_ring(2.0,1.0,c(ACCENT))
-                .fill(c(if active { CONTROL } else { TRANSPARENT })).hover_fill(c(SETTINGS_BUTTON_HOVER))
-                .child(label(title.clone(), 13.0, if active { 650.0 } else { 500.0 }, if active { TEXT } else { MUTED }));
-            let item = TabItem::new(key,title).trigger(trigger);
-            if active { item.controls("hub-detail-scroll") } else { item }
-        }))
-        .on_select(move |s:&mut State,_,key| {
+        .selected(usize::from(
+            s.hub.browser().detail_tab() == DetailTab::Resources,
+        ))
+        .tablist(
+            row()
+                .key("hub-detail-tabs")
+                .w_full()
+                .max_w(820.0)
+                .gap(4.0)
+                .items_center(),
+        )
+        .tabs(
+            [
+                (
+                    DetailTab::Parameters,
+                    "hub-detail-parameters",
+                    s.t(tr::hub_open()),
+                ),
+                (
+                    DetailTab::Resources,
+                    "hub-detail-resources",
+                    s.t(tr::hub_resources_tab()),
+                ),
+            ]
+            .into_iter()
+            .map(|(value, key, title)| {
+                let active = s.hub.browser().detail_tab() == value;
+                let trigger = row()
+                    .key(key)
+                    .h(32.0)
+                    .px(12.0)
+                    .radius(7.0)
+                    .center()
+                    .focus_ring(2.0, 1.0, c(ACCENT))
+                    .fill(c(if active { CONTROL } else { TRANSPARENT }))
+                    .hover_fill(c(SETTINGS_BUTTON_HOVER))
+                    .child(label(
+                        title.clone(),
+                        13.0,
+                        if active { 650.0 } else { 500.0 },
+                        if active { TEXT } else { MUTED },
+                    ));
+                let item = TabItem::new(key, title).trigger(trigger);
+                if active {
+                    item.controls("hub-detail-scroll")
+                } else {
+                    item
+                }
+            }),
+        )
+        .on_select(move |s: &mut State, _, key| {
             if s.hub_detail_current(epoch, &scope) && s.hub.browser().confirmation().is_none() {
-                s.hub.set_detail_tab(if key=="hub-detail-resources" { DetailTab::Resources } else { DetailTab::Parameters });
+                s.hub.set_detail_tab(if key == "hub-detail-resources" {
+                    DetailTab::Resources
+                } else {
+                    DetailTab::Parameters
+                });
             }
-        }).build_tablist()
+        })
+        .build_tablist()
 }
 pub(super) fn view(s: &State, layer: &mut Vec<El>) -> El {
     let epoch = s.navigation_epoch();
@@ -582,7 +927,10 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>) -> El {
         .package()
         .map(|p| format!("v{}", p.version))
         .unwrap_or_default();
-    let has_tabs = s.hub.model().is_some_and(|m| m.artifacts.iter().any(|(_, required)| *required));
+    let has_tabs = s
+        .hub
+        .model()
+        .is_some_and(|m| m.artifacts.iter().any(|(_, required)| *required));
     let mut content = col().key("hub-detail-content").w_full().gap(14.0);
     if let Some(p) = s.hub.package() {
         if !p.supported {
@@ -594,10 +942,21 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>) -> El {
                 .child(model_selector(s, p, m, layer))
                 .child(divider());
             if s.hub.browser().detail_tab() == DetailTab::Parameters {
-                let controls = m.receipts.iter().filter(|r| !matches!(r.service, AiService::Tts | AiService::Asr) || r.rvc_required || r.rvc_available || r.rvc_enabled).collect::<Vec<_>>();
+                let controls = m
+                    .receipts
+                    .iter()
+                    .filter(|r| {
+                        !matches!(r.service, AiService::Tts | AiService::Asr)
+                            || r.rvc_required
+                            || r.rvc_available
+                            || r.rvc_enabled
+                    })
+                    .collect::<Vec<_>>();
                 if !controls.is_empty() {
                     let mut section = group("hub-active-model", s.t(tr::hub_service_selection()));
-                    for r in controls { section = section.child(receipt(s, r)); }
+                    for r in controls {
+                        section = section.child(receipt(s, r));
+                    }
                     content = content.child(section).child(divider());
                 }
                 if p.key.package_id == "silero-tts" && !p.rvc_available {
@@ -607,12 +966,14 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>) -> El {
                         .child(line(
                             s.t(tr::hub_rvc_conversion()),
                             Some(s.t(tr::hub_rvc_missing())),
-                            button("hub-repair-rvc", s.t(tr::hub_rvc_repair()), |visual| visual
-                                .h(34.0))
-                                .disabled(s.hub.locked())
-                                .on_press(move |s: &mut State| {
-                                    s.hub_open_recipe_at(epoch, &scope, key.clone());
-                                }).build(),
+                            button("hub-repair-rvc", s.t(tr::hub_rvc_repair()), |visual| {
+                                visual.h(34.0)
+                            })
+                            .disabled(s.hub.locked())
+                            .on_press(move |s: &mut State| {
+                                s.hub_open_recipe_at(epoch, &scope, key.clone());
+                            })
+                            .build(),
                         ))
                         .child(divider());
                 }
@@ -626,7 +987,11 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>) -> El {
                 for message in &m.readiness.diagnostics {
                     content = content.child(label(message, 12.0, 450.0, MUTED).wrap());
                 }
-                if let Some(b) = s.hub.backend() { for error in &b.errors { content = content.child(label(error, 12.0, 400.0, DANGER).wrap()); } }
+                if let Some(b) = s.hub.backend() {
+                    for error in &b.errors {
+                        content = content.child(label(error, 12.0, 400.0, DANGER).wrap());
+                    }
+                }
             }
         } else {
             content = content.child(body(s.t(tr::hub_no_models())));
@@ -635,11 +1000,16 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>) -> El {
         let key = key.clone();
         let scope = s.hub.detail_scope();
         content = content.child(body(s.t(tr::hub_issue())).wrap()).child(
-            primary("hub-install-pending", s.t(tr::hub_install_package()), std::convert::identity)
-                .disabled(s.hub.locked())
-                .on_press(move |s: &mut State| {
-                    s.hub_open_recipe_at(epoch, &scope, key.clone());
-                }).build(),
+            primary(
+                "hub-install-pending",
+                s.t(tr::hub_install_package()),
+                std::convert::identity,
+            )
+            .disabled(s.hub.locked())
+            .on_press(move |s: &mut State| {
+                s.hub_open_recipe_at(epoch, &scope, key.clone());
+            })
+            .build(),
         );
     }
     col()
@@ -661,13 +1031,16 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>) -> El {
                         String::new(),
                         Some('\u{f060}'),
                         false,
-                        !s.hub.locked(), |visual| visual
-                    .label(s.t(tr::hub_back()))
-                    .w(34.0)
-                    .h(34.0))
+                        !s.hub.locked(),
+                        |visual| visual.label(s.t(tr::hub_back())).w(34.0).h(34.0),
+                    )
                     .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                        if s.hub_admits_detail(epoch, &back_scope) { s.hub_close(); tx.instant(); }
-                    }).build(),
+                        if s.hub_admits_detail(epoch, &back_scope) {
+                            s.hub_close();
+                            tx.instant();
+                        }
+                    })
+                    .build(),
                 )
                 .child(
                     col()
@@ -685,24 +1058,62 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>) -> El {
         )
         .children(s.hub.browser().selected().map(|key| {
             let refresh_scope = s.hub.detail_scope();
-            let mut actions = row().key("hub-detail-actions").w_full().max_w(820.0).gap(8.0).justify_end()
-                .child(button("hub-detail-check-updates", s.t(tr::hub_check_updates()), std::convert::identity).disabled(s.hub.locked())
-                    .on_press(move |s: &mut State| s.hub_check_updates_at(epoch, &refresh_scope)).build());
+            let mut actions = row()
+                .key("hub-detail-actions")
+                .w_full()
+                .max_w(820.0)
+                .gap(8.0)
+                .justify_end()
+                .child(
+                    button(
+                        "hub-detail-check-updates",
+                        s.t(tr::hub_check_updates()),
+                        std::convert::identity,
+                    )
+                    .disabled(s.hub.locked())
+                    .on_press(move |s: &mut State| s.hub_check_updates_at(epoch, &refresh_scope))
+                    .build(),
+                );
             if s.hub.verifying_install(key) {
                 actions = actions.child(super::verification_button(s, "hub-detail-update"));
             } else if s.hub.update_available(key) {
-                if let Some(recipe) = s.hub.recipe_for(key).filter(|r| r.stage != super::RecipeStage::Complete) {
+                if let Some(recipe) = s
+                    .hub
+                    .recipe_for(key)
+                    .filter(|r| r.stage != super::RecipeStage::Complete)
+                {
                     let target = recipe.key.clone();
                     let scope = s.hub.detail_scope();
                     let binding = s.hub_review_binding();
-                    actions = actions.child(button("hub-detail-update", super::recipe_caption(s, recipe.stage), std::convert::identity)
-                        .on_press(move |s: &mut State| s.hub_show_recipe_status_at(&scope, binding, &target)).build());
+                    actions = actions.child(
+                        button(
+                            "hub-detail-update",
+                            super::recipe_caption(s, recipe.stage),
+                            std::convert::identity,
+                        )
+                        .on_press(move |s: &mut State| {
+                            s.hub_show_recipe_status_at(&scope, binding, &target)
+                        })
+                        .build(),
+                    );
                 } else {
                     let key = key.clone();
                     let model = s.hub.model().map(|model| model.id.clone());
                     let scope = s.hub.detail_scope();
-                    actions = actions.child(primary("hub-detail-update", s.t(tr::hub_recipe_update()), std::convert::identity).disabled(s.hub.locked())
-                        .on_press(move |s: &mut State| { if s.hub_admits_detail(epoch, &scope) { s.hub_update_worker(key.clone(), model.clone()); } }).build());
+                    actions = actions.child(
+                        primary(
+                            "hub-detail-update",
+                            s.t(tr::hub_recipe_update()),
+                            std::convert::identity,
+                        )
+                        .disabled(s.hub.locked())
+                        .on_press(move |s: &mut State| {
+                            if s.hub_admits_detail(epoch, &scope) {
+                                s.hub_update_worker(key.clone(), model.clone());
+                            }
+                        })
+                        .build(),
+                    );
                 }
             }
             if s.hub.package().is_some_and(|package| package.verified) {
@@ -712,46 +1123,95 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>) -> El {
                     let key = key.clone();
                     let scope = s.hub.detail_scope();
                     let epoch = s.navigation_epoch();
-                    actions = actions.child(button("hub-remove-resources", s.t(tr::hub_remove_resources()), std::convert::identity)
-                        .disabled(s.hub.locked()).on_press(move |s: &mut State| {
-                            if s.hub_admits_detail(epoch, &scope) { s.hub.set_confirmation(Some(super::Confirm::Remove { key: key.clone(), model: Some(model.clone()) })); }
-                        }).build());
+                    actions = actions.child(
+                        button(
+                            "hub-remove-resources",
+                            s.t(tr::hub_remove_resources()),
+                            std::convert::identity,
+                        )
+                        .disabled(s.hub.locked())
+                        .on_press(move |s: &mut State| {
+                            if s.hub_admits_detail(epoch, &scope) {
+                                s.hub.set_confirmation(Some(super::Confirm::Remove {
+                                    key: key.clone(),
+                                    model: Some(model.clone()),
+                                }));
+                            }
+                        })
+                        .build(),
+                    );
                 }
                 let scope = s.hub.detail_scope();
                 let epoch = s.navigation_epoch();
-                actions = actions.child(button("hub-remove-worker", s.t(tr::hub_remove_worker()), std::convert::identity)
-                    .disabled(s.hub.locked()).on_press(move |s: &mut State| {
-                        if s.hub_admits_detail(epoch, &scope) { s.hub.set_confirmation(Some(super::Confirm::Remove { key: key.clone(), model: None })); }
-                    }).build());
+                actions = actions.child(
+                    button(
+                        "hub-remove-worker",
+                        s.t(tr::hub_remove_worker()),
+                        std::convert::identity,
+                    )
+                    .disabled(s.hub.locked())
+                    .on_press(move |s: &mut State| {
+                        if s.hub_admits_detail(epoch, &scope) {
+                            s.hub.set_confirmation(Some(super::Confirm::Remove {
+                                key: key.clone(),
+                                model: None,
+                            }));
+                        }
+                    })
+                    .build(),
+                );
             }
             for binding in s.hub_stop_bindings() {
                 let model = &binding.target.model;
-                actions = actions.child(button(&format!("hub-stop-{}", model.package_id), s.t(tr::hub_stop_worker()), std::convert::identity)
-                    .disabled(s.hub.locked()).on_press(move |s: &mut State| s.hub_stop_worker_at(&binding)).build());
+                actions = actions.child(
+                    button(
+                        &format!("hub-stop-{}", model.package_id),
+                        s.t(tr::hub_stop_worker()),
+                        std::convert::identity,
+                    )
+                    .disabled(s.hub.locked())
+                    .on_press(move |s: &mut State| s.hub_stop_worker_at(&binding))
+                    .build(),
+                );
             }
             actions
         }))
-        .children(s.hub.model().filter(|m| m.artifacts.iter().any(|(_, required)| *required)).map(|_|detail_tabs(s)))
+        .children(
+            s.hub
+                .model()
+                .filter(|m| m.artifacts.iter().any(|(_, required)| *required))
+                .map(|_| detail_tabs(s)),
+        )
         .child(
             {
                 let scroll = col().key("hub-detail-scroll");
-                if has_tabs { scroll.role("tabpanel").labelled_by(if s.hub.browser().detail_tab()==DetailTab::Resources { "hub-detail-resources" } else { "hub-detail-parameters" }) } else { scroll }
+                if has_tabs {
+                    scroll.role("tabpanel").labelled_by(
+                        if s.hub.browser().detail_tab() == DetailTab::Resources {
+                            "hub-detail-resources"
+                        } else {
+                            "hub-detail-parameters"
+                        },
+                    )
+                } else {
+                    scroll
+                }
             }
-                .grow(1.0)
-                .min_h(0.0)
-                .w_full()
-                .scroll(ScrollSpec::default())
-                .items_center()
-                .child(
-                    col()
-                        .w_full()
-                        .max_w(820.0)
-                        .min_w(0.0)
-                        .padding(18.0)
-                        .radius(12.0)
-                        .fill(c(super::super::super::theme::SETTINGS_PANEL))
-                        .border(1.0, c(super::super::super::theme::SETTINGS_BORDER))
-                        .child(content),
-                ),
+            .grow(1.0)
+            .min_h(0.0)
+            .w_full()
+            .scroll(ScrollSpec::default())
+            .items_center()
+            .child(
+                col()
+                    .w_full()
+                    .max_w(820.0)
+                    .min_w(0.0)
+                    .padding(18.0)
+                    .radius(12.0)
+                    .fill(c(super::super::super::theme::SETTINGS_PANEL))
+                    .border(1.0, c(super::super::super::theme::SETTINGS_BORDER))
+                    .child(content),
+            ),
         )
 }

@@ -1,5 +1,5 @@
+use crate::request::{ProcessingStage, RequestOutcome, RequestSnapshot, RequestState};
 use serde_json::{Value, json};
-use crate::request::{ProcessingStage, RequestSnapshot, RequestState, RequestOutcome};
 
 pub(crate) fn status_with_audio(snapshot: &RequestSnapshot, include_audio: bool) -> Value {
     let mut message = json!({"type":"request_status","request_id":snapshot.metadata.id.0,"character":snapshot.metadata.character_id.to_string(),"revision":snapshot.revision,"can_cancel":snapshot.can_cancel()});

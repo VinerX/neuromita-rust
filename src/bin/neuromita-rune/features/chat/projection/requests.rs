@@ -1,13 +1,27 @@
 //! Disposable request selection and visual projection of the accepted Presenter snapshot.
 use super::HistoryRows;
-use neuromita::{character::CharacterId, presentation::{ConversationSnapshot, GroupPhase, RequestView}, request::{ProcessingStage, RequestId, RequestOutcome, RequestSource, RequestState, TurnIntent}};
+use neuromita::{
+    character::CharacterId,
+    presentation::{ConversationSnapshot, GroupPhase, RequestView},
+    request::{
+        ProcessingStage, RequestId, RequestOutcome, RequestSource, RequestState, TurnIntent,
+    },
+};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::desktop) enum RequestPhase {
-    Waiting, Thinking, Typing, TextReady, Voice, Accepting,
+    Waiting,
+    Thinking,
+    Typing,
+    TextReady,
+    Voice,
+    Accepting,
     Retrieving(neuromita::knowledge::history_selection::RetrievalStage),
-    VoiceFailed, TextFailed, InternalError, Stopped,
+    VoiceFailed,
+    TextFailed,
+    InternalError,
+    Stopped,
 }
 
 /// The exact view dependency of the request card. Arc strings are shared with
@@ -35,9 +49,17 @@ impl RequestProjection {
     pub fn from_snapshot(snapshot: &ConversationSnapshot, history: &HistoryRows) -> Self {
         let latest = latest_index(snapshot, history);
         let view = latest.map(|i| &snapshot.requests.requests[i]);
-        let visual = view.filter(|r| request_visible(snapshot, r)).map(|r| RequestVisual::new(snapshot, history, r));
-        let active = view.filter(|r| !r.snapshot.is_resolved()).map(|r| (r.metadata.id, r.snapshot.can_cancel()));
-        Self { latest, visual, active }
+        let visual = view
+            .filter(|r| request_visible(snapshot, r))
+            .map(|r| RequestVisual::new(snapshot, history, r));
+        let active = view
+            .filter(|r| !r.snapshot.is_resolved())
+            .map(|r| (r.metadata.id, r.snapshot.can_cancel()));
+        Self {
+            latest,
+            visual,
+            active,
+        }
     }
 
     pub fn latest<'a>(&self, snapshot: &'a ConversationSnapshot) -> Option<&'a RequestView> {
@@ -54,10 +76,20 @@ impl RequestProjection {
     }
 
     pub fn text_only_change(&self, other: &Self) -> bool {
-        let (Some(a), Some(b)) = (&self.visual, &other.visual) else { return false; };
-        self.active == other.active && a.id == b.id && a.character == b.character
-            && a.phase == b.phase && a.busy == b.busy && a.retry == b.retry && a.tool == b.tool && a.error == b.error
-            && a.partial.is_some() && b.partial.is_some() && a.partial != b.partial
+        let (Some(a), Some(b)) = (&self.visual, &other.visual) else {
+            return false;
+        };
+        self.active == other.active
+            && a.id == b.id
+            && a.character == b.character
+            && a.phase == b.phase
+            && a.busy == b.busy
+            && a.retry == b.retry
+            && a.tool == b.tool
+            && a.error == b.error
+            && a.partial.is_some()
+            && b.partial.is_some()
+            && a.partial != b.partial
     }
 
     pub fn same_view(&self, other: &Self) -> bool {
@@ -68,7 +100,11 @@ impl RequestProjection {
 fn latest_index(snapshot: &ConversationSnapshot, history: &HistoryRows) -> Option<usize> {
     if let Some(group) = &snapshot.group {
         let id = group.turn.as_ref()?.request?;
-        return snapshot.requests.requests.iter().position(|r| r.metadata.id == id);
+        return snapshot
+            .requests
+            .requests
+            .iter()
+            .position(|r| r.metadata.id == id);
     }
     snapshot.requests.requests.iter().rposition(|r| r.metadata.character_id == snapshot.character
         && !matches!(r.metadata.intent, TurnIntent::Reply(event) if history.message(snapshot, event)
@@ -76,17 +112,30 @@ fn latest_index(snapshot: &ConversationSnapshot, history: &HistoryRows) -> Optio
 }
 
 fn request_visible(snapshot: &ConversationSnapshot, r: &RequestView) -> bool {
-    if r.snapshot.durable_resolution.is_some() { return false; }
-    if matches!(r.snapshot.state, RequestState::Finished(RequestOutcome::Success(_))) { return false; }
-    if !r.snapshot.is_resolved() { return true; }
+    if r.snapshot.durable_resolution.is_some() {
+        return false;
+    }
+    if matches!(
+        r.snapshot.state,
+        RequestState::Finished(RequestOutcome::Success(_))
+    ) {
+        return false;
+    }
+    if !r.snapshot.is_resolved() {
+        return true;
+    }
     if let Some(group) = &snapshot.group {
-        return group.turn.as_ref().is_some_and(|turn| matches!(turn.phase, GroupPhase::Failed(_) | GroupPhase::Cancelled));
+        return group.turn.as_ref().is_some_and(|turn| {
+            matches!(turn.phase, GroupPhase::Failed(_) | GroupPhase::Cancelled)
+        });
     }
     // A terminal presentation belongs to the last turn, not to the entire history.
     snapshot.messages.last().is_some_and(|last| {
         matches!(r.metadata.intent, TurnIntent::Reply(event) if last.event_id == event)
-            || (matches!(r.snapshot.state, RequestState::Finished(RequestOutcome::VoiceGenerationFailed { .. }))
-                && last.request_id == Some(r.metadata.id))
+            || (matches!(
+                r.snapshot.state,
+                RequestState::Finished(RequestOutcome::VoiceGenerationFailed { .. })
+            ) && last.request_id == Some(r.metadata.id))
     })
 }
 
@@ -96,35 +145,75 @@ impl RequestVisual {
         let id = request.metadata.id;
         let accepted = history.accepted(id);
         let busy = !r.is_resolved();
-        let partial = if accepted { None } else {
+        let partial = if accepted {
+            None
+        } else {
             match &r.state {
                 RequestState::Processing(stage) => match stage {
                     ProcessingStage::GeneratingText => r.streamed_text.as_ref(),
-                    ProcessingStage::TextReady { text } | ProcessingStage::GeneratingVoice { text }
-                        | ProcessingStage::Accepting { text } => Some(text),
-                }.filter(|text| !text.is_empty()).cloned(),
+                    ProcessingStage::TextReady { text }
+                    | ProcessingStage::GeneratingVoice { text }
+                    | ProcessingStage::Accepting { text } => Some(text),
+                }
+                .filter(|text| !text.is_empty())
+                .cloned(),
                 _ => None,
             }
         };
         let (phase, error) = match &r.state {
             RequestState::Pending => (RequestPhase::Waiting, None),
-            RequestState::Processing(stage) => (match stage {
-                ProcessingStage::GeneratingText if partial.is_some() => RequestPhase::Typing,
-                ProcessingStage::GeneratingText => r.retrieval_stage.map(RequestPhase::Retrieving).unwrap_or(RequestPhase::Thinking),
-                ProcessingStage::TextReady { .. } => RequestPhase::TextReady,
-                ProcessingStage::GeneratingVoice { .. } => RequestPhase::Voice,
-                ProcessingStage::Accepting { .. } => RequestPhase::Accepting,
-            }, None),
-            RequestState::Finished(RequestOutcome::VoiceGenerationFailed { error, .. }) => (RequestPhase::VoiceFailed, Some(error.to_string())),
-            RequestState::Finished(RequestOutcome::TextGenerationFailed(error)) => (RequestPhase::TextFailed, Some(error.to_string())),
-            RequestState::Finished(RequestOutcome::InternalError(error)) => (RequestPhase::InternalError, Some(error.to_string())),
-            RequestState::Finished(RequestOutcome::Success(_)) => unreachable!("accepted success is never visible"),
+            RequestState::Processing(stage) => (
+                match stage {
+                    ProcessingStage::GeneratingText if partial.is_some() => RequestPhase::Typing,
+                    ProcessingStage::GeneratingText => r
+                        .retrieval_stage
+                        .map(RequestPhase::Retrieving)
+                        .unwrap_or(RequestPhase::Thinking),
+                    ProcessingStage::TextReady { .. } => RequestPhase::TextReady,
+                    ProcessingStage::GeneratingVoice { .. } => RequestPhase::Voice,
+                    ProcessingStage::Accepting { .. } => RequestPhase::Accepting,
+                },
+                None,
+            ),
+            RequestState::Finished(RequestOutcome::VoiceGenerationFailed { error, .. }) => {
+                (RequestPhase::VoiceFailed, Some(error.to_string()))
+            }
+            RequestState::Finished(RequestOutcome::TextGenerationFailed(error)) => {
+                (RequestPhase::TextFailed, Some(error.to_string()))
+            }
+            RequestState::Finished(RequestOutcome::InternalError(error)) => {
+                (RequestPhase::InternalError, Some(error.to_string()))
+            }
+            RequestState::Finished(RequestOutcome::Success(_)) => {
+                unreachable!("accepted success is never visible")
+            }
             RequestState::Cancelled => (RequestPhase::Stopped, None),
         };
-        let retry = snapshot.group.is_none() && !accepted && request.metadata.source == RequestSource::Presenter
+        let retry = snapshot.group.is_none()
+            && !accepted
+            && request.metadata.source == RequestSource::Presenter
             && matches!(request.metadata.intent, TurnIntent::Reply(event) if snapshot.messages.last().is_some_and(|m| m.event_id == event))
-            && matches!(r.state, RequestState::Cancelled | RequestState::Finished(RequestOutcome::TextGenerationFailed(_) | RequestOutcome::InternalError(_)));
-        let tool = r.tool_activity.as_ref().filter(|_| busy).map(|tool| (tool.name.clone(), tool.executing));
-        Self { id, character: request.metadata.character_id, phase, busy, retry, tool, partial, error }
+            && matches!(
+                r.state,
+                RequestState::Cancelled
+                    | RequestState::Finished(
+                        RequestOutcome::TextGenerationFailed(_) | RequestOutcome::InternalError(_)
+                    )
+            );
+        let tool = r
+            .tool_activity
+            .as_ref()
+            .filter(|_| busy)
+            .map(|tool| (tool.name.clone(), tool.executing));
+        Self {
+            id,
+            character: request.metadata.character_id,
+            phase,
+            busy,
+            retry,
+            tool,
+            partial,
+            error,
+        }
     }
 }

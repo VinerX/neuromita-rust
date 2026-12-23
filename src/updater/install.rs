@@ -8,7 +8,10 @@ use tokio_util::sync::CancellationToken;
 use super::{
     CheckedRelease, GithubUpdateCatalog, UpdateAsset, UpdateError, UpdateStager,
     activation::{ActivationError, SingleFileActivator},
-    check::{NativeDownloadResult, NativeUpdateResult, assess_native_release, latest_native_release, native_asset_name},
+    check::{
+        NativeDownloadResult, NativeUpdateResult, assess_native_release, latest_native_release,
+        native_asset_name,
+    },
     handoff::{self, HandoffError},
 };
 use crate::portable::PortableDataRoot;
@@ -111,7 +114,10 @@ pub struct PreparedNativeUpdate {
 
 impl PreparedNativeUpdate {
     pub(super) fn discard(mut self) -> Result<(), NativeInstallError> {
-        self.activator.take().expect("owned prepared transaction").discard_prepared()?;
+        self.activator
+            .take()
+            .expect("owned prepared transaction")
+            .discard_prepared()?;
         Ok(())
     }
 
@@ -136,18 +142,32 @@ fn reviewed_asset<'a>(
     review: &NativeDownloadResult,
     release: &'a CheckedRelease,
 ) -> Result<&'a UpdateAsset, NativeInstallError> {
-    let NativeDownloadResult::Verified { tag, asset_name, sha256, size, .. } = review else {
+    let NativeDownloadResult::Verified {
+        tag,
+        asset_name,
+        sha256,
+        size,
+        ..
+    } = review
+    else {
         return Err(NativeInstallError::ReviewChanged);
     };
-    if release.tag != *tag || asset_name != expected || !matches!(
-        assess_native_release(installed, expected, release),
-        NativeUpdateResult::Available { .. }
-    ) {
+    if release.tag != *tag
+        || asset_name != expected
+        || !matches!(
+            assess_native_release(installed, expected, release),
+            NativeUpdateResult::Available { .. }
+        )
+    {
         return Err(NativeInstallError::ReviewChanged);
     }
-    release.assets.iter().find(|asset| {
-        asset.name() == expected && asset.size() == *size && asset.sha256() == *sha256
-    }).ok_or(NativeInstallError::ReviewChanged)
+    release
+        .assets
+        .iter()
+        .find(|asset| {
+            asset.name() == expected && asset.size() == *size && asset.sha256() == *sha256
+        })
+        .ok_or(NativeInstallError::ReviewChanged)
 }
 
 /// Revalidate the exact previously downloaded release, never substitute latest or
@@ -180,12 +200,16 @@ async fn prepare_cached_candidate(
     asset: &UpdateAsset,
     cancel: &CancellationToken,
 ) -> Result<PreparedNativeUpdate, NativeInstallError> {
-    let artifact = UpdateStager::new(data_root)?.reuse_verified(asset, cancel).await?;
+    let artifact = UpdateStager::new(data_root)?
+        .reuse_verified(asset, cancel)
+        .await?;
     if cancel.is_cancelled() {
         return Err(UpdateError::Cancelled.into());
     }
     activator.prepare_native_gui(asset, &artifact)?;
-    let prepared = PreparedNativeUpdate { activator: Some(activator) };
+    let prepared = PreparedNativeUpdate {
+        activator: Some(activator),
+    };
     if cancel.is_cancelled() {
         return Err(UpdateError::Cancelled.into());
     }
@@ -242,82 +266,172 @@ mod tests {
     #[test]
     fn reviewed_release_requires_exact_identity_and_newer_version() {
         let asset_name = native_asset_name("linux", "x86_64").unwrap();
-        let asset = UpdateAsset::new(asset_name, "https://example.invalid/release", 3,
-            &format!("sha256:{}", "a".repeat(64))).unwrap();
+        let asset = UpdateAsset::new(
+            asset_name,
+            "https://example.invalid/release",
+            3,
+            &format!("sha256:{}", "a".repeat(64)),
+        )
+        .unwrap();
         let receipt = NativeDownloadResult::Verified {
-            tag: "v2.0.0".into(), asset_name: asset_name.into(),
-            size: asset.size(), sha256: asset.sha256(), reused: true,
+            tag: "v2.0.0".into(),
+            asset_name: asset_name.into(),
+            size: asset.size(),
+            sha256: asset.sha256(),
+            reused: true,
         };
-        let release = CheckedRelease { tag: "v2.0.0".into(), assets: vec![asset.clone()] };
+        let release = CheckedRelease {
+            tag: "v2.0.0".into(),
+            assets: vec![asset.clone()],
+        };
         assert!(reviewed_asset("1.0.0", asset_name, &receipt, &release).is_ok());
         assert!(reviewed_asset("2.0.0", asset_name, &receipt, &release).is_err());
         assert!(reviewed_asset("1.0.0", "other", &receipt, &release).is_err());
-        let changed = CheckedRelease { tag: "v2.1.0".into(), assets: vec![asset] };
+        let changed = CheckedRelease {
+            tag: "v2.1.0".into(),
+            assets: vec![asset],
+        };
         assert!(reviewed_asset("1.0.0", asset_name, &receipt, &changed).is_err());
         for (size, digest) in [(4, "a"), (3, "b")] {
-            let changed = CheckedRelease { tag: release.tag.clone(), assets: vec![
-                UpdateAsset::new(asset_name, "https://example.invalid/release", size,
-                    &format!("sha256:{}", digest.repeat(64))).unwrap()
-            ] };
+            let changed = CheckedRelease {
+                tag: release.tag.clone(),
+                assets: vec![
+                    UpdateAsset::new(
+                        asset_name,
+                        "https://example.invalid/release",
+                        size,
+                        &format!("sha256:{}", digest.repeat(64)),
+                    )
+                    .unwrap(),
+                ],
+            };
             assert!(reviewed_asset("1.0.0", asset_name, &receipt, &changed).is_err());
         }
-        assert!(reviewed_asset("1.0.0", asset_name,
-            &NativeDownloadResult::NotEligible(NativeUpdateResult::NotPublished), &release).is_err());
+        assert!(
+            reviewed_asset(
+                "1.0.0",
+                asset_name,
+                &NativeDownloadResult::NotEligible(NativeUpdateResult::NotPublished),
+                &release
+            )
+            .is_err()
+        );
     }
 
     #[tokio::test]
     async fn reviewed_candidate_rechecks_cache_and_unconsumed_preparation_is_discarded() {
-        use std::{fs, path::PathBuf};
         use super::super::activation::RecoveryOutcome;
+        use std::{fs, path::PathBuf};
         struct Scratch(PathBuf);
-        impl Drop for Scratch { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
-        let scratch = Scratch(std::env::temp_dir().join(format!("nm-reviewed-{}", uuid::Uuid::new_v4())));
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let scratch =
+            Scratch(std::env::temp_dir().join(format!("nm-reviewed-{}", uuid::Uuid::new_v4())));
         let data_dir = scratch.0.join("UserData");
         fs::create_dir_all(&data_dir).unwrap();
         let data = PortableDataRoot::resolve(Some(&data_dir)).unwrap();
-        let target = if cfg!(windows) { "neuromita.exe" } else { "neuromita" };
+        let target = if cfg!(windows) {
+            "neuromita.exe"
+        } else {
+            "neuromita"
+        };
         fs::write(scratch.0.join(target), b"old app").unwrap();
         fs::write(data_dir.join("settings.json"), b"private settings").unwrap();
         let make_activator = || SingleFileActivator::new(&scratch.0, &data, target).unwrap();
         let asset_name = native_asset_name(std::env::consts::OS, std::env::consts::ARCH).unwrap();
-        let digest = super::super::hex_digest(ring::digest::digest(&ring::digest::SHA256, b"new app").as_ref());
-        let asset = UpdateAsset::new(asset_name, "https://example.invalid/no-download", 7,
-            &format!("sha256:{digest}")).unwrap();
+        let digest = super::super::hex_digest(
+            ring::digest::digest(&ring::digest::SHA256, b"new app").as_ref(),
+        );
+        let asset = UpdateAsset::new(
+            asset_name,
+            "https://example.invalid/no-download",
+            7,
+            &format!("sha256:{digest}"),
+        )
+        .unwrap();
         let token = CancellationToken::new();
-        assert!(matches!(prepare_cached_candidate(&data, make_activator(), &asset, &token).await,
-            Err(NativeInstallError::Update(UpdateError::CorruptStage(_)))));
-        let stage = data_dir.join("updates/staged").join(format!("sha256-{digest}.artifact"));
+        assert!(matches!(
+            prepare_cached_candidate(&data, make_activator(), &asset, &token).await,
+            Err(NativeInstallError::Update(UpdateError::CorruptStage(_)))
+        ));
+        let stage = data_dir
+            .join("updates/staged")
+            .join(format!("sha256-{digest}.artifact"));
         fs::write(&stage, b"bad app").unwrap();
-        assert!(matches!(prepare_cached_candidate(&data, make_activator(), &asset, &token).await,
-            Err(NativeInstallError::Update(UpdateError::CorruptStage(_)))));
+        assert!(matches!(
+            prepare_cached_candidate(&data, make_activator(), &asset, &token).await,
+            Err(NativeInstallError::Update(UpdateError::CorruptStage(_)))
+        ));
         fs::write(&stage, b"new app").unwrap();
-        let cancelled = CancellationToken::new(); cancelled.cancel();
-        assert!(matches!(prepare_cached_candidate(&data, make_activator(), &asset, &cancelled).await,
-            Err(NativeInstallError::Update(UpdateError::Cancelled))));
-        let prepared = prepare_cached_candidate(&data, make_activator(), &asset, &token).await.unwrap();
-        assert_eq!(make_activator().recover().unwrap(), RecoveryOutcome::Prepared);
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert!(matches!(
+            prepare_cached_candidate(&data, make_activator(), &asset, &cancelled).await,
+            Err(NativeInstallError::Update(UpdateError::Cancelled))
+        ));
+        let prepared = prepare_cached_candidate(&data, make_activator(), &asset, &token)
+            .await
+            .unwrap();
+        assert_eq!(
+            make_activator().recover().unwrap(),
+            RecoveryOutcome::Prepared
+        );
         assert_eq!(fs::read(scratch.0.join(target)).unwrap(), b"old app");
         drop(prepared);
-        assert_eq!(make_activator().recover().unwrap(), RecoveryOutcome::NoTransaction);
+        assert_eq!(
+            make_activator().recover().unwrap(),
+            RecoveryOutcome::NoTransaction
+        );
         assert_eq!(fs::read(&stage).unwrap(), b"new app");
-        assert_eq!(fs::read(data_dir.join("settings.json")).unwrap(), b"private settings");
-        use super::super::application::{ApplicationUpdater, ApplicationUpdateError};
-        let owner = ApplicationUpdater::new(data.clone(), "fixture".into(), CancellationToken::new());
+        assert_eq!(
+            fs::read(data_dir.join("settings.json")).unwrap(),
+            b"private settings"
+        );
+        use super::super::application::{ApplicationUpdateError, ApplicationUpdater};
+        let owner =
+            ApplicationUpdater::new(data.clone(), "fixture".into(), CancellationToken::new());
         let caller = CancellationToken::new();
         let admission = owner.admit(&caller).unwrap();
-        let prepared = prepare_cached_candidate(&data, make_activator(), &asset, &token).await.unwrap();
-        let stale = owner.register_prepared(prepared, &caller, admission).unwrap();
-        assert!(matches!(owner.admit(&caller), Err(ApplicationUpdateError::Busy)));
+        let prepared = prepare_cached_candidate(&data, make_activator(), &asset, &token)
+            .await
+            .unwrap();
+        let stale = owner
+            .register_prepared(prepared, &caller, admission)
+            .unwrap();
+        assert!(matches!(
+            owner.admit(&caller),
+            Err(ApplicationUpdateError::Busy)
+        ));
         owner.shutdown().await.unwrap();
-        assert_eq!(make_activator().recover().unwrap(), RecoveryOutcome::NoTransaction);
-        let replacement = ApplicationUpdater::new(data.clone(), "fixture".into(), CancellationToken::new());
+        assert_eq!(
+            make_activator().recover().unwrap(),
+            RecoveryOutcome::NoTransaction
+        );
+        let replacement =
+            ApplicationUpdater::new(data.clone(), "fixture".into(), CancellationToken::new());
         let admission = replacement.admit(&caller).unwrap();
-        let prepared = prepare_cached_candidate(&data, make_activator(), &asset, &token).await.unwrap();
-        let fresh = replacement.register_prepared(prepared, &caller, admission).unwrap();
-        assert!(matches!(stale.schedule(), Err(ApplicationUpdateError::Stopped)));
-        assert_eq!(make_activator().recover().unwrap(), RecoveryOutcome::Prepared);
+        let prepared = prepare_cached_candidate(&data, make_activator(), &asset, &token)
+            .await
+            .unwrap();
+        let fresh = replacement
+            .register_prepared(prepared, &caller, admission)
+            .unwrap();
+        assert!(matches!(
+            stale.schedule(),
+            Err(ApplicationUpdateError::Stopped)
+        ));
+        assert_eq!(
+            make_activator().recover().unwrap(),
+            RecoveryOutcome::Prepared
+        );
         drop(fresh);
-        assert_eq!(make_activator().recover().unwrap(), RecoveryOutcome::NoTransaction);
+        assert_eq!(
+            make_activator().recover().unwrap(),
+            RecoveryOutcome::NoTransaction
+        );
         assert_eq!(fs::read(scratch.0.join(target)).unwrap(), b"old app");
     }
 

@@ -1,14 +1,14 @@
 //! Provider-boundary observation contract. Independent of generation, request and persistence owners.
 
+use reqwest::Url;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Map, Value};
+use std::net::IpAddr;
 use std::{
     sync::Arc,
     time::{Duration, SystemTime},
 };
 use thiserror::Error;
-use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{Map, Value};
-use reqwest::Url;
-use std::net::IpAddr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProviderKind {
@@ -233,7 +233,9 @@ impl ToolSettings {
             && match name {
                 "calculator" => self.calculator,
                 "memory_search" => self.memory_search,
-                "load_skill" => self.load_skill && self.skill_loading_mode == SkillLoadingMode::OnDemand,
+                "load_skill" => {
+                    self.load_skill && self.skill_loading_mode == SkillLoadingMode::OnDemand
+                }
                 "web_search" => {
                     self.web.enabled
                         && self.web.search_enabled
@@ -286,11 +288,15 @@ impl WebToolSettings {
                 .ok_or_else(|| invalid_web_tool("search endpoint is not configured"))?;
             let url = validate_web_url(endpoint)?;
             if url.query().is_some() {
-                return Err(invalid_web_tool("search endpoint must not have a query string"));
+                return Err(invalid_web_tool(
+                    "search endpoint must not have a query string",
+                ));
             }
         }
         if self.enabled && self.reader_enabled && self.reader_allowed_hosts.is_empty() {
-            return Err(invalid_web_tool("web reader requires an explicit host allowlist"));
+            return Err(invalid_web_tool(
+                "web reader requires an explicit host allowlist",
+            ));
         }
         Ok(())
     }
@@ -347,7 +353,10 @@ pub(crate) fn validate_web_url(input: &str) -> Result<Url, GenerationError> {
             "HTTPS port 443 without credentials or fragment is required",
         ));
     }
-    validate_host(url.host_str().ok_or_else(|| invalid_web_tool("missing host"))?)?;
+    validate_host(
+        url.host_str()
+            .ok_or_else(|| invalid_web_tool("missing host"))?,
+    )?;
     Ok(url)
 }
 

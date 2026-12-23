@@ -14,8 +14,13 @@ impl RowDisclosures {
         self.values.get(&id).unwrap_or(&self.default).publication()
     }
     pub fn toggle(&mut self, id: EventId, expected: Publication<bool>) -> bool {
-        if self.publication(id) != expected { return false; }
-        self.values.entry(id).or_insert_with(|| self.default.clone()).set(!expected.value());
+        if self.publication(id) != expected {
+            return false;
+        }
+        self.values
+            .entry(id)
+            .or_insert_with(|| self.default.clone())
+            .set(!expected.value());
         true
     }
     pub fn set_default(&mut self, expanded: bool) {
@@ -27,6 +32,6 @@ impl RowDisclosures {
     }
 
     pub fn retain(&mut self, mut visible: impl FnMut(EventId) -> bool) {
-        self.values.retain(|id,_| visible(*id));
+        self.values.retain(|id, _| visible(*id));
     }
 }

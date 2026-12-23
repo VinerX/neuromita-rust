@@ -137,7 +137,11 @@ impl TimelineStore {
                 Err(TimelineError::Conflict)
             };
         }
-        if owner.is_primary() && self.primary_owner(owner.session(), owner.template()).is_some() {
+        if owner.is_primary()
+            && self
+                .primary_owner(owner.session(), owner.template())
+                .is_some()
+        {
             return Err(TimelineError::Conflict);
         }
         self.owners.entry(owner.session()).or_default().push(owner);

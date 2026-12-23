@@ -26,9 +26,16 @@ impl RegistryInner {
         let mut records = self.records.lock().expect("registry mutex poisoned");
         let mut archive_view = None;
         if let Some(mut trace) = record.take_trace() {
-            let accepted = trace.complete && trace.provider_request.is_some()
-                && matches!(trace.outcome, Some(DiagnosticOutcome::Success { .. }
-                    | DiagnosticOutcome::PartialError { .. } | DiagnosticOutcome::AcceptedElsewhere { .. }));
+            let accepted = trace.complete
+                && trace.provider_request.is_some()
+                && matches!(
+                    trace.outcome,
+                    Some(
+                        DiagnosticOutcome::Success { .. }
+                            | DiagnosticOutcome::PartialError { .. }
+                            | DiagnosticOutcome::AcceptedElsewhere { .. }
+                    )
+                );
             archive_view = trace.take_archive_view(accepted);
             self.diagnostics
                 .lock()
@@ -47,7 +54,10 @@ impl RegistryInner {
     fn archive_view(root: &std::path::Path, view: &DiagnosticView) -> std::io::Result<()> {
         std::fs::create_dir_all(root)?;
         let bytes = serde_json::to_vec(view).map_err(std::io::Error::other)?;
-        crate::portable::file_publication::atomic_replace(&root.join(format!("{}.json", view.request.id)), &bytes)
+        crate::portable::file_publication::atomic_replace(
+            &root.join(format!("{}.json", view.request.id)),
+            &bytes,
+        )
     }
 
     fn archived_view(&self, id: RequestId) -> Option<DiagnosticView> {
@@ -61,8 +71,12 @@ impl RegistryInner {
             }
         };
         match serde_json::from_slice::<DiagnosticView>(&bytes) {
-            Ok(view) if view.request.id == id.0
-                && view.schema_version == super::diagnostics::DIAGNOSTIC_SCHEMA_VERSION => Some(view),
+            Ok(view)
+                if view.request.id == id.0
+                    && view.schema_version == super::diagnostics::DIAGNOSTIC_SCHEMA_VERSION =>
+            {
+                Some(view)
+            }
             _ => {
                 tracing::warn!(request_id = %id, "invalid archived request context");
                 None
@@ -248,7 +262,11 @@ impl RequestRegistry {
         id: RequestId,
         admission: TimelineAdmission,
     ) -> RequestHandle {
-        let AdmittedConfiguration { settings, preset, prompt } = test_configuration();
+        let AdmittedConfiguration {
+            settings,
+            preset,
+            prompt,
+        } = test_configuration();
         self.register_with_configuration(message, id, admission, settings, preset, prompt)
     }
 
@@ -324,7 +342,9 @@ impl RequestRegistry {
         }
     }
     pub(crate) fn diagnostic_view(&self, id: RequestId) -> Option<DiagnosticView> {
-        self.inner.archived_view(id).or_else(|| self.trace(id).map(|trace| trace.view()))
+        self.inner
+            .archived_view(id)
+            .or_else(|| self.trace(id).map(|trace| trace.view()))
     }
 
     pub(crate) fn observe(&self) -> RequestDiscovery {
@@ -453,15 +473,24 @@ fn test_configuration() -> AdmittedConfiguration {
         persistence: crate::settings::PersistenceState::Pending,
     });
     let template = crate::generation::gemini::GeminiTemplate::google(
-        "registry-fixture", "fixture-key",
+        "registry-fixture",
+        "fixture-key",
         crate::generation::gemini::GenerationSettings::new(
-            0.0, 100, std::time::Duration::from_secs(5),
-        ).unwrap(),
-    ).unwrap();
+            0.0,
+            100,
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap(),
+    )
+    .unwrap();
     let preset = crate::generation::GenerationPreset::new(
         crate::generation::ProviderTemplate::Gemini(template),
     );
-    AdmittedConfiguration { settings, preset, prompt: None }
+    AdmittedConfiguration {
+        settings,
+        preset,
+        prompt: None,
+    }
 }
 
 #[cfg(test)]
@@ -530,15 +559,25 @@ mod tests {
         };
         use std::time::{Duration, SystemTime};
 
-        let root = std::env::temp_dir().join(format!("nm-request-context-{}", uuid::Uuid::new_v4()));
-        let registry = RequestRegistry::with_archive(4, DiagnosticsLimits::default(), Some(root.clone()));
+        let root =
+            std::env::temp_dir().join(format!("nm-request-context-{}", uuid::Uuid::new_v4()));
+        let registry =
+            RequestRegistry::with_archive(4, DiagnosticsLimits::default(), Some(root.clone()));
         let request = RequestId::new();
         let branch = crate::timeline::domain::BranchId::new();
         let record = RequestRecord::new(
-            Box::new(ReactRequest::new(CharacterId::Kind, EventId::new(), "fixture-secret", RequestSource::Presenter)),
+            Box::new(ReactRequest::new(
+                CharacterId::Kind,
+                EventId::new(),
+                "fixture-secret",
+                RequestSource::Presenter,
+            )),
             request,
             TimelineAdmission {
-                selection: TimelineSelection { branch_id: branch, generation: 1 },
+                selection: TimelineSelection {
+                    branch_id: branch,
+                    generation: 1,
+                },
                 context_epoch: 0,
             },
             test_configuration(),
@@ -556,10 +595,20 @@ mod tests {
             temperature: None,
             max_output_tokens: None,
             prompt: [
-                crate::generation::PromptMessage { role: crate::generation::PromptRole::System, text: format!("{} fixture-secret", "s".repeat(20000)).into() },
-                crate::generation::PromptMessage { role: crate::generation::PromptRole::User, text: "question".into() },
-                crate::generation::PromptMessage { role: crate::generation::PromptRole::System, text: "later instruction".into() },
-            ].into(),
+                crate::generation::PromptMessage {
+                    role: crate::generation::PromptRole::System,
+                    text: format!("{} fixture-secret", "s".repeat(20000)).into(),
+                },
+                crate::generation::PromptMessage {
+                    role: crate::generation::PromptRole::User,
+                    text: "question".into(),
+                },
+                crate::generation::PromptMessage {
+                    role: crate::generation::PromptRole::System,
+                    text: "later instruction".into(),
+                },
+            ]
+            .into(),
             payload_json: format!("{} fixture-secret", "r".repeat(40000)).into(),
             captured_at: SystemTime::now(),
         });
@@ -569,7 +618,12 @@ mod tests {
             answer_text: Some("reply fixture-secret".into()),
             complete: true,
             finish_reason: None,
-            usage: Some(ProviderUsage { input_tokens: Some(123), output_tokens: Some(9), total_tokens: Some(132), cached_input_tokens: Some(20) }),
+            usage: Some(ProviderUsage {
+                input_tokens: Some(123),
+                output_tokens: Some(9),
+                total_tokens: Some(132),
+                cached_input_tokens: Some(20),
+            }),
             elapsed: Duration::ZERO,
         });
         let event = EventId::new();
@@ -578,37 +632,98 @@ mod tests {
             text: "reply".into(),
             segments: Vec::new().into(),
             effects: Vec::new().into(),
-            state_after: CharacterState { accepted_replies: 1, revision: 1, attitude: 60.0, boredom: 10.0, stress: 5.0 },
+            state_after: CharacterState {
+                accepted_replies: 1,
+                revision: 1,
+                attitude: 60.0,
+                boredom: 10.0,
+                stress: 5.0,
+            },
             event_id: event,
-            context: ContextAnchor { branch_id: branch.0, through: 1 },
+            context: ContextAnchor {
+                branch_id: branch.0,
+                through: 1,
+            },
             audio: None,
         }));
         let original = registry.diagnostic_view(request).unwrap();
         let retained = registry.trace(request).unwrap();
-        assert!(retained.prompt.as_ref().unwrap().system_instruction.as_ref().unwrap().truncated);
+        assert!(
+            retained
+                .prompt
+                .as_ref()
+                .unwrap()
+                .system_instruction
+                .as_ref()
+                .unwrap()
+                .truncated
+        );
         assert!(retained.provider_request.as_ref().unwrap().body.truncated);
-        assert!(retained.provider_response.as_ref().unwrap().raw_body.truncated);
+        assert!(
+            retained
+                .provider_response
+                .as_ref()
+                .unwrap()
+                .raw_body
+                .truncated
+        );
         let prompt = original.prompt.as_ref().unwrap();
         assert!(!prompt.system_instruction.as_ref().unwrap().truncated);
-        assert!(prompt.system_instruction.as_ref().unwrap().text.ends_with("[REDACTED]"));
+        assert!(
+            prompt
+                .system_instruction
+                .as_ref()
+                .unwrap()
+                .text
+                .ends_with("[REDACTED]")
+        );
         assert_eq!(prompt.messages[1].role, "system");
         assert_eq!(prompt.messages[1].text.text, "later instruction");
         assert!(!original.provider_request.as_ref().unwrap().body.truncated);
-        assert!(!original.provider_response.as_ref().unwrap().raw_body.truncated);
-        let answer=original.provider_response.as_ref().unwrap().answer_text.as_ref().unwrap();
+        assert!(
+            !original
+                .provider_response
+                .as_ref()
+                .unwrap()
+                .raw_body
+                .truncated
+        );
+        let answer = original
+            .provider_response
+            .as_ref()
+            .unwrap()
+            .answer_text
+            .as_ref()
+            .unwrap();
         assert!(answer.text.starts_with("reply "));
         assert!(!answer.text.contains("fixture-secret"));
         assert_eq!(original.usage.estimated.per_message.len(), 3);
         drop(registry);
-        let reopened = RequestRegistry::with_archive(4, DiagnosticsLimits::default(), Some(root.clone()));
+        let reopened =
+            RequestRegistry::with_archive(4, DiagnosticsLimits::default(), Some(root.clone()));
         let archived = reopened.diagnostic_view(request).unwrap();
         assert_eq!(archived.request.id, request.0);
         assert!(archived.complete);
-        assert!(matches!(archived.outcome, Some(DiagnosticOutcome::Success { event_id }) if event_id == event.0));
-        assert_eq!(archived.usage.actual.as_ref().unwrap().input_tokens, Some(123));
-        assert_eq!(archived.usage.actual.as_ref().unwrap().cached_input_tokens, Some(20));
-        assert_eq!(serde_json::to_value(&archived).unwrap(), serde_json::to_value(&original).unwrap());
-        assert!(!std::fs::read_to_string(root.join(format!("{request}.json"))).unwrap().contains("fixture-secret"));
+        assert!(
+            matches!(archived.outcome, Some(DiagnosticOutcome::Success { event_id }) if event_id == event.0)
+        );
+        assert_eq!(
+            archived.usage.actual.as_ref().unwrap().input_tokens,
+            Some(123)
+        );
+        assert_eq!(
+            archived.usage.actual.as_ref().unwrap().cached_input_tokens,
+            Some(20)
+        );
+        assert_eq!(
+            serde_json::to_value(&archived).unwrap(),
+            serde_json::to_value(&original).unwrap()
+        );
+        assert!(
+            !std::fs::read_to_string(root.join(format!("{request}.json")))
+                .unwrap()
+                .contains("fixture-secret")
+        );
         assert!(reopened.diagnostic_view(RequestId::new()).is_none());
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -664,10 +779,7 @@ mod tests {
         let admitted = record.admitted_settings();
         assert_eq!(admitted.revision, 17);
         assert_ne!(admitted.values.voice.voice, changed.voice.voice);
-        assert_eq!(
-            record.admitted_preset().template().model(),
-            "model-before"
-        );
+        assert_eq!(record.admitted_preset().template().model(), "model-before");
     }
 
     #[test]

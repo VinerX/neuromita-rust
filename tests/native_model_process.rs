@@ -179,19 +179,38 @@ async fn timed_out_worker_has_bounded_safe_correlated_file_diagnostics() {
     let diagnostics = neuromita::diagnostics::init().unwrap();
     let data = neuromita::portable::PortableDataRoot::resolve(Some(&fixture.root)).unwrap();
     let log_file = diagnostics.attach(&data).unwrap();
-    let mut process = NativeModelProcess::start(fixture.launch.clone()).await.unwrap();
+    let mut process = NativeModelProcess::start(fixture.launch.clone())
+        .await
+        .unwrap();
     process.load().await.unwrap();
     process.warmup().await.unwrap();
     process.refresh().await.unwrap();
     let session_id = process.snapshot().session_id;
-    assert!(matches!(process.infer(json!({"private":"SECRET_TEST_REQUEST_DO_NOT_LOG"})).await,
-        Err(NativeModelError::Timeout { operation: "infer", .. })));
+    assert!(matches!(
+        process
+            .infer(json!({"private":"SECRET_TEST_REQUEST_DO_NOT_LOG"}))
+            .await,
+        Err(NativeModelError::Timeout {
+            operation: "infer",
+            ..
+        })
+    ));
     assert_eq!(process.snapshot().phase, NativePhase::Failed);
     drop(diagnostics);
     let log = fs::read_to_string(log_file).unwrap();
     let session_id = session_id.to_string();
-    let failure = log.lines().find(|line| line.contains("worker request failed") && line.contains(&session_id)).unwrap();
-    for field in [session_id.as_str(), "request_id=", "command=\"infer\"", "stage=\"receive\"", "deadline_ms=350", "infer_started"] {
+    let failure = log
+        .lines()
+        .find(|line| line.contains("worker request failed") && line.contains(&session_id))
+        .unwrap();
+    for field in [
+        session_id.as_str(),
+        "request_id=",
+        "command=\"infer\"",
+        "stage=\"receive\"",
+        "deadline_ms=350",
+        "infer_started",
+    ] {
         assert!(failure.contains(field), "{field}: {failure}");
     }
     assert!(log.contains("worker spawned") && log.contains("worker ready"));
@@ -217,7 +236,9 @@ fn symlinked_model_directory_is_rejected_before_launch() {
 async fn worker_rejection_preserves_the_operation_and_worker_error() {
     let fixture = Fixture::new();
     fs::write(fixture.launch.model_directory.join("reject-infer"), "").unwrap();
-    let mut process = NativeModelProcess::start(fixture.launch.clone()).await.unwrap();
+    let mut process = NativeModelProcess::start(fixture.launch.clone())
+        .await
+        .unwrap();
     process.load().await.unwrap();
     process.warmup().await.unwrap();
     process.refresh().await.unwrap();

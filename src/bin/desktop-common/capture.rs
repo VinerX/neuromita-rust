@@ -89,11 +89,24 @@ impl State {
     }
 
     pub fn revoke_disabled(&mut self, settings: &neuromita::settings::CaptureSettings) -> bool {
-        let cancel = self.job.as_ref().and_then(|job| job.kind).is_some_and(|kind| !kind.allowed(settings));
-        let discard = self.preview.as_ref().is_some_and(|preview| !preview.value.kind().allowed(settings));
-        if cancel { self.job = None; }
-        if discard { self.preview = None; }
-        if cancel || discard { self.status.clear(); }
+        let cancel = self
+            .job
+            .as_ref()
+            .and_then(|job| job.kind)
+            .is_some_and(|kind| !kind.allowed(settings));
+        let discard = self
+            .preview
+            .as_ref()
+            .is_some_and(|preview| !preview.value.kind().allowed(settings));
+        if cancel {
+            self.job = None;
+        }
+        if discard {
+            self.preview = None;
+        }
+        if cancel || discard {
+            self.status.clear();
+        }
         cancel || discard
     }
 
@@ -105,7 +118,11 @@ impl State {
                 .iter()
                 .map(|camera| camera.name.clone())
                 .collect(),
-            camera_ids: self.cameras.iter().map(|camera| camera.id().to_owned()).collect(),
+            camera_ids: self
+                .cameras
+                .iter()
+                .map(|camera| camera.id().to_owned())
+                .collect(),
             camera_inventory: self.camera_inventory,
             busy: self.job.is_some(),
             frames: self
@@ -151,9 +168,17 @@ impl State {
                     Action::Screen(count) => self.grab(origin, VideoSource::Screen, count),
                     Action::SelectedCamera => {
                         let presenter = self.presenter.clone();
-                        self.start(origin, Some(neuromita::video_capture::CaptureKind::Webcam), move |stop| async move {
-                            ResultKind::Capture(presenter.prepare_selected_camera(origin.character, &stop).await)
-                        });
+                        self.start(
+                            origin,
+                            Some(neuromita::video_capture::CaptureKind::Webcam),
+                            move |stop| async move {
+                                ResultKind::Capture(
+                                    presenter
+                                        .prepare_selected_camera(origin.character, &stop)
+                                        .await,
+                                )
+                            },
+                        );
                     }
                     _ => unreachable!(),
                 }

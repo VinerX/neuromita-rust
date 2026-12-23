@@ -818,12 +818,23 @@ async fn diagnostics_report_actual_listener_clients_limits_and_sanitized_error_s
     assert_eq!(frame["accepted_connections"], 3);
     let inspect = json!({"command":"presenter_inspect", "surface":"connections", "command_id":Uuid::new_v4()});
     client.send(inspect.clone()).await;
-    let response = client.until(|row| row["command_id"] == inspect["command_id"]).await;
+    let response = client
+        .until(|row| row["command_id"] == inspect["command_id"])
+        .await;
     let current = presenter.snapshot();
     assert!(Arc::ptr_eq(&current, &server.snapshot()));
-    assert_eq!(response["snapshot"]["connected_clients"], current.connected_clients);
-    assert_eq!(response["snapshot"]["accepted_connections"], current.accepted_connections);
-    assert_eq!(response["snapshot"]["has_error"], current.last_error.is_some());
+    assert_eq!(
+        response["snapshot"]["connected_clients"],
+        current.connected_clients
+    );
+    assert_eq!(
+        response["snapshot"]["accepted_connections"],
+        current.accepted_connections
+    );
+    assert_eq!(
+        response["snapshot"]["has_error"],
+        current.last_error.is_some()
+    );
     assert!(!frame.to_string().contains("unused-fixture-key"));
     assert!(frame.get("ready").is_none());
     fixture.shutdown().await;
@@ -925,7 +936,9 @@ async fn rejected_commands_are_atomic_and_connection_recovers() {
     let accepted = client.accepted(id).await;
     let call = fixture.call().await;
     assert_eq!(call.context.character_id, CharacterId::Kind);
-    assert!(call.context.view.messages().iter().any(|event| event.kind == neuromita::timeline::domain::EventKind::PlayerMessage && event.content == "valid after errors"));
+    assert!(call.context.view.messages().iter().any(|event| event.kind
+        == neuromita::timeline::domain::EventKind::PlayerMessage
+        && event.content == "valid after errors"));
     call.finish("accepted");
     assert_eq!(
         client.terminal(uuid(&accepted["request_id"])).await["text"],
@@ -971,7 +984,9 @@ async fn fragmented_utf8_and_coalesced_lines_preserve_commands() {
     call.finish("first");
     client.terminal(request).await;
     let call = fixture.call().await;
-    assert!(call.context.view.messages().iter().any(|event| event.kind == neuromita::timeline::domain::EventKind::PlayerMessage && event.content == "test"));
+    assert!(call.context.view.messages().iter().any(|event| event.kind
+        == neuromita::timeline::domain::EventKind::PlayerMessage
+        && event.content == "test"));
     call.finish("second");
     client.terminal(uuid(&second["request_id"])).await;
     fixture.shutdown().await;
@@ -1163,7 +1178,17 @@ async fn queue_full_rejection_does_not_reserve_a_command_id() {
     first_call.finish("first done");
     client.terminal(first_request).await;
     let second_call = fixture.call().await;
-    assert!(second_call.context.view.messages().iter().any(|event| event.kind == neuromita::timeline::domain::EventKind::PlayerMessage && event.content == "queued"));
+    assert!(
+        second_call
+            .context
+            .view
+            .messages()
+            .iter()
+            .any(
+                |event| event.kind == neuromita::timeline::domain::EventKind::PlayerMessage
+                    && event.content == "queued"
+            )
+    );
     client.send(third_command.clone()).await;
     let accepted = client.accepted(third).await;
     assert_eq!(accepted["replayed"], false);
@@ -1171,7 +1196,17 @@ async fn queue_full_rejection_does_not_reserve_a_command_id() {
     second_call.finish("second done");
     client.terminal(second_request).await;
     let third_call = fixture.call().await;
-    assert!(third_call.context.view.messages().iter().any(|event| event.kind == neuromita::timeline::domain::EventKind::PlayerMessage && event.content == "retry after queue full"));
+    assert!(
+        third_call
+            .context
+            .view
+            .messages()
+            .iter()
+            .any(
+                |event| event.kind == neuromita::timeline::domain::EventKind::PlayerMessage
+                    && event.content == "retry after queue full"
+            )
+    );
     third_call.finish("third done");
     let finished = client.terminal(third_request).await;
     client.send(third_command).await;
@@ -2310,7 +2345,8 @@ async fn game_link_restricts_audio_and_playback_to_session() {
 #[tokio::test]
 async fn game_link_master_switch_closes_sessions_and_gates_new_handshakes() {
     use neuromita::settings::{AppSettings, CaptureSettings, GameLinkSettings};
-    let previous: GameLinkSettings = serde_json::from_value(json!({"ignore_requests":true})).unwrap();
+    let previous: GameLinkSettings =
+        serde_json::from_value(json!({"ignore_requests":true})).unwrap();
     assert!(previous.enabled && previous.ignore_requests);
     let mut previous = serde_json::to_value(AppSettings::initial_profile().capture).unwrap();
     previous.as_object_mut().unwrap().remove("screen_allowed");
@@ -2331,12 +2367,16 @@ async fn game_link_master_switch_closes_sessions_and_gates_new_handshakes() {
                 Ok(_) => frame.clear(),
             }
         }
-    }).await;
+    })
+    .await;
     let mut unavailable = GameClient::connect(address).await;
     let command = line(json!({"command":"hello","command_id":Uuid::new_v4()}));
     let _ = bounded(unavailable.write.write_all(&command)).await;
     let mut frame = String::new();
-    assert!(matches!(bounded(unavailable.read.read_line(&mut frame)).await, Ok(0) | Err(_)));
+    assert!(matches!(
+        bounded(unavailable.read.read_line(&mut frame)).await,
+        Ok(0) | Err(_)
+    ));
     SettingsApi::edit::<GameLinkSettings>(|settings| settings.enabled = true).unwrap();
     // The listener's policy observer runs before accepting a new client after this edit.
     let mut available = GameClient::connect(address).await;
@@ -2896,7 +2936,13 @@ async fn debug_inspection_is_canonical_read_only_and_correlated() {
             assert!(flags["mcp"].get("endpoint").is_none());
             assert!(flags["voice"].get("device_id").is_none());
             for section in ["mcp", "game_link", "voice", "capture"] {
-                assert!(flags[section].as_object().unwrap().values().all(Value::is_boolean));
+                assert!(
+                    flags[section]
+                        .as_object()
+                        .unwrap()
+                        .values()
+                        .all(Value::is_boolean)
+                );
             }
         }
     }
@@ -3663,7 +3709,9 @@ async fn portable_profile_preview_import_guards_revision_and_access() {
     let mut preview = command("presenter_admin_read");
     preview["query"] = json!({"query":"profile_preview","profile":value.to_string()});
     client.send(preview.clone()).await;
-    let reply = client.until(|v| v["command_id"] == preview["command_id"]).await;
+    let reply = client
+        .until(|v| v["command_id"] == preview["command_id"])
+        .await;
     assert_eq!(reply["snapshot"]["revision"], original.revision);
     assert_eq!(presenter.snapshot().unwrap().revision, original.revision);
     let mut tampered = value.clone();
@@ -3672,9 +3720,14 @@ async fn portable_profile_preview_import_guards_revision_and_access() {
         let mut write = command("presenter_admin_write");
         write["change"] = json!({"change":"profile_import","profile":profile.to_string(),"expected_revision":original.revision});
         client.send(write.clone()).await;
-        let reply = client.until(|v| v["command_id"] == write["command_id"]).await;
+        let reply = client
+            .until(|v| v["command_id"] == write["command_id"])
+            .await;
         assert_eq!(reply["type"] == "presenter_admin_write", success);
-        assert_eq!(presenter.snapshot().unwrap().values.mcp, original.values.mcp);
+        assert_eq!(
+            presenter.snapshot().unwrap().values.mcp,
+            original.values.mcp
+        );
     }
     assert_eq!(presenter.voice.volume.get().get(), 37);
     fixture.shutdown().await;
@@ -3933,7 +3986,9 @@ async fn presenter_speech_settings_share_gui_owner_and_preserve_selection_fields
     asr["input_mode"] = json!("push_to_talk");
     let mut invalid_preferences = asr.clone();
     invalid_preferences["recognizer_id"] = json!("try-to-overwrite");
-    let invalid = command_action(json!({"action":"speech_save_asr","preferences":invalid_preferences,"language":"ru"}));
+    let invalid = command_action(
+        json!({"action":"speech_save_asr","preferences":invalid_preferences,"language":"ru"}),
+    );
     client.send(invalid.clone()).await;
     let rejected = client.error("unknown field").await;
     assert_eq!(rejected["code"], "invalid_command", "{rejected}");
@@ -3945,7 +4000,10 @@ async fn presenter_speech_settings_share_gui_owner_and_preserve_selection_fields
         .await;
     assert_eq!(receipt["type"], "presenter_action", "{receipt}");
     let asr = fixture.app.presenter().settings.asr.preferences.get();
-    assert_eq!(fixture.app.presenter().settings.asr.model.get(), Some(pinned.clone()));
+    assert_eq!(
+        fixture.app.presenter().settings.asr.model.get(),
+        Some(pinned.clone())
+    );
     assert_eq!(asr.input_mode, "push_to_talk");
     assert_eq!(
         asr.model_languages.get("demo_asr").map(String::as_str),
@@ -3956,14 +4014,52 @@ async fn presenter_speech_settings_share_gui_owner_and_preserve_selection_fields
     let mut stale_asr = asr.clone();
     stale_asr.enabled = true;
     stale_asr.model_languages.clear();
-    presenter.settings.asr.save_preferences(stale_asr.clone(), None, None).unwrap();
+    presenter
+        .settings
+        .asr
+        .save_preferences(stale_asr.clone(), None, None)
+        .unwrap();
     assert!(!presenter.settings.asr.preferences.get().enabled);
-    assert_eq!(presenter.settings.asr.preferences.get().model_languages.get("demo_asr").map(String::as_str), Some("ru"));
-    assert!(presenter.settings.asr.save_preferences(stale_asr, Some("x".repeat(33)), None).is_err());
+    assert_eq!(
+        presenter
+            .settings
+            .asr
+            .preferences
+            .get()
+            .model_languages
+            .get("demo_asr")
+            .map(String::as_str),
+        Some("ru")
+    );
+    assert!(
+        presenter
+            .settings
+            .asr
+            .save_preferences(stale_asr, Some("x".repeat(33)), None)
+            .is_err()
+    );
     let stale_voice_preferences = presenter.settings.tts.preferences.get();
-    presenter.settings.tts.save_character_voice(Some(CharacterId::Crazy), "new-voice".into()).unwrap();
-    presenter.settings.tts.save_preferences(stale_voice_preferences).unwrap();
-    assert_eq!(presenter.settings.tts.preferences.get().character_voice_ids.get(&CharacterId::Crazy).map(String::as_str), Some("new-voice"));
+    presenter
+        .settings
+        .tts
+        .save_character_voice(Some(CharacterId::Crazy), "new-voice".into())
+        .unwrap();
+    presenter
+        .settings
+        .tts
+        .save_preferences(stale_voice_preferences)
+        .unwrap();
+    assert_eq!(
+        presenter
+            .settings
+            .tts
+            .preferences
+            .get()
+            .character_voice_ids
+            .get(&CharacterId::Crazy)
+            .map(String::as_str),
+        Some("new-voice")
+    );
 
     let choose = command_action(
         json!({"action":"speech_select_model","service":"asr","model":{"model_id":"new_recognizer","implementation":"python"}}),
@@ -4941,7 +5037,10 @@ async fn conversation_refresh_reads_gui_snapshot_without_creating_another_owner(
         before["snapshot"]["settings_revision"],
         before_gui.settings.revision
     );
-    assert_eq!(before["snapshot"]["preset_id"], serde_json::json!(before_gui.preset));
+    assert_eq!(
+        before["snapshot"]["preset_id"],
+        serde_json::json!(before_gui.preset)
+    );
     assert_eq!(
         before["snapshot"]["chat_revision"],
         before_gui.requests.revision
@@ -5131,23 +5230,43 @@ async fn full_chat_trace_uses_presenter_and_denies_unprivileged_core_reads() {
         drop(reserved);
         for allow_content in [false, true, false] {
             status.borrow_and_update();
-            fixture.app.presenter().settings.set_mcp(neuromita::settings::McpSettings {
-                enabled: true, endpoint: endpoint.clone(), allow_content, ..Default::default()
-            }).unwrap();
+            fixture
+                .app
+                .presenter()
+                .settings
+                .set_mcp(neuromita::settings::McpSettings {
+                    enabled: true,
+                    endpoint: endpoint.clone(),
+                    allow_content,
+                    ..Default::default()
+                })
+                .unwrap();
             bounded(async { status.changed().await.unwrap() }).await;
             assert!(status.borrow().active);
             let session = embedded_session(&http, &endpoint).await;
-            let response = http.post(&endpoint)
+            let response = http
+                .post(&endpoint)
                 .header("Accept", "application/json, text/event-stream")
                 .header("mcp-session-id", session)
-                .json(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
-                    "name":"presenter_diagnostic_export","arguments":{"character":"Crazy"}
-                }})).send().await.unwrap().text().await.unwrap();
+                .json(
+                    &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+                        "name":"presenter_diagnostic_export","arguments":{"character":"Crazy"}
+                    }}),
+                )
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
             if allow_content {
                 assert!(response.contains(&request_id.to_string()));
                 let envelope: Value = serde_json::from_str(&response).unwrap_or_else(|_| {
-                    response.lines().filter_map(|line| line.strip_prefix("data:"))
-                        .find_map(|data| serde_json::from_str(data.trim()).ok()).unwrap()
+                    response
+                        .lines()
+                        .filter_map(|line| line.strip_prefix("data:"))
+                        .find_map(|data| serde_json::from_str(data.trim()).ok())
+                        .unwrap()
                 });
                 let trace = &envelope["result"]["structuredContent"]["snapshot"]["trace"];
                 assert_eq!(trace, &serde_json::from_str::<Value>(&published.1).unwrap());
@@ -5281,16 +5400,22 @@ async fn dropping_application_drains_embedded_mcp_before_releasing_runtime() {
     let address = reserved.local_addr().unwrap();
     drop(reserved);
     let mut status = fixture.app.mcp_status();
-    fixture.app.presenter().settings.set_mcp(neuromita::settings::McpSettings {
-        enabled: true,
-        endpoint: format!("http://{address}/qa-mcp"),
-        ..Default::default()
-    }).unwrap();
+    fixture
+        .app
+        .presenter()
+        .settings
+        .set_mcp(neuromita::settings::McpSettings {
+            enabled: true,
+            endpoint: format!("http://{address}/qa-mcp"),
+            ..Default::default()
+        })
+        .unwrap();
     bounded(async {
         while !status.borrow_and_update().active {
             status.changed().await.unwrap();
         }
-    }).await;
+    })
+    .await;
     let connection = TcpStream::connect(address).await.unwrap();
     let Fixture { app, _serial, .. } = fixture;
     drop(app);

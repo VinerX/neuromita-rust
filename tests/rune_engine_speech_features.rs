@@ -7,7 +7,14 @@ mod engine;
 mod microphone;
 use engine::{Cleanup, Maintenance, WorkerStop};
 use microphone::{Action, Microphone};
-use neuromita::{ai_runtime::{AiService, runtime_status::{LoadedModel, RuntimePhase, ServiceRuntimeStatus}}, audio::controller::SpeechSessionPhase as Phase, settings::InstalledWorkerReference};
+use neuromita::{
+    ai_runtime::{
+        AiService,
+        runtime_status::{LoadedModel, RuntimePhase, ServiceRuntimeStatus},
+    },
+    audio::controller::SpeechSessionPhase as Phase,
+    settings::InstalledWorkerReference,
+};
 use uuid::Uuid;
 
 #[test]
@@ -30,7 +37,10 @@ fn cleanup_reopened_review_and_foreign_receipts_are_rejected() {
     assert_eq!(cleanup.phase(), &Maintenance::Running(second));
     cleanup.interrupted("disconnected");
     assert!(!cleanup.finish(second, Ok(0)));
-    assert_eq!(cleanup.phase(), &Maintenance::Finished(Err("disconnected".into())));
+    assert_eq!(
+        cleanup.phase(),
+        &Maintenance::Finished(Err("disconnected".into()))
+    );
 }
 
 #[test]
@@ -69,18 +79,35 @@ fn microphone_action_and_generation_cannot_reverse_or_replay() {
     mic.retire();
     assert!(!mic.finish(second));
     assert!(mic.binding(&Phase::Stopped, false).is_none());
-    assert_eq!(mic.binding(&Phase::Failed, true).unwrap().action, Action::StartFailed);
+    assert_eq!(
+        mic.binding(&Phase::Failed, true).unwrap().action,
+        Action::StartFailed
+    );
 }
 
 #[test]
 fn stop_binding_requires_exact_running_worker_generation_and_receipt() {
-    let model = InstalledWorkerReference { model_id: "fixture".into(), package_id: "silero-tts".into() };
+    let model = InstalledWorkerReference {
+        model_id: "fixture".into(),
+        package_id: "silero-tts".into(),
+    };
     let generation = Uuid::new_v4();
-    let mut status = ServiceRuntimeStatus { phase: RuntimePhase::ModelReady, generation: Some(generation), active_model: Some(LoadedModel { plugin_id: model.model_id.clone(), asset_revision: Some(model.package_id.clone()) }), ..Default::default() };
+    let mut status = ServiceRuntimeStatus {
+        phase: RuntimePhase::ModelReady,
+        generation: Some(generation),
+        active_model: Some(LoadedModel {
+            plugin_id: model.model_id.clone(),
+            asset_revision: Some(model.package_id.clone()),
+        }),
+        ..Default::default()
+    };
     let old = WorkerStop::from_status(AiService::Tts, &model, &status).unwrap();
     assert_eq!(old.generation, generation);
     status.generation = Some(Uuid::new_v4());
-    assert_ne!(WorkerStop::from_status(AiService::Tts, &model, &status), Some(old));
+    assert_ne!(
+        WorkerStop::from_status(AiService::Tts, &model, &status),
+        Some(old)
+    );
     status.generation = None;
     assert!(WorkerStop::from_status(AiService::Tts, &model, &status).is_none());
     status.generation = Some(generation);
@@ -93,26 +120,81 @@ fn stop_binding_requires_exact_running_worker_generation_and_receipt() {
 
 #[tokio::test]
 async fn real_presenter_rejects_stale_selection_and_wrong_capture_phase() {
-    use neuromita::{app::{ApplicationConfig, ApplicationLifecycle, RuntimeLimits}, character::CharacterId, generation::{GenerationPreset, ProviderTemplate, ResponseGenerator, gemini::{GeminiTemplate, GenerationSettings}}};
+    use neuromita::{
+        app::{ApplicationConfig, ApplicationLifecycle, RuntimeLimits},
+        character::CharacterId,
+        generation::{
+            GenerationPreset, ProviderTemplate, ResponseGenerator,
+            gemini::{GeminiTemplate, GenerationSettings},
+        },
+    };
     use std::{num::NonZeroUsize, time::Duration};
-    let preset = GenerationPreset::new(ProviderTemplate::Gemini(GeminiTemplate::new(
-        "http://127.0.0.1:1/v1beta/", "test-model", "unused-key", GenerationSettings::new(0.7, 128, Duration::from_secs(5)).unwrap(),
-    ).unwrap()));
-    let app = ApplicationLifecycle::start(ApplicationConfig::minimal(preset, ResponseGenerator::new(Vec::new()).unwrap(), RuntimeLimits {
-        request_queue: NonZeroUsize::new(4).unwrap(), discovery_buffer: NonZeroUsize::new(16).unwrap(), character_commands: NonZeroUsize::new(16).unwrap(),
-        presenter_updates: NonZeroUsize::new(16).unwrap(), retained_finished: NonZeroUsize::new(4).unwrap(),
-    }, "127.0.0.1:0".parse().unwrap())).await.unwrap();
+    let preset = GenerationPreset::new(ProviderTemplate::Gemini(
+        GeminiTemplate::new(
+            "http://127.0.0.1:1/v1beta/",
+            "test-model",
+            "unused-key",
+            GenerationSettings::new(0.7, 128, Duration::from_secs(5)).unwrap(),
+        )
+        .unwrap(),
+    ));
+    let app = ApplicationLifecycle::start(ApplicationConfig::minimal(
+        preset,
+        ResponseGenerator::new(Vec::new()).unwrap(),
+        RuntimeLimits {
+            request_queue: NonZeroUsize::new(4).unwrap(),
+            discovery_buffer: NonZeroUsize::new(16).unwrap(),
+            character_commands: NonZeroUsize::new(16).unwrap(),
+            presenter_updates: NonZeroUsize::new(16).unwrap(),
+            retained_finished: NonZeroUsize::new(4).unwrap(),
+        },
+        "127.0.0.1:0".parse().unwrap(),
+    ))
+    .await
+    .unwrap();
     let presenter = app.presenter();
     let old = presenter.selection.snapshot();
     let retired_session = presenter.speech.observation().stamp();
-    let current = presenter.selection.select(old, CharacterId::Kind).await.unwrap();
+    let current = presenter
+        .selection
+        .select(old, CharacterId::Kind)
+        .await
+        .unwrap();
     let session = presenter.speech.observation().stamp();
     assert_ne!(old, current);
     assert_ne!(retired_session.generation, session.generation);
-    assert_eq!(presenter.selection.set_vad_capture_at(old, retired_session, true).await.unwrap_err(), "chat selection revision conflict");
-    assert_eq!(presenter.selection.set_vad_capture_at(current, session, false).await.unwrap_err(), "speech session phase conflict");
-    assert_eq!(presenter.selection.set_vad_capture_at(current, retired_session, true).await.unwrap_err(), "speech session identity conflict");
-    assert_eq!(presenter.selection.begin_speech_hold(current, retired_session, Uuid::new_v4()).await.unwrap_err(), "speech session identity conflict");
+    assert_eq!(
+        presenter
+            .selection
+            .set_vad_capture_at(old, retired_session, true)
+            .await
+            .unwrap_err(),
+        "chat selection revision conflict"
+    );
+    assert_eq!(
+        presenter
+            .selection
+            .set_vad_capture_at(current, session, false)
+            .await
+            .unwrap_err(),
+        "speech session phase conflict"
+    );
+    assert_eq!(
+        presenter
+            .selection
+            .set_vad_capture_at(current, retired_session, true)
+            .await
+            .unwrap_err(),
+        "speech session identity conflict"
+    );
+    assert_eq!(
+        presenter
+            .selection
+            .begin_speech_hold(current, retired_session, Uuid::new_v4())
+            .await
+            .unwrap_err(),
+        "speech session identity conflict"
+    );
     assert_eq!(presenter.selection.snapshot(), current);
     assert_eq!(presenter.speech.observation().stamp(), session);
     app.shutdown().await.unwrap();
@@ -129,16 +211,36 @@ fn recovery_projection_does_not_infer_attempts_or_observe_invisible_generations(
         ..Default::default()
     };
     assert!(WorkerDiagnostics::project(Some(&status)).recovery.is_none());
-    assert_eq!(WorkerDiagnostics::project(Some(&status)).error, Some("worker failure"));
-    status.recovery = Some(RecoveryAttempts { generation: Uuid::new_v4(), attempted: 1, maximum: 2, exhausted: false });
+    assert_eq!(
+        WorkerDiagnostics::project(Some(&status)).error,
+        Some("worker failure")
+    );
+    status.recovery = Some(RecoveryAttempts {
+        generation: Uuid::new_v4(),
+        attempted: 1,
+        maximum: 2,
+        exhausted: false,
+    });
     let mut next = status.clone();
     next.generation = Some(Uuid::new_v4());
     next.recovery.as_mut().unwrap().generation = Uuid::new_v4();
-    assert_eq!(WorkerDiagnostics::project(Some(&status)), WorkerDiagnostics::project(Some(&next)));
+    assert_eq!(
+        WorkerDiagnostics::project(Some(&status)),
+        WorkerDiagnostics::project(Some(&next))
+    );
     let recovery = next.recovery.as_mut().unwrap();
     recovery.attempted = 2;
     recovery.exhausted = true;
-    assert_ne!(WorkerDiagnostics::project(Some(&status)), WorkerDiagnostics::project(Some(&next)));
-    assert_eq!(WorkerDiagnostics::project(Some(&next)).pending, Some("candidate"));
-    assert_eq!(WorkerDiagnostics::project(Some(&next)).error, Some("worker failure"));
+    assert_ne!(
+        WorkerDiagnostics::project(Some(&status)),
+        WorkerDiagnostics::project(Some(&next))
+    );
+    assert_eq!(
+        WorkerDiagnostics::project(Some(&next)).pending,
+        Some("candidate")
+    );
+    assert_eq!(
+        WorkerDiagnostics::project(Some(&next)).error,
+        Some("worker failure")
+    );
 }

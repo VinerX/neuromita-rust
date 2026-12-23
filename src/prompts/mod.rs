@@ -188,8 +188,7 @@ impl PromptCatalog {
         for entry in entries {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            if validate_set_name(&name).is_err() || name == "System" || name == "__pycache__"
-            {
+            if validate_set_name(&name).is_err() || name == "System" || name == "__pycache__" {
                 continue;
             }
             if !entry.file_type()?.is_dir() || !entry.path().join("main_template.txt").is_file() {
@@ -403,7 +402,8 @@ impl PromptCatalog {
         template: &str,
     ) -> Result<RenderedPrompt, PromptError> {
         if self.portable {
-            return self.capture(character, selected)?
+            return self
+                .capture(character, selected)?
                 .ok_or_else(|| PromptError::MissingSet(character.to_string()))?
                 .render(context_variables, template);
         }
@@ -557,15 +557,31 @@ mod tests {
     fn roleplay_off_filters_before_post_rules_and_excludes_director() {
         use crate::{generation_contract::ResponseSegment, settings::RoleplayMode};
         let catalog = PromptCatalog::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("Prompts"));
-        for speaker in [CharacterId::Kind, CharacterId::Mila, CharacterId::TwoD, CharacterId::GameMaster] {
+        for speaker in [
+            CharacterId::Kind,
+            CharacterId::Mila,
+            CharacterId::TwoD,
+            CharacterId::GameMaster,
+        ] {
             let snapshot = catalog.capture(speaker, None).unwrap().unwrap();
             let director = speaker == CharacterId::GameMaster;
-            let mode = if director { RoleplayMode::Full } else { RoleplayMode::Off };
-            let (prompt, post) = snapshot.render_turn(BTreeMap::new(), "main_template.txt", mode).unwrap();
+            let mode = if director {
+                RoleplayMode::Full
+            } else {
+                RoleplayMode::Off
+            };
+            let (prompt, post) = snapshot
+                .render_turn(BTreeMap::new(), "main_template.txt", mode)
+                .unwrap();
             assert!(!prompt.system_text().contains("[Roleplay Actions]\n"));
-            let reply = post.unwrap_or_default().apply(
-                vec![ResponseSegment::spoken("Привет. *Кивает.*")], None, &BTreeMap::new(),
-            ).unwrap();
+            let reply = post
+                .unwrap_or_default()
+                .apply(
+                    vec![ResponseSegment::spoken("Привет. *Кивает.*")],
+                    None,
+                    &BTreeMap::new(),
+                )
+                .unwrap();
             assert_eq!(reply.segments[0].text.contains("Кивает"), director);
         }
     }
@@ -617,14 +633,7 @@ mod tests {
                     )
                     .unwrap();
                 let shown = reply.segments[0].text.trim();
-                assert_eq!(
-                    shown,
-                    if enabled {
-                        line
-                    } else {
-                        "Привет."
-                    }
-                );
+                assert_eq!(shown, if enabled { line } else { "Привет." });
                 assert_eq!(
                     &*mode.speech(shown.into()),
                     if enabled { "Привет." } else { shown }
@@ -681,7 +690,15 @@ mod tests {
                 &BTreeMap::new(),
             )
             .unwrap();
-        assert_eq!(old.segments.iter().map(|s| s.text.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" "), "archived");
+        assert_eq!(
+            old.segments
+                .iter()
+                .map(|s| s.text.trim())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" "),
+            "archived"
+        );
         assert!(catalog.capture(CharacterId::Crazy, None).is_err());
         fs::remove_dir_all(root).unwrap();
     }
@@ -902,8 +919,23 @@ mod tests {
             "love_change".into(),
             Value::from(100),
         )]));
-        let first = defaults.apply(text.segments.clone(), text.custom_fields.clone(), &BTreeMap::new()).unwrap();
-        assert_eq!(first.segments.iter().map(|s| s.text.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" "), "hello");
+        let first = defaults
+            .apply(
+                text.segments.clone(),
+                text.custom_fields.clone(),
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            first
+                .segments
+                .iter()
+                .map(|s| s.text.trim())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" "),
+            "hello"
+        );
         assert_eq!(first.variables["Love"], 12.0);
         let second = other
             .apply(
@@ -912,9 +944,20 @@ mod tests {
                 &BTreeMap::new(),
             )
             .unwrap();
-        assert_eq!(second.segments.iter().map(|s| s.text.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" "), "world");
+        assert_eq!(
+            second
+                .segments
+                .iter()
+                .map(|s| s.text.trim())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" "),
+            "world"
+        );
         fs::write(default_dir.join("config.json"), "{broken JSON").unwrap();
-        let captured = defaults.apply(text.segments, text.custom_fields, &BTreeMap::new()).unwrap();
+        let captured = defaults
+            .apply(text.segments, text.custom_fields, &BTreeMap::new())
+            .unwrap();
         assert_eq!(captured.variables["Love"], 12.0);
         assert!(
             catalog

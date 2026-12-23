@@ -78,21 +78,32 @@ pub struct PythonPresetStage {
 impl PythonPresetStage {
     /// Live import may omit explicitly reported unsupported records. Offline
     /// staging remains all-or-nothing. Revalidate the subset through the same parser.
-    pub(crate) fn compatible(presets: &[u8], templates: &[u8]) -> Result<(Self, usize), PythonPresetStageError> {
+    pub(crate) fn compatible(
+        presets: &[u8],
+        templates: &[u8],
+    ) -> Result<(Self, usize), PythonPresetStageError> {
         let stage = Self::prepare(presets, templates)?;
         let blocked = stage.preview.blocked_count();
-        if blocked == 0 { return Ok((stage, 0)); }
+        if blocked == 0 {
+            return Ok((stage, 0));
+        }
         let allowed: BTreeSet<_> = stage.preview.converted_ids.into_iter().collect();
         let mut source = normalize_python_preset_source(&parse_unique_json(presets)?)?;
         let invalid = || PythonPresetStageError::Invalid("Unsupported preset subset".into());
-        source["presets"].as_object_mut().ok_or_else(invalid)?.retain(|key, _| {
-            key.parse::<u32>().is_ok_and(|id| allowed.contains(&id))
-        });
+        source["presets"]
+            .as_object_mut()
+            .ok_or_else(invalid)?
+            .retain(|key, _| key.parse::<u32>().is_ok_and(|id| allowed.contains(&id)));
         if let Some(order) = source.get_mut("order").and_then(Value::as_array_mut) {
             order.retain(|entry| user_id(entry).is_some_and(|id| allowed.contains(&id)));
         }
-        let subset = Self::prepare(&serde_json::to_vec(&source).map_err(|_| invalid())?, templates)?;
-        if subset.preview.blocked_count() != 0 { return Err(invalid()); }
+        let subset = Self::prepare(
+            &serde_json::to_vec(&source).map_err(|_| invalid())?,
+            templates,
+        )?;
+        if subset.preview.blocked_count() != 0 {
+            return Err(invalid());
+        }
         Ok((subset, blocked))
     }
 

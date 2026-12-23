@@ -101,7 +101,8 @@ impl ResponseGenerator {
         messages: Vec<PromptMessage>,
         allowed: impl Fn() -> bool + Sync,
     ) -> Result<StructuredResponse, GenerationError> {
-        self.generate_isolated(preset, messages, None, allowed).await
+        self.generate_isolated(preset, messages, None, allowed)
+            .await
     }
 
     pub(in crate::generation) async fn generate_isolated(

@@ -18,7 +18,9 @@ impl crate::settings::ImageDescriptionDetail {
         match self {
             Self::Brief => "Use one sentence about the main subject and action only.",
             Self::Normal => "Use 2-3 sentences about the main subject, action and setting.",
-            Self::Detailed => "Use 4-6 sentences covering visible objects, people, expressions, actions, colors, lighting, readable text and setting. Do not speculate.",
+            Self::Detailed => {
+                "Use 4-6 sentences covering visible objects, people, expressions, actions, colors, lighting, readable text and setting. Do not speculate."
+            }
         }
     }
 }
@@ -158,7 +160,11 @@ impl VisionRoute {
                     GenerationPreset::new(template.clone()),
                     vec![PromptMessage {
                         role: PromptRole::User,
-                        text: format!("{INSTRUCTION} {}", request.image_description_detail.instruction()).into(),
+                        text: format!(
+                            "{INSTRUCTION} {}",
+                            request.image_description_detail.instruction()
+                        )
+                        .into(),
                     }],
                     Some(&frame),
                     || self.current(),

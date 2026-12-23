@@ -217,16 +217,28 @@ impl UnifiedHubCatalog {
             native_worker_package::WorkerPurpose,
         };
         for package in &indexed.discovered {
-            let Some(category) = PendingWorkerPackage::category(&package.package_id) else { continue; };
+            let Some(category) = PendingWorkerPackage::category(&package.package_id) else {
+                continue;
+            };
             let (title, description) = worker_label(&package.package_id);
             self.entries.push(UnifiedHubEntry {
                 service: category.into(),
-                identity: AiModelIdentity { model_id: package.package_id.clone(), implementation: WorkerImplementation::Rust, source: None },
+                identity: AiModelIdentity {
+                    model_id: package.package_id.clone(),
+                    implementation: WorkerImplementation::Rust,
+                    source: None,
+                },
                 title: title.into(),
                 description: description.into(),
                 state: SpeechHubResourceState::Discovered,
-                indexed_key: Some(PublishedWorkerPackageKey { package_id: package.package_id.clone(), archive_sha256: package.archive.sha256.clone() }),
-                selected: false, worker_ready: false, installations: Vec::new(), dependency: None,
+                indexed_key: Some(PublishedWorkerPackageKey {
+                    package_id: package.package_id.clone(),
+                    archive_sha256: package.archive.sha256.clone(),
+                }),
+                selected: false,
+                worker_ready: false,
+                installations: Vec::new(),
+                dependency: None,
             });
         }
         for plan in &indexed.packages {
@@ -367,7 +379,11 @@ impl UnifiedHubCatalog {
                     identity: AiModelIdentity {
                         model_id: release.model_id.clone(),
                         implementation: WorkerImplementation::Rust,
-                        source: Some(crate::ai_runtime::model_identity::NativeModelSource::from_key(release.manifest_sha256.clone())),
+                        source: Some(
+                            crate::ai_runtime::model_identity::NativeModelSource::from_key(
+                                release.manifest_sha256.clone(),
+                            ),
+                        ),
                     },
                     title: release
                         .display_name
@@ -473,7 +489,10 @@ mod tests {
         let mut catalog = UnifiedHubCatalog::project(&[native_voice(&"a".repeat(64), true)]);
         catalog.entries[0].identity.source = None;
         let encoded = serde_json::to_value(&catalog.entries[0]).unwrap();
-        assert_eq!(encoded["identity"].get("source"), Some(&serde_json::Value::Null));
+        assert_eq!(
+            encoded["identity"].get("source"),
+            Some(&serde_json::Value::Null)
+        );
     }
 
     #[test]

@@ -1,6 +1,9 @@
 //! Shell composition: one transition between actual mounted surfaces, not two intermediate page/tab actions.
 use super::{Connection, Page, State, strings};
-use crate::desktop::{settings_state::Tab, shell_route::{Mount, MountLease}};
+use crate::desktop::{
+    settings_state::Tab,
+    shell_route::{Mount, MountLease},
+};
 use crate::desktop_common::contracts::Command;
 use neuromita::settings::SettingsArea;
 
@@ -13,14 +16,26 @@ pub(in crate::desktop) struct SettingsNavigation {
 
 impl SettingsNavigation {
     pub fn visible_tabs(&self) -> impl Iterator<Item = Tab> + '_ {
-        Tab::all().enumerate().filter(|(i, _)| self.visible_mask & (1 << i) != 0).map(|(_, tab)| tab)
+        Tab::all()
+            .enumerate()
+            .filter(|(i, _)| self.visible_mask & (1 << i) != 0)
+            .map(|(_, tab)| tab)
     }
 }
 
 impl State {
     pub(in crate::desktop) fn mount(&self) -> Mount {
-        let tab = if self.page == Page::Settings && !self.tab_available(self.settings_ui.tab) { Tab::General } else { self.settings_ui.tab };
-        Mount::project(self.page, tab, self.onboarding.requires_consent, self.onboarding.requires_guide)
+        let tab = if self.page == Page::Settings && !self.tab_available(self.settings_ui.tab) {
+            Tab::General
+        } else {
+            self.settings_ui.tab
+        };
+        Mount::project(
+            self.page,
+            tab,
+            self.onboarding.requires_consent,
+            self.onboarding.requires_guide,
+        )
     }
 
     pub(in crate::desktop) fn mount_lease(&self, expected: Mount) -> Option<MountLease> {
@@ -34,8 +49,15 @@ impl State {
     pub(in crate::desktop) fn settings_navigation(&self) -> Option<SettingsNavigation> {
         let active = self.mount().settings()?;
         let lease = self.mount_lease(Mount::Settings(active))?;
-        let visible_mask = Tab::all().enumerate().fold(0u16, |mask, (i, tab)| mask | (u16::from(self.tab_available(tab)) << i));
-        Some(SettingsNavigation { active, lease, visible_mask, scroll: self.settings_ui.tab_scroll.lease() })
+        let visible_mask = Tab::all().enumerate().fold(0u16, |mask, (i, tab)| {
+            mask | (u16::from(self.tab_available(tab)) << i)
+        });
+        Some(SettingsNavigation {
+            active,
+            lease,
+            visible_mask,
+            scroll: self.settings_ui.tab_scroll.lease(),
+        })
     }
 
     pub(in crate::desktop) fn settings_tab_intent(&mut self, lease: MountLease, tab: Tab) {
@@ -45,7 +67,9 @@ impl State {
     }
 
     pub fn select_settings_tab(&mut self, tab: Tab) {
-        if self.mount().settings().is_none() || !self.tab_available(tab) { return; }
+        if self.mount().settings().is_none() || !self.tab_available(tab) {
+            return;
+        }
         if self.settings_ui.tab == tab {
             self.navigation_changed();
             self.close_settings_popups();
@@ -61,13 +85,22 @@ impl State {
     }
 
     pub(in crate::desktop) fn navigate_settings(&mut self, tab: Tab) -> bool {
-        if !self.tab_available(tab) || self.mount().page().is_none() { return false; }
+        if !self.tab_available(tab) || self.mount().page().is_none() {
+            return false;
+        }
         self.navigate_to(Page::Settings, tab);
         true
     }
 
-    pub(in crate::desktop) fn open_wiki_settings(&mut self, tab: Tab, rag: bool, tx: &mut rune::Tx) -> bool {
-        if !self.navigate_settings(tab) { return false; }
+    pub(in crate::desktop) fn open_wiki_settings(
+        &mut self,
+        tab: Tab,
+        rag: bool,
+        tx: &mut rune::Tx,
+    ) -> bool {
+        if !self.navigate_settings(tab) {
+            return false;
+        }
         if rag {
             self.set_settings_section_open("models-rag", true);
             tx.scroll_into_view_in("settings-scroll-models", "settings-section-models-rag");
@@ -76,16 +109,24 @@ impl State {
     }
 
     pub fn navigate(&mut self, page: Page) {
-        if self.mount().page().is_none() { return; }
+        if self.mount().page().is_none() {
+            return;
+        }
         let tab = self.settings_ui.tab;
-        let tab = if page == Page::Settings && !self.tab_available(tab) { Tab::General } else { tab };
+        let tab = if page == Page::Settings && !self.tab_available(tab) {
+            Tab::General
+        } else {
+            tab
+        };
         self.navigate_to(page, tab);
     }
 
     fn navigate_to(&mut self, page: Page, tab: Tab) {
         let previous = self.mount();
         self.page = page;
-        if self.settings_ui.tab != tab { self.settings_ui.navigate(tab); }
+        if self.settings_ui.tab != tab {
+            self.settings_ui.navigate(tab);
+        }
         self.play_menu = Default::default();
         if previous == self.mount() {
             self.refresh_resource(page);
@@ -95,7 +136,9 @@ impl State {
     }
 
     pub(in crate::desktop) fn reconcile_mount(&mut self, previous: Mount) {
-        let Some(transition) = previous.transition(self.mount()) else { return; };
+        let Some(transition) = previous.transition(self.mount()) else {
+            return;
+        };
         self.navigation_changed();
         match transition.leaving {
             Mount::Settings(_) => {
@@ -122,11 +165,15 @@ impl State {
             Mount::Page(Page::AiHub) if !self.preview => {
                 if let Some(runtime) = &self.runtime
                     && let Err(error) = runtime.commands.try_send(Command::CheckWorkerUpdates(None))
-                { tracing::warn!(%error, "could not queue worker release check"); }
+                {
+                    tracing::warn!(%error, "could not queue worker release check");
+                }
             }
             _ => {}
         }
-        if let Some(page) = transition.entering.page() { self.refresh_resource(page); }
+        if let Some(page) = transition.entering.page() {
+            self.refresh_resource(page);
+        }
     }
 
     pub(super) fn rebind_connection(&mut self) {
@@ -184,7 +231,8 @@ impl State {
         self.navigate(Page::Sandbox);
         if self.mount() == Mount::Page(Page::Sandbox) {
             self.sandbox_ui.dismiss_menus();
-            self.sandbox_ui.set_inspector_tab(crate::desktop::sandbox_state::InspectorTab::Debug);
+            self.sandbox_ui
+                .set_inspector_tab(crate::desktop::sandbox_state::InspectorTab::Debug);
             self.sandbox_ui.set_inspector_open(true);
         }
     }
@@ -202,8 +250,8 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::desktop_common::contracts::Update;
     use crate::desktop::ptt_hold::Source;
+    use crate::desktop_common::contracts::Update;
     use neuromita::audio::controller::{SpeechSessionPhase, SpeechSessionSnapshot};
 
     #[test]
@@ -216,7 +264,10 @@ mod tests {
         state.navigate(Page::Home);
         assert!(state.navigate_settings(Tab::General));
         assert_eq!(state.mount(), Mount::Settings(Tab::General));
-        assert!(rx.try_recv().is_err(), "deep link must not enter the previous dataset tab");
+        assert!(
+            rx.try_recv().is_err(),
+            "deep link must not enter the previous dataset tab"
+        );
         let old = state.mount();
         state.onboarding.requires_guide = true;
         state.reconcile_mount(old);
@@ -231,9 +282,18 @@ mod tests {
         state.connection = Connection::Connected("fixture".into());
         state.settings = Some(crate::desktop::settings_state::fixture());
         assert!(state.navigate_settings(Tab::Section(SettingsArea::Datasets)));
-        let Command::Dataset(ticket, Action::Refresh, _) = rx.try_recv().unwrap() else { panic!("expected initial refresh") };
+        let Command::Dataset(ticket, Action::Refresh, _) = rx.try_recv().unwrap() else {
+            panic!("expected initial refresh")
+        };
         assert!(!state.dataset_admits(state.dataset_scope()));
-        state.apply(Update::Dataset(ticket, Ok(Box::new(DatasetView { config: None, default_directory: "fixture".into(), active: None }))));
+        state.apply(Update::Dataset(
+            ticket,
+            Ok(Box::new(DatasetView {
+                config: None,
+                default_directory: "fixture".into(),
+                active: None,
+            })),
+        ));
         let old = state.dataset_scope();
         assert!(state.dataset_admits(old));
         assert!(!state.apply(Update::Connected("fixture".into())));
@@ -252,24 +312,52 @@ mod tests {
         values.speech.asr.enabled = true;
         values.speech.asr.input_mode = "push_to_talk".into();
         state.settings = Some(settings);
-        state.speech.observe_session(neuromita::audio::controller::SpeechSessionObservation { manual_hold: true, snapshot: SpeechSessionSnapshot { phase: SpeechSessionPhase::Listening, last_error: None }, ..Default::default() });
-        state.selection=Some(neuromita::presentation::ChatSelection { character: neuromita::character::CharacterId::Crazy, revision: 1 });
+        state
+            .speech
+            .observe_session(neuromita::audio::controller::SpeechSessionObservation {
+                manual_hold: true,
+                snapshot: SpeechSessionSnapshot {
+                    phase: SpeechSessionPhase::Listening,
+                    last_error: None,
+                },
+                ..Default::default()
+            });
+        state.selection = Some(neuromita::presentation::ChatSelection {
+            character: neuromita::character::CharacterId::Crazy,
+            revision: 1,
+        });
         assert!(state.navigate_settings(Tab::Section(SettingsArea::Asr)));
         let old = state.ptt_scope();
         state.ptt_press(old, Source::Pointer);
-        let Ok(Command::SpeechPushToTalk(crate::desktop_common::contracts::SpeechHold::Begin { hold, .. })) = rx.try_recv() else { panic!("begin hold") };
+        let Ok(Command::SpeechPushToTalk(crate::desktop_common::contracts::SpeechHold::Begin {
+            hold,
+            ..
+        })) = rx.try_recv()
+        else {
+            panic!("begin hold")
+        };
         state.navigate(Page::Home);
-        assert!(matches!(rx.try_recv(), Ok(Command::SpeechPushToTalk(crate::desktop_common::contracts::SpeechHold::End { hold: ended })) if ended == hold));
+        assert!(
+            matches!(rx.try_recv(), Ok(Command::SpeechPushToTalk(crate::desktop_common::contracts::SpeechHold::End { hold: ended })) if ended == hold)
+        );
         assert!(state.navigate_settings(Tab::Section(SettingsArea::Asr)));
         state.ptt_press(old, Source::Pointer);
         assert!(rx.try_recv().is_err());
         let next = state.ptt_scope();
         state.ptt_press(next, Source::Pointer);
-        let Ok(Command::SpeechPushToTalk(crate::desktop_common::contracts::SpeechHold::Begin { hold, .. })) = rx.try_recv() else { panic!("begin hold") };
+        let Ok(Command::SpeechPushToTalk(crate::desktop_common::contracts::SpeechHold::Begin {
+            hold,
+            ..
+        })) = rx.try_recv()
+        else {
+            panic!("begin hold")
+        };
         state.ptt_release(old, Some(Source::Pointer));
         assert!(rx.try_recv().is_err());
         state.ptt_release(next, Some(Source::Pointer));
-        assert!(matches!(rx.try_recv(), Ok(Command::SpeechPushToTalk(crate::desktop_common::contracts::SpeechHold::End { hold: ended })) if ended == hold));
+        assert!(
+            matches!(rx.try_recv(), Ok(Command::SpeechPushToTalk(crate::desktop_common::contracts::SpeechHold::End { hold: ended })) if ended == hold)
+        );
     }
     #[test]
     fn same_phase_capture_replacement_retires_manual_hold() {
@@ -281,26 +369,52 @@ mod tests {
         asr.enabled = true;
         asr.input_mode = "push_to_talk".into();
         state.settings = Some(settings);
-        state.selection = Some(neuromita::presentation::ChatSelection { character: neuromita::character::CharacterId::Crazy, revision: 1 });
-        let listening = || SpeechSessionObservation { generation: uuid::Uuid::new_v4(), manual_hold: true, snapshot: SpeechSessionSnapshot { phase: SpeechSessionPhase::Listening, ..Default::default() } };
+        state.selection = Some(neuromita::presentation::ChatSelection {
+            character: neuromita::character::CharacterId::Crazy,
+            revision: 1,
+        });
+        let listening = || SpeechSessionObservation {
+            generation: uuid::Uuid::new_v4(),
+            manual_hold: true,
+            snapshot: SpeechSessionSnapshot {
+                phase: SpeechSessionPhase::Listening,
+                ..Default::default()
+            },
+        };
         state.apply(Update::SpeechSessionStatus(listening()));
         assert!(state.navigate_settings(Tab::Section(SettingsArea::Asr)));
         let first = state.ptt_scope();
         state.ptt_press(first, Source::Pointer);
-        let Ok(Command::SpeechPushToTalk(crate::desktop_common::contracts::SpeechHold::Begin { hold, .. })) = rx.try_recv() else { panic!("first hold") };
+        let Ok(Command::SpeechPushToTalk(crate::desktop_common::contracts::SpeechHold::Begin {
+            hold,
+            ..
+        })) = rx.try_recv()
+        else {
+            panic!("first hold")
+        };
         let replacement = listening();
         state.apply(Update::SpeechSessionStatus(replacement.clone()));
-        assert!(matches!(rx.try_recv(), Ok(Command::SpeechPushToTalk(crate::desktop_common::contracts::SpeechHold::End { hold: ended })) if ended == hold));
+        assert!(
+            matches!(rx.try_recv(), Ok(Command::SpeechPushToTalk(crate::desktop_common::contracts::SpeechHold::End { hold: ended })) if ended == hold)
+        );
         state.ptt_press(first, Source::Pointer);
         assert!(rx.try_recv().is_err());
         let second = state.ptt_scope();
         state.ptt_press(second, Source::Pointer);
-        let Ok(Command::SpeechPushToTalk(crate::desktop_common::contracts::SpeechHold::Begin { hold, session, .. })) = rx.try_recv() else { panic!("replacement hold") };
+        let Ok(Command::SpeechPushToTalk(crate::desktop_common::contracts::SpeechHold::Begin {
+            hold,
+            session,
+            ..
+        })) = rx.try_recv()
+        else {
+            panic!("replacement hold")
+        };
         assert_eq!(session, replacement.stamp());
         state.ptt_release(first, Some(Source::Pointer));
         assert!(rx.try_recv().is_err());
         state.ptt_release(second, Some(Source::Pointer));
-        assert!(matches!(rx.try_recv(), Ok(Command::SpeechPushToTalk(crate::desktop_common::contracts::SpeechHold::End { hold: ended })) if ended == hold));
+        assert!(
+            matches!(rx.try_recv(), Ok(Command::SpeechPushToTalk(crate::desktop_common::contracts::SpeechHold::End { hold: ended })) if ended == hold)
+        );
     }
-
 }

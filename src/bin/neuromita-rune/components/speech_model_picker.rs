@@ -1,15 +1,11 @@
 //! Shared ASR/TTS model selector. The State adapter binds the mounted component to live choices.
+use super::scoped_combobox;
 use crate::desktop::{settings_kit as sk, state::State, strings as tr, theme::kit};
 use neuromita::ai_runtime::AiService;
 use rune::{El, col};
 use rune_kit::ComboboxOption;
-use super::scoped_combobox;
 
-pub(in crate::desktop) fn view(
-    s: &State,
-    service: AiService,
-    layer: &mut Vec<El>,
-) -> El {
+pub(in crate::desktop) fn view(s: &State, service: AiService, layer: &mut Vec<El>) -> El {
     let projection = s.speech_model_picker(service);
     let pending = projection.pending.as_ref();
     let selected = projection.current();
@@ -71,20 +67,35 @@ pub(in crate::desktop) fn view(
         };
         sk::field_trigger(s, &trigger_key, value, badge)
     };
-    let Some(binding) = s.speech.model_picker(service) else { return col(); };
+    let Some(binding) = s.speech.model_picker(service) else {
+        return col();
+    };
     let epoch = s.navigation_epoch();
     let search = s.t(tr::hub_search());
-    col().gap(6.0).w_full()
+    col()
+        .gap(6.0)
+        .w_full()
         .child(sk::hint(title.clone()))
-        .child(scoped_combobox::View {
-            key, title, search, empty: s.t(tr::hub_empty_filter()), current,
-            options: choices, trigger, width: 360.0, max_height: 280.0,
-            disabled: s.settings_locked() || empty || loading || pending.is_some(),
-            render_option: None,
-        }.build(
-            binding,
-            move |s: &mut State| s.speech_model_combo_at(epoch, service),
-            move |s: &mut State, id, _| s.choose_speech_model_at(epoch, service, id),
-            &kit(), layer,
-        ))
+        .child(
+            scoped_combobox::View {
+                key,
+                title,
+                search,
+                empty: s.t(tr::hub_empty_filter()),
+                current,
+                options: choices,
+                trigger,
+                width: 360.0,
+                max_height: 280.0,
+                disabled: s.settings_locked() || empty || loading || pending.is_some(),
+                render_option: None,
+            }
+            .build(
+                binding,
+                move |s: &mut State| s.speech_model_combo_at(epoch, service),
+                move |s: &mut State, id, _| s.choose_speech_model_at(epoch, service, id),
+                &kit(),
+                layer,
+            ),
+        )
 }

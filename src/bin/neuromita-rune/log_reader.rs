@@ -1,5 +1,10 @@
 //! Bounded append-oriented session-log reader. All file operations run in FileWork.
-use std::{collections::VecDeque, fs::File, io::{self, Read, Seek, SeekFrom}, path::Path};
+use std::{
+    collections::VecDeque,
+    fs::File,
+    io::{self, Read, Seek, SeekFrom},
+    path::Path,
+};
 
 pub(super) use super::features::logs::{LogDelta, MAX_BYTES, MAX_LINES};
 const MAX_LINE_BYTES: usize = 16 * 1024;
@@ -18,7 +23,9 @@ fn identity(file: &File) -> io::Result<Identity> {
 #[cfg(windows)]
 fn identity(file: &File) -> io::Result<Identity> {
     use std::{mem::MaybeUninit, os::windows::io::AsRawHandle};
-    use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
     let mut info = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
     // The borrowed file handle remains valid; successful Win32 calls initialize the output.
     let info = unsafe {
@@ -27,7 +34,10 @@ fn identity(file: &File) -> io::Result<Identity> {
         }
         info.assume_init()
     };
-    Ok(Identity(u64::from(info.dwVolumeSerialNumber), (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow)))
+    Ok(Identity(
+        u64::from(info.dwVolumeSerialNumber),
+        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    ))
 }
 
 #[derive(Default, Clone)]
@@ -54,20 +64,38 @@ impl LogCursor {
 
     fn read_inner(&mut self, path: &Path) -> io::Result<(Self, LogDelta)> {
         if !std::fs::metadata(path)?.is_file() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Log is not a regular file"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Log is not a regular file",
+            ));
         }
         let mut file = File::open(path)?;
         if !file.metadata()?.is_file() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Log is not a regular file"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Log is not a regular file",
+            ));
         }
         let id = identity(&file)?;
         let size = file.metadata()?.len();
-        let same_prefix = self.identity == Some(id) && size >= self.offset
+        let same_prefix = self.identity == Some(id)
+            && size >= self.offset
             && size - self.offset <= MAX_BYTES as u64
-            && read_at(&mut file, self.offset - self.guard.len() as u64, self.guard.len())? == self.guard;
-        let mut delta = LogDelta { reset: !same_prefix, lines: VecDeque::new() };
+            && read_at(
+                &mut file,
+                self.offset - self.guard.len() as u64,
+                self.guard.len(),
+            )? == self.guard;
+        let mut delta = LogDelta {
+            reset: !same_prefix,
+            lines: VecDeque::new(),
+        };
         if !same_prefix {
-            *self = Self { identity: Some(id), offset: size.saturating_sub(MAX_BYTES as u64), ..Self::default() };
+            *self = Self {
+                identity: Some(id),
+                offset: size.saturating_sub(MAX_BYTES as u64),
+                ..Self::default()
+            };
             if self.offset > 0 {
                 self.discard = read_at(&mut file, self.offset - 1, 1)?[0] != b'\n';
             }
@@ -77,11 +105,18 @@ impl LogCursor {
         self.consume(&bytes, &mut delta);
         self.offset = size;
         if !bytes.is_empty() || delta.reset {
-            self.guard = read_at(&mut file, size.saturating_sub(GUARD_BYTES as u64), size.min(GUARD_BYTES as u64) as usize)?;
+            self.guard = read_at(
+                &mut file,
+                size.saturating_sub(GUARD_BYTES as u64),
+                size.min(GUARD_BYTES as u64) as usize,
+            )?;
             // Detect a concurrent truncate/rewrite of the bytes just read at the cursor boundary.
             let overlap = bytes.len().min(self.guard.len());
-            if bytes[bytes.len()-overlap..] != self.guard[self.guard.len()-overlap..] {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "Log changed during read"));
+            if bytes[bytes.len() - overlap..] != self.guard[self.guard.len() - overlap..] {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Log changed during read",
+                ));
             }
         }
         Ok((std::mem::take(self), delta))
@@ -131,10 +166,23 @@ mod tests {
             fs::create_dir(&path).unwrap();
             Self(path)
         }
-        fn path(&self) -> &Path { &self.0 }
+        fn path(&self) -> &Path {
+            &self.0
+        }
     }
-    impl Drop for TempDir { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
-    fn add(path: &Path, bytes: &[u8]) { fs::OpenOptions::new().append(true).open(path).unwrap().write_all(bytes).unwrap(); }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    fn add(path: &Path, bytes: &[u8]) {
+        fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .unwrap()
+            .write_all(bytes)
+            .unwrap();
+    }
 
     #[test]
     fn cursor_appends_complete_utf8_crlf_and_preserves_partial_record() {
@@ -189,7 +237,10 @@ mod tests {
         assert!(delta.lines.is_empty() && cursor.pending.is_empty() && cursor.overlong);
         add(&path, b"\nINFO ok\n");
         let (cursor, delta) = cursor.read(&path).unwrap();
-        assert_eq!(delta.lines, ["[Log line omitted: exceeds 16 KiB]", "INFO ok"]);
+        assert_eq!(
+            delta.lines,
+            ["[Log line omitted: exceeds 16 KiB]", "INFO ok"]
+        );
         add(&path, &vec![b'x'; MAX_BYTES + 5]);
         add(&path, b"\nINFO tail\n");
         let (cursor, delta) = cursor.read(&path).unwrap();
