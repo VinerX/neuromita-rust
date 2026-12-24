@@ -1547,7 +1547,7 @@ mod tests {
         std::fs::write(
             root.join("api_presets.json"),
             json!({"presets":{"1":preset,"7":{"id":7,"base":999}},
-            "order":[7,1]})
+            "order":[7,1,1,999]})
             .to_string(),
         )
         .unwrap();
@@ -1566,6 +1566,7 @@ mod tests {
         assert!(fixture.keys().is_empty());
         std::fs::write(&source, settings.to_string()).unwrap();
         let mut review = catalog.python_review(root.clone()).unwrap();
+        assert_eq!(review.removed_positions(), 2);
         let imported = review.mapping()[&1];
         assert_ne!(imported, original);
         assert_eq!(

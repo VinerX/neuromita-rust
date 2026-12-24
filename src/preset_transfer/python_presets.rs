@@ -76,6 +76,30 @@ pub struct PythonPresetStage {
 }
 
 impl PythonPresetStage {
+    /// Explicit live-review policy for Python's dictionary layout. Never repair
+    /// record identities or change the strict offline staging contract.
+    pub fn clean_display_order(source: &mut Value) -> usize {
+        let Some(root) = source.as_object_mut() else {
+            return 0;
+        };
+        let Some(ids) = root
+            .get("presets")
+            .and_then(Value::as_object)
+            .map(|records| records.keys().cloned().collect::<BTreeSet<_>>())
+        else {
+            return 0;
+        };
+        let Some(order) = root.get_mut("order").and_then(Value::as_array_mut) else {
+            return 0;
+        };
+        let before = order.len();
+        let mut seen = BTreeSet::new();
+        order.retain(|entry| {
+            user_id(entry).is_some_and(|id| ids.contains(&id.to_string()) && seen.insert(id))
+        });
+        before - order.len()
+    }
+
     /// Live import may omit explicitly reported unsupported records. Offline
     /// staging remains all-or-nothing. Revalidate the subset through the same parser.
     pub(crate) fn compatible(
@@ -722,20 +746,7 @@ pub(crate) fn normalize_python_preset_source(
                 return Err(invalid());
             }
             match root.get("presets") {
-                Some(Value::Object(records)) => {
-                    // The current Python dictionary treats order as a display preference.
-                    // Keep the historical layouts and the records themselves strictly validated.
-                    let mut normalized = source.clone();
-                    if let Some(order) = normalized.get_mut("order").and_then(Value::as_array_mut) {
-                        let mut seen = BTreeSet::new();
-                        order.retain(|entry| {
-                            user_id(entry).is_some_and(|id| {
-                                records.contains_key(&id.to_string()) && seen.insert(id)
-                            })
-                        });
-                    }
-                    return Ok(normalized);
-                }
+                Some(Value::Object(_)) => return Ok(source.clone()),
                 Some(Value::Array(records)) => (records.clone(), root.get("order").cloned(), true),
                 _ => return Err(invalid()),
             }

@@ -1,4 +1,5 @@
 {
+  "rune.python.order": {"source":"Пропущены устаревшие и повторные позиции в порядке пресетов","translation":"Skipped stale and duplicate entries in the preset display order"},
   "rune.history.no-hardcore": {"source":"Сохранённых прохождений Hardcore пока нет.","translation":"No saved Hardcore runs yet."},
   "rune.history.saved": {"source":"Сохранённая история Hardcore. Только чтение.","translation":"Saved Hardcore history. Read only."},
 

@@ -579,6 +579,9 @@ fn python_dictionary_order_skips_stale_entries_and_keeps_first_position() {
     second["name"] = json!("Second");
     source["presets"]["19"] = second;
     source["order"] = json!([999, "19", 19, null, "removed"]);
+    assert!(PythonPresetStage::prepare(&serde_json::to_vec(&source).unwrap(), &templates).is_err());
+    assert_eq!(PythonPresetStage::clean_display_order(&mut source), 4);
+    assert_eq!(PythonPresetStage::clean_display_order(&mut source), 0);
     let stage =
         PythonPresetStage::prepare(&serde_json::to_vec(&source).unwrap(), &templates).unwrap();
     let review = stage

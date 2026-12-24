@@ -12,6 +12,7 @@ pub(super) struct Policy {
 
 #[derive(Default)]
 pub(super) struct Extensions {
+    pub removed_positions: usize,
     pub skip_reasons: BTreeMap<u32, &'static str>,
     pub policies: BTreeMap<u32, Policy>,
     pub notes: BTreeMap<u32, Vec<&'static str>>,

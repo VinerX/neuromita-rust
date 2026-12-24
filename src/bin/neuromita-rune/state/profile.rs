@@ -354,6 +354,16 @@ pub(in crate::desktop) fn panel(s: &State) -> El {
                 for (source, target) in review.mapping() {
                     body = body.child(sk::hint(format!("Python #{source} → Rust #{}", target.0)));
                 }
+                if review.removed_positions() > 0 {
+                    body = body.child(sk::hint(format!(
+                        "{} · {}",
+                        s.t(i18n(
+                            "rune.python.order",
+                            "Пропущены устаревшие и повторные позиции в порядке пресетов"
+                        )),
+                        review.removed_positions()
+                    )));
+                }
                 for (id, fields) in review.notes() {
                     let descriptions: Vec<_> = fields
                         .iter()

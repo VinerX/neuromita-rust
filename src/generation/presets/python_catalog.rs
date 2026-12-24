@@ -28,6 +28,7 @@ pub struct PythonCatalogReview {
     characters: BTreeMap<CharacterId, PresetId>,
     skipped_routes: usize,
     blocked: usize,
+    removed_positions: usize,
     skipped_ids: Vec<u32>,
     notes: BTreeMap<u32, Vec<&'static str>>,
     skip_reasons: BTreeMap<u32, &'static str>,
@@ -42,6 +43,9 @@ impl PythonCatalogReview {
     }
     pub fn added(&self) -> usize {
         self.added.len()
+    }
+    pub fn removed_positions(&self) -> usize {
+        self.removed_positions
     }
     pub fn blocked(&self) -> usize {
         self.blocked
@@ -118,6 +122,7 @@ impl Source {
             .map_err(|_| invalid("Invalid Python preset source"))?;
         let mut extensions = Extensions::default();
         extensions.extract(&mut source);
+        extensions.removed_positions = PythonPresetStage::clean_display_order(&mut source);
         let presets = serde_json::to_vec(&source).map_err(|_| invalid("Invalid Python presets"))?;
         let (stage, blocked) = PythonPresetStage::compatible(&presets, &templates)
             .map_err(|_| invalid("Invalid Python preset files or unsupported catalog"))?;
@@ -380,6 +385,7 @@ impl PresetCatalog {
                 keys,
                 blocked: input.blocked,
                 skipped_ids: input.skipped_ids,
+                removed_positions: extensions.removed_positions,
                 notes: extensions.notes,
                 skip_reasons: extensions.skip_reasons,
                 switch_active: false,
