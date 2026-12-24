@@ -505,6 +505,16 @@ impl ResponseGenerator {
             if GameExecutor::for_context(&input.context) == GameExecutor::Novel {
                 break super::novel::sanitize_response(output);
             }
+            if !tools.reminders {
+                output.reminder_add = None;
+                output.reminder_delete = None;
+                output.timer_add = None;
+                if output.tool_call.as_ref().is_some_and(|call| {
+                    call.name.trim() == "reminder" && call.native_origin.is_none()
+                }) {
+                    output.tool_call = None;
+                }
+            }
             if let Some(id) = &gift
                 && output
                     .tool_call

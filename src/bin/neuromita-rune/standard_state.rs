@@ -1002,7 +1002,9 @@ impl State {
             && self.settings.as_ref().is_some_and(|snapshot| {
                 let v = &snapshot.values;
                 match f {
-                    Number::ToolDepth => v.tools.enabled,
+                    Number::ToolDepth => {
+                        v.tools.enabled || v.tools.load_skill || v.tools.max_depth == 0
+                    }
                     Number::QualityStart
                     | Number::QualityInitial
                     | Number::QualityMinimum

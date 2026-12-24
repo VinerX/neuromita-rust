@@ -2999,8 +2999,8 @@
     "translation": "Allow screenshots"
   },
   "rune.controls.skill-help": {
-    "source": "Unity передаёт навыки текущей сцены. Загрузка по запросу требует включённых инструментов.",
-    "translation": "Unity supplies skills for the active scene. On-demand loading requires tool calls."
+    "source": "Unity передаёт навыки текущей сцены. Загрузка по запросу работает независимо от общего переключателя инструментов.",
+    "translation": "Unity supplies skills for the active scene. On-demand loading works independently of the general tool switch."
   },
   "rune.controls.skillloadingmode-models-skills-eager": {
     "source": "Всегда в промпте",

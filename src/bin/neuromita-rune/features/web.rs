@@ -107,6 +107,7 @@ impl WebFeature {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolToggle {
     Enabled,
+    Reminders,
     Calculator,
     MemorySearch,
     WebSearch,
@@ -117,6 +118,7 @@ impl ToolToggle {
     pub fn checked(self, value: &ToolSettings) -> bool {
         match self {
             Self::Enabled => value.enabled,
+            Self::Reminders => value.reminders,
             Self::Calculator => value.calculator,
             Self::MemorySearch => value.memory_search,
             Self::WebSearch => value.web.search_enabled,
@@ -126,13 +128,12 @@ impl ToolToggle {
     }
     pub fn available(self, value: &ToolSettings) -> bool {
         match self {
-            Self::Enabled => true,
+            Self::Enabled | Self::Reminders => true,
             Self::Calculator | Self::MemorySearch => value.enabled,
             Self::WebSearch => value.enabled && value.web.search_endpoint.is_some(),
             Self::WebReader => value.enabled && !value.web.reader_allowed_hosts.is_empty(),
             Self::LoadSkill => {
-                value.enabled
-                    && value.max_depth > 0
+                value.max_depth > 0
                     && value.skill_loading_mode
                         == neuromita::generation_contract::SkillLoadingMode::OnDemand
             }
@@ -145,6 +146,7 @@ impl ToolToggle {
         let mut next = current.clone();
         match self {
             Self::Enabled => next.enabled = !observed,
+            Self::Reminders => next.reminders = !observed,
             Self::Calculator => next.calculator = !observed,
             Self::MemorySearch => next.memory_search = !observed,
             Self::WebSearch => next.web.search_enabled = !observed,

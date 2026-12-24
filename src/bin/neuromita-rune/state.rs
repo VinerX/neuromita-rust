@@ -9275,6 +9275,14 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         assert!(initial.enabled && initial.memory_search);
         assert!(!initial.load_skill);
         assert_eq!(initial.skill_loading_mode, SkillLoadingMode::OnDemand);
+        click(&mut rt, "models-tools-enable");
+        wait_for(&mut rt, &rx, |s| {
+            s.standard_editable() && !s.settings.as_ref().unwrap().values.tools.enabled
+        });
+        click(&mut rt, "models-reminder-tools");
+        wait_for(&mut rt, &rx, |s| {
+            s.standard_editable() && !s.settings.as_ref().unwrap().values.tools.reminders
+        });
         click(&mut rt, "models-skills-load");
         wait_for(&mut rt, &rx, |s| {
             s.standard_editable() && s.settings.as_ref().unwrap().values.tools.load_skill
@@ -9298,6 +9306,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         let persisted = &rt.state.settings.as_ref().unwrap().values.tools;
         assert_eq!(persisted.skill_loading_mode, SkillLoadingMode::Eager);
         assert!(persisted.load_skill);
+        assert!(!persisted.enabled && !persisted.reminders);
     }
 
     #[test]

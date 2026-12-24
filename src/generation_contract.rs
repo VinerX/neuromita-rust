@@ -194,6 +194,7 @@ pub const DEFAULT_RECENT_IMAGES: u8 = 1;
 #[serde(default, deny_unknown_fields)]
 pub struct ToolSettings {
     pub enabled: bool,
+    pub reminders: bool,
     pub calculator: bool,
     pub memory_search: bool,
     pub load_skill: bool,
@@ -206,6 +207,7 @@ impl Default for ToolSettings {
     fn default() -> Self {
         Self {
             enabled: false,
+            reminders: true,
             calculator: false,
             memory_search: true,
             load_skill: false,
@@ -228,7 +230,7 @@ impl ToolSettings {
     }
 
     pub fn supports(&self, name: &str) -> bool {
-        self.enabled
+        (self.enabled || name == "load_skill")
             && self.max_depth > 0
             && match name {
                 "calculator" => self.calculator,

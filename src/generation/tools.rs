@@ -145,14 +145,27 @@ pub(crate) fn response_schema(settings: ToolAvailability<'_>) -> Value {
             "type":"string", "description":"Brief factual description of the current image or frame sequence for future history"
         });
     }
-    let mut names = vec![Value::String("reminder".into())];
+    let mut names = Vec::new();
+    if settings.settings.reminders {
+        names.push(Value::String("reminder".into()));
+    } else if let Some(fields) = schema["properties"].as_object_mut() {
+        for field in ["reminder_add", "reminder_delete", "timer_add"] {
+            fields.remove(field);
+        }
+    }
     names.extend(
         settings
             .available_names()
             .into_iter()
             .map(|name| Value::String(name.into())),
     );
-    schema["properties"]["tool_call"]["properties"]["name"]["enum"] = Value::Array(names);
+    if names.is_empty() {
+        if let Some(fields) = schema["properties"].as_object_mut() {
+            fields.remove("tool_call");
+        }
+    } else {
+        schema["properties"]["tool_call"]["properties"]["name"]["enum"] = Value::Array(names);
+    }
     if settings.executor == GameExecutor::Unity {
         let properties = schema["properties"]["segments"]["items"]["properties"]
             .as_object_mut()
@@ -578,6 +591,18 @@ mod tests {
             load_skill: true,
             ..settings.clone()
         };
+        let isolated = ToolSettings {
+            enabled: false,
+            reminders: false,
+            ..settings.clone()
+        };
+        assert!(availability(&isolated).supports("load_skill"));
+        assert!(!availability(&isolated).supports("memory_search"));
+        let schema = response_schema(availability(&isolated));
+        assert_eq!(
+            schema["properties"]["tool_call"]["properties"]["name"]["enum"],
+            serde_json::json!(["load_skill"])
+        );
         assert!(availability(&settings).supports("load_skill"));
         assert!(response_schema(availability(&settings))["properties"]["tool_call"]["properties"]["name"]["enum"]
             .as_array().unwrap().iter().any(|name| name == "load_skill"));
@@ -697,6 +722,12 @@ mod tests {
                 ["name"]["enum"],
             serde_json::json!(["reminder"])
         );
+        settings.reminders = false;
+        let schema = response_schema(ToolAvailability::for_settings(&settings));
+        for key in ["tool_call", "reminder_add", "reminder_delete", "timer_add"] {
+            assert!(schema["properties"].get(key).is_none());
+        }
+        settings.reminders = true;
         settings.enabled = true;
         settings.calculator = true;
         let schema = response_schema(ToolAvailability::for_settings(&settings));

@@ -274,6 +274,12 @@ fn tools(s: &State, v: &AppSettings) -> El {
             "Tool calls",
         ),
         (
+            ToolToggle::Reminders,
+            "models-reminder-tools",
+            "Разрешить Мите создавать и удалять напоминания и таймеры",
+            "Allow reminders and timers to be created or removed",
+        ),
+        (
             ToolToggle::Calculator,
             "models-calculator",
             "Калькулятор",
@@ -579,7 +585,7 @@ fn skills(s: &State, tools: &neuromita::generation::ToolSettings) -> El {
         })))
         .child(models_toggle(s, "models-skills-load", s.t(i18n("rune.controls.load-skill", "Разрешить load_skill")),
             observed, field.available(tools), ModelsEdit::Tools { field, observed }))
-        .child(sk::hint(s.t(i18n("rune.controls.skill-help", "Unity передаёт навыки текущей сцены. Загрузка по запросу требует включённых инструментов."))))
+        .child(sk::hint(s.t(i18n("rune.controls.skill-help", "Unity передаёт навыки текущей сцены. Загрузка по запросу работает независимо от общего переключателя инструментов."))))
 }
 
 fn knowledge_model(
