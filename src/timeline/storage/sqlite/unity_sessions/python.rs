@@ -7,7 +7,7 @@ use crate::timeline::{
     selection::TimelineSelectionRepository,
     storage::{
         assets::{DESKTOP_ASSET_LIMIT, TimelineAssetStore},
-        python_archive::{MAX_ARCHIVE_BYTES, inspect_python_archive},
+        python_archive::{MAX_ARCHIVE_BYTES, PythonIdentityPlan, inspect_python_archive},
     },
 };
 use crate::{identity::CharacterId, portable::sha256_hex};
@@ -94,11 +94,67 @@ fn read(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+// Borrow the identifiers directly from the input. Re-encoding a whole Unity
+// world through Value can round floating point coordinates in unrelated domains.
+#[derive(Deserialize)]
+struct WorldEnvelope<'a> {
+    #[serde(borrow)]
+    save: WorldSave<'a>,
+}
+#[derive(Deserialize)]
+struct WorldSave<'a> {
+    #[serde(borrow)]
+    manifest: WorldManifest<'a>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorldManifest<'a> {
+    session_id: &'a str,
+    timeline_session_id: &'a str,
+    timeline_branch_id: &'a str,
+}
+
+fn bind_world(bytes: &[u8], branch: &str, plan: &PythonIdentityPlan) -> Result<Vec<u8>> {
+    let mapped = plan
+        .branches
+        .iter()
+        .find(|b| b.source == branch)
+        .ok_or("Unknown snapshot branch")?;
+    let manifest = serde_json::from_slice::<WorldEnvelope<'_>>(bytes)?
+        .save
+        .manifest;
+    if manifest.timeline_session_id != plan.session.source || manifest.timeline_branch_id != branch
+    {
+        return Err("Snapshot belongs to another run".into());
+    }
+    let branch = id(mapped.candidate_uuid);
+    let mut fields = [
+        (manifest.session_id, format!("timeline_{branch}")),
+        (
+            manifest.timeline_session_id,
+            id(plan.session.candidate_uuid),
+        ),
+        (manifest.timeline_branch_id, branch),
+    ];
+    fields.sort_by_key(|(field, _)| field.as_ptr());
+    let mut output = Vec::with_capacity(bytes.len());
+    let mut cursor = 0;
+    for (field, replacement) in fields {
+        let start = field.as_ptr() as usize - bytes.as_ptr() as usize;
+        output.extend_from_slice(&bytes[cursor..start]);
+        output.extend_from_slice(replacement.as_bytes());
+        cursor = start + field.len();
+    }
+    output.extend_from_slice(&bytes[cursor..]);
+    Ok(output)
+}
+
 fn attach_worlds(
     package: &Path,
     output: &Path,
     archive: &mut Value,
     worlds: Vec<World>,
+    plan: &PythonIdentityPlan,
 ) -> Result<()> {
     let source = package.join("snapshots");
     if !fs::symlink_metadata(&source)?.is_dir() {
@@ -118,7 +174,7 @@ fn attach_worlds(
         if payload.get("snapshot_owner").is_some() || payload.get("python_snapshot").is_some() {
             return Err("Reserved snapshot field".into());
         }
-        let Some(world) = pending.remove(event["event_id"].as_str().ok_or("Missing event id")?)
+        let Some(mut world) = pending.remove(event["event_id"].as_str().ok_or("Missing event id")?)
         else {
             continue;
         };
@@ -138,6 +194,8 @@ fn attach_worlds(
         {
             return Err("World verification failed".into());
         }
+        let bytes = bind_world(&bytes, &world.branch_id, plan)?;
+        world.snapshot.sha256 = sha256_hex(&bytes);
         let path = target.join(name);
         if path.exists() {
             if fs::read(path)? != bytes {
@@ -196,10 +254,10 @@ fn install(package: &Path, output: &Path) -> Result<()> {
         return Err("Archive checksum mismatch".into());
     }
     // Validate original receipts before projecting both checkpoint events and their receipts.
-    inspect_python_archive(&bytes)?;
+    let plan = inspect_python_archive(&bytes)?.identities;
     let mut archive: Value = serde_json::from_slice(&bytes)?;
     let count = meta.checkpoints.len();
-    attach_worlds(package, output, &mut archive, meta.checkpoints)?;
+    attach_worlds(package, output, &mut archive, meta.checkpoints, &plan)?;
     let source = inspect_python_archive(&serde_json::to_vec(&archive)?)?;
     if source.external_session_id() != selection.session_id {
         return Err("Wrong session".into());
