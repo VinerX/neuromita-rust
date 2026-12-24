@@ -2074,6 +2074,54 @@ pub fn api_fallbacks_disabled() -> LocalizedText {
         "Цепочки провайдеров пока не поддерживаются текущим API-ядром.",
     )
 }
+pub fn api_deletion_default() -> LocalizedText {
+    i18n("settings.preset.deletion-default", "Выбран по умолчанию")
+}
+pub fn api_deletion_reply() -> LocalizedText {
+    i18n("settings.preset.deletion-reply", "Ответ")
+}
+pub fn api_deletion_reaction() -> LocalizedText {
+    i18n("settings.preset.deletion-reaction", "Реакция")
+}
+pub fn api_deletion_initiative() -> LocalizedText {
+    i18n("settings.preset.deletion-initiative", "Инициатива")
+}
+pub fn api_deletion_direct() -> LocalizedText {
+    i18n("settings.preset.deletion-direct", "напрямую")
+}
+pub fn api_deletion_inherited() -> LocalizedText {
+    i18n("settings.preset.deletion-inherited", "по умолчанию")
+}
+pub fn api_deletion_fallbacks() -> LocalizedText {
+    i18n(
+        "settings.preset.deletion-fallbacks",
+        "Удалится из резервных маршрутов",
+    )
+}
+pub fn api_deletion_move() -> LocalizedText {
+    i18n(
+        "settings.preset.deletion-move",
+        "Назначения перейдут на пресет",
+    )
+}
+pub fn api_deletion_clear() -> LocalizedText {
+    i18n(
+        "settings.preset.deletion-clear",
+        "Нет настроенной замены. Назначения будут сброшены.",
+    )
+}
+pub fn api_deletion_consent() -> LocalizedText {
+    i18n(
+        "settings.preset.deletion-consent",
+        "Я понимаю, как изменятся назначения и резервные маршруты",
+    )
+}
+pub fn api_deletion_last() -> LocalizedText {
+    i18n(
+        "settings.preset.deletion-last",
+        "Чтобы продолжить общение, потребуется настроить новый пресет.",
+    )
+}
 pub fn api_delete_confirm() -> LocalizedText {
     i18n(
         "settings.preset.delete-confirm",

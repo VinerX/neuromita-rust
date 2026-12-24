@@ -636,6 +636,50 @@
     "source": "Цепочки провайдеров пока не поддерживаются текущим API-ядром.",
     "translation": "Provider chains are not yet supported by the current API core."
   },
+  "settings.preset.deletion-default": {
+    "source": "Выбран по умолчанию",
+    "translation": "Selected by default"
+  },
+  "settings.preset.deletion-reply": {
+    "source": "Ответ",
+    "translation": "Reply"
+  },
+  "settings.preset.deletion-reaction": {
+    "source": "Реакция",
+    "translation": "Reaction"
+  },
+  "settings.preset.deletion-initiative": {
+    "source": "Инициатива",
+    "translation": "Initiative"
+  },
+  "settings.preset.deletion-direct": {
+    "source": "напрямую",
+    "translation": "direct"
+  },
+  "settings.preset.deletion-inherited": {
+    "source": "по умолчанию",
+    "translation": "inherited"
+  },
+  "settings.preset.deletion-fallbacks": {
+    "source": "Удалится из резервных маршрутов",
+    "translation": "Removed from fallback routes"
+  },
+  "settings.preset.deletion-move": {
+    "source": "Назначения перейдут на пресет",
+    "translation": "Assignments will move to preset"
+  },
+  "settings.preset.deletion-clear": {
+    "source": "Нет настроенной замены. Назначения будут сброшены.",
+    "translation": "No configured replacement is available. Assignments will be cleared."
+  },
+  "settings.preset.deletion-consent": {
+    "source": "Я понимаю, как изменятся назначения и резервные маршруты",
+    "translation": "I understand how assignments and fallback routes will change"
+  },
+  "settings.preset.deletion-last": {
+    "source": "Чтобы продолжить общение, потребуется настроить новый пресет.",
+    "translation": "Configure a new preset to continue chatting."
+  },
   "settings.preset.delete-confirm": {
     "source": "Удалить выбранный пресет? Это действие нельзя отменить.",
     "translation": "Delete the selected preset? This cannot be undone."

@@ -590,55 +590,71 @@ impl State {
         }
     }
     pub(super) fn api_deletion_details(&self, id: PresetId) -> Option<String> {
-        let impact = self.api_ui.catalog.as_ref()?.deletion_impact(id);
-        let ru = self.locale.as_str() == "ru";
-        let roles = if ru {
-            ["Ответ", "Реакция", "Инициатива"]
-        } else {
-            ["Reply", "Reaction", "Initiative"]
-        };
+        use neuromita::character::character_definition;
+        let catalog = self.api_ui.catalog.as_ref()?;
+        let impact = catalog.deletion_impact(id);
         let mut lines = Vec::new();
         if impact.global {
-            lines.push(
-                if ru {
-                    "Выбран по умолчанию"
-                } else {
-                    "Selected by default"
-                }
-                .to_owned(),
-            );
+            lines.push(self.t(tr::api_deletion_default()));
         }
-        for (i, role) in roles.iter().enumerate() {
+        let roles = [
+            tr::api_deletion_reply(),
+            tr::api_deletion_reaction(),
+            tr::api_deletion_initiative(),
+        ];
+        for (i, role) in roles.into_iter().enumerate() {
             for (group, people) in [
-                (if ru { "напрямую" } else { "direct" }, &impact.direct[i]),
-                (
-                    if ru {
-                        "по умолчанию"
-                    } else {
-                        "inherited"
-                    },
-                    &impact.inherited[i],
-                ),
+                (tr::api_deletion_direct(), &impact.direct[i]),
+                (tr::api_deletion_inherited(), &impact.inherited[i]),
             ] {
                 if !people.is_empty() {
                     let names = people
                         .iter()
-                        .map(|id| id.as_str())
+                        .map(|id| self.t(character_definition(*id).name))
                         .collect::<Vec<_>>()
                         .join(", ");
-                    lines.push(format!("{role} ({group}) — {names}"));
+                    lines.push(format!(
+                        "{} ({}) — {names}",
+                        self.t(role.clone()),
+                        self.t(group)
+                    ));
                 }
             }
         }
         if !impact.fallback_sources.is_empty() {
-            let label = if ru {
-                "Удалится из резервных маршрутов"
-            } else {
-                "Removed from fallback routes"
+            lines.push(format!(
+                "{} — {}",
+                self.t(tr::api_deletion_fallbacks()),
+                impact.fallback_sources.join(", ")
+            ));
+        }
+        if impact.has_assignments() {
+            let plan = catalog.deletion(id)?;
+            let notice = match plan.replacement {
+                Some(next) => {
+                    let preset = catalog.records.iter().find(|p| p.id == next)?;
+                    format!(
+                        "{} «{}» (#{})",
+                        self.t(tr::api_deletion_move()),
+                        preset.name,
+                        next.0
+                    )
+                }
+                None => self.t(tr::api_deletion_clear()),
             };
-            lines.push(format!("{label} — {}", impact.fallback_sources.join(", ")));
+            lines.push(notice);
+        }
+        if impact.last {
+            lines.push(self.t(tr::api_deletion_last()));
         }
         Some(lines.join("\n"))
+    }
+
+    pub(super) fn api_delete_requires_consent(&self, id: PresetId) -> bool {
+        self.api_ui
+            .catalog
+            .as_ref()
+            .is_none_or(|catalog| catalog.deletion_impact(id).requires_consent())
     }
 
     pub(super) fn api_deletion_plan(
@@ -657,6 +673,7 @@ impl State {
         if self.api_action_current(scope)
             && self.api_live()
             && self.api_ui.delete() == Some(id)
+            && self.api_delete_requires_consent(id)
             && self.api_ui.delete_checked() == observed
             && self.api_ui.can_delete(id)
         {
@@ -672,14 +689,11 @@ impl State {
         if self.api_action_current(scope)
             && self.api_live()
             && self.api_ui.delete() == Some(id)
-            && self.api_ui.delete_checked()
             && self.api_ui.can_delete(id)
+            && let Some(plan) = self.api_deletion_plan(id)
+            && (!self.api_delete_requires_consent(id) || self.api_ui.confirmed_delete == Some(plan))
         {
-            if let Some(plan) = self.api_ui.confirmed_delete
-                && Some(plan) == self.api_deletion_plan(id)
-            {
-                self.api_mutate(Action::Delete(plan));
-            }
+            self.api_mutate(Action::Delete(plan));
         }
     }
     pub(super) fn api_cancel_delete(&mut self, scope: ApiActionScope, id: PresetId) {

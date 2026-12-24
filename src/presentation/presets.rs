@@ -79,16 +79,33 @@ pub struct PresetsView {
 }
 
 pub struct PresetImpact {
+    pub last: bool,
     pub global: bool,
     pub direct: [Vec<crate::identity::CharacterId>; 3],
     pub inherited: [Vec<crate::identity::CharacterId>; 3],
     pub fallback_sources: Vec<String>,
 }
 
+impl PresetImpact {
+    pub fn requires_consent(&self) -> bool {
+        self.last || !self.fallback_sources.is_empty() || self.has_assignments()
+    }
+
+    pub fn has_assignments(&self) -> bool {
+        self.global
+            || self
+                .direct
+                .iter()
+                .chain(&self.inherited)
+                .any(|ids| !ids.is_empty())
+    }
+}
+
 impl PresetsView {
     pub fn deletion_impact(&self, id: PresetId) -> PresetImpact {
         use crate::generation_contract::PresetSelection;
         let mut impact = PresetImpact {
+            last: self.records.len() == 1 && self.records[0].id == id,
             global: self.assignments.active == Some(id),
             direct: Default::default(),
             inherited: Default::default(),

@@ -1097,12 +1097,7 @@ fn generation(s: &State, wide: bool, layer: &mut Vec<El>) -> El {
 }
 fn delete_consent(s: &State, scope: super::super::api_state::ApiActionScope, id: PresetId) -> El {
     let checked = s.api_workspace_read().delete_checked();
-    let title = if s.locale.as_str() == "ru" {
-        "Я подтверждаю удаление"
-    } else {
-        "I confirm deletion"
-    }
-    .to_owned();
+    let title = s.t(tr::api_deletion_consent());
     let mark = el()
         .size(18.0, 18.0)
         .radius(4.0)
@@ -1133,33 +1128,13 @@ fn confirmation(s: &State) -> Option<El> {
             .find(|p| p.id == id)?
             .name
             .to_owned();
-        let plan = s.api_deletion_plan(id)?;
-        let replacement = plan.replacement.and_then(|next| {
-            s.api_workspace_read()
-                .preset_cards()
-                .find(|p| p.id == next)
-                .map(|p| format!("{} (#{})", p.name, next.0))
-        });
-        let mut impact: String = match (s.locale.as_str(), replacement) {
-            ("ru", Some(name)) => format!("Назначения этого пресета перейдут на {name}."),
-            ("ru", None) => {
-                "Для замены нет настроенных пресетов. Назначения будут сброшены.".into()
-            }
-            (_, Some(name)) => format!("Assignments for this preset will move to {name}."),
-            (_, None) => {
-                "No configured replacement is available. Assignments will be cleared.".into()
-            }
-        };
+        let consent = s.api_delete_requires_consent(id);
         let details = s.api_deletion_details(id)?;
-        if !details.is_empty() {
-            impact.push('\n');
-            impact.push_str(&details);
-        }
         return Some(
             sk::card("api-delete-confirm", 12.0, 8.0)
                 .child(sk::ink(format!("{} — {name}", s.t(tr::api_delete_confirm()))).wrap())
-                .child(sk::ink(impact).wrap())
-                .child(delete_consent(s, scope, id))
+                .children((!details.is_empty()).then(|| sk::ink(details).wrap()))
+                .children(consent.then(|| delete_consent(s, scope, id)))
                 .child(
                     row()
                         .gap(8.0)
@@ -1169,7 +1144,7 @@ fn confirmation(s: &State) -> Option<El> {
                                 s.t(tr::api_delete()),
                                 None,
                                 false,
-                                live(s) && s.api_workspace_read().delete_checked(),
+                                live(s) && (!consent || s.api_workspace_read().delete_checked()),
                                 std::convert::identity,
                             )
                             .on_press(move |s: &mut State| s.api_confirm_delete(scope, id))

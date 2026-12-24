@@ -6008,13 +6008,95 @@ fn rune_preset_connection_bindings_reject_selection_provider_tab_and_section_aba
 }
 
 #[test]
+fn rune_preset_deletion_shows_localized_direct_assignment_and_replacement() {
+    use neuromita::character::{CharacterId, character_definition};
+    use neuromita::generation::PresetId;
+    use neuromita::settings::PresetSelection;
+    let mut s = State::fixture_with_command_channel().0;
+    let mut catalog = crate::desktop::api_state::fixture();
+    let actor = CharacterId::ALL[0];
+    catalog.assignments.active = Some(PresetId(1));
+    catalog
+        .assignments
+        .characters
+        .entry(actor)
+        .or_default()
+        .react = PresetSelection::Specific(PresetId(2));
+    s.api_ui.observe(catalog);
+    assert!(s.api_delete_requires_consent(PresetId(2)));
+    s.locale = neuromita::localization::LocaleId::english();
+    let detail = s.api_deletion_details(PresetId(2)).unwrap();
+    assert!(
+        detail.contains(&format!(
+            "Reaction (direct) — {}",
+            s.t(character_definition(actor).name)
+        )),
+        "{detail}"
+    );
+    assert!(detail.contains("Google AI Studio"));
+    assert!(!detail.contains("inherited"));
+}
+
+#[test]
+fn rune_preset_deletion_distinguishes_fallback_only_and_last_record() {
+    use neuromita::generation::{FallbackPreset, PresetId};
+    let mut s = State::fixture_with_command_channel().0;
+    let mut catalog = crate::desktop::api_state::fixture();
+    catalog.records[0].fallbacks.push(FallbackPreset {
+        preset_id: PresetId(2),
+    });
+    s.api_ui.observe(catalog.clone());
+    assert!(s.api_delete_requires_consent(PresetId(2)));
+    let detail = s.api_deletion_details(PresetId(2)).unwrap();
+    assert!(detail.contains("Google AI Studio"));
+    assert!(!detail.contains(&s.t(crate::desktop::strings::api_deletion_move())));
+    catalog.revision += 1;
+    catalog.records.truncate(1);
+    catalog.records[0].fallbacks.clear();
+    s.api_ui.observe(catalog);
+    assert!(s.api_delete_requires_consent(PresetId(1)));
+    assert_eq!(
+        s.api_deletion_details(PresetId(1)).unwrap(),
+        s.t(crate::desktop::strings::api_deletion_last())
+    );
+}
+
+#[test]
+fn rune_preset_unused_deletion_only_requires_the_explicit_delete_button() {
+    use crate::desktop::api_state::PresetMenuAction;
+    use crate::desktop_common::contracts::PresetEditorAction;
+    use neuromita::generation::PresetId;
+    let (mut s, mut commands) = State::fixture_with_command_channel();
+    s.connection = Connection::Connected("fixture".into());
+    let mut catalog = crate::desktop::api_state::fixture();
+    catalog.assignments.active = Some(PresetId(1));
+    s.api_ui.observe(catalog);
+    s.navigate(Page::Settings);
+    s.select_settings_tab(Tab::Section(SettingsArea::Api));
+    while commands.try_recv().is_ok() {}
+    let id = PresetId(2);
+    assert!(!s.api_delete_requires_consent(id));
+    assert!(s.api_delete_requires_consent(PresetId(1)));
+    assert!(s.api_deletion_details(id).unwrap().is_empty());
+    s.api_open_menu(s.api_action_scope(), id);
+    s.api_menu_choose(s.api_action_scope(), id, PresetMenuAction::RequestDelete);
+    assert!(commands.try_recv().is_err());
+    s.api_confirm_delete(s.api_action_scope(), id);
+    assert!(
+        matches!(commands.try_recv(), Ok(Command::PresetEditor(_, PresetEditorAction::Delete(plan))) if plan.id == id)
+    );
+}
+
+#[test]
 fn rune_preset_operation_callbacks_reject_menu_and_confirmation_aba() {
     use crate::desktop::api_state::PresetMenuAction;
     use crate::desktop_common::contracts::PresetEditorAction;
     use neuromita::generation::PresetId;
     let (mut s, mut commands) = State::fixture_with_command_channel();
     s.connection = Connection::Connected("fixture".into());
-    s.api_ui.observe(crate::desktop::api_state::fixture());
+    let mut catalog = crate::desktop::api_state::fixture();
+    catalog.assignments.active = Some(PresetId(2));
+    s.api_ui.observe(catalog);
     s.navigate(Page::Settings);
     s.select_settings_tab(Tab::Section(SettingsArea::Api));
     while commands.try_recv().is_ok() {}
