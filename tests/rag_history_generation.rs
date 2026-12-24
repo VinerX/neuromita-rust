@@ -885,6 +885,17 @@ async fn lexical_generation_fuses_memory_and_archived_history_under_one_result_b
 #[cfg(feature = "sqlite-system")]
 #[tokio::test]
 async fn fts_generation_fuses_memory_and_archived_history_without_keyword_fallback() {
+    verify_lexical_pair(HistoryGenerationMode::Fts).await;
+}
+
+#[cfg(feature = "sqlite-system")]
+#[tokio::test]
+async fn keyword_fts_fuses_both_methods_for_memory_and_archived_history_without_embeddings() {
+    verify_lexical_pair(HistoryGenerationMode::KeywordFts).await;
+}
+
+#[cfg(feature = "sqlite-system")]
+async fn verify_lexical_pair(mode: HistoryGenerationMode) {
     use neuromita::{
         api::CharacterApi,
         memory::{MemoryCommand, MemoryId, MemoryPriority, MemoryRecord},
@@ -920,7 +931,7 @@ async fn fts_generation_fuses_memory_and_archived_history_without_keyword_fallba
     SettingsApi::replace(
         settings.revision,
         HistoryGenerationSettings {
-            mode: HistoryGenerationMode::Fts,
+            mode,
             max_results: 2,
             active_messages: 1,
             ..settings.value
@@ -960,6 +971,9 @@ async fn fts_generation_fuses_memory_and_archived_history_without_keyword_fallba
     for (id, history) in [(archived.0, true), (id.0, false)] {
         let row = trace.candidates.iter().find(|row| row.id == id).unwrap();
         assert_eq!(row.history, history);
+        assert!(row.fts.is_some());
+        assert_eq!(row.keyword.is_some(), mode.keyword());
+        assert!(row.vector.is_none());
         assert_eq!(row.decision, Decision::Included);
     }
     assert_eq!(trace.reranked, 0);

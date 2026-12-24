@@ -446,6 +446,7 @@ pub enum StandardSettingsEdit {
     ChatPresentation(crate::settings::ChatPresentationSettings),
     Capture(crate::settings::CaptureSettings),
     History(crate::settings::HistoryGenerationSettings),
+    RetrievalProfiles(crate::settings::RetrievalProfiles),
     Tools(ToolSettings),
     Memory(MemorySettings),
     MemoryProfile(crate::settings::MemoryProfile),
@@ -463,6 +464,7 @@ impl StandardSettingsEdit {
             Self::ChatPresentation(v) => values.interface.chat_presentation = *v,
             Self::Capture(v) => values.capture = v.clone(),
             Self::History(v) => values.history_generation = *v,
+            Self::RetrievalProfiles(v) => values.retrieval_profiles = v.clone(),
             Self::Tools(v) => values.tools = v.clone(),
             Self::Memory(v) => values.memory = *v,
             Self::MemoryProfile(profile) => profile.apply(values),
@@ -769,6 +771,9 @@ impl SettingsPresenter {
                 self.owner.replace(revision, interface)?;
             }
             StandardSettingsEdit::Capture(v) => {
+                self.owner.replace(revision, v)?;
+            }
+            StandardSettingsEdit::RetrievalProfiles(v) => {
                 self.owner.replace(revision, v)?;
             }
             StandardSettingsEdit::History(v) => {

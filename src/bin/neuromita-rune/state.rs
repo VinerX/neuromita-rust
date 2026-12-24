@@ -7570,6 +7570,75 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
     }
 
     #[test]
+    fn rag_builder_combines_methods_and_persists_named_profiles() {
+        use neuromita::settings::{HistoryGenerationMode, SettingsArea};
+
+        let _exclusive = crate::CORE_TEST_MUTEX.blocking_lock();
+        let profile = Profile(
+            std::env::temp_dir().join(format!("rune-rag-builder-{}", uuid::Uuid::new_v4())),
+        );
+        std::fs::create_dir(&profile.0).unwrap();
+        let (mut rt, rx) = open(&profile);
+        wait_for(&mut rt, &rx, |s| {
+            s.selection.is_some() && s.settings.is_some()
+        });
+        rt.update_if(|s, _| {
+            s.select_settings_tab(super::super::settings_state::Tab::Section(
+                SettingsArea::Models,
+            ));
+            s.set_settings_section_open("models-rag", true);
+            true
+        });
+        for (control, mode) in [
+            ("rag-keyword", HistoryGenerationMode::Keyword),
+            ("rag-fts", HistoryGenerationMode::KeywordFts),
+        ] {
+            tap_select_option(&mut rt, control);
+            wait_for(&mut rt, &rx, |s| {
+                s.settings.as_ref().is_some_and(|v| {
+                    v.values.history_generation.mode == mode
+                        && v.persisted_revision == Some(v.revision)
+                }) && !s.settings_locked()
+            });
+        }
+        rt.update_if(|s, _| {
+            s.knowledge_ui.profile_name = rune::TextEdit::new("My lexical".to_string());
+            true
+        });
+        tap_select_option(&mut rt, "rag-profile-save");
+        wait_for(&mut rt, &rx, |s| {
+            s.settings.as_ref().is_some_and(|v| {
+                v.values.retrieval_profiles.0.contains_key("My lexical")
+                    && v.persisted_revision == Some(v.revision)
+            }) && !s.settings_locked()
+        });
+        tap_select_option(&mut rt, "rag-fts");
+        wait_for(&mut rt, &rx, |s| {
+            s.settings
+                .as_ref()
+                .is_some_and(|v| v.values.history_generation.mode == HistoryGenerationMode::Keyword)
+                && !s.settings_locked()
+        });
+        tap_select_option(&mut rt, "rag-profile-load-0");
+        wait_for(&mut rt, &rx, |s| {
+            s.settings.as_ref().is_some_and(|v| {
+                v.values.history_generation.mode == HistoryGenerationMode::KeywordFts
+                    && v.persisted_revision == Some(v.revision)
+            }) && !s.settings_locked()
+        });
+        tap_select_option(&mut rt, "rag-profile-delete-0");
+        wait_for(&mut rt, &rx, |s| {
+            s.settings.as_ref().is_some_and(|v| {
+                v.values.retrieval_profiles.0.is_empty()
+                    && v.values.history_generation.mode == HistoryGenerationMode::KeywordFts
+                    && v.persisted_revision == Some(v.revision)
+            }) && !s.settings_locked()
+        });
+        drop(rt);
+        drop(rx);
+    }
+
+    #[test]
     fn rag_topic_controls_survive_profile_reopen() {
         use neuromita::settings::{HistoryGenerationMode, SettingsArea};
 

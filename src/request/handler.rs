@@ -396,7 +396,8 @@ impl MessageHandler {
                     let started = std::time::Instant::now();
                     let progress = |stage| record.retrieval_stage(Some(stage));
                     let mut timing = Default::default();
-                    let knowledge = match self.knowledge.try_read() {
+                    let lexical_only = history_policy.mode == HistoryGenerationMode::KeywordFts;
+                    let lease = if lexical_only {None} else {Some(match self.knowledge.try_read() {
                         Some(ready) => ready,
                         None => {
                             let loaded = RetrievalMonitor { timing: &mut timing, progress: &progress }
@@ -404,7 +405,9 @@ impl MessageHandler {
                             record.retrieval_stage(None);
                             loaded.map_err(|error| GenerationError::Retrieval(format!("knowledge runtime unavailable: {error}")))?
                         }
-                    };
+                    })};
+                    let lexical = crate::knowledge::KnowledgeRetrieval::lexical();
+                    let knowledge = lease.as_deref().unwrap_or(&lexical);
                     let history_window = (history_policy.mode != HistoryGenerationMode::Off).then(|| {
                         HistoryWindow::capture(&context.view, focus, usize::from(history_policy.active_messages))
                     });
@@ -414,9 +417,9 @@ impl MessageHandler {
                         self.dispatch_fence.validate_knowledge(context.turn, latest).map_err(GenerationError::Retrieval)?;
                     }
                     let joint_semantic = !knowledge.is_lexical()
-                        && matches!(history_policy.mode, HistoryGenerationMode::Vector | HistoryGenerationMode::Fusion);
+                        && history_policy.mode.vector();
                     let joint_lexical = knowledge.is_lexical()
-                        && matches!(history_policy.mode, HistoryGenerationMode::Keyword | HistoryGenerationMode::Fts);
+                        && matches!(history_policy.mode, HistoryGenerationMode::Keyword | HistoryGenerationMode::Fts | HistoryGenerationMode::KeywordFts);
                     if latest && history_policy.continuity.enabled && (joint_lexical || joint_semantic)
                         && let TurnIntent::Reply(target) = context.focus.intent
                     {
@@ -474,7 +477,7 @@ impl MessageHandler {
                         if joint_semantic {
                             let joint = knowledge.select_joint_semantic_generation(
                                 retrieval,
-                                history_policy.mode == HistoryGenerationMode::Fusion,
+                                history_policy.mode.keyword(),
                                 topic.as_mut(),
                                 context.turn,
                                 &mut trace,
@@ -490,12 +493,13 @@ impl MessageHandler {
                             let config = if joint_lexical { bounds.lexical_candidates() } else { bounds };
                             let history_result = match history_policy.mode {
                                 HistoryGenerationMode::Off => unreachable!(),
-                                HistoryGenerationMode::Keyword => {
+                                HistoryGenerationMode::Keyword | HistoryGenerationMode::KeywordFts => {
                                     search_archived_history(context.character_id, &context.view, window, &history_query, config)
                                 }
                                 HistoryGenerationMode::Fts => {
                                     search_archived_history_fts(context.character_id, &context.view, window, &history_query, config)
                                 }
+                                HistoryGenerationMode::VectorFts | HistoryGenerationMode::VectorKeywordFts => return Err(GenerationError::Retrieval("Combined vector search requires an embedding model".into())),
                                 HistoryGenerationMode::Vector | HistoryGenerationMode::Fusion => {
                                     knowledge.search_archived_history_semantic_at(
                                         context.character_id, &context.view, window, &history_query,
@@ -549,7 +553,7 @@ impl MessageHandler {
                             game_selection = Some(trace);
                         }
                     }
-                    drop(knowledge);
+                    drop(lease);
                     if let Some(source) = settings.values.document_generation.sources.get(&context.character_id) {
                         let source = source.clone();
                         let character = context.character_id;

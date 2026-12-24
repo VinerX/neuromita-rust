@@ -31,6 +31,8 @@ preferences! {
     dialogue: DialogueSettings => dialogue,
     memory: MemorySettings => memory,
     history_generation: HistoryGenerationSettings => history_generation,
+    #[serde(default)]
+    retrieval_profiles: RetrievalProfiles => retrieval_profiles,
     document_results: u8 => document_generation.max_results,
     document_chars: u16 => document_generation.max_content_chars,
     capture_interval: u32 => capture.interval_ms,

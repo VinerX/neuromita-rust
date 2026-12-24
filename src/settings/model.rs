@@ -477,6 +477,42 @@ pub enum HistoryGenerationMode {
     Fts,
     Vector,
     Fusion,
+    KeywordFts,
+    VectorFts,
+    VectorKeywordFts,
+}
+
+impl HistoryGenerationMode {
+    pub fn keyword(self) -> bool {
+        matches!(
+            self,
+            Self::Keyword | Self::KeywordFts | Self::Fusion | Self::VectorKeywordFts
+        )
+    }
+    pub fn fts(self) -> bool {
+        matches!(
+            self,
+            Self::Fts | Self::KeywordFts | Self::VectorFts | Self::VectorKeywordFts
+        )
+    }
+    pub fn vector(self) -> bool {
+        matches!(
+            self,
+            Self::Vector | Self::Fusion | Self::VectorFts | Self::VectorKeywordFts
+        )
+    }
+    pub fn from_sources(keyword: bool, fts: bool, vector: bool) -> Self {
+        match (keyword, fts, vector) {
+            (false, false, false) => Self::Off,
+            (true, false, false) => Self::Keyword,
+            (false, true, false) => Self::Fts,
+            (true, true, false) => Self::KeywordFts,
+            (false, false, true) => Self::Vector,
+            (true, false, true) => Self::Fusion,
+            (false, true, true) => Self::VectorFts,
+            (true, true, true) => Self::VectorKeywordFts,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -568,6 +604,32 @@ impl Default for HistoryQueryTail {
             role: HistoryQueryRole::Conversation,
             max_chars_per_message: Self::MAX_CHARS_PER_MESSAGE,
         }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RetrievalProfiles(pub BTreeMap<String, HistoryGenerationSettings>);
+impl RetrievalProfiles {
+    pub fn validate(&self) -> Result<(), SettingsError> {
+        if self.0.len() > 32 {
+            return Err(SettingsError::Validation(
+                "Too many retrieval profiles".into(),
+            ));
+        }
+        for (name, settings) in &self.0 {
+            if name.trim() != name
+                || name.is_empty()
+                || name.chars().count() > 64
+                || name.chars().any(char::is_control)
+            {
+                return Err(SettingsError::Validation(
+                    "Invalid retrieval profile name".into(),
+                ));
+            }
+            settings.validate()?;
+        }
+        Ok(())
     }
 }
 
@@ -1044,6 +1106,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub history_generation: HistoryGenerationSettings,
     #[serde(default)]
+    pub retrieval_profiles: RetrievalProfiles,
+    #[serde(default)]
     pub document_generation: DocumentGenerationSettings,
     #[serde(default)]
     pub tools: ToolSettings,
@@ -1094,6 +1158,7 @@ impl AppSettings {
             tensorrt: super::TensorRtSettings::default(),
             memory: MemorySettings::default(),
             history_generation: HistoryGenerationSettings::default(),
+            retrieval_profiles: Default::default(),
             document_generation: DocumentGenerationSettings::default(),
             tools: ToolSettings {
                 enabled: true,
@@ -1124,6 +1189,7 @@ impl AppSettings {
             tensorrt,
             memory,
             history_generation,
+            retrieval_profiles,
             document_generation,
             capture
         );
@@ -1192,6 +1258,7 @@ sections! {
     super::TensorRtSettings => tensorrt,
     MemorySettings => memory,
     HistoryGenerationSettings => history_generation,
+    RetrievalProfiles => retrieval_profiles,
     DocumentGenerationSettings => document_generation,
     CaptureSettings => capture,
     InterfaceSettings => interface,

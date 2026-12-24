@@ -104,7 +104,12 @@ pub(crate) fn select_lexical_generation(
     topic: Option<&mut super::continuity::Topic>,
     trace: &mut HistorySelection,
 ) -> Result<RenderedSelection, GenerationFusionError> {
-    let combined = lexical_candidates(retrieval, history, history_method)?;
+    let combined = lexical_candidates(
+        retrieval,
+        history,
+        history_method,
+        trace.mode == crate::settings::HistoryGenerationMode::KeywordFts,
+    )?;
     trace.capture(&combined);
     render_generation_selection(retrieval, combined, topic, None, Some(trace))
 }
@@ -167,17 +172,16 @@ pub(crate) async fn select_private_generation(
         bounds,
     };
     let combined = match policy.mode {
-        HistoryGenerationMode::Vector | HistoryGenerationMode::Fusion => {
-            private_vectors::select(
-                trace,
-                progress,
-                runtime,
-                retrieval,
-                policy.mode == HistoryGenerationMode::Fusion,
-            )
-            .await?
+        HistoryGenerationMode::Vector
+        | HistoryGenerationMode::Fusion
+        | HistoryGenerationMode::VectorFts
+        | HistoryGenerationMode::VectorKeywordFts => {
+            private_vectors::select(trace, progress, runtime, retrieval, policy.mode.keyword())
+                .await?
         }
-        HistoryGenerationMode::Keyword | HistoryGenerationMode::Fts => {
+        HistoryGenerationMode::Keyword
+        | HistoryGenerationMode::Fts
+        | HistoryGenerationMode::KeywordFts => {
             let hits = private_lexical(trace, retrieval, policy.mode)?;
             trace.capture(&hits);
             hits
@@ -202,7 +206,7 @@ fn private_lexical(
         memories,
         ..
     } = retrieval;
-    if mode == HistoryGenerationMode::Fts
+    if mode.fts()
         && (window.archived_count() > super::scoped_fts::MAX_SCOPED_FTS_ROWS
             || active_retrieval_facts(memories).count() > super::scoped_fts::MAX_SCOPED_FTS_ROWS)
     {
@@ -211,7 +215,7 @@ fn private_lexical(
     }
     let candidates = bounds.lexical_candidates();
     let (history, method) = match mode {
-        HistoryGenerationMode::Keyword => (
+        HistoryGenerationMode::Keyword | HistoryGenerationMode::KeywordFts => (
             history_retrieval::search_archived_history(character, view, window, query, candidates)?,
             RetrievalMethod::Keyword,
         ),
@@ -223,13 +227,19 @@ fn private_lexical(
         ),
         _ => return Ok(Vec::new()),
     };
-    lexical_candidates(retrieval, &history, method)
+    lexical_candidates(
+        retrieval,
+        &history,
+        method,
+        mode == HistoryGenerationMode::KeywordFts,
+    )
 }
 
 fn lexical_candidates(
     retrieval: GenerationRetrieval<'_>,
     history: &HistorySearchResult,
     history_method: RetrievalMethod,
+    include_fts: bool,
 ) -> Result<Vec<FusedHit>, GenerationFusionError> {
     let GenerationRetrieval {
         character,
@@ -270,34 +280,7 @@ fn lexical_candidates(
                 metadata: BTreeMap::new(),
             })
             .collect::<Vec<_>>(),
-        RetrievalMethod::Fts => {
-            let scoped = active_retrieval_facts(memories).collect::<Vec<_>>();
-            let names = super::memory_names::MemoryNames::from_query(query);
-            let indexed = scoped
-                .iter()
-                .map(|record| names.document(&record.content, &record.entities))
-                .collect::<Vec<_>>();
-            let content = indexed
-                .iter()
-                .map(|doc| doc.as_ref())
-                .collect::<Vec<&str>>();
-            rank_scoped_fts(query, &content)?
-                .into_iter()
-                .map(|(index, score)| {
-                    let record = scoped[index];
-                    RetrievalHit {
-                        key: RetrievalKey {
-                            character,
-                            source: RetrievalSource::Memory,
-                            id: record.id.0.to_string(),
-                        },
-                        content: record.content.clone(),
-                        raw_score: Some(score),
-                        metadata: BTreeMap::new(),
-                    }
-                })
-                .collect::<Vec<_>>()
-        }
+        RetrievalMethod::Fts => fts_facts(character, memories, query)?,
         _ => return Err(GenerationFusionError::InvalidEvidence),
     };
     let history_hits = history
@@ -319,7 +302,7 @@ fn lexical_candidates(
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let buckets = [
+    let mut buckets = vec![
         RetrievalBucket {
             method: history_method,
             hits: memory_hits,
@@ -329,6 +312,9 @@ fn lexical_candidates(
             hits: history_hits,
         },
     ];
+    if include_fts {
+        add_fts(retrieval, &mut buckets)?;
+    }
     let nonempty = buckets
         .into_iter()
         .filter(|bucket| !bucket.hits.is_empty())
@@ -344,6 +330,83 @@ fn lexical_candidates(
     )?;
 
     Ok(combined)
+}
+
+fn fts_facts(
+    character: CharacterId,
+    memories: &[MemoryRecord],
+    query: &str,
+) -> Result<Vec<RetrievalHit>, GenerationFusionError> {
+    let result = {
+        let scoped = active_retrieval_facts(memories).collect::<Vec<_>>();
+        let names = super::memory_names::MemoryNames::from_query(query);
+        let indexed = scoped
+            .iter()
+            .map(|record| names.document(&record.content, &record.entities))
+            .collect::<Vec<_>>();
+        let content = indexed
+            .iter()
+            .map(|doc| doc.as_ref())
+            .collect::<Vec<&str>>();
+        rank_scoped_fts(query, &content)?
+            .into_iter()
+            .map(|(index, score)| {
+                let record = scoped[index];
+                RetrievalHit {
+                    key: RetrievalKey {
+                        character,
+                        source: RetrievalSource::Memory,
+                        id: record.id.0.to_string(),
+                    },
+                    content: record.content.clone(),
+                    raw_score: Some(score),
+                    metadata: BTreeMap::new(),
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    Ok(result)
+}
+
+fn add_fts(
+    retrieval: GenerationRetrieval<'_>,
+    buckets: &mut Vec<RetrievalBucket>,
+) -> Result<(), GenerationFusionError> {
+    let GenerationRetrieval {
+        character,
+        memories,
+        view,
+        window,
+        query,
+        bounds,
+        ..
+    } = retrieval;
+    let result = history_retrieval::search_archived_history_fts(
+        character,
+        view,
+        window,
+        query,
+        bounds.lexical_candidates(),
+    )?;
+    let history = result
+        .hits
+        .into_iter()
+        .map(|hit| RetrievalHit {
+            key: hit.key,
+            content: hit.content,
+            metadata: hit.metadata,
+            raw_score: hit.evidence.first().and_then(|e| e.raw_score),
+        })
+        .collect();
+    buckets.push(RetrievalBucket {
+        method: RetrievalMethod::Fts,
+        hits: fts_facts(character, memories, query)?,
+    });
+    buckets.push(RetrievalBucket {
+        method: RetrievalMethod::Fts,
+        hits: history,
+    });
+    Ok(())
 }
 
 const MAX_JOINT_SOURCES: usize = 1024;
@@ -415,6 +478,7 @@ pub(crate) async fn select_semantic_generation(
             history_scores,
             memory_mode,
             history_fusion,
+            include_fts: trace.mode.fts(),
             minimum_cosine: None,
             limit: config.limit.max(retriever.rerank_candidate_limit()),
         },
@@ -442,6 +506,7 @@ struct VectorCandidates<'a> {
     history_scores: Vec<f64>,
     memory_mode: FusionMode,
     history_fusion: bool,
+    include_fts: bool,
     minimum_cosine: Option<f64>,
     limit: usize,
 }
@@ -463,9 +528,19 @@ fn vector_candidates(
         history_scores,
         memory_mode,
         history_fusion,
+        include_fts,
         minimum_cosine,
         limit,
     } = candidates;
+    let memory_mode = if include_fts {
+        if history_fusion {
+            FusionMode::Union
+        } else {
+            FusionMode::VectorOnly
+        }
+    } else {
+        memory_mode
+    };
     let mut ranked_facts = admitted.iter().zip(memory_scores).collect::<Vec<_>>();
     ranked_facts.sort_by(|(a, a_score), (b, b_score)| {
         b_score
@@ -553,6 +628,9 @@ fn vector_candidates(
             method: RetrievalMethod::Keyword,
             hits: lexical,
         });
+    }
+    if include_fts {
+        add_fts(retrieval, &mut buckets)?;
     }
     if history_fusion {
         buckets.push(history_retrieval::lexical_bucket(

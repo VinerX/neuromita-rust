@@ -17,6 +17,7 @@ use rune::{El, col, row};
 mod beats;
 pub(super) mod dataset;
 mod rag_help;
+mod rag_profiles;
 mod reminders;
 mod web_tools;
 
@@ -965,6 +966,7 @@ pub fn models(s: &State, v: &AppSettings, layer: &mut Vec<El>) -> El {
         (HistoryGenerationMode::Off, "Off"),
         (HistoryGenerationMode::Keyword, "Keyword"),
         (HistoryGenerationMode::Fts, "FTS"),
+        (HistoryGenerationMode::KeywordFts, "Keyword+FTS"),
         (HistoryGenerationMode::Vector, "Vector"),
         (HistoryGenerationMode::Fusion, "Fusion"),
     ];
@@ -1002,6 +1004,48 @@ pub fn models(s: &State, v: &AppSettings, layer: &mut Vec<El>) -> El {
                     .help(rag_help::mode(s, mode))
                 })),
         )
+        .child(rag_profiles::panel(s, v, stamp))
+        .child(sk::ink(local(s, "Источники поиска", "Retrieval methods")))
+        .child({
+            let mode = history.mode;
+            let (keyword, fts, vector) = (mode.keyword(), mode.fts(), mode.vector());
+            let mut list = col().gap(4.0);
+            for (id, label, on, next) in [
+                (
+                    "rag-keyword",
+                    "Keyword",
+                    keyword,
+                    HistoryGenerationMode::from_sources(!keyword, fts, vector),
+                ),
+                (
+                    "rag-fts",
+                    "FTS",
+                    fts,
+                    HistoryGenerationMode::from_sources(keyword, !fts, vector),
+                ),
+                (
+                    "rag-vector",
+                    "Vector",
+                    vector,
+                    HistoryGenerationMode::from_sources(keyword, fts, !vector),
+                ),
+            ] {
+                let enabled =
+                    s.standard_editable() && (!next.vector() || v.native_knowledge.0.is_some());
+                list = list.child(sk::labeled_checkbox_for(
+                    id,
+                    label.to_owned(),
+                    on,
+                    enabled,
+                    move |s: &mut State| {
+                        if enabled {
+                            s.knowledge_mode_at(stamp, mode, next);
+                        }
+                    },
+                ));
+            }
+            list
+        })
         .child(number(
             s,
             Number::Results,

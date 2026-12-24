@@ -23,8 +23,12 @@ impl KnowledgeFeature {
     pub fn joint_search(mode: HistoryGenerationMode, has_embedding: bool) -> bool {
         match mode {
             HistoryGenerationMode::Off => false,
+            HistoryGenerationMode::KeywordFts => true,
             HistoryGenerationMode::Keyword | HistoryGenerationMode::Fts => !has_embedding,
-            HistoryGenerationMode::Vector | HistoryGenerationMode::Fusion => has_embedding,
+            HistoryGenerationMode::Vector
+            | HistoryGenerationMode::Fusion
+            | HistoryGenerationMode::VectorFts
+            | HistoryGenerationMode::VectorKeywordFts => has_embedding,
         }
     }
     pub fn mode_available(
@@ -32,11 +36,7 @@ impl KnowledgeFeature {
         current: HistoryGenerationMode,
         has_embedding: bool,
     ) -> bool {
-        !matches!(
-            mode,
-            HistoryGenerationMode::Vector | HistoryGenerationMode::Fusion
-        ) || has_embedding
-            || mode == current
+        !mode.vector() || has_embedding || mode == current
     }
     pub fn change_mode(
         current: HistoryGenerationSettings,

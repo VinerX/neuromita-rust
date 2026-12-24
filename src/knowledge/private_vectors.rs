@@ -115,6 +115,7 @@ pub(super) async fn select(
                 |models| models.fusion,
             ),
             history_fusion: fusion,
+            include_fts: trace.mode.fts(),
             minimum_cosine: Some(0.0),
             limit: bounds
                 .limit

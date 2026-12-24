@@ -24,7 +24,7 @@ macro_rules! domains {
 
 // A settings section is indivisible on disk even when only some of its fields are portable.
 domains! {
-    Preferences => [interface, voice, onboarding, reminders, minigames, dialogue, memory, history_generation],
+    Preferences => [interface, voice, onboarding, reminders, minigames, dialogue, memory, history_generation, retrieval_profiles],
     Machine => [speech, native_workers, worker_inference, native_knowledge, tensorrt, beats, document_generation],
     Access => [mcp, local_control, game_link, tools, capture],
 }

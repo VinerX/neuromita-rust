@@ -2829,6 +2829,10 @@
   },
   "rune.help.off": {"source":"Старые реплики не ищутся специально. Это не удаляет историю и не отключает всю память Миты.","translation":"Skips searching older messages. This neither deletes history nor turns off all character memory."},
   "rune.help.keyword": {"source":"Ищет слова из текущего разговора в старых репликах. Подходит для имён и конкретных названий. Модель поиска не нужна.","translation":"Finds words from this conversation in older messages. Useful for names and specific terms. No embedding model required."},
+  "rune.help.keyword-fts": {
+    "source": "Объединяет совпадения по ключевым словам и полнотекстовому индексу в истории и памяти. Модель поиска не нужна.",
+    "translation": "Combine keyword and full-text results from history and memory. No embedding model is needed."
+  },
   "rune.help.fts": {"source":"Полнотекстовый поиск по индексу слов. Помогает найти фразу, если помнишь её формулировку.","translation":"Full-text search uses a word index. Useful when you remember how a phrase was worded."},
   "rune.help.vector": {"source":"Ищет близкие по смыслу реплики, даже если слова отличаются. Нужна модель Embedding.","translation":"Finds messages with similar meaning even when wording differs. Requires an embedding model."},
   "rune.help.fusion": {"source":"Совмещает поиск по словам и по смыслу. Подходит, когда важны и точные имена, и общий смысл разговора. Нужна модель Embedding.","translation":"Combines keyword and semantic search. Useful when both names and the gist of a conversation matter. Requires an embedding model."},

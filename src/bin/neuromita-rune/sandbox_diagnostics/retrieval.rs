@@ -99,7 +99,10 @@ fn selection_text(
     );
     if matches!(
         trace.mode,
-        HistoryGenerationMode::Vector | HistoryGenerationMode::Fusion
+        HistoryGenerationMode::Vector
+            | HistoryGenerationMode::Fusion
+            | HistoryGenerationMode::VectorFts
+            | HistoryGenerationMode::VectorKeywordFts
     ) && trace.candidates.iter().any(|row| row.vector.is_some())
     {
         let method = if trace.native_vectors {

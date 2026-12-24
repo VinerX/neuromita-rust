@@ -700,8 +700,15 @@ impl McpUi {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum RetrievalProfileAction {
+    Load(neuromita::settings::HistoryGenerationSettings),
+    Save,
+    Remove(neuromita::settings::HistoryGenerationSettings),
+}
 #[derive(Default)]
 pub(super) struct KnowledgeUi {
+    pub profile_name: TextEdit,
     embedding_combo: ScopedComboboxState,
     reranker_combo: ScopedComboboxState,
     pub model: KnowledgeFeature,
@@ -1342,6 +1349,52 @@ impl State {
         if let Some(next) = edit.candidate(v) {
             self.save_standard(next);
         }
+    }
+    pub(super) fn rag_name_at(&mut self, stamp: StandardStamp) -> Option<&mut TextEdit> {
+        self.standard_surface(stamp, StandardSurface::Rag)
+            .then_some(&mut self.knowledge_ui.profile_name)
+    }
+    pub(super) fn rag_profiles_at(
+        &mut self,
+        stamp: StandardStamp,
+        expected: neuromita::settings::HistoryGenerationSettings,
+        name: &str,
+        action: RetrievalProfileAction,
+    ) {
+        if !self.standard_surface(stamp, StandardSurface::Rag) {
+            return;
+        }
+        let Some(v) = self.settings.as_ref().map(|s| &s.values) else {
+            return;
+        };
+        if v.history_generation != expected {
+            return;
+        }
+        let mut profiles = v.retrieval_profiles.clone();
+        let change = match action {
+            RetrievalProfileAction::Save
+                if !profiles.0.contains_key(name)
+                    && self.knowledge_ui.profile_name.text.trim() == name =>
+            {
+                profiles.0.insert(name.into(), expected);
+                if profiles.validate().is_err() {
+                    return;
+                }
+                Section::RetrievalProfiles(profiles)
+            }
+            RetrievalProfileAction::Remove(saved) if profiles.0.get(name) == Some(&saved) => {
+                profiles.0.remove(name);
+                Section::RetrievalProfiles(profiles)
+            }
+            RetrievalProfileAction::Load(saved)
+                if profiles.0.get(name) == Some(&saved)
+                    && (!saved.mode.vector() || v.native_knowledge.0.is_some()) =>
+            {
+                Section::History(saved)
+            }
+            _ => return,
+        };
+        self.save_standard(change);
     }
     pub(super) fn knowledge_mode_at(
         &mut self,

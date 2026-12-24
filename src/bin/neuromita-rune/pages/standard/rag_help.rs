@@ -3,10 +3,11 @@ use super::{HistoryGenerationMode, Number, State, i18n};
 pub(super) fn mode(s: &State, mode: HistoryGenerationMode) -> String {
     s.t(match mode {
         HistoryGenerationMode::Off => i18n("rune.help.off", "Старые реплики не ищутся специально. Это не удаляет историю и не отключает всю память Миты."),
+        HistoryGenerationMode::KeywordFts => i18n("rune.help.keyword-fts","Объединяет совпадения по ключевым словам и полнотекстовому индексу в истории и памяти. Модель поиска не нужна."),
         HistoryGenerationMode::Keyword => i18n("rune.help.keyword", "Ищет слова из текущего разговора в старых репликах. Подходит для имён и конкретных названий. Модель поиска не нужна."),
         HistoryGenerationMode::Fts => i18n("rune.help.fts", "Полнотекстовый поиск по индексу слов. Помогает найти фразу, если помнишь её формулировку."),
         HistoryGenerationMode::Vector => i18n("rune.help.vector", "Ищет близкие по смыслу реплики, даже если слова отличаются. Нужна модель Embedding."),
-        HistoryGenerationMode::Fusion => i18n("rune.help.fusion", "Совмещает поиск по словам и по смыслу. Подходит, когда важны и точные имена, и общий смысл разговора. Нужна модель Embedding."),
+        HistoryGenerationMode::Fusion | HistoryGenerationMode::VectorFts | HistoryGenerationMode::VectorKeywordFts => i18n("rune.help.fusion", "Совмещает поиск по словам и по смыслу. Подходит, когда важны и точные имена, и общий смысл разговора. Нужна модель Embedding."),
     })
 }
 

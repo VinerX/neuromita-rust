@@ -755,7 +755,10 @@ fn status(s: &State) -> El {
         Some(v)
             if matches!(
                 v.history_generation.mode,
-                HistoryGenerationMode::Vector | HistoryGenerationMode::Fusion
+                HistoryGenerationMode::Vector
+                    | HistoryGenerationMode::Fusion
+                    | HistoryGenerationMode::VectorFts
+                    | HistoryGenerationMode::VectorKeywordFts
             ) && v.native_knowledge.0.is_none() =>
         {
             (
