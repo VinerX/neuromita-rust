@@ -1007,6 +1007,7 @@ impl Drop for GameLinkLifecycle {
     }
 }
 pub(crate) struct GameLinkServices {
+    pub(crate) presets: Arc<crate::generation::PresetCatalog>,
     pub(crate) generator: Arc<crate::generation::ResponseGenerator>,
     pub(crate) desktop: desktop::Hub,
     pub(crate) settings: Arc<crate::settings::SettingsOwner>,

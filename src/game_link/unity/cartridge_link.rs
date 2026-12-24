@@ -3,7 +3,6 @@ use super::{GameLinkServices, cartridge_runtime as runtime};
 use crate::{
     generation::GenerationPreset, identity::SessionId, timeline::selection::TimelineSelection,
 };
-use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Scope {
@@ -85,11 +84,7 @@ impl Cartridges {
         if expected.is_some_and(|original| original != scope) {
             return Err("Cartridge scope changed".into());
         }
-        let core = crate::runtime::current().map_err(|_| "Core unavailable")?;
-        if !Arc::ptr_eq(&core.chat, &api.chat) || !Arc::ptr_eq(&core.timeline, &api.timeline) {
-            return Err("Cartridge Core changed".into());
-        }
-        let preset = runtime::active_preset(&core.presets)?;
+        let preset = runtime::active_preset(&api.presets)?;
         if self
             .active
             .as_ref()
