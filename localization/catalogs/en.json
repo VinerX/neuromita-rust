@@ -3311,8 +3311,8 @@
     "translation": "Original answer"
   },
   "rune.python.presets.folder": {
-    "source": "Проверить API-пресеты Python",
-    "translation": "Review Python API presets"
+    "source": "API-пресеты и ключи",
+    "translation": "API presets and keys"
   },
   "rune.python.presets.summary": {
     "source": "Новые / несовместимые / с ключами",
@@ -3355,8 +3355,8 @@
     "translation": "All compatible presets already exist in Rust."
   },
   "rune.python.folder": {
-    "source": "Выбрать папку Python",
-    "translation": "Choose Python folder"
+    "source": "Импортировать из Python",
+    "translation": "Import from Python"
   },
   "rune.python.review.voice": {
     "source": "USE_VOICEOVER управляет голосом в игре. Для чата показано итоговое значение с учётом общего выключателя Python. Для воспроизведения отдельно включите и настройте синтез речи в Rust.",
@@ -3379,8 +3379,8 @@
     "translation": "Kept unchanged"
   },
   "rune.python.voice.folder": {
-    "source": "Проверить параметры синтеза Python",
-    "translation": "Review Python speech synthesis settings"
+    "source": "Параметры синтеза",
+    "translation": "Voice settings"
   },
   "rune.python.voice.note": {
     "source": "Отметьте параметры F5, Fish Speech или дикторов Silero по языку и персонажу. Справа указаны текущее и новое значения. Для каждой модели выбирается один вариант Python. Синтез и RVC не включаются автоматически.",
@@ -3395,16 +3395,16 @@
     "translation": "Change folder"
   },
   "rune.python.preferences": {
-    "source": "Проверить общие настройки Python",
-    "translation": "Review Python preferences"
+    "source": "Общие настройки",
+    "translation": "Preferences"
   },
   "rune.python.fish-review": {
-    "source": "Проверить Fish Audio",
-    "translation": "Review Fish Audio"
+    "source": "Fish Audio",
+    "translation": "Fish Audio"
   },
   "rune.python.telegram-review": {
-    "source": "Проверить Telegram",
-    "translation": "Review Telegram"
+    "source": "Telegram",
+    "translation": "Telegram"
   },
   "rune.python.fish-added": {
     "source": "Новые",
@@ -3439,8 +3439,8 @@
     "translation": "Credentials filled. Use Connect in Telegram settings to sign in."
   },
   "rune.python.scope": {
-    "source": "Выберите папку приложения или Settings один раз для всех разделов импорта.",
-    "translation": "Choose the app or Settings folder once for all import sections."
+    "source": "Отметьте группы. Перед применением каждой группы можно проверить её содержимое и выбрать отдельные настройки.",
+    "translation": "Choose groups. Review each group before applying and select individual settings."
   },
   "rune.python.apply": {
     "source": "Применить выбранный профиль",
@@ -4078,5 +4078,65 @@
   "rune.controls.image-options-help": {
     "source": "Снимок при отправке текста, размеры, качество и буфер кадров.",
     "translation": "Screenshot on send, dimensions, quality and frame buffer."
+  },
+  "rune.python.review-groups": {
+    "source": "Проверить выбранные группы",
+    "translation": "Review selected groups"
+  },
+  "rune.python.review-step": {
+    "source": "Проверка",
+    "translation": "Review"
+  },
+  "rune.python.next-group": {
+    "source": "Далее",
+    "translation": "Next"
+  },
+  "rune.python.no-fallback": {
+    "source": "нет связанного пресета",
+    "translation": "unavailable fallback"
+  },
+  "rune.python.custom-fallback": {
+    "source": "особый резервный маршрут",
+    "translation": "custom fallback route"
+  },
+  "rune.python.cache": {
+    "source": "кэш списка моделей",
+    "translation": "model list cache"
+  },
+  "rune.python.sparse": {
+    "source": "компактный формат Python",
+    "translation": "Python sparse response format"
+  },
+  "rune.python.test-url": {
+    "source": "отдельный адрес проверки",
+    "translation": "separate test URL"
+  },
+  "rune.python.excluded": {
+    "source": "Не переносятся",
+    "translation": "Excluded"
+  },
+  "rune.python.presets.skipped-ids": {
+    "source": "Пропущены пресеты Python",
+    "translation": "Skipped Python presets"
+  },
+  "rune.python.presets.no-compatible": {
+    "source": "Нет совместимых пресетов. Проверьте протоколы, ключи и параметры моделей в Python.",
+    "translation": "No compatible presets. Check Python protocols, credentials and model options."
+  },
+  "rune.python.skip.oauth": {
+    "source": "ChatGPT Plan требует входа через OAuth. Этот режим пока недоступен.",
+    "translation": "ChatGPT Plan requires OAuth sign-in, which is currently unavailable."
+  },
+  "rune.python.skip.key": {
+    "source": "В исходном пресете нет ключа Gemini.",
+    "translation": "The source preset has no Gemini key."
+  },
+  "rune.python.skip.model": {
+    "source": "В исходном пресете не выбрана модель.",
+    "translation": "The source preset has no selected model."
+  },
+  "rune.python.skip.other": {
+    "source": "Проверьте протокол и настройки модели.",
+    "translation": "Check the protocol and model options."
   }
 }

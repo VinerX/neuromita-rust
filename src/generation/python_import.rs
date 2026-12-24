@@ -364,7 +364,7 @@ impl PythonPresetImport {
     ) -> Result<(), PresetCatalogError> {
         use super::openai::{JsonOutput, OpenAiPresetDefinition, OpenAiProtocol};
         let protocol = match protocol {
-            "openai_compatible_default" => OpenAiProtocol::Compatible,
+            "openai_compatible_default" | "opencode_go_chat" => OpenAiProtocol::Compatible,
             "mistral_default" => OpenAiProtocol::Mistral,
             "openrouter_default" => OpenAiProtocol::OpenRouter,
             "aiio_default" => OpenAiProtocol::Aiio,
@@ -415,6 +415,7 @@ impl PythonPresetImport {
                 "presence_penalty",
                 "frequency_penalty",
                 "reasoning_enabled",
+                "reasoning_effort",
             ]
             .contains(id)
         }) {
@@ -428,6 +429,22 @@ impl PythonPresetImport {
             }
         };
         let mut options = protocol.options();
+        if enabled.contains(&"reasoning_effort") {
+            let mut document = super::parameter_schema::for_provider(protocol.template_id())
+                .ok_or_else(|| invalid("missing provider schema"))?;
+            document.enabled = enabled.iter().map(|k| k.to_string()).collect();
+            for name in &document.enabled {
+                let value = values
+                    .get(name)
+                    .ok_or_else(|| invalid("missing enabled setting"))?;
+                document.values.insert(name.clone(), value.clone());
+            }
+            if let Some(overrides) = settings.get("support_overrides").filter(|v| !v.is_null()) {
+                document.support_overrides = serde_json::from_value(overrides.clone())
+                    .map_err(|_| invalid("invalid support overrides"))?;
+            }
+            options.parameters = Some(document);
+        }
         options.send_temperature = enabled.contains(&"temperature");
         options.send_max_output_tokens = enabled.contains(&"max_tokens");
         options.top_p = optional("top_p")?;

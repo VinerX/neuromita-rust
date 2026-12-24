@@ -1861,6 +1861,9 @@ fn rune_python_presets_folder_only_requests_a_preview_and_rejects_stale_navigati
     let path = std::env::temp_dir().join("unopened-python-folder");
     assert!(rt.accessibility_action("profile-python-presets", Action::Click, None));
     settle(&mut rt);
+    assert!(rt.file_dialog().is_none());
+    assert!(rt.accessibility_action("profile-python-import", Action::Click, None));
+    settle(&mut rt);
     assert_eq!(rt.file_dialog().unwrap().0, rune::FileDialogKind::Folder);
     rt.update(|s, _| s.navigate(Page::Home));
     settle(&mut rt);
@@ -1870,7 +1873,9 @@ fn rune_python_presets_folder_only_requests_a_preview_and_rejects_stale_navigati
     tab(&mut rt, Tab::General);
     rt.update(|s, _| s.set_settings_section_open("profile-transfer", true));
     settle(&mut rt);
-    assert!(rt.accessibility_action("profile-python-presets", Action::Click, None));
+    // Returning after a stale dialog preserves the selected group.
+    assert!(rt.file_dialog().is_none());
+    assert!(rt.accessibility_action("profile-python-import", Action::Click, None));
     settle(&mut rt);
     rt.resolve_file_dialog(Some(path.clone())).unwrap();
     settle(&mut rt);
@@ -1892,6 +1897,9 @@ fn rune_python_voice_review_waits_for_selection_and_dispatches_only_selected_fie
     rt.update(|s, _| s.set_settings_section_open("profile-transfer", true));
     settle(&mut rt);
     assert!(rt.accessibility_action("profile-python-voice", Action::Click, None));
+    settle(&mut rt);
+    assert!(rt.file_dialog().is_none());
+    assert!(rt.accessibility_action("profile-python-import", Action::Click, None));
     settle(&mut rt);
     let root = std::env::temp_dir().join(format!("rune-voice-{}", uuid::Uuid::new_v4()));
     let folder = root.join("Settings");
@@ -1945,6 +1953,11 @@ fn rune_provider_review_reuses_folder_without_dispatching_connect() {
     let path = std::env::temp_dir().join("unopened-provider-fixture");
     assert!(rt.accessibility_action("profile-python-fish", Action::Click, None));
     settle(&mut rt);
+    assert!(rt.accessibility_action("profile-python-telegram", Action::Click, None));
+    settle(&mut rt);
+    assert!(rt.file_dialog().is_none());
+    assert!(rt.accessibility_action("profile-python-import", Action::Click, None));
+    settle(&mut rt);
     rt.resolve_file_dialog(Some(path.clone())).unwrap();
     settle(&mut rt);
     let Command::Profile(ticket, ProfileAction::FishFolder(selected)) = rx.try_recv().unwrap()
@@ -1954,7 +1967,7 @@ fn rune_provider_review_reuses_folder_without_dispatching_connect() {
     assert_eq!(selected, path);
     publish(&mut rt, Update::Profile(ticket, Err("fixture".into())));
     settle(&mut rt);
-    assert!(rt.accessibility_action("profile-python-telegram", Action::Click, None));
+    assert!(rt.accessibility_action("profile-python-next", Action::Click, None));
     settle(&mut rt);
     assert!(rt.file_dialog().is_none());
     assert!(
@@ -1975,6 +1988,9 @@ fn rune_python_folder_previews_visible_fields_and_dispatches_only_selection() {
     rt.update(|s, _| s.set_settings_section_open("profile-transfer", true));
     settle(&mut rt);
     assert!(rt.accessibility_action("profile-python", Action::Click, None));
+    settle(&mut rt);
+    assert!(rt.file_dialog().is_none());
+    assert!(rt.accessibility_action("profile-python-import", Action::Click, None));
     settle(&mut rt);
     assert_eq!(rt.file_dialog().unwrap().0, rune::FileDialogKind::Folder);
     let root = std::env::temp_dir().join(format!("rune-profile-{}", uuid::Uuid::new_v4()));

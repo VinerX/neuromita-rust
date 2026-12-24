@@ -1,4 +1,6 @@
+mod extensions;
 use super::*;
+use crate::generation::{FallbackPreset, PresetResilienceEdit, ReserveKeyEdit};
 use crate::{
     generation::{CredentialReference, SecretKey},
     generation_contract::{OperationPresets, PresetSelection},
@@ -7,6 +9,7 @@ use crate::{
     preset_transfer::{PythonPresetStage, parse_unique_json},
     settings::python_folder::read_file,
 };
+use extensions::Extensions;
 
 type Error = PresetCatalogError;
 fn invalid(message: &str) -> Error {
@@ -26,6 +29,8 @@ pub struct PythonCatalogReview {
     skipped_routes: usize,
     blocked: usize,
     skipped_ids: Vec<u32>,
+    notes: BTreeMap<u32, Vec<&'static str>>,
+    skip_reasons: BTreeMap<u32, &'static str>,
     keys: usize,
     pub switch_active: bool,
     pub assign_characters: bool,
@@ -43,6 +48,12 @@ impl PythonCatalogReview {
     }
     pub fn skipped_ids(&self) -> &[u32] {
         &self.skipped_ids
+    }
+    pub fn skip_reason(&self, id: u32) -> &'static str {
+        self.skip_reasons.get(&id).copied().unwrap_or("unsupported")
+    }
+    pub fn notes(&self) -> &BTreeMap<u32, Vec<&'static str>> {
+        &self.notes
     }
     pub fn keys(&self) -> usize {
         self.keys
@@ -75,6 +86,7 @@ struct Source {
     records: Vec<(PresetId, PresetRecord)>,
     keys: BTreeMap<String, String>,
     settings: serde_json::Value,
+    extensions: Extensions,
     blocked: usize,
     skipped_ids: Vec<u32>,
 }
@@ -101,13 +113,46 @@ impl Source {
         {
             return Err(invalid("Expected Python settings"));
         }
+        let mut source = parse_unique_json(&presets)
+            .and_then(|v| crate::preset_transfer::normalize_python_preset_source(&v))
+            .map_err(|_| invalid("Invalid Python preset source"))?;
+        let mut extensions = Extensions::default();
+        extensions.extract(&mut source);
+        let presets = serde_json::to_vec(&source).map_err(|_| invalid("Invalid Python presets"))?;
         let (stage, blocked) = PythonPresetStage::compatible(&presets, &templates)
             .map_err(|_| invalid("Invalid Python preset files or unsupported catalog"))?;
         let skipped_ids = stage.preview.blocked_ids.clone();
+        let templates =
+            parse_unique_json(&templates).map_err(|_| invalid("Invalid Python templates"))?;
+        for &id in &skipped_ids {
+            let item = &source["presets"][id.to_string()];
+            let base = item.get("base").and_then(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .or_else(|| v.as_u64().map(|n| n.to_string()))
+            });
+            let template = base
+                .as_ref()
+                .and_then(|key| templates["templates"].get(key));
+            let protocol = template
+                .and_then(|t| t["protocol_id"].as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| item["protocol_id"].as_str());
+            let reason = match protocol {
+                Some("chatgpt_plan_default") => "oauth",
+                Some("google_gemini_default") if item["key"].as_str().is_none_or(str::is_empty) => {
+                    "key"
+                }
+                _ if item["default_model"].as_str().is_none_or(str::is_empty) => "model",
+                _ => "unsupported",
+            };
+            extensions.skip_reasons.insert(id, reason);
+        }
         if stage.preview.converted_ids.is_empty() {
             return Ok(Self {
                 fingerprints,
                 settings,
+                extensions,
                 records: vec![],
                 keys: BTreeMap::new(),
                 blocked,
@@ -126,6 +171,7 @@ impl Source {
         Ok(Self {
             fingerprints,
             settings,
+            extensions,
             records: catalog.ordered_records(),
             keys,
             blocked,
@@ -146,12 +192,27 @@ fn equivalent(
     catalog: &PresetCatalog,
     candidate: &PresetRecord,
     key: Option<&SecretKey>,
+    reserves: &[SecretKey],
     existing: &PresetRecord,
 ) -> bool {
     if candidate.name != existing.name {
         return false;
     }
+    if reserves.len() != existing.resilience.reserve_keys.len()
+        || !reserves
+            .iter()
+            .zip(&existing.resilience.reserve_keys)
+            .all(|(expected, reference)| {
+                catalog
+                    .credentials
+                    .resolve(reference)
+                    .is_ok_and(|value| SecretKey::new(value) == *expected)
+            })
+    {
+        return false;
+    }
     let mut normalized = existing.clone();
+    normalized.resilience.reserve_keys.clear();
     if let Some(slot) = reference(&mut normalized) {
         let Some(source) = reference(&mut candidate.clone()).cloned() else {
             return false;
@@ -185,7 +246,52 @@ impl PresetCatalog {
         let mut used = BTreeSet::new();
         let mut keys = 0;
         next.order = next.effective_order();
-        for (old, mut record) in input.records {
+        let mut extensions = input.extensions;
+        let mut pending = input.records;
+        let order: Vec<_> = pending.iter().map(|(id, _)| id.0).collect();
+        extensions.notes.retain(|id, _| order.contains(id));
+        // Resolve fallback destinations before comparing a preset against the local catalog.
+        // Never bind a Python number directly to a Rust entry.
+        while !pending.is_empty() {
+            let at = pending
+                .iter()
+                .position(|(id, _)| {
+                    extensions.policies.get(&id.0).is_none_or(|p| {
+                        p.targets
+                            .iter()
+                            .all(|target| !order.contains(target) || mapping.contains_key(target))
+                    })
+                })
+                .unwrap_or(0);
+            let (old, mut record) = pending.remove(at);
+            let policy = extensions.policies.remove(&old.0).unwrap_or_default();
+            if let Some(flag) = policy.tools_native {
+                let PresetDefinition::OpenAi(config) = &mut record.definition else {
+                    return Err(invalid("Expected OpenAI options"));
+                };
+                config
+                    .options
+                    .parameters
+                    .as_mut()
+                    .ok_or_else(|| invalid("Missing model schema"))?
+                    .support_overrides
+                    .tools_native = Some(flag);
+            }
+            record.resilience.distribute = policy.distribute;
+            for target in policy.targets {
+                if let Some(&preset_id) = mapping.get(&target) {
+                    record
+                        .resilience
+                        .fallbacks
+                        .push(FallbackPreset { preset_id });
+                } else {
+                    extensions
+                        .notes
+                        .entry(old.0)
+                        .or_default()
+                        .push("unresolved_fallback");
+                }
+            }
             let key = match reference(&mut record) {
                 Some(CredentialReference::Local(name)) => Some(SecretKey::new(
                     input
@@ -198,7 +304,9 @@ impl PresetCatalog {
                 None => None,
             };
             let existing = state.stored.entries.iter().find_map(|(&id, r)| {
-                (!used.contains(&id) && equivalent(self, &record, key.as_ref(), r)).then_some(id)
+                (!used.contains(&id)
+                    && equivalent(self, &record, key.as_ref(), &policy.reserves, r))
+                .then_some(id)
             });
             let id = if let Some(id) = existing {
                 id
@@ -208,16 +316,36 @@ impl PresetCatalog {
                         credentials.stage(key)?;
                     keys += 1;
                 }
+                record.resilience = record.resilience.apply(
+                    PresetResilienceEdit {
+                        reserve_keys: policy
+                            .reserves
+                            .into_iter()
+                            .map(ReserveKeyEdit::Replace)
+                            .collect(),
+                        distribute: policy.distribute,
+                        fallbacks: record.resilience.fallbacks.clone(),
+                    },
+                    &mut credentials,
+                )?;
+                record.validate()?;
                 let id = PresetId(next.next_id.max(1));
                 next.next_id = id.0.checked_add(1).ok_or(Error::IdExhausted)?;
                 next.entries.insert(id, record);
-                next.order.push(id);
+
                 added.insert(id);
                 id
             };
             used.insert(id);
             mapping.insert(old.0, id);
         }
+        next.order.extend(
+            order
+                .iter()
+                .filter_map(|id| mapping.get(id))
+                .filter(|id| added.contains(id))
+                .copied(),
+        );
         let mut skipped_routes = 0;
         let mut characters = BTreeMap::new();
         let mut active = None;
@@ -252,6 +380,8 @@ impl PresetCatalog {
                 keys,
                 blocked: input.blocked,
                 skipped_ids: input.skipped_ids,
+                notes: extensions.notes,
+                skip_reasons: extensions.skip_reasons,
                 switch_active: false,
                 assign_characters: false,
             },

@@ -6,6 +6,76 @@ use neuromita::presentation::ai_hub_catalog::ComponentStatus;
 use rune::{El, FileDialogOptions, col};
 use uuid::Uuid;
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PythonGroup {
+    Presets,
+    Preferences,
+    Voice,
+    Fish,
+    Telegram,
+}
+
+impl PythonGroup {
+    const ALL: [Self; 5] = [
+        Self::Presets,
+        Self::Preferences,
+        Self::Voice,
+        Self::Fish,
+        Self::Telegram,
+    ];
+    fn label(self, s: &State) -> String {
+        match self {
+            Self::Presets => s.t(i18n("rune.python.presets.folder", "API-пресеты и ключи")),
+            Self::Preferences => s.t(i18n("rune.python.preferences", "Общие настройки")),
+            Self::Voice => s.t(i18n("rune.python.voice.folder", "Параметры синтеза")),
+            Self::Fish => s.t(i18n("rune.python.fish-review", "Fish Audio")),
+            Self::Telegram => s.t(i18n("rune.python.telegram-review", "Telegram")),
+        }
+    }
+    fn id(self) -> &'static str {
+        match self {
+            Self::Presets => "profile-python-presets",
+            Self::Preferences => "profile-python",
+            Self::Voice => "profile-python-voice",
+            Self::Fish => "profile-python-fish",
+            Self::Telegram => "profile-python-telegram",
+        }
+    }
+    fn review(self, path: std::path::PathBuf) -> ProfileAction {
+        match self {
+            Self::Presets => ProfileAction::CatalogFolder(path),
+            Self::Preferences => ProfileAction::PythonFolder(path),
+            Self::Voice => ProfileAction::PythonVoiceFolder(path),
+            Self::Fish => ProfileAction::FishFolder(path),
+            Self::Telegram => ProfileAction::TelegramFolder(path),
+        }
+    }
+}
+
+fn start_groups(s: &mut State, path: std::path::PathBuf) {
+    let ui = &mut s.profile_ui;
+    ui.folder = Some(path);
+    ui.remaining = ui.groups.iter().copied().collect();
+    next_group(s);
+}
+
+fn next_group(s: &mut State) {
+    let ui = &mut s.profile_ui;
+    let Some(path) = ui.folder.clone() else {
+        return;
+    };
+    let Some(group) = ui.remaining.pop_front() else {
+        return;
+    };
+    let ticket = Uuid::new_v4();
+    ui.active_group = Some(group);
+    ui.ticket = Some(ticket);
+    ui.preview_id = None;
+    ui.credential_epoch = None;
+    ui.result = None;
+    send(s, ticket, group.review(path));
+}
+
 #[derive(Default)]
 pub(in crate::desktop) struct ProfileUi {
     ticket: Option<Uuid>,
@@ -13,6 +83,9 @@ pub(in crate::desktop) struct ProfileUi {
     preview_id: Option<Uuid>,
     folder: Option<std::path::PathBuf>,
     credential_epoch: Option<u64>,
+    groups: std::collections::BTreeSet<PythonGroup>,
+    remaining: std::collections::VecDeque<PythonGroup>,
+    active_group: Option<PythonGroup>,
 }
 
 impl ProfileUi {
@@ -164,7 +237,8 @@ pub(in crate::desktop) fn panel(s: &State) -> El {
                 .build(),
         );
     }
-    let title = if ui.folder.is_some() {
+    if let Some(folder) = &ui.folder {
+        body = body.child(sk::hint(folder.display().to_string()));
         body = body.child(
             sk::button_enabled(
                 "profile-folder-reset",
@@ -172,7 +246,7 @@ pub(in crate::desktop) fn panel(s: &State) -> El {
                 None,
                 false,
                 enabled,
-                |v| v.h(38.0),
+                |v| v.h(34.0),
             )
             .on_press(move |s: &mut State| {
                 if current(s, epoch) && s.profile_ui.ticket.is_none() {
@@ -181,90 +255,84 @@ pub(in crate::desktop) fn panel(s: &State) -> El {
             })
             .build(),
         );
-        s.t(i18n(
-            "rune.python.preferences",
-            "Проверить общие настройки Python",
-        ))
+    }
+    body = body.child(sk::hint(s.t(i18n("rune.python.scope","Отметьте группы. Перед применением каждой группы можно проверить её содержимое и выбрать отдельные настройки."))));
+    for group in PythonGroup::ALL {
+        body = body.child(sk::labeled_checkbox_for(
+            group.id(),
+            group.label(s),
+            ui.groups.contains(&group),
+            enabled,
+            move |s: &mut State| {
+                if !current(s, epoch) || s.profile_ui.ticket.is_some() {
+                    return;
+                }
+                let ui = &mut s.profile_ui;
+                if !ui.groups.remove(&group) {
+                    ui.groups.insert(group);
+                }
+            },
+        ));
+    }
+    let title = if ui.folder.is_none() {
+        s.t(i18n("rune.python.folder", "Импортировать из Python"))
     } else {
-        s.t(i18n("rune.python.folder", "Выбрать папку Python"))
+        s.t(i18n(
+            "rune.python.review-groups",
+            "Проверить выбранные группы",
+        ))
     };
-    body = body.child(sk::hint(s.t(i18n(
-        "rune.python.scope",
-        "Выберите папку приложения или Settings один раз для всех разделов импорта.",
-    ))));
-    for (key, title, action) in [
-        (
-            "profile-python",
-            title,
-            ProfileAction::PythonFolder as fn(std::path::PathBuf) -> ProfileAction,
-        ),
-        (
-            "profile-python-voice",
-            s.t(i18n(
-                "rune.python.voice.folder",
-                "Проверить параметры синтеза Python",
-            )),
-            ProfileAction::PythonVoiceFolder,
-        ),
-        (
-            "profile-python-presets",
-            s.t(i18n(
-                "rune.python.presets.folder",
-                "Проверить API-пресеты Python",
-            )),
-            ProfileAction::CatalogFolder,
-        ),
-        (
-            "profile-python-fish",
-            s.t(i18n("rune.python.fish-review", "Проверить Fish Audio")),
-            ProfileAction::FishFolder,
-        ),
-        (
-            "profile-python-telegram",
-            s.t(i18n("rune.python.telegram-review", "Проверить Telegram")),
-            ProfileAction::TelegramFolder,
-        ),
-    ] {
-        body = body.child(
-            sk::button_enabled(key, title.clone(), None, false, enabled, |v| v.h(38.0))
-                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                    if !current(s, epoch) || s.profile_ui.ticket.is_some() {
+    body = body.child(
+        sk::button_enabled(
+            "profile-python-import",
+            title.clone(),
+            None,
+            true,
+            enabled && !ui.groups.is_empty(),
+            |v| v.h(38.0),
+        )
+        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+            if !current(s, epoch) || s.profile_ui.ticket.is_some() || s.profile_ui.groups.is_empty()
+            {
+                return;
+            }
+            let ticket = Uuid::new_v4();
+            if let Some(path) = s.profile_ui.folder.clone() {
+                start_groups(s, path);
+                return;
+            }
+            s.profile_ui.ticket = Some(ticket);
+            tx.open_folder(
+                FileDialogOptions {
+                    title: title.clone(),
+                    ..Default::default()
+                },
+                move |s: &mut State, result, _| {
+                    if s.profile_ui.ticket != Some(ticket) {
                         return;
                     }
-                    let ticket = Uuid::new_v4();
-                    s.profile_ui.ticket = Some(ticket);
-                    if let Some(path) = s.profile_ui.folder.clone() {
-                        send(s, ticket, action(path));
+                    s.profile_ui.ticket = None;
+                    if !current(s, epoch) {
                         return;
                     }
-                    tx.open_folder(
-                        FileDialogOptions {
-                            title: title.clone(),
-                            ..Default::default()
-                        },
-                        move |s: &mut State, result, _| {
-                            if s.profile_ui.ticket != Some(ticket) {
-                                return;
-                            }
-                            if !current(s, epoch) {
-                                s.profile_ui.ticket = None;
-                                return;
-                            }
-                            match result {
-                                Ok(Some(path)) => {
-                                    s.profile_ui.folder = Some(path.clone());
-                                    send(s, ticket, action(path));
-                                }
-                                Ok(None) => s.profile_ui.ticket = None,
-                                Err(error) => {
-                                    s.profile_ui.finish(ticket, Err(error.to_string()));
-                                }
-                            }
-                        },
-                    );
-                })
-                .build(),
-        );
+                    match result {
+                        Ok(Some(path)) => start_groups(s, path),
+                        Ok(None) => {}
+                        Err(error) => {
+                            s.profile_ui.result = Some(Err(error.to_string()));
+                        }
+                    }
+                },
+            );
+        })
+        .build(),
+    );
+    if let Some(group) = ui.active_group {
+        body = body.child(sk::hint(format!(
+            "{} · {}",
+            s.t(i18n("rune.python.review-step", "Проверка")),
+            group.label(s)
+        )));
     }
     if ui.ticket.is_some() {
         body = body.child(sk::hint(t("Обработка…", "Working…")));
@@ -286,20 +354,50 @@ pub(in crate::desktop) fn panel(s: &State) -> El {
                 for (source, target) in review.mapping() {
                     body = body.child(sk::hint(format!("Python #{source} → Rust #{}", target.0)));
                 }
-                if !review.skipped_ids().is_empty() {
-                    let ids = review
-                        .skipped_ids()
+                for (id, fields) in review.notes() {
+                    let descriptions: Vec<_> = fields
                         .iter()
-                        .map(|id| format!("#{id}"))
-                        .collect::<Vec<_>>()
-                        .join(", ");
+                        .map(|field| match *field {
+                            "unresolved_fallback" => {
+                                s.t(i18n("rune.python.no-fallback", "нет связанного пресета"))
+                            }
+                            "fallback_model_or_route" => s.t(i18n(
+                                "rune.python.custom-fallback",
+                                "особый резервный маршрут",
+                            )),
+                            "known_models" => s.t(i18n("rune.python.cache", "кэш списка моделей")),
+                            "sparse_response" => {
+                                s.t(i18n("rune.python.sparse", "компактный формат Python"))
+                            }
+                            "test_url" => {
+                                s.t(i18n("rune.python.test-url", "отдельный адрес проверки"))
+                            }
+                            _ => field.to_string(),
+                        })
+                        .collect();
                     body = body.child(sk::hint(format!(
-                        "{} {ids}",
-                        t("Пропущены пресеты Python", "Skipped Python presets")
+                        "#{id} · {} {}",
+                        s.t(i18n("rune.python.excluded", "Не переносятся")),
+                        descriptions.join(", ")
                     )));
                 }
+                if !review.skipped_ids().is_empty() {
+                    body = body.child(sk::hint(s.t(i18n(
+                        "rune.python.presets.skipped-ids",
+                        "Пропущены пресеты Python",
+                    ))));
+                    for &id in review.skipped_ids() {
+                        let reason=match review.skip_reason(id) {
+                            "oauth"=>s.t(i18n("rune.python.skip.oauth","ChatGPT Plan требует входа через OAuth. Этот режим пока недоступен.")),
+                            "key"=>s.t(i18n("rune.python.skip.key","В исходном пресете нет ключа Gemini.")),
+                            "model"=>s.t(i18n("rune.python.skip.model","В исходном пресете не выбрана модель.")),
+                            _=>s.t(i18n("rune.python.skip.other","Проверьте протокол и настройки модели.")),
+                        };
+                        body = body.child(sk::hint(format!("#{id} · {reason}")));
+                    }
+                }
                 if review.mapping().is_empty() {
-                    body = body.child(sk::hint(t("Нет совместимых пресетов. Проверьте протоколы, ключи и параметры моделей в Python.", "No compatible presets. Check Python protocols, credentials and model options.")));
+                    body = body.child(sk::hint(s.t(i18n("rune.python.presets.no-compatible","Нет совместимых пресетов. Проверьте протоколы, ключи и параметры моделей в Python."))));
                 } else if review.added() == 0 {
                     body = body.child(sk::hint(s.t(i18n(
                         "rune.python.presets.same",
@@ -774,6 +872,33 @@ pub(in crate::desktop) fn panel(s: &State) -> El {
         }
         Some(Err(message)) => body = body.child(sk::hint(message.clone())),
         None => {}
+    }
+    if let Some(next) = ui.remaining.front().copied() {
+        let preview = ui.preview_id;
+        body = body.child(
+            sk::button_enabled(
+                "profile-python-next",
+                format!(
+                    "{} → {}",
+                    s.t(i18n("rune.python.next-group", "Далее")),
+                    next.label(s)
+                ),
+                None,
+                false,
+                enabled,
+                |v| v.h(38.0),
+            )
+            .on_press(move |s: &mut State| {
+                if current(s, epoch)
+                    && s.profile_ui.ticket.is_none()
+                    && s.profile_ui.preview_id == preview
+                    && s.profile_ui.remaining.front() == Some(&next)
+                {
+                    next_group(s);
+                }
+            })
+            .build(),
+        );
     }
     sk::collapsible(
         s,

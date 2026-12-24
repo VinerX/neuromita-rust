@@ -102,7 +102,7 @@ impl PythonPresetStage {
         let stage = Self::prepare(&bytes, templates)?;
         let blocked = stage.preview.blocked_count();
         if blocked == 0 || stage.preview.converted_ids.is_empty() {
-            return Ok((stage, 0));
+            return Ok((stage, blocked));
         }
         let allowed: BTreeSet<_> = stage.preview.converted_ids.into_iter().collect();
         let invalid = || PythonPresetStageError::Invalid("Unsupported preset subset".into());
@@ -711,7 +711,9 @@ impl<'de> Deserialize<'de> for StrictJson {
     }
 }
 
-fn normalize_python_preset_source(source: &Value) -> Result<Value, PythonPresetStageError> {
+pub(crate) fn normalize_python_preset_source(
+    source: &Value,
+) -> Result<Value, PythonPresetStageError> {
     let invalid =
         || PythonPresetStageError::Invalid("invalid historical Python preset layout".into());
     let (records, order, derive_sequence_order) = match source {

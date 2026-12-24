@@ -1403,6 +1403,110 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "read-only review of an explicitly selected Python Settings folder"]
+    fn python_catalog_live_preview_external() {
+        let path = std::env::var_os("NM_PYTHON_REVIEW_SETTINGS").expect("select a test folder");
+        let fixture = CredentialFixture::new();
+        let catalog = Arc::new(fixture.catalog());
+        let review = catalog.python_review(path.into()).unwrap();
+        println!(
+            "converted {:?}, skipped {:?}, notes {:?}",
+            review.mapping().keys(),
+            review.skipped_ids(),
+            review.notes()
+        );
+        assert!(fixture.keys().is_empty());
+    }
+    #[test]
+    fn python_catalog_live_preserves_chat_schema_and_previews_unsupported_accounts() {
+        use serde_json::json;
+        let fixture = CredentialFixture::new();
+        let root = fixture.root.join("Settings");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("settings.json"), "{}").unwrap();
+        std::fs::write(root.join("api_templates.json"),json!({"templates":{"1":{"name":"Go","protocol_id":"opencode_go_chat","url":"https://example.test/v1/chat/completions","default_model":"demo"}}}).to_string()).unwrap();
+        let preset = json!({"id":31,"base":1,"name":"Go","protocol_overrides":{"transforms":[{"id":"normalize_system_messages"}]},
+            "default_model":"demo","key":"demo-key","known_models":["demo"],"model_settings":{"values":{"temperature":1.0,"max_tokens":3000,"reasoning_effort":"none"},"enabled":["reasoning_effort"],"support_overrides":{"tools_native":false}}});
+        std::fs::write(root.join("api_presets.json"), json!({"presets":{"31":preset,"32":{"id":32,"protocol_id":"chatgpt_plan_default"},"33":{"id":33,"protocol_id":"google_gemini_default","key":""}}}).to_string()).unwrap();
+        let catalog = Arc::new(fixture.catalog());
+        let review = catalog.python_review(root.clone()).unwrap();
+        assert_eq!(review.blocked(), 2);
+        assert_eq!(review.skip_reason(32), "oauth");
+        assert_eq!(review.skip_reason(33), "key");
+        let id = review.mapping()[&31];
+        let undo = catalog.python_apply(review).unwrap();
+        let restored = fixture.catalog();
+        let state = restored.state.read().unwrap();
+        let PresetDefinition::OpenAi(ref cfg) = state.stored.entries[&id].definition else {
+            panic!()
+        };
+        let params = cfg.options.parameters.as_ref().unwrap();
+        assert!(!params.native_tools());
+        assert_eq!(
+            params
+                .compile(crate::generation::parameter_schema::Dialect::OpenaiChatCompletions)
+                .unwrap()["reasoning_effort"],
+            "none"
+        );
+        assert_eq!(cfg.transforms.len(), 1);
+        assert!(!catalog.python_review(root).unwrap().actionable());
+        catalog.python_undo(undo).unwrap();
+        assert!(fixture.keys().is_empty());
+    }
+    #[test]
+    fn python_catalog_live_remaps_reserves_and_forward_routes() {
+        use serde_json::json;
+        let fixture = CredentialFixture::new();
+        let root = fixture.root.join("Settings");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("settings.json"), "{}").unwrap();
+        std::fs::write(root.join("api_templates.json"), r#"{"templates":{}}"#).unwrap();
+        let mut preset = json!({"id":20,"name":"A","protocol_id":"google_gemini_default","protocol_overrides":{},
+            "default_model":"gemini-2.5-flash","key":"private-main","reserve_keys":["private-backup"],"reserve_keys_distribute":true,
+            "fallbacks":[{"preset_id":22,"model":""},{"preset_id":0,"model":""}],
+            "model_settings":{"values":{"temperature":1.0,"max_tokens":3000},"enabled":["max_tokens"],"sparse_response":true}});
+        let first = preset.clone();
+        preset["id"] = json!(22);
+        preset["name"] = json!("B");
+        preset["fallbacks"] = json!([]);
+        std::fs::write(
+            root.join("api_presets.json"),
+            json!({"presets":{"20":first,"22":preset},"order":[20,22]}).to_string(),
+        )
+        .unwrap();
+        let catalog = Arc::new(fixture.catalog());
+        catalog.create(example("local-zero")).unwrap();
+        let review = catalog.python_review(root.clone()).unwrap();
+        let a = review.mapping()[&20];
+        let b = review.mapping()[&22];
+        assert!(review.notes()[&20].contains(&"unresolved_fallback"));
+        let undo = catalog.python_apply(review).unwrap();
+        let restored = fixture.catalog();
+        let state = restored.state.read().unwrap();
+        assert_eq!(state.stored.effective_order(), vec![PresetId(0), a, b]);
+        let policy = &state.stored.entries[&a].resilience;
+        assert!(policy.distribute);
+        assert_eq!(policy.fallbacks.len(), 1);
+        assert_eq!(policy.fallbacks[0].preset_id, b);
+        assert_eq!(policy.reserve_keys.len(), 1);
+        assert!(
+            restored
+                .credentials
+                .resolve(&policy.reserve_keys[0])
+                .is_ok_and(|v| v == "private-backup")
+        );
+        assert!(
+            !std::fs::read_to_string(fixture.root.join("presets.json"))
+                .unwrap()
+                .contains("private-")
+        );
+        drop(state);
+        assert!(!catalog.python_review(root).unwrap().actionable());
+        catalog.python_undo(undo).unwrap();
+        assert!(fixture.keys().is_empty());
+    }
+
+    #[test]
     fn python_catalog_live_reports_all_blocked_without_changes() {
         let fixture = CredentialFixture::new();
         let root = fixture.root.join("Settings");
