@@ -672,7 +672,11 @@ fn knowledge_model(
     .help(rag_help::model(s, reranker))
 }
 
-fn knowledge_policy(s: &State, selection: &neuromita::settings::NativeKnowledgeSelection) -> El {
+fn knowledge_policy(
+    s: &State,
+    selection: &neuromita::settings::NativeKnowledgeSelection,
+    history: neuromita::settings::HistoryGenerationSettings,
+) -> El {
     use neuromita::retrieval_contract::FusionMode;
     let stamp = s.standard_stamp(StandardSurface::Rag);
     let enabled = s.standard_editable() && !s.hub.busy();
@@ -696,7 +700,11 @@ fn knowledge_policy(s: &State, selection: &neuromita::settings::NativeKnowledgeS
             s.t(i18n("rune.controls.fusionmode-intersect", "Пересечение")),
         ),
         (
-            FusionMode::TwoStage,
+            if selection.fusion == FusionMode::TwoStageOrUnion {
+                selection.fusion
+            } else {
+                FusionMode::TwoStage
+            },
             "two-stage",
             s.t(i18n("rune.controls.fusionmode-two-stage", "Два этапа")),
         ),
@@ -723,6 +731,42 @@ fn knowledge_policy(s: &State, selection: &neuromita::settings::NativeKnowledgeS
         })))
         .child(number(s, Number::RagCache, s.t(i18n("rune.controls.cache-size", "Размер кеша эмбеддингов"))));
     match selection.fusion {
+        FusionMode::TwoStage | FusionMode::TwoStageOrUnion => {
+            let fallback = selection.fusion == FusionMode::TwoStageOrUnion;
+            let available = history.mode.vector()
+                && (history.mode.keyword() || history.mode.fts())
+                && !history.use_rrf;
+            let expected = selection.clone();
+            let next = neuromita::settings::NativeKnowledgeSelection {
+                fusion: if fallback {
+                    FusionMode::TwoStage
+                } else {
+                    FusionMode::TwoStageOrUnion
+                },
+                ..selection.clone()
+            };
+            let title = s.t(i18n(
+                "rune.controls.two-stage-union",
+                "Если нет векторных совпадений, объединить результаты других методов",
+            ));
+            body = body.child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .gap(10.0)
+                    .child(sk::ink(title.clone()).grow(1.0).wrap())
+                    .child(sk::switch_control(
+                        "rag-two-stage-union",
+                        title,
+                        fallback,
+                        enabled && available,
+                        move |s| s.configure_knowledge_at(stamp, &expected, next.clone()),
+                    )),
+            );
+            if !available {
+                body = body.child(sk::hint(s.t(i18n("rune.controls.two-stage-requires", "Для двухэтапного поиска с резервом включите Vector и хотя бы один из методов Keyword или FTS. Отключите RRF, он меняет порядок отбора."))).wrap());
+            }
+        }
         FusionMode::Rrf { .. } => {
             body = body.child(number(
                 s,
@@ -1160,7 +1204,7 @@ pub fn models(s: &State, v: &AppSettings, layer: &mut Vec<El>) -> El {
             v.native_knowledge
                 .0
                 .as_ref()
-                .map(|selection| knowledge_policy(s, selection))
+                .map(|selection| knowledge_policy(s, selection, history))
                 .unwrap_or_else(rune::el),
         )
         .child(if s.hub.busy() {
@@ -1922,4 +1966,57 @@ pub fn data(s: &State) -> El {
         true,
         dataset::view(s),
     ))
+}
+
+#[test]
+fn rag_two_stage_switch_follows_the_persisted_native_policy() {
+    use neuromita::retrieval_contract::FusionMode;
+    use neuromita::settings::{InstalledWorkerReference, NativeKnowledgeSelection};
+    for fusion in [
+        FusionMode::Union,
+        FusionMode::TwoStage,
+        FusionMode::TwoStageOrUnion,
+    ] {
+        let selection = NativeKnowledgeSelection {
+            embedding: InstalledWorkerReference {
+                package_id: "semantic".into(),
+                model_id: "fixture".into(),
+            },
+            cache_entries: 1024,
+            fusion,
+            reranker: None,
+        };
+        let restored: NativeKnowledgeSelection =
+            serde_json::from_slice(&serde_json::to_vec(&selection).unwrap()).unwrap();
+        assert_eq!(restored, selection);
+        let mut snapshot = crate::desktop::settings_state::fixture();
+        let settings = &mut std::sync::Arc::make_mut(&mut snapshot).values;
+        settings.native_knowledge.0 = Some(restored);
+        settings.history_generation.mode = HistoryGenerationMode::VectorKeywordFts;
+        settings.history_generation.use_rrf = false;
+        let mut state = State::fixture();
+        state.settings = Some(snapshot);
+        let mut rt = rune::Runtime::new(
+            state,
+            |state, _| {
+                let v = &state.settings.as_ref().unwrap().values;
+                knowledge_policy(
+                    state,
+                    v.native_knowledge.0.as_ref().unwrap(),
+                    v.history_generation,
+                )
+            },
+            (760.0, 900.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.016);
+        let elements = rt.elements();
+        let toggle = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("rag-two-stage-union"));
+        assert_eq!(toggle.is_some(), fusion != FusionMode::Union);
+        if let Some(toggle) = toggle {
+            assert_eq!(toggle.role, "switch");
+        }
+    }
 }

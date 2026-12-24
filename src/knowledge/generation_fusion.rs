@@ -638,7 +638,11 @@ fn vector_candidates(
     if matches!(
         memory_mode,
         FusionMode::Union | FusionMode::Rrf { .. } | FusionMode::Intersect { .. }
-    ) || (history_fusion && memory_mode == FusionMode::TwoStage)
+    ) || (history_fusion
+        && matches!(
+            memory_mode,
+            FusionMode::TwoStage | FusionMode::TwoStageOrUnion
+        ))
     {
         let lexical = if matches!(
             memory_mode,
@@ -679,9 +683,11 @@ fn vector_candidates(
                         _ => 60,
                     },
                 }
-            } else if candidates.memory_mode == FusionMode::TwoStage {
-                // Lexical methods contribute evidence, but only vector hits reach stage two.
-                FusionMode::TwoStage
+            } else if matches!(
+                candidates.memory_mode,
+                FusionMode::TwoStage | FusionMode::TwoStageOrUnion
+            ) {
+                candidates.memory_mode
             } else {
                 FusionMode::Union
             },

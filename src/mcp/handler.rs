@@ -406,7 +406,7 @@ impl ServerHandler for NeuroMita {
                         "embedding":{"type":"object","additionalProperties":false,"required":["model_id","package_id"],
                             "properties":{"model_id":{"type":"string"},"package_id":{"type":"string"}}},
                         "cache_entries":{"type":"integer","minimum":1,"maximum":32768},
-                        "fusion":{"type":["string","object"],"description":"vector_only, union, two_stage, or a typed intersect/rrf policy"},
+                        "fusion":{"type":["string","object"],"description":"vector_only, union, two_stage, two_stage_or_union, or a typed intersect/rrf policy"},
                         "reranker":{"type":["object","null"],"description":"Optional model reference, weight_per_mille (0-1000) and limit (1-32)"}
                     }
                 }})),

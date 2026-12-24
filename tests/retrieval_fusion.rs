@@ -218,6 +218,46 @@ fn intersect_requires_distinct_methods_and_optionally_vector() {
 }
 
 #[test]
+fn explicit_two_stage_union_only_applies_when_no_source_has_vector_hits() {
+    let mut buckets = [
+        bucket(RetrievalMethod::Vector, vec![]),
+        bucket(
+            RetrievalMethod::Keyword,
+            vec![hit(RetrievalSource::Memory, "1", "one")],
+        ),
+        bucket(
+            RetrievalMethod::Fts,
+            vec![hit(RetrievalSource::History, "2", "two")],
+        ),
+    ];
+    let search =
+        |buckets: &[RetrievalBucket], mode| fuse(CharacterId::Crazy, buckets, config(mode, 5));
+    let mode = FusionMode::TwoStageOrUnion;
+    assert_eq!(
+        search(&buckets, mode).unwrap(),
+        search(&buckets, FusionMode::Union).unwrap()
+    );
+    assert_eq!(search(&buckets[1..], mode).unwrap().len(), 2);
+    buckets[0]
+        .hits
+        .push(hit(RetrievalSource::History, "2", "two"));
+    let ranked = search(&buckets, mode).unwrap();
+    assert_eq!(ranked, search(&buckets, FusionMode::TwoStage).unwrap());
+    assert_eq!(ids(&ranked), ["2"]);
+    assert_eq!(ranked[0].evidence.len(), 2);
+    buckets[0].hits[0].raw_score = Some(f64::NAN);
+    assert!(search(&buckets, mode).is_err());
+    assert_eq!(
+        serde_json::from_str::<FusionMode>(r#""two_stage""#).unwrap(),
+        FusionMode::TwoStage
+    );
+    assert_eq!(
+        serde_json::to_string(&mode).unwrap(),
+        r#""two_stage_or_union""#
+    );
+}
+
+#[test]
 fn two_stage_never_admits_lexical_only_hits_or_silently_falls_back() {
     let buckets = [
         bucket(

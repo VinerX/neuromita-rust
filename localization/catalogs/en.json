@@ -3028,6 +3028,14 @@
     "source": "Инструкции для игровых механик текущей сцены.",
     "translation": "Instructions for active scene mechanics."
   },
+  "rune.controls.two-stage-requires": {
+    "source": "Для двухэтапного поиска с резервом включите Vector и хотя бы один из методов Keyword или FTS. Отключите RRF, он меняет порядок отбора.",
+    "translation": "To use two-stage search with fallback, enable Vector and at least one of Keyword or FTS. Turn off RRF, which changes how results are selected."
+  },
+  "rune.controls.two-stage-union": {
+    "source": "Если нет векторных совпадений, объединить результаты других методов",
+    "translation": "If there are no vector matches, combine results from other methods"
+  },
   "rune.controls.vector-required": {
     "source": "Требовать совпадение в векторном поиске",
     "translation": "Require a vector match"

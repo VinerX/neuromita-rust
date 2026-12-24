@@ -33,7 +33,7 @@ pub(super) fn policy(s: &State, mode: neuromita::retrieval_contract::FusionMode)
         FusionMode::VectorOnly => i18n("rune.help.policy-vectoronly", "Только совпадения по смыслу, в порядке векторного поиска."),
         FusionMode::Union => i18n("rune.help.policy-union", "Берёт совпадения из всех списков. Достаточно одного метода поиска."),
         FusionMode::Intersect { .. } => i18n("rune.help.policy-intersect", "Оставляет фрагменты, найденные несколькими способами. Полезно, если лишних результатов много."),
-        FusionMode::TwoStage => i18n("rune.help.policy-twostage", "Сначала отбирает совпадения по смыслу. Подключённая вторая модель может уточнить их порядок."),
+        FusionMode::TwoStage | FusionMode::TwoStageOrUnion => i18n("rune.help.policy-twostage", "Сначала отбирает совпадения по смыслу. Подключённая вторая модель может уточнить их порядок."),
         FusionMode::Rrf { .. } => i18n("rune.help.policy-rrf", "Сравнивает позиции в списках. Фрагмент, найденный несколькими способами, может подняться выше."),
     })
 }

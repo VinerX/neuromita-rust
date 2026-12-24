@@ -89,6 +89,7 @@ pub enum FusionMode {
         require_vector: bool,
     },
     TwoStage,
+    TwoStageOrUnion,
     Rrf {
         k: usize,
     },

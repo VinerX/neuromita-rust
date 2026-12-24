@@ -190,6 +190,17 @@ pub(crate) fn fuse_weighted(
         }
     }
 
+    // Only an empty vector result across all admitted sources enables the opt-in union.
+    let mode = match config.mode {
+        FusionMode::TwoStageOrUnion
+            if !buckets.iter().any(|bucket| {
+                bucket.method == RetrievalMethod::Vector && !bucket.hits.is_empty()
+            }) =>
+        {
+            FusionMode::Union
+        }
+        other => other,
+    };
     let mut ranked: Vec<_> = candidates
         .into_values()
         .filter_map(|mut candidate| {
@@ -199,9 +210,11 @@ pub(crate) fn fuse_weighted(
                 .iter()
                 .find(|e| e.method == RetrievalMethod::Vector)
                 .map(|e| e.rank);
-            let admitted = match config.mode {
+            let admitted = match mode {
                 FusionMode::Union | FusionMode::Rrf { .. } => true,
-                FusionMode::VectorOnly | FusionMode::TwoStage => vector_rank.is_some(),
+                FusionMode::VectorOnly | FusionMode::TwoStage | FusionMode::TwoStageOrUnion => {
+                    vector_rank.is_some()
+                }
                 FusionMode::Intersect {
                     min_methods,
                     require_vector,
@@ -213,8 +226,8 @@ pub(crate) fn fuse_weighted(
             if !admitted {
                 return None;
             }
-            candidate.score = match config.mode {
-                FusionMode::VectorOnly | FusionMode::TwoStage => {
+            candidate.score = match mode {
+                FusionMode::VectorOnly | FusionMode::TwoStage | FusionMode::TwoStageOrUnion => {
                     1.0 / (vector_rank.expect("admitted vector hit") + 1) as f64
                 }
                 FusionMode::Rrf { k } => candidate
