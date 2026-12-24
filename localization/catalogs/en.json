@@ -673,8 +673,8 @@
     "translation": "No configured replacement is available. Assignments will be cleared."
   },
   "settings.preset.deletion-consent": {
-    "source": "Я понимаю, как изменятся назначения и резервные маршруты",
-    "translation": "I understand how assignments and fallback routes will change"
+    "source": "Я понимаю последствия удаления пресета",
+    "translation": "I understand the effects of deleting this preset"
   },
   "settings.preset.deletion-last": {
     "source": "Чтобы продолжить общение, потребуется настроить новый пресет.",

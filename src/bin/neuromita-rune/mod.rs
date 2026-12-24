@@ -159,6 +159,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             ("home", |s| s.navigate(Page::Home)),
             ("about", |s| s.navigate(Page::About)),
             ("settings", |s| s.navigate(Page::Settings)),
+            ("api-delete", |s| {
+                s.navigate_settings(settings_state::Tab::Section(
+                    neuromita::settings::SettingsArea::Api,
+                ));
+                s.api_ui.preview_active_deletion();
+            }),
             ("api-models", |s| {
                 s.navigate_settings(settings_state::Tab::Section(
                     neuromita::settings::SettingsArea::Api,

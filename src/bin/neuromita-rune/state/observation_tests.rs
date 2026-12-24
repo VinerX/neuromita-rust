@@ -6008,6 +6008,63 @@ fn rune_preset_connection_bindings_reject_selection_provider_tab_and_section_aba
 }
 
 #[test]
+fn rune_preset_active_delete_controls_fit_a_compact_window() {
+    for size in [(984.0, 721.0), (1120.0, 680.0), (1440.0, 900.0)] {
+        let (mut state, mut commands) = State::fixture_with_command_channel();
+        state.connection = Connection::Connected("fixture".into());
+        state.settings = Some(super::super::settings_state::fixture());
+        let mut rt = Runtime::new(state, super::super::view, size, Env::new(true, 1.0));
+        tab(&mut rt, Tab::Section(SettingsArea::Api));
+        rt.update(|s, _| s.api_ui.preview_active_deletion());
+        settle(&mut rt);
+        while commands.try_recv().is_ok() {}
+        let details = rt
+            .state
+            .api_deletion_details(neuromita::generation::PresetId(1))
+            .unwrap();
+        let name = rt.state.t(neuromita::character::character_definition(
+            neuromita::character::CharacterId::Crazy,
+        )
+        .name);
+        assert_eq!(details.matches(&name).count(), 1, "{details}");
+        for role in [
+            crate::desktop::strings::api_deletion_reply(),
+            crate::desktop::strings::api_deletion_reaction(),
+            crate::desktop::strings::api_deletion_initiative(),
+        ] {
+            assert!(details.contains(&rt.state.t(role)));
+        }
+        let panel = rt.presented("api-editor").unwrap().0;
+        let impact = rt.presented("api-delete-impact").unwrap().0;
+        let consent = rt.presented("api-delete-consent").unwrap().0;
+        assert!(impact[3] > 0.0 && impact[1] + impact[3] <= consent[1]);
+        let caption = rt.presented("api-delete-consent-label").unwrap().0;
+        assert!(
+            caption[0] + caption[2] <= panel[0] + panel[2],
+            "{caption:?} outside {panel:?}"
+        );
+        assert!(rt.presented("api-connection-scroll").is_none());
+        for key in ["api-delete-consent", "api-delete-yes", "api-delete-no"] {
+            let rect = rt
+                .presented(key)
+                .unwrap_or_else(|| panic!("missing {key} at {size:?}"))
+                .0;
+            assert!(
+                rect[1] >= panel[1]
+                    && rect[3] >= 24.0
+                    && rect[1] + rect[3] <= (panel[1] + panel[3]).min(size.1) + 1.0
+                    && rect[0] + rect[2] <= size.0 + 1.0,
+                "{key}: {rect:?}, {panel:?}, {size:?}"
+            );
+        }
+        assert!(rt.accessibility_action("api-delete-no", rune::rune_a11y::Action::Click, None));
+        settle(&mut rt);
+        assert!(rt.state.api_ui.delete().is_none());
+        assert!(commands.try_recv().is_err());
+    }
+}
+
+#[test]
 fn rune_preset_deletion_shows_localized_direct_assignment_and_replacement() {
     use neuromita::character::{CharacterId, character_definition};
     use neuromita::generation::PresetId;

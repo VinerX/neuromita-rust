@@ -2113,7 +2113,7 @@ pub fn api_deletion_clear() -> LocalizedText {
 pub fn api_deletion_consent() -> LocalizedText {
     i18n(
         "settings.preset.deletion-consent",
-        "Я понимаю, как изменятся назначения и резервные маршруты",
+        "Я понимаю последствия удаления пресета",
     )
 }
 pub fn api_deletion_last() -> LocalizedText {

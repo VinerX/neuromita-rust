@@ -1111,7 +1111,13 @@ fn delete_consent(s: &State, scope: super::super::api_state::ApiActionScope, id:
         .items_center()
         .gap(8.0)
         .child(mark)
-        .child(label(&title, 12.0, 550.0, TEXT).wrap());
+        .child(
+            label(&title, 12.0, 550.0, TEXT)
+                .key("api-delete-consent-label")
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+        );
     rune_kit::headless::Checkbox::new(checked, visual)
         .label(title)
         .disabled(!live(s))
@@ -1131,9 +1137,21 @@ fn confirmation(s: &State) -> Option<El> {
         let consent = s.api_delete_requires_consent(id);
         let details = s.api_deletion_details(id)?;
         return Some(
-            sk::card("api-delete-confirm", 12.0, 8.0)
-                .child(sk::ink(format!("{} — {name}", s.t(tr::api_delete_confirm()))).wrap())
-                .children((!details.is_empty()).then(|| sk::ink(details).wrap()))
+            sk::card("api-delete-confirm", 16.0, 12.0)
+                .grow(1.0)
+                .min_h(0.0)
+                .child(label(s.t(tr::api_delete_confirm()), 14.0, 600.0, TEXT).wrap())
+                .child(
+                    col()
+                        .key("api-delete-impact")
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .w_full()
+                        .gap(10.0)
+                        .scroll(ScrollSpec::default())
+                        .child(label(name, 16.0, 650.0, ACCENT).wrap())
+                        .children((!details.is_empty()).then(|| sk::ink(details).wrap())),
+                )
                 .children(consent.then(|| delete_consent(s, scope, id)))
                 .child(
                     row()
@@ -1232,7 +1250,13 @@ fn editor(s: &State, layer: &mut Vec<El>) -> El {
                 .child(sk::hint(s.t(tr::api_choose_hint()))),
         );
     }
-    editor = editor.child(header(s, wide)).children(confirmation(s));
+    let prompt = confirmation(s);
+    if s.api_workspace_read().delete().is_some()
+        && let Some(prompt) = prompt
+    {
+        return editor.child(prompt);
+    }
+    editor = editor.child(header(s, wide)).children(prompt);
     editor.child(
         col()
             .key("api-editor-panel")

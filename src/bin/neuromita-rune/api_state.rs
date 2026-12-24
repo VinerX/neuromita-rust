@@ -104,6 +104,16 @@ impl ApiUi {
             self.retire_actions();
         }
     }
+    pub(super) fn preview_active_deletion(&mut self) {
+        let mut catalog = fixture();
+        let id = catalog.records[0].id;
+        catalog.assignments.active = Some(id);
+        catalog.revision = self.catalog.as_ref().map_or(1, |c| c.revision + 1);
+        self.observe(catalog);
+        self.select(id);
+        self.set_delete(Some(id));
+    }
+
     fn set_delete(&mut self, delete: Option<PresetId>) {
         if self.delete != delete {
             self.delete = delete;
@@ -602,23 +612,28 @@ impl State {
             tr::api_deletion_reaction(),
             tr::api_deletion_initiative(),
         ];
-        for (i, role) in roles.into_iter().enumerate() {
-            for (group, people) in [
-                (tr::api_deletion_direct(), &impact.direct[i]),
-                (tr::api_deletion_inherited(), &impact.inherited[i]),
-            ] {
-                if !people.is_empty() {
-                    let names = people
-                        .iter()
-                        .map(|id| self.t(character_definition(*id).name))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    lines.push(format!(
-                        "{} ({}) — {names}",
-                        self.t(role.clone()),
-                        self.t(group)
-                    ));
+        for (group, assignments) in [
+            (tr::api_deletion_direct(), &impact.direct),
+            (tr::api_deletion_inherited(), &impact.inherited),
+        ] {
+            let group = self.t(group);
+            for (i, people) in assignments.iter().enumerate() {
+                if people.is_empty() || assignments[..i].contains(people) {
+                    continue;
                 }
+                let responsibilities = roles
+                    .iter()
+                    .zip(assignments)
+                    .filter(|(_, other)| *other == people)
+                    .map(|(role, _)| self.t(role.clone()))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let names = people
+                    .iter()
+                    .map(|id| self.t(character_definition(*id).name))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                lines.push(format!("{responsibilities} ({group}) — {names}"));
             }
         }
         if !impact.fallback_sources.is_empty() {
@@ -647,7 +662,7 @@ impl State {
         if impact.last {
             lines.push(self.t(tr::api_deletion_last()));
         }
-        Some(lines.join("\n"))
+        Some(lines.join("\n\n"))
     }
 
     pub(super) fn api_delete_requires_consent(&self, id: PresetId) -> bool {

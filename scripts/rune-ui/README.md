@@ -15,6 +15,22 @@ All semantic colors are defined in `theme.rs`; localization declarations live in
 
 Home/About/desktop shell are the first visual slice. Settings, Releases, Sandbox, AI Hub and onboarding have partial real adapters. Gallery, Wiki and Logs are explicit migration placeholders. Settings model management, full voice capture, AI Hub installation/configuration and other old views remain to be ported before feature parity. No Windows run has been certified by this slice.
 
+## Preset deletion in a compact workspace
+
+The `api-delete` scene uses the preview catalog with an active preset and inherited
+assignments. It renders without a desktop window and makes no profile changes.
+
+```powershell
+.\target\debug\neuromita.exe --ui-preview --scene api-delete --snap target/preset-delete.png --tree target/preset-delete.json --size 1120x680 --scale 1 --settle
+cargo test --locked --offline --bin neuromita rune_preset_active_delete_controls_fit_a_compact_window
+cargo test --locked --offline --lib confirmed_preset_delete_reassigns_and_then_allows_empty_catalog
+```
+
+Check that all three roles appear, equal lists of recipients appear once, and
+the consent checkbox and buttons remain below the scroll area. Preview disables
+live commands. The client test covers cancellation and layout at three sizes.
+The storage test verifies reassignment and reopening after the final deletion.
+
 ## Reference Settings: voice and ASR
 
 Use `--ui-preview --scene settings` with the scripts `settings-cloud.json`,

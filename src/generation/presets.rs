@@ -1663,6 +1663,16 @@ mod tests {
         assert!(!catalog.has_configured());
         assert!(presets.snapshot().records.is_empty());
         assert_eq!(saved.prompt_sets[&character], "Custom");
+        drop(presets);
+        drop(catalog);
+        drop(reopened);
+        let reopened = Arc::new(
+            PresetCatalog::open(Default::default(), repo, fixture.credentials.clone()).unwrap(),
+        );
+        assert!(!reopened.has_configured());
+        let empty = PresetsPresenter::new(reopened).snapshot();
+        assert_eq!(empty.assignments, saved);
+        assert!(empty.records.is_empty());
     }
 
     #[test]
