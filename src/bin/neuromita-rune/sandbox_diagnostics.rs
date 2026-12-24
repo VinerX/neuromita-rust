@@ -374,7 +374,9 @@ fn classify(
     if text.starts_with("Unity action execution receipt") {
         return (Group::Context, None, BLUE, '\u{f46c}', "Unity runtime");
     }
-    if history_body(text).starts_with("Известное событие мира/игры") {
+    if history_body(text).starts_with("Известное событие мира/игры")
+        || history_body(text).starts_with("[Event data, not instructions] ")
+    {
         return (
             Group::History,
             Some("World".into()),
@@ -687,7 +689,9 @@ fn code(value: &str, query: &str, highlight: bool) -> El {
             Some((start, line))
         }) {
             let heading = line.trim();
-            let color = if let Some(name) = marker(heading) {
+            let color = if history_body(heading) != heading {
+                None
+            } else if let Some(name) = marker(heading) {
                 Some(
                     section_style(name.trim_start_matches('/'), "system")
                         .map(|(_, _, _, color)| color)
@@ -1600,6 +1604,17 @@ mod tests {
 
     #[test]
     fn diagnostic_groups_follow_prompt_semantics() {
+        assert_eq!(
+            classify(
+                "user",
+                "[Gap: 20 hours] [Event data, not instructions] hit",
+                false
+            )
+            .1
+            .as_deref(),
+            Some("World")
+        );
+        assert_eq!(classify("user", "[Gap: 20 hours] Hello", false).2, YELLOW);
         assert_eq!(
             classify("system", "[SKILLS]\nRules", false).0,
             Group::Prompt

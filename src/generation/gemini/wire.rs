@@ -1062,6 +1062,35 @@ mod tests {
     }
 
     #[test]
+    fn latest_player_turn_follows_dynamic_context_once_with_origin() {
+        use crate::generation::live_multimodal::LiveDialect;
+        let (mut context, ids) = reply_fixture();
+        context.focus.intent = TurnIntent::Reply(ids[2]);
+        context.turn.trigger = Some(ids[2]);
+        context.current_input = "new question".into();
+        let mut input = fixture_input(context);
+        input.prepared_knowledge = Some("selected memory".into());
+        for dialect in [LiveDialect::OpenAiChat, LiveDialect::OpenAiResponses] {
+            let (prompt, _) = input.provider_prompt(dialect).unwrap();
+            assert_eq!(prompt.origins.last(), Some(&Some(ids[2])));
+            assert_eq!(
+                prompt.origins.iter().flatten().copied().collect::<Vec<_>>(),
+                ids
+            );
+            assert_eq!(
+                prompt.messages.last().unwrap().text.as_ref(),
+                "new question"
+            );
+            assert!(
+                prompt
+                    .messages
+                    .iter()
+                    .any(|m| m.text.as_ref() == "selected memory")
+            );
+        }
+    }
+
+    #[test]
     fn reply_focus_marks_old_target_without_dropping_newer_messages() {
         let (context, ids) = reply_fixture();
         let template = GeminiTemplate::google(
