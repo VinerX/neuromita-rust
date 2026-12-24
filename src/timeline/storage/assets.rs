@@ -16,6 +16,9 @@ use uuid::Uuid;
 
 use crate::identity::EventId;
 
+/// Per-attachment limit shared by the desktop profile and offline import checks.
+pub const DESKTOP_ASSET_LIMIT: u64 = 8 * 1024 * 1024;
+
 use super::super::{
     domain::{
         BranchId, EventDraft, EventKind, TimelineError, TimelineFact, TimelineRepository,

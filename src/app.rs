@@ -261,7 +261,7 @@ impl ApplicationConfig {
         config.timeline_assets = Some(Arc::new(
             crate::timeline::storage::assets::TimelineAssetStore::new(
                 data_directory.join("TimelineAssets"),
-                8 * 1024 * 1024,
+                crate::timeline::storage::assets::DESKTOP_ASSET_LIMIT,
             )?,
         ));
         let repository: Arc<dyn PresetRepository> = Arc::new(LeasedPresetRepository {

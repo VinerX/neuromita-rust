@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use uuid::Uuid;
 
-const MAX_ARCHIVE_BYTES: usize = 96 * 1024 * 1024;
+pub const MAX_ARCHIVE_BYTES: usize = 96 * 1024 * 1024;
 const MAX_BRANCHES: usize = 256;
 const MAX_EVENTS: usize = 100_000;
 const MAX_ASSETS: usize = 256;
@@ -93,6 +93,10 @@ pub struct InspectedPythonArchive {
 }
 
 impl InspectedPythonArchive {
+    pub fn asset_sizes(&self) -> impl ExactSizeIterator<Item = u64> + '_ {
+        self.assets.values().map(|asset| asset.size)
+    }
+
     /// Re-serialize the Python document without coercing external identity or time precision.
     /// This is a transport-level round-trip, not a Rust Timeline import.
     pub fn to_python_json(&self) -> Result<Vec<u8>, PythonArchiveError> {
