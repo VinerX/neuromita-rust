@@ -601,7 +601,11 @@ fn empty_conversation(s: &State, centered: bool) -> El {
 
 fn is_empty_conversation(s: &State) -> bool {
     s.chat().conversation().snapshot().is_some_and(|snapshot| {
-        (snapshot.messages.is_empty()
+        (s.chat()
+            .conversation()
+            .history()
+            .visible_len(show_system(s), snapshot.hardcore && !s.all_mitas_history())
+            == 0
             || s.hidden_chat_through().is_some_and(|through| {
                 snapshot
                     .messages
@@ -690,9 +694,13 @@ fn show_system(s: &State) -> bool {
         .is_none_or(|v| v.values.interface.chat_presentation.show_system_messages)
 }
 
-fn history_row(s: &State, show: bool, index: usize) -> El {
+fn history_row(s: &State, show: bool, selected: bool, index: usize) -> El {
     use super::super::features::chat::HistoryRowKind;
-    let row = s.chat().conversation().history().row(show, index);
+    let row = s
+        .chat()
+        .conversation()
+        .history()
+        .visible_row(show, selected, index);
     let snapshot = s
         .chat()
         .conversation()
@@ -726,11 +734,12 @@ fn messages(s: &State) -> El {
     if let Some(snapshot) = s.chat().conversation().snapshot() {
         let show = show_system(s);
         let history = s.chat().conversation().history();
+        let selected = snapshot.hardcore && !s.all_mitas_history();
         let cutoff = s.hidden_chat_through();
         let hidden = cutoff.map_or(0, |through| {
-            history.row_count_through(show, &snapshot.messages, through)
+            history.row_count_through(show, &snapshot.messages, through, selected)
         });
-        let count = history.len(show) - hidden;
+        let count = history.visible_len(show, selected) - hidden;
         if count > 0 {
             list = list.child(
                 col()
@@ -745,13 +754,13 @@ fn messages(s: &State) -> El {
                             s.chat()
                                 .conversation()
                                 .history()
-                                .row(show, hidden + index)
+                                .visible_row(show, selected, hidden + index)
                                 .key
                                 .into()
                         },
-                        move |s: &State, index| history_row(s, show, hidden + index),
+                        move |s: &State, index| history_row(s, show, selected, hidden + index),
                     )
-                    .virtual_rows_version((history.version(show), cutoff, hidden))
+                    .virtual_rows_version((history.version(show), selected, cutoff, hidden))
                     .virtual_rows_append_only(),
             );
         }

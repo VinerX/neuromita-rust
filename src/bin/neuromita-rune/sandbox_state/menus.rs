@@ -400,7 +400,7 @@ impl State {
                     }
                 }
                 self.sandbox_ui.close_roster();
-                self.choose_history_filter(true);
+                self.choose_history_filter(None);
             }
             RosterIntent::Member(id, expected) if self.group_roster_editable() => {
                 self.sandbox_ui

@@ -545,10 +545,22 @@ impl State {
                 prefs.sandbox_all_characters
             });
             ui.history_filter_mode = Some(hardcore);
+            if hardcore
+                && !prefs.hardcore_all_characters
+                && let Some(character) = prefs.hardcore_history_character
+                && self.selection.is_some_and(|s| s.character != character)
+                && !self.speech.microphone_active()
+            {
+                self.request_chat_roster(neuromita::presentation::ChatRoster::single(character));
+            }
         }
     }
 
-    pub(in crate::desktop) fn choose_history_filter(&mut self, all: bool) {
+    pub(in crate::desktop) fn choose_history_filter(
+        &mut self,
+        roster: Option<neuromita::presentation::ChatRoster>,
+    ) {
+        let all = roster.is_none();
         self.sandbox_ui.set_all_mitas_history(all);
         let Some(settings) = &self.settings else {
             return;
@@ -557,13 +569,13 @@ impl State {
             return;
         };
         let mut prefs = settings.values.interface.chat_presentation;
-        let flag = if snapshot.hardcore {
-            &mut prefs.hardcore_all_characters
+        if snapshot.hardcore {
+            prefs.hardcore_all_characters = all;
+            prefs.hardcore_history_character = roster.and_then(|r| r.members().next());
         } else {
-            &mut prefs.sandbox_all_characters
-        };
-        if *flag != all {
-            *flag = all;
+            prefs.sandbox_all_characters = all;
+        }
+        if prefs != settings.values.interface.chat_presentation {
             self.save_standard(
                 neuromita::presentation::StandardSettingsEdit::ChatPresentation(prefs),
             );
@@ -578,17 +590,20 @@ impl State {
         {
             return;
         }
-        if self.chat_roster() == Some(roster) {
-            self.choose_history_filter(false);
-            return;
+        if self.chat_roster() == Some(roster) || self.request_chat_roster(roster) {
+            self.choose_history_filter(Some(roster));
         }
+    }
+
+    fn request_chat_roster(&mut self, roster: neuromita::presentation::ChatRoster) -> bool {
         let ticket = Uuid::new_v4();
         if let Some(origin) = self.origin()
             && self.dispatch(Command::SelectRoster(ticket, origin, roster))
         {
-            self.choose_history_filter(false);
             self.chat.operations_mut().record_roster(ticket, origin);
+            return true;
         }
+        false
     }
 
     pub fn sandbox_change(&mut self, kind: ChangeKind) {

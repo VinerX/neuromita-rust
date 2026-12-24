@@ -221,6 +221,8 @@ pub enum StructuredDisplayMode {
 #[serde(default, deny_unknown_fields)]
 pub struct ChatPresentationSettings {
     pub hardcore_all_characters: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hardcore_history_character: Option<crate::identity::CharacterId>,
     pub sandbox_all_characters: bool,
     pub max_bubble_width: u16,
     pub show_timestamps: bool,
@@ -231,6 +233,7 @@ impl Default for ChatPresentationSettings {
     fn default() -> Self {
         Self {
             hardcore_all_characters: true,
+            hardcore_history_character: None,
             sandbox_all_characters: false,
             max_bubble_width: 600,
             show_timestamps: true,

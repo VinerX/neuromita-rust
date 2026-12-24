@@ -1,8 +1,10 @@
 //! Ranked, selection-scoped row projection. Rune owns the mounted viewport.
 use neuromita::{
+    character::CharacterId,
     presentation::{ConversationSnapshot, ParticipantHistory},
     radix_index::{Measure, MeasuredRadixIndex},
     request::RequestId,
+    timeline::conversation::ConversationSpeaker,
     timeline::{
         EventId, MessageHistory,
         domain::{MessageRole, ProjectedMessage},
@@ -33,15 +35,17 @@ pub(in crate::desktop) struct HistoryRow<'a> {
 struct Entry {
     event: EventId,
     system: bool,
+    selected: bool,
     message_key: Box<str>,
     marker_key: Option<Box<str>>,
 }
 impl Entry {
-    fn new(message: &ProjectedMessage, marker: bool, old: Option<&Self>) -> Self {
+    fn new(message: &ProjectedMessage, marker: bool, selected: bool, old: Option<&Self>) -> Self {
         let event = message.event_id;
         let same = old.filter(|old| old.event == event);
         Self {
             event,
+            selected,
             system: message.role == MessageRole::System,
             message_key: same
                 .map_or_else(|| event.0.to_string().into(), |old| old.message_key.clone()),
@@ -72,13 +76,25 @@ impl Entry {
 #[derive(Clone, Default)]
 struct RowMeasure {
     counts: [usize; 2],
+    selected: [usize; 2],
     markers: usize,
+}
+impl RowMeasure {
+    fn count(&self, show: bool, selected: bool) -> usize {
+        if selected {
+            self.selected[show as usize]
+        } else {
+            self.counts[show as usize]
+        }
+    }
 }
 impl Measure<Entry> for RowMeasure {
     fn leaf(entry: &Entry) -> Self {
         let marker = usize::from(entry.marker_key.is_some());
+        let counts = [usize::from(!entry.system) + marker, 1 + marker];
         Self {
-            counts: [usize::from(!entry.system) + marker, 1 + marker],
+            counts,
+            selected: if entry.selected { counts } else { [0; 2] },
             markers: marker,
         }
     }
@@ -88,6 +104,7 @@ impl Measure<Entry> for RowMeasure {
                 left.counts[0] + right.counts[0],
                 left.counts[1] + right.counts[1],
             ],
+            selected: std::array::from_fn(|i| left.selected[i] + right.selected[i]),
             markers: left.markers + right.markers,
         }
     }
@@ -97,6 +114,7 @@ type Rows = MeasuredRadixIndex<u64, Entry, RowMeasure>;
 #[derive(Default)]
 pub(in crate::desktop) struct HistoryRows {
     timeline: Option<TimelineSelection>,
+    character: Option<CharacterId>,
     rows: Rows,
     // All marker occurrences, including suppressed equal sets.
     markers: BTreeSet<u64>,
@@ -106,11 +124,30 @@ pub(in crate::desktop) struct HistoryRows {
     pub last_marker: Option<EventId>,
 }
 impl HistoryRows {
+    // A group conversation belongs to each participant. Legacy replies may only carry a speaker.
+    fn includes(&self, message: &ProjectedMessage, participants: &ParticipantHistory) -> bool {
+        let Some(id) = self.character else {
+            return true;
+        };
+        if let Some(set) = participants.get(&message.event_id) {
+            return set.contains(&ConversationSpeaker::Character(id));
+        }
+        message
+            .speaker
+            .as_deref()
+            .and_then(CharacterId::parse)
+            .is_none_or(|speaker| speaker == id)
+    }
     pub fn observe_transition(
         &mut self,
         old: Option<&ConversationSnapshot>,
         new: &ConversationSnapshot,
     ) -> bool {
+        let character = new.hardcore.then_some(new.character);
+        if self.character != character {
+            self.character = character;
+            self.timeline = None;
+        }
         if let Some(old) =
             old.filter(|old| old.selection == new.selection && self.timeline == Some(new.selection))
         {
@@ -246,12 +283,17 @@ impl HistoryRows {
             let old = self.rows.get(&pos);
             let message = new.at_position(pos);
             let marker = self.marker_at(pos, new, participants);
+            let selected = message.is_some_and(|m| self.includes(m, participants));
             if let (Some(old), Some(message)) = (old, message)
+                && old.selected == selected
                 && old.same_structure(message, marker)
             {
                 continue;
             }
-            let next = message.map(|message| Entry::new(message, marker, old));
+            if message.is_some() && old.is_some_and(|entry| entry.selected != selected) {
+                prefix = [false; 2];
+            }
+            let next = message.map(|message| Entry::new(message, marker, selected, old));
             // Old rows must survive at the same slots; new rows must follow
             // the prior final visible row. This certifies the exact key prefix.
             for show in [false, true] {
@@ -296,6 +338,7 @@ impl HistoryRows {
         let reset = self.timeline != Some(timeline) || messages.is_empty();
         let mut next = Self {
             timeline: Some(timeline),
+            character: self.character,
             versions: self.versions,
             ..Self::default()
         };
@@ -310,10 +353,19 @@ impl HistoryRows {
             } else {
                 false
             };
-            (pos, Entry::new(message, marker, None))
+            (
+                pos,
+                Entry::new(message, marker, self.includes(message, participants), None),
+            )
         }));
         for show in [false, true] {
             if reset
+                || (self.character.is_some()
+                    && self
+                        .rows
+                        .iter()
+                        .zip(next.rows.iter())
+                        .any(|((_, a), (_, b))| a.selected != b.selected))
                 || self.len(show) > next.len(show)
                 || !self.keys(show).zip(next.keys(show)).all(|(a, b)| a == b)
             {
@@ -350,12 +402,13 @@ impl HistoryRows {
         show_system: bool,
         messages: &MessageHistory,
         through: u64,
+        selected: bool,
     ) -> usize {
         let mut start = 0;
-        let mut end = self.len(show_system);
+        let mut end = self.visible_len(show_system, selected);
         while start < end {
             let middle = start + (end - start) / 2;
-            let row = self.row(show_system, middle);
+            let row = self.visible_row(show_system, selected, middle);
             if messages[row.message].sequence <= through {
                 start = middle + 1;
             } else {
@@ -371,10 +424,16 @@ impl HistoryRows {
     pub fn version(&self, show_system: bool) -> (bool, u64) {
         (show_system, self.versions[show_system as usize])
     }
+    pub fn visible_len(&self, show: bool, selected: bool) -> usize {
+        self.rows.measure().count(show, selected)
+    }
     pub fn row(&self, show: bool, index: usize) -> HistoryRow<'_> {
+        self.visible_row(show, false, index)
+    }
+    pub fn visible_row(&self, show: bool, selected: bool, index: usize) -> HistoryRow<'_> {
         let (_, entry, message, offset) = self
             .rows
-            .at_weighted_rank(index, |m| m.counts[show as usize])
+            .at_weighted_rank(index, |m| m.count(show, selected))
             .expect("history row rank");
         let kind = if entry.marker_key.is_some() && offset == 0 {
             HistoryRowKind::Participants
@@ -452,6 +511,36 @@ mod tests {
             branch_id: BranchId(uuid::Uuid::nil()),
             generation,
         }
+    }
+
+    #[test]
+    fn selected_rows_keep_group_turns_and_follow_participant_changes() {
+        let messages: MessageHistory = [
+            message(1, MessageRole::User),
+            message(2, MessageRole::Assistant),
+            message(3, MessageRole::System),
+        ]
+        .into_iter()
+        .collect();
+        let kind = ConversationSpeaker::Character(CharacterId::Kind);
+        let crazy = ConversationSpeaker::Character(CharacterId::Crazy);
+        let mut sets = ParticipantHistory::default();
+        sets.insert(messages[0].event_id, [kind, crazy].into_iter().collect());
+        sets.insert(messages[1].event_id, [crazy].into_iter().collect());
+        let mut rows = HistoryRows {
+            character: Some(CharacterId::Kind),
+            ..Default::default()
+        };
+        rows.reconcile(selection(1), &messages, &sets);
+        assert_eq!(rows.visible_len(false, true), 2);
+        assert_eq!(rows.visible_len(true, true), 3);
+        assert_eq!(rows.visible_row(true, true, 2).message, 2);
+        let mut next = sets.clone();
+        next.insert(messages[1].event_id, [kind].into_iter().collect());
+        rows.update(&messages, &sets, &messages, &next);
+        assert_eq!(rows.visible_len(false, true), 4);
+        assert_eq!(rows.visible_row(false, true, 3).message, 1);
+        assert_eq!(rows.visible_len(false, false), 4);
     }
 
     #[test]
