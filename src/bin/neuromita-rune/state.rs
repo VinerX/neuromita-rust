@@ -463,7 +463,7 @@ impl State {
         }
     }
 
-    pub(super) fn start_services(&mut self) {
+    pub(super) fn start_core(&mut self) {
         if self.runtime.is_some() || self.preview || self.onboarding.requires_consent {
             return;
         }
@@ -479,6 +479,15 @@ impl State {
             Ok(owner) => self.runtime = Some(owner),
             Err(e) => self.connection = Connection::Failed(e.to_string()),
         }
+    }
+
+    pub(super) fn start_launcher(&mut self) {
+        if self.launcher_owner.is_some() || self.preview || self.onboarding.requires_consent {
+            return;
+        }
+        let (Some(config), Some(handle)) = (&self.config, &self.handle) else {
+            return;
+        };
         let h = handle.clone();
         let gallery_handle = handle.clone();
         let gallery_changed = move |root: Option<std::path::PathBuf>| {
@@ -666,7 +675,8 @@ impl State {
                     let previous = self.mount();
                     self.onboarding = v;
                     self.reconcile_mount(previous);
-                    self.start_services();
+                    self.start_core();
+                    self.start_launcher();
                 }
                 Err(e) => self.error = Some(e.to_string()),
             },
@@ -1397,6 +1407,7 @@ mod api_acceptance {
     mod character_inspection;
     mod desktop_permissions;
     mod personal;
+    mod startup;
     mod unity_director;
     use super::*;
     use crate::desktop_common::{contracts::HubWorkerAction, runtime::DesktopRuntime};

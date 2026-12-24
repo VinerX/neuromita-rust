@@ -124,6 +124,23 @@ fn navigation_content(key: String, content: El) -> El {
         .transition_motion(fade, fade)
         .child(content)
 }
+fn desktop_spec() -> AppSpec<State> {
+    let mut spec = AppSpec::new("NeuroMita", (1560.0, 920.0), State::fixture, view);
+    spec.fonts = &[
+        include_bytes!("../../../vendor-rune/rune/assets/Inter-Regular.ttf"),
+        include_bytes!("../../../vendor-rune/rune/assets/Inter-Medium.ttf"),
+        include_bytes!("../../../vendor-rune/rune/assets/Inter-SemiBold.ttf"),
+        include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf"),
+    ];
+    spec.min_size = Some((1120.0, 680.0));
+    spec.poll = Some(poll);
+    spec.families = (
+        "Segoe UI Variable, Segoe UI, Arial, Arimo, Liberation Sans, Inter",
+        "ui-monospace",
+    );
+    spec
+}
+
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     page_registry::validate_builtin().map_err(std::io::Error::other)?;
     let options = options::Options::parse(std::env::args().skip(1).collect())?;
@@ -140,19 +157,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(all(target_os = "windows", target_env = "msvc")))]
     rune::set_app_icon(include_bytes!("../../../assets/launcher_ui/NM_Logo.png").to_vec())
         .map_err(std::io::Error::other)?;
-    let mut spec = AppSpec::new("NeuroMita", (1560.0, 920.0), State::fixture, view);
-    spec.fonts = &[
-        include_bytes!("../../../vendor-rune/rune/assets/Inter-Regular.ttf"),
-        include_bytes!("../../../vendor-rune/rune/assets/Inter-Medium.ttf"),
-        include_bytes!("../../../vendor-rune/rune/assets/Inter-SemiBold.ttf"),
-        include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf"),
-    ];
-    spec.min_size = Some((1120.0, 680.0));
-    spec.poll = Some(poll);
-    spec.families = (
-        "Segoe UI Variable, Segoe UI, Arial, Arimo, Liberation Sans, Inter",
-        "ui-monospace",
-    );
+    let mut spec = desktop_spec();
     // Scenes are only enabled in explicit preview mode, never in the real profile.
     if options.preview {
         spec.scenes = &[
@@ -200,13 +205,15 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(log) = log_file {
                 state.bind_resources(log);
             }
+            // Queue the core's initial snapshots while Rune prepares the first native frame.
+            state.start_core();
             state
         })
         .on_ready(move |_| {
             let acknowledge = ready.is_visible() && !readiness_attempted;
             readiness_attempted |= acknowledge;
             ready.update(move |state, _| {
-                state.start_services();
+                state.start_launcher();
                 if acknowledge && !state.preview {
                     if let Err(error) = neuromita::updater::handoff::acknowledge_gui_ready() {
                         state.error = Some(format!("Update startup confirmation failed: {error}"));

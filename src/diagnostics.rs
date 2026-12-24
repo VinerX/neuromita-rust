@@ -82,6 +82,26 @@ pub fn boundary(stage: Boundary, outcome: Outcome) {
     tracing::info!(target: "neuromita::diagnostics", stage = stage.label(), outcome = outcome.label(), "lifecycle boundary");
 }
 
+/// Aggregate timings only. Never include a profile path, request or provider credential.
+pub(crate) struct StartupClock(std::time::Instant);
+
+impl StartupClock {
+    pub(crate) fn new() -> Self {
+        Self(std::time::Instant::now())
+    }
+
+    pub(crate) fn finished(&mut self, phase: &'static str) {
+        let now = std::time::Instant::now();
+        let elapsed_us = now.duration_since(self.0).as_micros() as u64;
+        self.0 = now;
+        if elapsed_us >= 1_000_000 {
+            tracing::warn!(target:"neuromita::diagnostics::startup",phase,elapsed_us,"slow application startup phase");
+        } else {
+            tracing::debug!(target:"neuromita::diagnostics::startup",phase,elapsed_us,"application startup phase");
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct DiagnosticBootstrap {
     owner: Arc<FileOwner>,

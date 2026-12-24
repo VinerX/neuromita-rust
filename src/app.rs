@@ -868,6 +868,7 @@ impl ApplicationLifecycle {
     }
 
     async fn start_inner(config: ApplicationConfig) -> Result<Self, ApplicationError> {
+        let mut timing = crate::diagnostics::StartupClock::new();
         let lease = RuntimeLease::reserve().ok_or(ApplicationError::Busy)?;
         let id = lease.id();
         let ApplicationConfig {
@@ -966,7 +967,9 @@ impl ApplicationLifecycle {
         .await
         .map_err(|error| ApplicationError::Task(error.to_string()))?;
         migrated?;
+        timing.finished("migrations");
         let settings = SettingsLifecycle::prepare(settings).await?;
+        timing.finished("settings");
         let settings_owner = settings.owner();
         let presets = Arc::new(presets);
         let updater_root = download_sources_root
@@ -1002,6 +1005,7 @@ impl ApplicationLifecycle {
                     download_sources.active().clone(),
                 )
             });
+        timing.finished("sources");
         let local_control_settings = settings_owner.observe()?;
         let ipc_enabled = local_control_settings.borrow().values.local_control.enabled;
         let server_config = server;
@@ -1033,6 +1037,7 @@ impl ApplicationLifecycle {
             }),
             None => None,
         };
+        timing.finished("listeners");
         let timeline = Arc::new(Mutex::new(SessionTimeline::from_config(timeline)?));
         let personal_timeline;
         {
@@ -1040,6 +1045,7 @@ impl ApplicationLifecycle {
             personal_timeline = Arc::new(Mutex::new(owner.sandbox_view()?));
             crate::game_link::recover_committed_deliveries(&owner)?;
         }
+        timing.finished("timeline");
         let native_knowledge = settings_owner
             .snapshot_all()?
             .values
@@ -1167,6 +1173,7 @@ impl ApplicationLifecycle {
                 owners_stop.clone(),
             )));
         }
+        timing.finished("services");
         let generator = Arc::new(generator);
         let knowledge = Arc::new(knowledge);
         if let Some(selection) = native_knowledge {
@@ -1184,6 +1191,7 @@ impl ApplicationLifecycle {
                     .await,
             );
         }
+        timing.finished("retrieval_dispatch");
         for id in CharacterId::ALL {
             let (memory_updates, context_updates) = {
                 let timeline = timeline.lock().expect("timeline lock poisoned");
@@ -1510,6 +1518,7 @@ impl ApplicationLifecycle {
             )
         });
         owner.updater = updater.clone();
+        timing.finished("owners");
         let presenter = GuiPresenter {
             updater,
             games: bindings.games.clone(),
@@ -1555,6 +1564,7 @@ impl ApplicationLifecycle {
             telegram: telegram_presenter,
             remote_voice: remote_voice_presenter,
         };
+        timing.finished("presenter");
         let probe = crate::presentation::PresenterProbe::new(&presenter, speech_capture.clone());
         #[cfg(feature = "mcp")]
         let diagnostic_key = probe.diagnostic_key;

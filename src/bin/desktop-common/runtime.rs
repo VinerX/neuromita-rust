@@ -97,6 +97,7 @@ impl DesktopRuntime {
         let thread = thread::Builder::new()
             .name("neuromita-desktop".into())
             .spawn(move || {
+                let thread_started=std::time::Instant::now();
                 tracing::info!(target: "neuromita::diagnostics::desktop", "desktop runtime thread started");
                 let failure_reports: [std::sync::Mutex<(Option<std::time::Instant>, u64)>; 10] =
                     std::array::from_fn(|_| std::sync::Mutex::new((None, 0)));
@@ -143,7 +144,7 @@ impl DesktopRuntime {
                     .build()
                 {
                     Ok(runtime) => {
-                        runtime.block_on(run(directory, model, capture, receive, stopped, publish,
+                        runtime.block_on(run(directory, model, capture, receive, stopped, publish, thread_started,
                             #[cfg(test)] link_address,
                         ));
                         tracing::info!(target: "neuromita::diagnostics::desktop", "desktop runtime thread finished");
@@ -177,9 +178,11 @@ async fn run(
     mut receive: mpsc::Receiver<Command>,
     stop: CancellationToken,
     publish: impl Fn(Update) + Send + Sync,
+    thread_started: std::time::Instant,
     #[cfg(test)] link_address: std::sync::Arc<std::sync::OnceLock<String>>,
 ) {
     tracing::debug!(directory = %directory.display(), "desktop runtime thread started");
+    let runtime_ready = thread_started.elapsed();
     publish(Update::Connecting);
     let telegram_voice = Arc::new(DynamicTelegramVoice::default());
     let telegram_admin = Arc::new(TelegramAdmin::new(
@@ -216,6 +219,7 @@ async fn run(
         link_address.set(link.address().to_string()).unwrap();
         eprintln!("Rune test GameLink {}", link.address());
     }
+    let core_ready = thread_started.elapsed();
     publish(Update::Connected(app.server().address().to_string()));
     publish(Update::GraphCapability(
         app.presenter().graph.reindex_available().unwrap_or(false),
@@ -223,7 +227,12 @@ async fn run(
     publish(Update::CharacterCatalog(
         app.presenter().characters.catalog(),
     ));
-    if let Err(error) = observe(&app, &directory, &mut receive, &stop, &publish).await {
+    let startup = StartupTimings {
+        thread_started,
+        runtime_ready,
+        core_ready,
+    };
+    if let Err(error) = observe(&app, &directory, &mut receive, &stop, &publish, startup).await {
         publish(Update::Error(error));
     }
     if let Err(error) = app.shutdown().await {
@@ -343,12 +352,39 @@ async fn stopping_desktop_drops_an_admitted_attachment_command_without_late_publ
     assert!(!published.load(std::sync::atomic::Ordering::SeqCst));
 }
 
+struct StartupTimings {
+    thread_started: std::time::Instant,
+    runtime_ready: Duration,
+    core_ready: Duration,
+}
+impl StartupTimings {
+    fn first_history(self, setup: Duration, admin: Duration, projection: Duration) {
+        let total = self.thread_started.elapsed();
+        let phases = format!(
+            "runtime_us={} core_us={} setup_us={} admin_us={} auxiliary_us={} history_us={} total_us={}",
+            self.runtime_ready.as_micros(),
+            (self.core_ready - self.runtime_ready).as_micros(),
+            (setup - self.core_ready).as_micros(),
+            (admin - setup).as_micros(),
+            (projection - admin).as_micros(),
+            (total - projection).as_micros(),
+            total.as_micros()
+        );
+        tracing::info!(target:"neuromita::diagnostics::desktop", %phases, "first conversation snapshot ready");
+        #[cfg(test)]
+        if std::env::var_os("NEUROMITA_TEST_STARTUP_COPY").is_some() {
+            eprintln!("startup {phases}");
+        }
+    }
+}
+
 async fn observe(
     app: &ApplicationLifecycle,
     directory: &std::path::Path,
     receive: &mut mpsc::Receiver<Command>,
     stop: &CancellationToken,
     publish: &impl Fn(Update),
+    startup: StartupTimings,
 ) -> Result<(), String> {
     let administration = app.presenter();
     let mut cloud = CloudTasks::new(administration, publish)?;
@@ -460,6 +496,8 @@ async fn observe(
     };
     direct_views.initial(publish);
     games.initial(publish);
+    let setup = startup.thread_started.elapsed();
+    let mut startup = Some(startup);
     let outcome = async { loop {
         // Drain notifications also after commands: select! may have consumed
         // a different ready input first, and a commit may have happened inline.
@@ -507,12 +545,19 @@ async fn observe(
         if let Some((ticket, selector, result)) = speech_receipt.take() {
             publish_speech_selection(ticket, selector, result);
         }
+        let admin = startup.as_ref().map(|t| t.thread_started.elapsed());
         if changes.debug {
             publish(character_debug_snapshot(administration, debug_character).await);
         }
         #[cfg(feature = "rune-ui")]
         if changes.games { games.refresh(publish).await; }
+        let projection = startup.as_ref().map(|t| t.thread_started.elapsed());
         if changes.conversation && let Some(update) = core_views.conversation(administration, conversation.scope(), force_conversation).await {
+            if matches!(update, Update::Snapshot(..))
+                && let (Some(t), Some(admin), Some(projection)) = (startup.take(), admin, projection)
+            {
+                t.first_history(setup, admin, projection);
+            }
             publish(update);
         }
         native_jobs.drive();
