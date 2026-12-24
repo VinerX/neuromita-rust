@@ -1045,6 +1045,7 @@ fn game_request_progress_tracks_retrieval_until_model_generation() {
         next.hardcore = true;
         rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(origin, next), tx));
         frame(&mut rt);
+        assert!(rt.state.all_mitas_history());
         let label = text(&rt, "game-request-phase").expect("visible progress");
         assert!(!label.is_empty() && labels.insert(label), "{stage:?}");
     }
@@ -1087,6 +1088,7 @@ fn game_request_progress_tracks_text_and_voice_without_sandbox_actions() {
         rt.frame(0.016);
         rt.settle_all();
         rt.frame(0.016);
+        assert!(rt.state.all_mitas_history());
         assert_eq!(
             rt.presented("game-request-progress").is_some(),
             visible,

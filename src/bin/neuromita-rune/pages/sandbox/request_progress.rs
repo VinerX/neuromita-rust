@@ -33,7 +33,7 @@ fn phase_text(s: &State, phase: RequestPhase) -> String {
 
 pub(super) fn game_status(s: &State) -> Option<El> {
     use neuromita::request::RequestSource;
-    if !s.sandbox_connected() || !s.game_history_read_only() || s.all_mitas_history() {
+    if !s.sandbox_connected() || !s.game_history_read_only() {
         return None;
     }
     let conversation = s.chat().conversation();
