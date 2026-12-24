@@ -1403,6 +1403,25 @@ mod tests {
     }
 
     #[test]
+    fn python_catalog_live_reports_all_blocked_without_changes() {
+        let fixture = CredentialFixture::new();
+        let root = fixture.root.join("Settings");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("settings.json"), "{}").unwrap();
+        std::fs::write(root.join("api_templates.json"), r#"{"templates":{}}"#).unwrap();
+        std::fs::write(
+            root.join("api_presets.json"),
+            r#"{"presets":{"7":{"id":7,"base":999}}}"#,
+        )
+        .unwrap();
+        let catalog = Arc::new(fixture.catalog());
+        let review = catalog.python_review(root).unwrap();
+        assert_eq!(review.skipped_ids(), &[7]);
+        assert!(!review.actionable());
+        assert!(catalog.python_apply(review).is_err());
+    }
+
+    #[test]
     fn python_catalog_live_import_rekeys_routes_rechecks_and_undoes_one_publication() {
         use crate::identity::CharacterId;
         use serde_json::json;
@@ -1418,6 +1437,7 @@ mod tests {
         }}}).to_string()).unwrap();
         let preset = json!({"id":1,"name":"Fixture","base":3,"protocol_id":"","protocol_overrides":{},
             "url":"","default_model":"gemini-2.5-flash","key":"private-fixture",
+            "openrouter_routing":{"enabled":false,"tail_system_to_user":true,"order":""},
             "model_settings":{"values":{"temperature":1.0,"max_tokens":3000,"thinking_level":"minimal"},
             "enabled":["max_tokens","thinking_level"]}});
         std::fs::write(

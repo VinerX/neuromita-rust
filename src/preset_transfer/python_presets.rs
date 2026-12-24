@@ -82,13 +82,29 @@ impl PythonPresetStage {
         presets: &[u8],
         templates: &[u8],
     ) -> Result<(Self, usize), PythonPresetStageError> {
-        let stage = Self::prepare(presets, templates)?;
+        let mut source = normalize_python_preset_source(&parse_unique_json(presets)?)?;
+        // Python writes the dormant OpenRouter form for unrelated protocols too.
+        // Leave active routing and non-default tail handling for strict validation.
+        if let Some(records) = source.get_mut("presets").and_then(Value::as_object_mut) {
+            for record in records.values_mut().filter_map(Value::as_object_mut) {
+                if let Some(routing) = record.get("openrouter_routing")
+                    && routing.get("enabled") == Some(&Value::Bool(false))
+                    && routing
+                        .get("tail_system_to_user")
+                        .is_none_or(|v| v == &Value::Bool(true))
+                {
+                    record.remove("openrouter_routing");
+                }
+            }
+        }
+        let bytes = serde_json::to_vec(&source)
+            .map_err(|_| PythonPresetStageError::Invalid("Invalid preset source".into()))?;
+        let stage = Self::prepare(&bytes, templates)?;
         let blocked = stage.preview.blocked_count();
-        if blocked == 0 {
+        if blocked == 0 || stage.preview.converted_ids.is_empty() {
             return Ok((stage, 0));
         }
         let allowed: BTreeSet<_> = stage.preview.converted_ids.into_iter().collect();
-        let mut source = normalize_python_preset_source(&parse_unique_json(presets)?)?;
         let invalid = || PythonPresetStageError::Invalid("Unsupported preset subset".into());
         source["presets"]
             .as_object_mut()
@@ -104,6 +120,9 @@ impl PythonPresetStage {
         if subset.preview.blocked_count() != 0 {
             return Err(invalid());
         }
+        let mut subset = subset;
+        subset.preview.blocked_ids = stage.preview.blocked_ids;
+        subset.preview.blocked_without_id = stage.preview.blocked_without_id;
         Ok((subset, blocked))
     }
 

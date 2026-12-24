@@ -25,6 +25,7 @@ pub struct PythonCatalogReview {
     characters: BTreeMap<CharacterId, PresetId>,
     skipped_routes: usize,
     blocked: usize,
+    skipped_ids: Vec<u32>,
     keys: usize,
     pub switch_active: bool,
     pub assign_characters: bool,
@@ -39,6 +40,9 @@ impl PythonCatalogReview {
     }
     pub fn blocked(&self) -> usize {
         self.blocked
+    }
+    pub fn skipped_ids(&self) -> &[u32] {
+        &self.skipped_ids
     }
     pub fn keys(&self) -> usize {
         self.keys
@@ -72,6 +76,7 @@ struct Source {
     keys: BTreeMap<String, String>,
     settings: serde_json::Value,
     blocked: usize,
+    skipped_ids: Vec<u32>,
 }
 
 impl Source {
@@ -98,6 +103,17 @@ impl Source {
         }
         let (stage, blocked) = PythonPresetStage::compatible(&presets, &templates)
             .map_err(|_| invalid("Invalid Python preset files or unsupported catalog"))?;
+        let skipped_ids = stage.preview.blocked_ids.clone();
+        if stage.preview.converted_ids.is_empty() {
+            return Ok(Self {
+                fingerprints,
+                settings,
+                records: vec![],
+                keys: BTreeMap::new(),
+                blocked,
+                skipped_ids,
+            });
+        }
         let file = |name| {
             stage
                 .file(name)
@@ -113,6 +129,7 @@ impl Source {
             records: catalog.ordered_records(),
             keys,
             blocked,
+            skipped_ids,
         })
     }
 }
@@ -234,6 +251,7 @@ impl PresetCatalog {
                 skipped_routes,
                 keys,
                 blocked: input.blocked,
+                skipped_ids: input.skipped_ids,
                 switch_active: false,
                 assign_characters: false,
             },

@@ -286,7 +286,21 @@ pub(in crate::desktop) fn panel(s: &State) -> El {
                 for (source, target) in review.mapping() {
                     body = body.child(sk::hint(format!("Python #{source} → Rust #{}", target.0)));
                 }
-                if review.added() == 0 {
+                if !review.skipped_ids().is_empty() {
+                    let ids = review
+                        .skipped_ids()
+                        .iter()
+                        .map(|id| format!("#{id}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    body = body.child(sk::hint(format!(
+                        "{} {ids}",
+                        t("Пропущены пресеты Python", "Skipped Python presets")
+                    )));
+                }
+                if review.mapping().is_empty() {
+                    body = body.child(sk::hint(t("Нет совместимых пресетов. Проверьте протоколы, ключи и параметры моделей в Python.", "No compatible presets. Check Python protocols, credentials and model options.")));
+                } else if review.added() == 0 {
                     body = body.child(sk::hint(s.t(i18n(
                         "rune.python.presets.same",
                         "Все совместимые пресеты уже есть в Rust.",
