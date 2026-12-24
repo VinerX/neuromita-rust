@@ -110,6 +110,18 @@ fn verify_sqlite(_: &InspectedPythonArchive, _: &Bindings) -> Result<()> {
 fn main() -> Result<()> {
     let mut args = env::args_os().skip(1);
     let path = args.next().ok_or(USAGE)?;
+    #[cfg(feature = "sqlite-system")]
+    if path == "--stage-test" {
+        let package = args.next().ok_or(USAGE)?;
+        let destination = args.next().ok_or(USAGE)?;
+        if args.next().is_some() {
+            return Err(USAGE.into());
+        }
+        return neuromita::timeline::storage::SqliteTimelineRepository::stage_python_test_session(
+            Path::new(&package),
+            Path::new(&destination),
+        );
+    }
     let options_utf8 = args
         .map(|arg| arg.into_string().map_err(|_| USAGE))
         .collect::<std::result::Result<Vec<_>, _>>()?;

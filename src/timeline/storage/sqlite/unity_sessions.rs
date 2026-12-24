@@ -3,6 +3,7 @@
 mod cartridges;
 pub(super) mod instances;
 mod memory;
+mod python;
 
 use super::{
     BranchId, Connection, EventDraft, EventId, EventKind, IndexedWorld, Receipt, SessionId,
