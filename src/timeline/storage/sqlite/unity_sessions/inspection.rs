@@ -7,7 +7,7 @@ use super::{instances, pending};
 use crate::identity::{BranchId, CharacterId, SessionId};
 use crate::timeline::domain::{
     TimelineError,
-    inspection::{EventCatalog, EventInspection, EventSource, EventTarget},
+    inspection::{CheckpointMarker, EventCatalog, EventInspection, EventSource, EventTarget},
 };
 
 fn sources(
@@ -49,6 +49,44 @@ fn sources(
         .collect()
 }
 
+impl IndexedWorld<'_> {
+    fn inspection_checkpoints(
+        &self,
+        character: CharacterId,
+    ) -> Result<Vec<CheckpointMarker>, TimelineError> {
+        let reset = self
+            .max_position("timeline_resets", character, None)?
+            .unwrap_or(0);
+        let kind = super::super::encode(&crate::timeline::domain::EventKind::Checkpoint)?;
+        let mut markers = Vec::new();
+        for (branch, through) in &self.lineage {
+            if *through <= reset {
+                continue;
+            }
+            let rows = self.connection.query(
+                "SELECT k.sequence,k.event_id FROM timeline_fact_keys k
+                 WHERE k.branch_id=? AND k.sequence>? AND k.sequence<=? AND k.kind_json=?
+                   AND NOT EXISTS (SELECT 1 FROM timeline_observers o
+                                   WHERE o.branch_id=k.branch_id AND o.sequence=k.sequence)",
+                &[
+                    &branch.0.to_string(),
+                    &reset.to_string(),
+                    &through.to_string(),
+                    &kind,
+                ],
+            )?;
+            for row in rows {
+                markers.push(CheckpointMarker {
+                    event: crate::identity::EventId(parse_uuid(&row[1])?),
+                    branch: *branch,
+                    sequence: parse_u64(&row[0])?,
+                });
+            }
+        }
+        Ok(markers)
+    }
+}
+
 impl SqliteTimelineRepository {
     pub(in crate::timeline::storage::sqlite) fn read_event_inspection(
         &self,
@@ -76,8 +114,13 @@ impl SqliteTimelineRepository {
             if binding.as_ref().map(|b| b.epoch) != target.epoch {
                 return Err(TimelineError::Conflict);
             }
+            let mut checkpoints = Vec::new();
             let events = if target.owner.is_primary() {
-                IndexedWorld::through(db, target.branch, bound)?.view(character)?
+                let world = IndexedWorld::through(db, target.branch, bound)?;
+                if self.view == RepositoryView::Main {
+                    checkpoints = world.inspection_checkpoints(character)?;
+                }
+                world.view(character)?
             } else {
                 let binding = binding.ok_or(TimelineError::Conflict)?;
                 instances::load(db, target.branch, &binding)?.view(
@@ -86,7 +129,11 @@ impl SqliteTimelineRepository {
                     bound,
                 )?
             };
-            Ok(EventInspection { catalog, events })
+            Ok(EventInspection {
+                catalog,
+                events,
+                checkpoints,
+            })
         })
     }
 }

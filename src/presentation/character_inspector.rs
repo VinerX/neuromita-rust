@@ -8,6 +8,8 @@ use crate::{
 };
 use serde_json::{Value, json};
 
+mod event_details;
+
 pub const IMAGE_LIMIT: usize = 2000;
 pub const EXPORT_LIMIT: usize = 8 * 1024 * 1024;
 
@@ -325,8 +327,9 @@ impl InspectorSnapshot {
             .iter()
             .map(|item| (item.fact.draft.id, item.fact.sequence))
             .collect::<std::collections::HashMap<_, _>>();
-        let events = known.into_iter().map(|item| {
+        let mut events = known.into_iter().map(|item| {
             let fact = item.fact;
+            let details=event_details::change(&fact,owner.template());
             let draft = fact.draft;
             let request = draft.request_id();
             let diagnostic = draft.diagnostic_request_id().or(request);
@@ -334,7 +337,7 @@ impl InspectorSnapshot {
                 let sequence = positions.get(&link.event_id)?;
                 Some(json!({"relation":link.relation,"sequence":sequence,"event_id":link.event_id}))
             }).collect::<Vec<_>>();
-            InspectorRow {
+            let mut row=InspectorRow {
                 columns: [
                     fact.sequence.to_string(), format!("{:?}",draft.kind),
                     item.learned_at.to_string(), diagnostic.map(|id| id.to_string()).unwrap_or_default()
@@ -347,8 +350,30 @@ impl InspectorSnapshot {
                     "request_id":request.map(|id| id.0), "diagnostic_request_id":diagnostic.map(|id| id.0), "links":causes
                 }),
                 image: None,
+            };
+            if let Some(details)=details {row.record["change"]=details;}
+            row
+        }).collect::<Vec<_>>();
+        for marker in inspection.checkpoints {
+            if positions.contains_key(&marker.event) {
+                continue;
             }
-        }).collect();
+            events.push(InspectorRow {
+                columns: [
+                    marker.sequence.to_string(),
+                    "Checkpoint".into(),
+                    String::new(),
+                    String::new(),
+                ],
+                record: json!({
+                    "kind":"Checkpoint","scope":"branch","selected_branch":target.branch.0,
+                    "session":owner.session(),"source_branch":marker.branch,
+                    "event":marker.event,"sequence":marker.sequence,"learned_at":null
+                }),
+                image: None,
+            });
+        }
+        events.sort_by_key(|row| row.record["sequence"].as_u64());
         Self {
             character: owner.template(),
             fence,
@@ -468,6 +493,11 @@ mod tests {
                         selected,
                         active_branch: branch_id,
                     },
+                    checkpoints: vec![CheckpointMarker {
+                        event: EventId::new(),
+                        branch: branch_id,
+                        sequence: 2,
+                    }],
                     events: vec![known(3, reply), known(1, input)],
                 },
                 fence,
@@ -475,11 +505,14 @@ mod tests {
         };
         let rows = snapshot.rows(InspectorKind::Events);
         assert_eq!(rows[0].columns[3], local.to_string());
-        assert_eq!(rows[1].columns[3], origin.to_string());
-        assert_eq!(rows[1].record["request_id"], json!(local.0));
-        assert_eq!(rows[1].record["diagnostic_request_id"], json!(origin.0));
-        assert_eq!(rows[1].record["links"].as_array().unwrap().len(), 1);
-        assert_eq!(rows[1].record["links"][0]["sequence"], 1);
+        assert_eq!(rows[2].columns[3], origin.to_string());
+        assert_eq!(rows[2].record["request_id"], json!(local.0));
+        assert_eq!(rows[2].record["diagnostic_request_id"], json!(origin.0));
+        assert_eq!(rows[2].record["links"].as_array().unwrap().len(), 1);
+        assert_eq!(rows[2].record["links"][0]["sequence"], 1);
+        assert_eq!(rows[1].record["scope"], "branch");
+        assert!(rows[1].record["learned_at"].is_null());
+        assert_eq!(rows[1].columns[2], "");
         let export = snapshot
             .export(InspectorKind::Events, &Default::default())
             .unwrap();

@@ -736,6 +736,42 @@
     "source": "● Активная ветка · только чтение",
     "translation": "● Active branch · read only"
   },
+  "rune.inspector.detail-checkpoint": {
+    "source": "Контрольная точка ветки · без наблюдателей",
+    "translation": "Branch checkpoint · no observers"
+  },
+  "rune.inspector.detail-attitude": {
+    "source": "Отношение",
+    "translation": "Attitude"
+  },
+  "rune.inspector.detail-boredom": {
+    "source": "Скука",
+    "translation": "Boredom"
+  },
+  "rune.inspector.detail-stress": {
+    "source": "Стресс",
+    "translation": "Stress"
+  },
+  "rune.inspector.detail-upsert": {
+    "source": "Память · запись или обновление",
+    "translation": "Memory · added or updated"
+  },
+  "rune.inspector.detail-delete": {
+    "source": "Память · удаление",
+    "translation": "Memory · deletion"
+  },
+  "rune.inspector.detail-set-protection": {
+    "source": "Память · изменение защиты",
+    "translation": "Memory · protection changed"
+  },
+  "rune.inspector.detail-upsert-relation": {
+    "source": "Память · запись связи",
+    "translation": "Memory · relation saved"
+  },
+  "rune.inspector.detail-replace-extracted-relations": {
+    "source": "Память · замена извлечённых связей",
+    "translation": "Memory · extracted relations replaced"
+  },
   "settings.preset.delete-confirm": {
     "source": "Удалить выбранный пресет? Это действие нельзя отменить.",
     "translation": "Delete the selected preset? This cannot be undone."

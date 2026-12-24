@@ -53,7 +53,16 @@ impl EventCatalog {
     }
 }
 
+/// A branch marker is not a character observation. Never read world data into it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckpointMarker {
+    pub event: crate::identity::EventId,
+    pub branch: BranchId,
+    pub sequence: u64,
+}
+
 pub struct EventInspection {
+    pub checkpoints: Vec<CheckpointMarker>,
     pub catalog: EventCatalog,
     pub events: Vec<KnownEvent>,
 }

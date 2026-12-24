@@ -1010,6 +1010,51 @@ fn caption_editor(s: &State, i: &InspectorUi, enabled: bool) -> Option<El> {
     )
 }
 
+fn detail_heading(s: &State, kind: InspectorKind, record: &serde_json::Value) -> String {
+    let default = || local(s, "Детали записи", "Record details");
+    if kind != InspectorKind::Events {
+        return default();
+    }
+    if record["scope"] == "branch" && record["kind"] == "Checkpoint" {
+        return s.t(i18n(
+            "rune.inspector.detail-checkpoint",
+            "Контрольная точка ветки · без наблюдателей",
+        ));
+    }
+    let change = &record["change"];
+    if let Some(state) = change.get("state_after") {
+        return format!(
+            "{} {}   ·   {} {}   ·   {} {}",
+            s.t(i18n("rune.inspector.detail-attitude", "Отношение")),
+            state["attitude"],
+            s.t(i18n("rune.inspector.detail-boredom", "Скука")),
+            state["boredom"],
+            s.t(i18n("rune.inspector.detail-stress", "Стресс")),
+            state["stress"]
+        );
+    }
+    match change["operation"].as_str() {
+        Some("upsert") => s.t(i18n(
+            "rune.inspector.detail-upsert",
+            "Память · запись или обновление",
+        )),
+        Some("delete") => s.t(i18n("rune.inspector.detail-delete", "Память · удаление")),
+        Some("set_protection") => s.t(i18n(
+            "rune.inspector.detail-set-protection",
+            "Память · изменение защиты",
+        )),
+        Some("upsert_relation") => s.t(i18n(
+            "rune.inspector.detail-upsert-relation",
+            "Память · запись связи",
+        )),
+        Some("replace_extracted_relations") => s.t(i18n(
+            "rune.inspector.detail-replace-extracted-relations",
+            "Память · замена извлечённых связей",
+        )),
+        _ => default(),
+    }
+}
+
 fn detail(s: &State, i: &InspectorUi) -> El {
     let scope = i.scope(s.navigation_epoch());
     let selected = i.data.selected().and_then(|n| i.data.rows().get(n));
@@ -1032,7 +1077,7 @@ fn detail(s: &State, i: &InspectorUi) -> El {
                 .items_center()
                 .child(
                     label(
-                        local(s, "Детали записи", "Record details"),
+                        detail_heading(s, i.data.kind(), &r.record),
                         12.0,
                         600.0,
                         TEXT,

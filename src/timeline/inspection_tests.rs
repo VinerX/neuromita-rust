@@ -121,6 +121,20 @@ fn inspection_contract(timeline: &mut SessionTimeline) -> ContextAnchor {
         inspected.events.last().unwrap().fact.draft.payload["content"],
         "fork-only"
     );
+    assert_eq!(
+        inspected.checkpoints,
+        vec![domain::inspection::CheckpointMarker {
+            event: checkpoint_id,
+            branch: root,
+            sequence: 3
+        }]
+    );
+    assert!(
+        inspected
+            .events
+            .iter()
+            .all(|e| e.fact.draft.id != checkpoint_id)
+    );
     assert_eq!(timeline.anchor(), root_at);
     assert_eq!(timeline.selection(), selected);
     assert!(
@@ -144,6 +158,13 @@ fn inspection_contract(timeline: &mut SessionTimeline) -> ContextAnchor {
             },
         )
         .unwrap();
+    assert!(
+        timeline
+            .inspect_events(CharacterId::Crazy, Some(target))
+            .unwrap()
+            .checkpoints
+            .is_empty()
+    );
     assert_eq!(forgotten.view.count(), 0);
     assert_eq!(forgotten.state.accepted_replies, 1);
     assert_ne!(

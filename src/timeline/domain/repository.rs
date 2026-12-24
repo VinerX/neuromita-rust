@@ -368,12 +368,29 @@ impl TimelineRepository for TimelineStore {
             })
             .collect();
         let catalog = EventCatalog::resolve(sources, active, requested)?;
-        let events = self.view(
-            catalog.selected.target.branch,
-            character,
-            Some(catalog.selected.through),
-        )?;
-        Ok(EventInspection { catalog, events })
+        let facts = self.world(catalog.selected.target.branch)?;
+        let events = super::character_view(&facts, character);
+        let checkpoints = facts
+            .iter()
+            .rev()
+            .take_while(|fact| {
+                !(fact.draft.kind == super::EventKind::CharacterContextReset
+                    && fact.draft.observers.contains(&character))
+            })
+            .filter(|fact| {
+                fact.draft.kind == super::EventKind::Checkpoint && fact.draft.observers.is_empty()
+            })
+            .map(|fact| super::inspection::CheckpointMarker {
+                event: fact.draft.id,
+                branch: fact.branch_id,
+                sequence: fact.sequence,
+            })
+            .collect();
+        Ok(EventInspection {
+            catalog,
+            events,
+            checkpoints,
+        })
     }
 
     fn create_session(

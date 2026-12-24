@@ -181,6 +181,7 @@ fn same_template_independent_knowledge_deaths_restart_and_resume() {
         .unwrap();
     let expected = repo.hardcore_actor_view(&run.b).unwrap();
     assert_eq!(sibling.events.as_slice(), expected.known());
+    assert!(sibling.checkpoints.is_empty());
     assert!(sibling.events.iter().all(|e| {
         !inspect
             .events
