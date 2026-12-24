@@ -1,3 +1,4 @@
+pub(crate) mod catalog;
 use std::collections::BTreeMap;
 
 use serde::Serialize;

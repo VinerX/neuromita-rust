@@ -153,7 +153,7 @@ impl PythonFolderReview {
         current: &SettingsSnapshot,
     ) -> Result<Self, SettingsError> {
         let bytes = read_file(&source, FILE)?;
-        let json = crate::preset_transfer::parse_unique_json(&bytes)
+        let json = crate::import_json::parse_unique_json(&bytes)
             .map_err(|_| invalid("Invalid or duplicate Python voice settings"))?;
         let rows = json
             .as_object()

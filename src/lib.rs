@@ -17,6 +17,7 @@ pub mod games;
 pub mod generation;
 pub mod generation_contract;
 mod identity;
+mod import_json;
 mod interaction;
 pub mod knowledge;
 pub mod launcher;

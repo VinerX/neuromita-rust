@@ -9,7 +9,7 @@ use std::{
 };
 use thiserror::Error;
 
-use super::python_presets::parse_unique_json;
+use crate::import_json::parse_unique_json;
 use crate::portable::sha256_hex;
 
 const MAX_SCHEMAS: usize = 128;

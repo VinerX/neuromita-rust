@@ -5,9 +5,9 @@ mod tests;
 use super::python_folder::read_file;
 use crate::{
     identity::CharacterId,
+    import_json::parse_unique_json,
     portable::sha256_hex,
     presentation::RemoteVoicePresenter,
-    preset_transfer::parse_unique_json,
     remote_voice::{RemoteVoiceCatalogAction, RemoteVoiceConfig, RemoteVoicePreset},
 };
 use serde::Deserialize;

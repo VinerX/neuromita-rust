@@ -2,11 +2,12 @@ mod extensions;
 use super::*;
 use crate::generation::{FallbackPreset, PresetResilienceEdit, ReserveKeyEdit};
 use crate::{
+    generation::python_import::catalog::{CatalogPlan, normalize_python_preset_source},
     generation::{CredentialReference, SecretKey},
     generation_contract::{OperationPresets, PresetSelection},
     identity::CharacterId,
+    import_json::parse_unique_json,
     portable::sha256_hex,
-    preset_transfer::{PythonPresetStage, parse_unique_json},
     settings::python_folder::read_file,
 };
 use extensions::Extensions;
@@ -118,13 +119,13 @@ impl Source {
             return Err(invalid("Expected Python settings"));
         }
         let mut source = parse_unique_json(&presets)
-            .and_then(|v| crate::preset_transfer::normalize_python_preset_source(&v))
+            .and_then(|v| normalize_python_preset_source(&v))
             .map_err(|_| invalid("Invalid Python preset source"))?;
         let mut extensions = Extensions::default();
         extensions.extract(&mut source);
-        extensions.removed_positions = PythonPresetStage::clean_display_order(&mut source);
+        extensions.removed_positions = CatalogPlan::clean_display_order(&mut source);
         let presets = serde_json::to_vec(&source).map_err(|_| invalid("Invalid Python presets"))?;
-        let (stage, blocked) = PythonPresetStage::compatible(&presets, &templates)
+        let (stage, blocked) = CatalogPlan::compatible(&presets, &templates)
             .map_err(|_| invalid("Invalid Python preset files or unsupported catalog"))?;
         let skipped_ids = stage.preview.blocked_ids.clone();
         let templates =
@@ -164,21 +165,15 @@ impl Source {
                 skipped_ids,
             });
         }
-        let file = |name| {
-            stage
-                .file(name)
-                .map_err(|_| invalid("Incomplete converted catalog"))
-        };
-        let catalog: StoredPresets = serde_json::from_slice(file("presets.json")?)
-            .map_err(|_| invalid("Invalid converted catalog"))?;
-        let keys = serde_json::from_slice(file("preset-credentials.json")?)
-            .map_err(|_| invalid("Invalid credential map"))?;
+        let converted = stage
+            .converted
+            .ok_or_else(|| invalid("Incomplete converted catalog"))?;
         Ok(Self {
             fingerprints,
             settings,
             extensions,
-            records: catalog.ordered_records(),
-            keys,
+            records: converted.catalog.ordered_records(),
+            keys: converted.credentials,
             blocked,
             skipped_ids,
         })

@@ -9,9 +9,10 @@ use crate::portable::create_private_directory as create_private_dir;
 
 use thiserror::Error;
 
-use super::python_presets::{parse_credentials, parse_unique_json};
+use super::python_presets::parse_credentials;
 use super::{PythonPresetStage, PythonSchemaDirectoryReview};
 use crate::generation::StoredPresets;
+use crate::import_json::parse_unique_json;
 use crate::portable::sha256_hex;
 use crate::settings::{
     PresetId, PythonSettingsMigration, PythonSettingsPreview, PythonUnmappedPolicy,
