@@ -54,6 +54,32 @@ pub enum EmbeddingError {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RankWeights {
+    pub keyword: u16,
+    pub fts: u16,
+    pub vector: u16,
+}
+
+impl Default for RankWeights {
+    fn default() -> Self {
+        Self {
+            keyword: 100,
+            fts: 100,
+            vector: 100,
+        }
+    }
+}
+
+impl RankWeights {
+    pub fn valid(self) -> bool {
+        [self.keyword, self.fts, self.vector]
+            .into_iter()
+            .all(|n| (1..=200).contains(&n))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FusionMode {
     Union,

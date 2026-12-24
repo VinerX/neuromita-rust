@@ -1050,11 +1050,19 @@ pub fn models(s: &State, v: &AppSettings, layer: &mut Vec<El>) -> El {
                     },
                 ));
             }
+            let mut rank = history;
+            rank.use_rrf = !history.use_rrf;
             let mut relations = history;
             relations.use_relations = !history.use_relations;
             let mut rerank = history;
             rerank.use_reranker = !history.use_reranker;
             for (id, label, on, next) in [
+                (
+                    "rag-use-rrf",
+                    s.t(i18n("rune.rag.rrf", "Сглаживать различия между позициями в списках (RRF)")),
+                    history.use_rrf,
+                    rank,
+                ),
                 (
                     "rag-relations",
                     s.t(i18n(
@@ -1081,6 +1089,13 @@ pub fn models(s: &State, v: &AppSettings, layer: &mut Vec<El>) -> El {
                     s.standard_editable(),
                     move |s: &mut State| s.knowledge_policy_at(stamp, history, next),
                 ));
+            }
+            let methods = [(keyword, Number::RagKeywordWeight, "Keyword"), (fts, Number::RagFtsWeight, "FTS"), (vector, Number::RagVectorWeight, "Vector")];
+            if methods.iter().filter(|(on, _, _)| *on).count() > 1 {
+                list = list.child(sk::hint(s.t(i18n("rune.rag.weights", "Вес метода в общем списке, %. При равных весах все методы влияют одинаково."))).wrap());
+                for (on, field, method) in methods {
+                    if on { list = list.child(number(s, field, format!("{method} (%)"))); }
+                }
             }
             list
         })

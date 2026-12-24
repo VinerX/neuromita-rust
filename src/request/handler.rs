@@ -465,7 +465,7 @@ impl MessageHandler {
                             memories: &context.memories,
                             islands: &context.memory_islands,
                             relations,
-                            use_reranker: history_policy.use_reranker,
+                            policy: history_policy,
                             view: &context.view,
                             window,
                             query: &history_query,

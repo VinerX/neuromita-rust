@@ -98,7 +98,7 @@ pub(super) async fn select(
     let history_scores = scores.split_off(admitted.len());
     let reranker = native
         .as_ref()
-        .filter(|_| retrieval.use_reranker)
+        .filter(|_| retrieval.policy.use_reranker)
         .and_then(|models| models.reranker());
     let mut combined = vector_candidates(
         retrieval,

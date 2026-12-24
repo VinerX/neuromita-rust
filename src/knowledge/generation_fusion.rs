@@ -24,7 +24,7 @@ use super::{
     },
     retrieval_fusion::{
         FusedHit, FusionConfig, FusionError, FusionMode, RetrievalBucket, RetrievalHit,
-        RetrievalKey, RetrievalMethod, RetrievalSource, fuse,
+        RetrievalKey, RetrievalMethod, RetrievalSource, fuse_weighted,
     },
     scoped_fts::{ScopedFtsError, rank as rank_scoped_fts},
     semantic_memory::{RetrievalCost, SemanticMemoryRetriever},
@@ -92,7 +92,7 @@ pub(crate) struct GenerationRetrieval<'a> {
     pub window: &'a HistoryWindow,
     pub query: &'a str,
     pub bounds: HistorySearchConfig,
-    pub use_reranker: bool,
+    pub policy: crate::settings::HistoryGenerationSettings,
 }
 
 /// Choose one bounded set of source-qualified candidates *before* rendering
@@ -171,7 +171,7 @@ pub(crate) async fn select_private_generation(
         } else {
             &[]
         },
-        use_reranker: policy.use_reranker,
+        policy,
         view,
         window,
         query,
@@ -325,14 +325,19 @@ fn lexical_candidates(
         .into_iter()
         .filter(|bucket| !bucket.hits.is_empty())
         .collect::<Vec<_>>();
-    let combined = fuse(
+    let combined = fuse_weighted(
         character,
         &nonempty,
         FusionConfig {
-            mode: FusionMode::Rrf { k: 60 },
+            mode: if retrieval.policy.use_rrf {
+                FusionMode::Rrf { k: 60 }
+            } else {
+                FusionMode::Union
+            },
             limit: config.limit,
             minimum_graph: 0,
         },
+        retrieval.policy.method_weights,
     )?;
 
     Ok(combined)
@@ -475,7 +480,7 @@ pub(crate) async fn select_semantic_generation(
             },
         )
         .await?;
-    let rerank_limit = if retrieval.use_reranker {
+    let rerank_limit = if retrieval.policy.use_reranker {
         retriever.rerank_candidate_limit()
     } else {
         0
@@ -650,19 +655,24 @@ fn vector_candidates(
         .into_iter()
         .filter(|bucket| !bucket.hits.is_empty())
         .collect::<Vec<_>>();
-    Ok(fuse(
+    Ok(fuse_weighted(
         character,
         &nonempty,
         FusionConfig {
-            mode: FusionMode::Rrf {
-                k: match memory_mode {
-                    FusionMode::Rrf { k } => k,
-                    _ => 60,
-                },
+            mode: if retrieval.policy.use_rrf {
+                FusionMode::Rrf {
+                    k: match candidates.memory_mode {
+                        FusionMode::Rrf { k } => k,
+                        _ => 60,
+                    },
+                }
+            } else {
+                FusionMode::Union
             },
             limit,
             minimum_graph: 0,
         },
+        retrieval.policy.method_weights,
     )?)
 }
 

@@ -1,4 +1,6 @@
 {
+  "rune.rag.rrf": {"source":"Сглаживать различия между позициями в списках (RRF)","translation":"Smooth differences between list positions (RRF)"},
+  "rune.rag.weights": {"source":"Вес метода в общем списке, %. При равных весах все методы влияют одинаково.","translation":"Method weight in the combined list, %. Equal weights give each method equal influence."},
   "rune.rag.relations": {"source":"Искать по связям между сущностями","translation":"Search existing entity relationships"},
   "rune.rag.reranker": {"source":"Применять реранкер AI Hub при векторном поиске","translation":"Use the AI Hub reranker for vector searches"},
   "rune.python.order": {"source":"Пропущены устаревшие и повторные позиции в порядке пресетов","translation":"Skipped stale and duplicate entries in the preset display order"},

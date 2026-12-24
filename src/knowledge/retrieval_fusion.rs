@@ -86,6 +86,26 @@ pub fn fuse(
     buckets: &[RetrievalBucket],
     config: FusionConfig,
 ) -> Result<Vec<FusedHit>, FusionError> {
+    fuse_weighted(character, buckets, config, Default::default())
+}
+
+pub(crate) fn fuse_weighted(
+    character: CharacterId,
+    buckets: &[RetrievalBucket],
+    config: FusionConfig,
+    weights: crate::retrieval_contract::RankWeights,
+) -> Result<Vec<FusedHit>, FusionError> {
+    if !weights.valid() {
+        return Err(FusionError::Configuration("invalid method weights"));
+    }
+    let weight = |method| {
+        f64::from(match method {
+            RetrievalMethod::Keyword => weights.keyword,
+            RetrievalMethod::Fts => weights.fts,
+            RetrievalMethod::Vector => weights.vector,
+            RetrievalMethod::Graph => 100,
+        }) / 100.0
+    };
     if config.limit == 0 || config.limit > MAX_HITS {
         return Err(FusionError::Configuration("limit must be within 1..=1024"));
     }
@@ -200,12 +220,12 @@ pub fn fuse(
                 FusionMode::Rrf { k } => candidate
                     .evidence
                     .iter()
-                    .map(|e| 1.0 / (k as f64 + e.rank as f64 + 1.0))
+                    .map(|e| weight(e.method) / (k as f64 + e.rank as f64 + 1.0))
                     .sum(),
                 FusionMode::Union | FusionMode::Intersect { .. } => candidate
                     .evidence
                     .iter()
-                    .map(|e| 1.0 / (e.rank + 1) as f64)
+                    .map(|e| weight(e.method) / (e.rank + 1) as f64)
                     .sum(),
             };
             Some(candidate)
@@ -245,4 +265,73 @@ pub fn fuse(
         ranked.truncate(config.limit);
     }
     Ok(ranked)
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+    use crate::retrieval_contract::RankWeights;
+
+    #[test]
+    fn profile_weights_change_the_winner_before_truncation() {
+        let character = CharacterId::Crazy;
+        let bucket = |method, id: &str| RetrievalBucket {
+            method,
+            hits: vec![RetrievalHit {
+                key: RetrievalKey {
+                    character,
+                    source: RetrievalSource::Memory,
+                    id: id.into(),
+                },
+                content: id.into(),
+                raw_score: None,
+                metadata: BTreeMap::new(),
+            }],
+        };
+        let buckets = [
+            bucket(RetrievalMethod::Keyword, "keyword"),
+            bucket(RetrievalMethod::Fts, "fts"),
+            bucket(RetrievalMethod::Vector, "vector"),
+        ];
+        for mode in [FusionMode::Union, FusionMode::Rrf { k: 60 }] {
+            let config = FusionConfig {
+                mode,
+                limit: 1,
+                minimum_graph: 0,
+            };
+            for (keyword, fts, vector, winner) in [
+                (150, 100, 100, "keyword"),
+                (100, 150, 100, "fts"),
+                (100, 100, 150, "vector"),
+            ] {
+                let ranked = fuse_weighted(
+                    character,
+                    &buckets,
+                    config,
+                    RankWeights {
+                        keyword,
+                        fts,
+                        vector,
+                    },
+                )
+                .unwrap();
+                assert_eq!(ranked.len(), 1);
+                assert_eq!(ranked[0].key.id, winner);
+            }
+            for invalid in [0, 201] {
+                assert!(
+                    fuse_weighted(
+                        character,
+                        &buckets,
+                        config,
+                        RankWeights {
+                            vector: invalid,
+                            ..Default::default()
+                        }
+                    )
+                    .is_err()
+                );
+            }
+        }
+    }
 }

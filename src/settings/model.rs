@@ -565,7 +565,13 @@ impl HistoryContinuity {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HistoryGenerationSettings {
+    #[serde(skip_serializing_if = "Self::default_enabled")]
     pub use_relations: bool,
+    #[serde(skip_serializing_if = "Self::default_enabled")]
+    pub use_rrf: bool,
+    #[serde(skip_serializing_if = "Self::default_weights")]
+    pub method_weights: crate::retrieval_contract::RankWeights,
+    #[serde(skip_serializing_if = "Self::default_enabled")]
     pub use_reranker: bool,
     pub mode: HistoryGenerationMode,
     pub max_results: u8,
@@ -644,6 +650,8 @@ impl Default for HistoryGenerationSettings {
         Self {
             mode: HistoryGenerationMode::Off,
             use_relations: true,
+            use_rrf: true,
+            method_weights: Default::default(),
             use_reranker: true,
             max_results: 4,
             max_content_chars: 600,
@@ -656,6 +664,13 @@ impl Default for HistoryGenerationSettings {
 }
 
 impl HistoryGenerationSettings {
+    fn default_enabled(enabled: &bool) -> bool {
+        *enabled
+    }
+    fn default_weights(weights: &crate::retrieval_contract::RankWeights) -> bool {
+        *weights == Default::default()
+    }
+
     pub const ACTIVE_RANGE: std::ops::RangeInclusive<u8> = 1..=64;
     pub const MAX_RESULTS: u8 = 75;
     pub const RESULT_RANGE: std::ops::RangeInclusive<u8> = 1..=Self::MAX_RESULTS;
@@ -674,6 +689,11 @@ impl HistoryGenerationSettings {
                 "history generation requires 1..={} results, 64..=1200 characters and 1..=64 active messages",
                 Self::MAX_RESULTS
             )));
+        }
+        if !self.method_weights.valid() {
+            return Err(SettingsError::Validation(
+                "retrieval method weights must be within 1..=200 percent".into(),
+            ));
         }
         self.continuity.validate()?;
         if let Some(tail) = self.query_tail

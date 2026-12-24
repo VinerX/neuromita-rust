@@ -26,6 +26,9 @@ pub(super) enum Number {
     Capacity,
     PromptFacts,
     PromptChars,
+    RagKeywordWeight,
+    RagFtsWeight,
+    RagVectorWeight,
     Results,
     Content,
     Window,
@@ -70,7 +73,7 @@ enum NumericChange {
 }
 
 impl Number {
-    const ALL: [Self; 43] = [
+    const ALL: [Self; 46] = [
         Self::ChatFont,
         Self::BubbleWidth,
         Self::ToolDepth,
@@ -78,6 +81,9 @@ impl Number {
         Self::Capacity,
         Self::PromptFacts,
         Self::PromptChars,
+        Self::RagKeywordWeight,
+        Self::RagFtsWeight,
+        Self::RagVectorWeight,
         Self::Results,
         Self::Content,
         Self::Window,
@@ -124,6 +130,9 @@ impl Number {
             Self::Capacity => "memory-capacity",
             Self::PromptFacts => "memory-prompt-limit",
             Self::PromptChars => "memory-prompt-chars",
+            Self::RagKeywordWeight => "rag-weight-keyword",
+            Self::RagFtsWeight => "rag-weight-fts",
+            Self::RagVectorWeight => "rag-weight-vector",
             Self::Results => "rag-results",
             Self::Content => "rag-chars",
             Self::Window => "rag-window",
@@ -169,7 +178,10 @@ impl Number {
             Self::Dedup | Self::Capacity | Self::PromptFacts | Self::PromptChars => {
                 StandardSurface::Memory
             }
-            Self::Results
+            Self::RagKeywordWeight
+            | Self::RagFtsWeight
+            | Self::RagVectorWeight
+            | Self::Results
             | Self::Content
             | Self::Window
             | Self::RagTopicTurns
@@ -256,6 +268,9 @@ impl Number {
                 };
                 ((*range.start()).into(), (*range.end()).into(), 1)
             }
+            Self::RagKeywordWeight => (1, 200, 5),
+            Self::RagFtsWeight => (1, 200, 5),
+            Self::RagVectorWeight => (1, 200, 5),
             Self::Results => (
                 1,
                 neuromita::settings::HistoryGenerationSettings::MAX_RESULTS.into(),
@@ -319,6 +334,9 @@ impl Number {
             Self::Capacity => v.memory.active_capacity.into(),
             Self::PromptFacts => v.memory.prompt_fact_limit.into(),
             Self::PromptChars => v.memory.prompt_char_limit,
+            Self::RagKeywordWeight => v.history_generation.method_weights.keyword.into(),
+            Self::RagFtsWeight => v.history_generation.method_weights.fts.into(),
+            Self::RagVectorWeight => v.history_generation.method_weights.vector.into(),
             Self::Results => v.history_generation.max_results.into(),
             Self::Content => v.history_generation.max_content_chars.into(),
             Self::Window => v.history_generation.active_messages.into(),
@@ -526,7 +544,10 @@ impl Number {
                 p.threshold_per_mille = n as u16;
                 Section::Memory(p)
             }
-            Self::Results
+            Self::RagKeywordWeight
+            | Self::RagFtsWeight
+            | Self::RagVectorWeight
+            | Self::Results
             | Self::Content
             | Self::Window
             | Self::RagTopicTurns
@@ -536,6 +557,9 @@ impl Number {
             | Self::RagTailChars => {
                 let mut next = v.history_generation;
                 match self {
+                    Self::RagKeywordWeight => next.method_weights.keyword = n as u16,
+                    Self::RagFtsWeight => next.method_weights.fts = n as u16,
+                    Self::RagVectorWeight => next.method_weights.vector = n as u16,
                     Self::Results => next.max_results = n as u8,
                     Self::Content => next.max_content_chars = n as u16,
                     Self::Window => next.active_messages = n as u8,
@@ -1026,6 +1050,9 @@ impl State {
                         v.history_generation.mode != HistoryGenerationMode::Off
                             || v.history_generation.limit_without_retrieval
                     }
+                    Number::RagKeywordWeight => v.history_generation.mode.keyword(),
+                    Number::RagFtsWeight => v.history_generation.mode.fts(),
+                    Number::RagVectorWeight => v.history_generation.mode.vector(),
                     Number::Results | Number::Content => {
                         v.history_generation.mode != HistoryGenerationMode::Off
                     }

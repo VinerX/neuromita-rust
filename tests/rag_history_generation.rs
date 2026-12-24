@@ -932,6 +932,12 @@ async fn verify_lexical_pair(mode: HistoryGenerationMode) {
         settings.revision,
         HistoryGenerationSettings {
             mode,
+            use_rrf: !mode.keyword(),
+            method_weights: neuromita::retrieval_contract::RankWeights {
+                keyword: 50,
+                fts: 175,
+                vector: 100,
+            },
             max_results: 2,
             active_messages: 1,
             ..settings.value
@@ -973,6 +979,8 @@ async fn verify_lexical_pair(mode: HistoryGenerationMode) {
         assert_eq!(row.history, history);
         assert!(row.fts.is_some());
         assert_eq!(row.keyword.is_some(), mode.keyword());
+        let expected = if mode.keyword() { 2.25 } else { 1.75 / 61.0 };
+        assert!((row.initial_score - expected).abs() < 1e-10, "{row:?}");
         assert!(row.vector.is_none());
         assert_eq!(row.decision, Decision::Included);
     }
@@ -3196,6 +3204,16 @@ fn continuity_defaults_keep_old_history_profiles_roundtrippable() {
     });
     let mut policy: HistoryGenerationSettings = serde_json::from_value(old.clone()).unwrap();
     assert_eq!(serde_json::to_value(policy).unwrap(), old);
+    let mut custom = policy;
+    custom.use_relations = false;
+    custom.use_rrf = false;
+    custom.use_reranker = false;
+    custom.method_weights.keyword = 75;
+    let saved = serde_json::to_value(custom).unwrap();
+    assert_eq!(
+        serde_json::from_value::<HistoryGenerationSettings>(saved).unwrap(),
+        custom
+    );
     assert!(policy.continuity.enabled);
     assert_eq!(policy.continuity.turns, 4);
     assert_eq!(policy.continuity.max_records, 4);
