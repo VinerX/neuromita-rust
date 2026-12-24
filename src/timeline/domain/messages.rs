@@ -16,6 +16,24 @@ use super::{
     parse_message_content,
 };
 
+impl super::EventDraft {
+    fn request_reference(&self, field: &str) -> Option<RequestId> {
+        self.payload
+            .get(field)
+            .and_then(Value::as_str)
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            .map(RequestId)
+    }
+
+    pub(crate) fn request_id(&self) -> Option<RequestId> {
+        self.request_reference("request_id")
+    }
+
+    pub(crate) fn diagnostic_request_id(&self) -> Option<RequestId> {
+        self.request_reference("diagnostic_request_id")
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MessageRole {
     User,
@@ -250,18 +268,8 @@ impl MessagePayload for ProjectedMessage {
             .unwrap_or_default();
         ProjectedMessage {
             event_id: draft.id,
-            request_id: draft
-                .payload
-                .get("request_id")
-                .and_then(Value::as_str)
-                .and_then(|id| uuid::Uuid::parse_str(id).ok())
-                .map(RequestId),
-            diagnostic_request_id: draft
-                .payload
-                .get("diagnostic_request_id")
-                .and_then(Value::as_str)
-                .and_then(|id| uuid::Uuid::parse_str(id).ok())
-                .map(RequestId),
+            request_id: draft.request_id(),
+            diagnostic_request_id: draft.diagnostic_request_id(),
             kind: draft.kind,
             message_id,
             external_message_id: draft.external_message_id.clone(),

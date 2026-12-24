@@ -323,8 +323,8 @@ impl InspectorSnapshot {
         let events = known.into_iter().map(|item| {
             let fact = item.fact;
             let draft = fact.draft;
-            let request = draft.payload.get("request_id").and_then(Value::as_str)
-                .and_then(|id| uuid::Uuid::parse_str(id).ok());
+            let request = draft.request_id();
+            let diagnostic = draft.diagnostic_request_id().or(request);
             let causes = draft.links.iter().filter_map(|link| {
                 let sequence = positions.get(&link.event_id)?;
                 Some(json!({"relation":link.relation,"sequence":sequence,"event_id":link.event_id}))
@@ -332,14 +332,14 @@ impl InspectorSnapshot {
             InspectorRow {
                 columns: [
                     fact.sequence.to_string(), format!("{:?}",draft.kind),
-                    item.learned_at.to_string(), request.map(|id| id.to_string()).unwrap_or_default()
+                    item.learned_at.to_string(), diagnostic.map(|id| id.to_string()).unwrap_or_default()
                 ],
                 record: json!({
                     "session":owner.session(), "actor":owner.actor(), "character":owner.template(),
                     "selected_branch":fence.at.branch_id, "source_branch":fact.branch_id,
                     "event":draft.id, "kind":draft.kind, "sequence":fact.sequence,
                     "learned_at":item.learned_at, "occurred_at_unix_ms":draft.occurred_at_unix_ms,
-                    "request_id":request, "links":causes
+                    "request_id":request.map(|id| id.0), "diagnostic_request_id":diagnostic.map(|id| id.0), "links":causes
                 }),
                 image: None,
             }
@@ -383,6 +383,75 @@ impl InspectorSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn copied_events_retain_diagnostic_origin_without_exposing_hidden_links() {
+        use crate::identity::{ActorId, RequestId};
+        use crate::timeline::{
+            ContextAnchor,
+            domain::{
+                ActorKey, BranchId, CausalLink, CausalRelation, CharacterOwner, EventDraft,
+                EventKind, KnownEvent, SessionId, TimelineFact,
+            },
+            selection::TimelineSelection,
+        };
+        let session_id = SessionId::new();
+        let branch_id = BranchId::new();
+        let owner =
+            CharacterOwner::primary(ActorKey::new(session_id, ActorId::new()), CharacterId::Kind);
+        let fence = TimelineFence {
+            selection: TimelineSelection {
+                branch_id,
+                generation: 1,
+            },
+            at: ContextAnchor {
+                branch_id: branch_id.0,
+                through: 3,
+            },
+        };
+        let local = RequestId::new();
+        let origin = RequestId::new();
+        let hidden = EventId::new();
+        let mut input = EventDraft::new(EventKind::PlayerMessage);
+        input.payload.insert("request_id".into(), json!(local.0));
+        let mut reply = EventDraft::new(EventKind::CharacterMessage);
+        reply.payload.insert("request_id".into(), json!(local.0));
+        reply
+            .payload
+            .insert("diagnostic_request_id".into(), json!(origin.0));
+        for event_id in [hidden, input.id] {
+            reply.links.push(CausalLink {
+                relation: CausalRelation::ReplyTo,
+                event_id,
+            });
+        }
+        let known = |sequence, draft| KnownEvent {
+            fact: TimelineFact {
+                session_id,
+                branch_id,
+                sequence,
+                draft,
+            },
+            learned_at: sequence,
+        };
+        let snapshot =
+            InspectorSnapshot::event_log(owner, fence, vec![known(3, reply), known(1, input)]);
+        let rows = snapshot.rows(InspectorKind::Events);
+        assert_eq!(rows[0].columns[3], local.to_string());
+        assert_eq!(rows[1].columns[3], origin.to_string());
+        assert_eq!(rows[1].record["request_id"], json!(local.0));
+        assert_eq!(rows[1].record["diagnostic_request_id"], json!(origin.0));
+        assert_eq!(rows[1].record["links"].as_array().unwrap().len(), 1);
+        assert_eq!(rows[1].record["links"][0]["sequence"], 1);
+        let export = snapshot
+            .export(InspectorKind::Events, &Default::default())
+            .unwrap();
+        assert!(
+            !String::from_utf8(export)
+                .unwrap()
+                .contains(&hidden.0.to_string())
+        );
+    }
+
     #[test]
     fn event_numbers_and_observation_steps_sort_numerically() {
         let row = |sequence: u64, learned: u64| InspectorRow {

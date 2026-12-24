@@ -372,7 +372,10 @@ fn headers(s: &State, kind: InspectorKind) -> [String; 4] {
             "№".into(),
             s.t(i18n("rune.inspector.event-kind", "Событие")),
             s.t(i18n("rune.inspector.event-learned", "Узнала на шаге")),
-            s.t(i18n("rune.inspector.event-request", "Запрос")),
+            s.t(i18n(
+                "rune.inspector.event-request",
+                "Запрос для диагностики",
+            )),
         ],
         InspectorKind::Variables => [
             local(s, "Имя", "Name"),

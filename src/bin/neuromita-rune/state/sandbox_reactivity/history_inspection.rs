@@ -95,7 +95,6 @@ fn record_inspection_is_local_scoped_and_available_for_read_only_history() {
 
 #[test]
 fn read_only_reply_menu_renders_inspection_actions_and_routes_the_diagnostic_id() {
-    use crate::desktop::sandbox_diagnostics::Section;
     let (mut s, mut commands) = State::fixture_with_command_channel();
     s.connection = Connection::Connected("fixture".into());
     s.settings = Some(crate::desktop::settings_state::fixture());
@@ -111,7 +110,11 @@ fn read_only_reply_menu_renders_inspection_actions_and_routes_the_diagnostic_id(
     let expected = RequestId(uuid::Uuid::from_u128(42));
     reply.request_id = Some(RequestId(uuid::Uuid::from_u128(41)));
     reply.diagnostic_request_id = Some(expected);
-    let mut next = snapshot(1, 7, vec![], vec![reply.clone()]);
+    let mut latest = message(8, MessageRole::Assistant);
+    latest.kind = EventKind::CharacterMessage;
+    latest.speaker = reply.speaker.clone();
+    latest.request_id = Some(RequestId(uuid::Uuid::from_u128(43)));
+    let mut next = snapshot(1, 8, vec![], vec![reply.clone(), latest]);
     next.read_only = true;
     s.observe_conversation(origin, next).unwrap();
     let mut rt = Runtime::new(
@@ -139,13 +142,10 @@ fn read_only_reply_menu_renders_inspection_actions_and_routes_the_diagnostic_id(
     assert!(rt.find("sandbox-message-edit").is_none());
     assert!(rt.find("sandbox-message-delete").is_none());
     while commands.try_recv().is_ok() {}
-    let binding = rt.state.message_menu_read().unwrap().binding;
-    rt.update(|s, _| {
-        s.message_menu_intent(
-            binding,
-            MessageMenuIntent::Diagnostics(expected, Section::Retrieval),
-        );
-    });
+    let (x, y) = rt.find("sandbox-message-retrieval").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    frame(&mut rt);
     assert!(
         matches!(commands.try_recv().unwrap(),Command::DiagnosticView(owner,_,Some(id)) if owner==origin && id==expected)
     );

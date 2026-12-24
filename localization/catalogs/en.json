@@ -709,8 +709,8 @@
     "translation": "Learned at step"
   },
   "rune.inspector.event-request": {
-    "source": "Запрос",
-    "translation": "Request"
+    "source": "Запрос для диагностики",
+    "translation": "Diagnostic request"
   },
   "rune.inspector.event-info": {
     "source": "События, известные персонажу в текущей ветке. Номер показывает порядок событий. Персонаж мог узнать о них позже. Содержимое скрыто.",
