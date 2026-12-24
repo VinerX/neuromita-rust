@@ -167,6 +167,7 @@ pub enum CharacterMemoryOutcome {
 #[cfg(feature = "rune-ui")]
 pub enum InspectorAction {
     Read,
+    Events,
     Caption(
         neuromita::request::TimelineFence,
         neuromita::presentation::character_inspector::ImageId,

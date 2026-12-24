@@ -1686,6 +1686,34 @@ impl ConversationPresenter {
         Ok(preview)
     }
 
+    pub async fn inspect_character_events(
+        &self,
+        character: CharacterId,
+    ) -> Result<super::character_inspector::InspectorSnapshot, ConversationError> {
+        let timeline = Arc::clone(&self.timeline);
+        let fence = self
+            .current_fence()
+            .map_err(|_| ConversationError::TimelineUnavailable)?;
+        let result = tokio::task::spawn_blocking(move || {
+            let (owner, events) = {
+                let timeline = timeline
+                    .lock()
+                    .map_err(|_| ConversationError::TimelineUnavailable)?;
+                if timeline.selection() != fence.selection {
+                    return Err(ConversationError::StalePreview);
+                }
+                timeline.inspect_primary_events(character, fence.at)?
+            };
+            Ok(super::character_inspector::InspectorSnapshot::event_log(
+                owner, fence, events,
+            ))
+        })
+        .await
+        .map_err(|_| ConversationError::TimelineUnavailable)??;
+        self.require_history_fence(fence)?;
+        Ok(result)
+    }
+
     /// One character-scoped inspection snapshot, independent of the selected chat.
     pub async fn inspect_character_data(
         &self,
@@ -2158,6 +2186,37 @@ mod capture_tests {
             )
             .unwrap();
         let before = presenter.inspect_character_data(character).await.unwrap();
+        let events = presenter.inspect_character_events(character).await.unwrap();
+        let log = events.rows(InspectorKind::Events);
+        assert!(
+            log.iter()
+                .any(|row| row.record["event"] == serde_json::json!(event))
+        );
+        assert!(
+            log.windows(2)
+                .all(|pair| pair[0].record["sequence"].as_u64()
+                    < pair[1].record["sequence"].as_u64())
+        );
+        let report = events
+            .export(InspectorKind::Events, &Default::default())
+            .unwrap();
+        let report = String::from_utf8(report).unwrap();
+        assert!(
+            !report.contains("fixture.png")
+                && !report.contains("drawing")
+                && !report.contains("original")
+        );
+        let other = presenter
+            .inspect_character_events(CharacterId::Crazy)
+            .await
+            .unwrap();
+        assert!(
+            !other
+                .rows(InspectorKind::Events)
+                .iter()
+                .any(|row| row.record["event"] == serde_json::json!(event))
+        );
+        assert_eq!(before.fence, presenter.current_fence().unwrap());
         let row = &before.rows(InspectorKind::Images)[0];
         let image = row.image.unwrap();
         assert_eq!(row.record["image_description"], "original");

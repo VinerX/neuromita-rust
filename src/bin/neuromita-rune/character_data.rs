@@ -12,6 +12,7 @@ use super::{
     shell_route::{Mount, MountLease},
     state::State,
 };
+use neuromita::localization::i18n;
 use neuromita::{
     character::CharacterId, presentation::character_inspector::InspectorKind,
     settings::SettingsArea,
@@ -21,6 +22,7 @@ use rune::{El, row};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Tab {
     History,
+    Events,
     Memory,
     Variables,
     Images,
@@ -30,6 +32,7 @@ impl Tab {
     fn kind(self) -> Option<InspectorKind> {
         match self {
             Self::History | Self::Memory => None,
+            Self::Events => Some(InspectorKind::Events),
             Self::Variables => Some(InspectorKind::Variables),
             Self::Images => Some(InspectorKind::Images),
             Self::Embeddings => Some(InspectorKind::Embeddings),
@@ -37,6 +40,7 @@ impl Tab {
     }
     pub(super) fn from_kind(kind: InspectorKind) -> Self {
         match kind {
+            InspectorKind::Events => Self::Events,
             InspectorKind::Variables => Self::Variables,
             InspectorKind::Images => Self::Images,
             InspectorKind::Embeddings => Self::Embeddings,
@@ -44,6 +48,7 @@ impl Tab {
     }
     fn key(self) -> &'static str {
         match self {
+            Self::Events => "events",
             Self::History => "history",
             Self::Memory => "memory",
             Self::Variables => "variables",
@@ -51,18 +56,14 @@ impl Tab {
             Self::Embeddings => "embeddings",
         }
     }
-    fn title(self, s: &State) -> &'static str {
-        let ru = s.locale.as_str() == "ru";
-        match (self, ru) {
-            (Self::History, true) => "История",
-            (Self::History, false) => "History",
-            (Self::Memory, true) => "Память",
-            (Self::Memory, false) => "Memories",
-            (Self::Variables, true) => "Переменные",
-            (Self::Variables, false) => "Variables",
-            (Self::Images, true) => "Изображения",
-            (Self::Images, false) => "Images",
-            (Self::Embeddings, _) => "Embedding",
+    fn title(self, s: &State) -> String {
+        match self {
+            Self::History => s.t(i18n("rune.inspector.tab-history", "История")),
+            Self::Events => s.t(i18n("rune.inspector.tab-events", "События")),
+            Self::Memory => s.t(i18n("rune.inspector.tab-memory", "Память")),
+            Self::Variables => s.t(i18n("rune.inspector.tab-variables", "Переменные")),
+            Self::Images => s.t(i18n("rune.inspector.tab-images", "Изображения")),
+            Self::Embeddings => "Embedding".into(),
         }
     }
 }
@@ -177,7 +178,9 @@ impl State {
         if !self.character_data_switch_allowed() {
             return;
         }
-        if let Some(i) = self.characters_ui.data.inspector_mut() {
+        if let Some(i) = self.characters_ui.data.inspector_mut()
+            && (i.kind() == InspectorKind::Events) == (kind == InspectorKind::Events)
+        {
             i.select_kind(kind);
             return;
         }
@@ -226,6 +229,7 @@ pub(super) fn tabs(s: &State, current: Tab, enabled: bool) -> El {
     row().w_full().gap(3.0).items_center().children(
         [
             Tab::History,
+            Tab::Events,
             Tab::Memory,
             Tab::Variables,
             Tab::Images,
@@ -235,7 +239,7 @@ pub(super) fn tabs(s: &State, current: Tab, enabled: bool) -> El {
         .map(|tab| {
             sk::button_enabled(
                 &format!("inspector-tab-{}", tab.key()),
-                tab.title(s).into(),
+                tab.title(s),
                 None,
                 tab == current,
                 enabled && binding.is_some() && tab != current,
@@ -293,6 +297,26 @@ mod tests {
         s.data_tab_intent(Some(memory), Tab::Variables);
         assert_eq!(s.character_data_tab(), Some(Tab::Variables));
         assert!(!s.character_memory_result(ticket, character, Err("late".into())));
+        let ticket = std::iter::from_fn(|| commands.try_recv().ok())
+            .find_map(|c| match c {
+                Command::CharacterInspector(ticket, _, InspectorAction::Read) => Some(ticket),
+                _ => None,
+            })
+            .unwrap();
+        assert!(s.inspector_result(ticket, character, Err("read failed".into())));
+        let inspector = s.data_tab_binding(Tab::Variables).unwrap();
+        s.data_tab_intent(Some(inspector), Tab::Events);
+        assert_eq!(s.character_data_tab(), Some(Tab::Events));
+        let ticket = std::iter::from_fn(|| commands.try_recv().ok())
+            .find_map(|c| match c {
+                Command::CharacterInspector(ticket, _, InspectorAction::Events) => Some(ticket),
+                _ => None,
+            })
+            .unwrap();
+        assert!(s.inspector_result(ticket, character, Err("read failed".into())));
+        let events = s.data_tab_binding(Tab::Events).unwrap();
+        s.data_tab_intent(Some(events), Tab::Variables);
+        assert_eq!(s.character_data_tab(), Some(Tab::Variables));
         let ticket = std::iter::from_fn(|| commands.try_recv().ok())
             .find_map(|c| match c {
                 Command::CharacterInspector(ticket, _, InspectorAction::Read) => Some(ticket),

@@ -13,6 +13,7 @@ pub const EXPORT_LIMIT: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InspectorKind {
+    Events,
     Variables,
     Images,
     Embeddings,
@@ -20,6 +21,7 @@ pub enum InspectorKind {
 impl InspectorKind {
     pub fn key(self) -> &'static str {
         match self {
+            Self::Events => "events",
             Self::Variables => "variables",
             Self::Images => "images",
             Self::Embeddings => "embeddings",
@@ -42,6 +44,7 @@ pub struct InspectorRow {
 pub struct InspectorSnapshot {
     pub character: CharacterId,
     pub fence: TimelineFence,
+    events: Vec<InspectorRow>,
     variables: Vec<InspectorRow>,
     images: Vec<InspectorRow>,
     pub image_total: usize,
@@ -104,15 +107,21 @@ impl InspectorQuery {
             .map(|(i, _)| i)
             .collect::<Vec<_>>();
         if let Some(col) = self.sort_column.filter(|&col| col < 4) {
-            result.sort_by(|&a, &b| {
-                let a = normalize(&rows[a].columns[col]);
-                let b = normalize(&rows[b].columns[col]);
-                if self.descending {
-                    b.cmp(&a)
-                } else {
-                    a.cmp(&b)
-                }
-            });
+            let numeric_field = match col {
+                0 => Some("sequence"),
+                2 => Some("learned_at"),
+                _ => None,
+            };
+            let key = |i: usize| {
+                let row = &rows[i];
+                let position = numeric_field.and_then(|field| row.record.get(field)?.as_u64());
+                position.ok_or_else(|| normalize(&row.columns[col]))
+            };
+            if self.descending {
+                result.sort_by_cached_key(|&i| std::cmp::Reverse(key(i)));
+            } else {
+                result.sort_by_cached_key(|&i| key(i));
+            }
         }
         result
     }
@@ -291,6 +300,7 @@ impl InspectorSnapshot {
         Self {
             character,
             fence,
+            events: Vec::new(),
             variables,
             images,
             image_total,
@@ -299,8 +309,57 @@ impl InspectorSnapshot {
             embedding_error,
         }
     }
+    /// Metadata only. Payloads, free-form actor names and external IDs may contain private data.
+    pub(crate) fn event_log(
+        owner: crate::timeline::domain::CharacterOwner,
+        fence: TimelineFence,
+        mut known: Vec<crate::timeline::domain::KnownEvent>,
+    ) -> Self {
+        known.sort_by_key(|item| (item.fact.sequence, item.learned_at));
+        let positions = known
+            .iter()
+            .map(|item| (item.fact.draft.id, item.fact.sequence))
+            .collect::<std::collections::HashMap<_, _>>();
+        let events = known.into_iter().map(|item| {
+            let fact = item.fact;
+            let draft = fact.draft;
+            let request = draft.payload.get("request_id").and_then(Value::as_str)
+                .and_then(|id| uuid::Uuid::parse_str(id).ok());
+            let causes = draft.links.iter().filter_map(|link| {
+                let sequence = positions.get(&link.event_id)?;
+                Some(json!({"relation":link.relation,"sequence":sequence,"event_id":link.event_id}))
+            }).collect::<Vec<_>>();
+            InspectorRow {
+                columns: [
+                    fact.sequence.to_string(), format!("{:?}",draft.kind),
+                    item.learned_at.to_string(), request.map(|id| id.to_string()).unwrap_or_default()
+                ],
+                record: json!({
+                    "session":owner.session(), "actor":owner.actor(), "character":owner.template(),
+                    "selected_branch":fence.at.branch_id, "source_branch":fact.branch_id,
+                    "event":draft.id, "kind":draft.kind, "sequence":fact.sequence,
+                    "learned_at":item.learned_at, "occurred_at_unix_ms":draft.occurred_at_unix_ms,
+                    "request_id":request, "links":causes
+                }),
+                image: None,
+            }
+        }).collect();
+        Self {
+            character: owner.template(),
+            fence,
+            events,
+            variables: Vec::new(),
+            images: Vec::new(),
+            image_total: 0,
+            can_edit_captions: false,
+            embeddings: Vec::new(),
+            embedding_error: None,
+        }
+    }
+
     pub fn rows(&self, kind: InspectorKind) -> &[InspectorRow] {
         match kind {
+            InspectorKind::Events => &self.events,
             InspectorKind::Variables => &self.variables,
             InspectorKind::Images => &self.images,
             InspectorKind::Embeddings => &self.embeddings,
@@ -324,6 +383,29 @@ impl InspectorSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn event_numbers_and_observation_steps_sort_numerically() {
+        let row = |sequence: u64, learned: u64| InspectorRow {
+            columns: [
+                sequence.to_string(),
+                String::new(),
+                learned.to_string(),
+                String::new(),
+            ],
+            record: json!({"sequence":sequence,"learned_at":learned}),
+            image: None,
+        };
+        let rows = [row(10, 11), row(2, 12), row(3, 9)];
+        let mut query = InspectorQuery {
+            sort_column: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(query.indices(&rows), [1, 2, 0]);
+        query.sort_column = Some(2);
+        query.descending = true;
+        assert_eq!(query.indices(&rows), [1, 0, 2]);
+    }
+
     #[test]
     fn literal_column_search_and_stable_sort() {
         let row = |a: &str, b: &str| InspectorRow {

@@ -699,6 +699,27 @@ impl SessionTimeline {
         self.session
     }
 
+    pub(crate) fn inspect_primary_events(
+        &self,
+        character: CharacterId,
+        at: ContextAnchor,
+    ) -> Result<(domain::CharacterOwner, Vec<domain::KnownEvent>), domain::TimelineError> {
+        if at.branch_id != self.branch.0 || self.store.instance_binding().is_some() {
+            return Err(domain::TimelineError::Conflict);
+        }
+        let owner = self
+            .owners()?
+            .into_iter()
+            .find(|owner| {
+                owner.is_primary()
+                    && owner.session() == self.session
+                    && owner.template() == character
+            })
+            .ok_or(domain::TimelineError::Conflict)?;
+        let known = self.store.view(self.branch, character, Some(at.through))?;
+        Ok((owner, known))
+    }
+
     pub(crate) fn owners(&self) -> Result<Vec<domain::CharacterOwner>, domain::TimelineError> {
         self.store.owners(self.session)
     }

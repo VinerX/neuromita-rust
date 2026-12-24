@@ -176,6 +176,9 @@ impl State {
                 InspectorAction::Caption(fence, image, value),
                 Pending::Caption,
             ),
+            Intent::Read if i.kind() == InspectorKind::Events => {
+                (InspectorAction::Events, Pending::Read)
+            }
             Intent::Read => (InspectorAction::Read, Pending::Read),
             Intent::Image(fence, image) => (InspectorAction::Image(fence, image), Pending::Image),
             Intent::Export(path, bytes) => (InspectorAction::Export(path, bytes), Pending::Export),
@@ -365,6 +368,12 @@ pub(super) fn entry(s: &State) -> El {
 }
 fn headers(s: &State, kind: InspectorKind) -> [String; 4] {
     match kind {
+        InspectorKind::Events => [
+            "№".into(),
+            s.t(i18n("rune.inspector.event-kind", "Событие")),
+            s.t(i18n("rune.inspector.event-learned", "Узнала на шаге")),
+            s.t(i18n("rune.inspector.event-request", "Запрос")),
+        ],
         InspectorKind::Variables => [
             local(s, "Имя", "Name"),
             local(s, "Тип", "Type"),
@@ -661,6 +670,14 @@ fn toolbar(s: &State, i: &InspectorUi, enabled: bool, layer: &mut Vec<El>) -> El
 }
 
 fn cell(e: El, n: usize, kind: InspectorKind) -> El {
+    if kind == InspectorKind::Events {
+        return match n {
+            0 => e.w(78.0).min_w(0.0).shrink(),
+            1 => e.w(190.0).min_w(0.0).shrink(),
+            2 => e.w(138.0).min_w(0.0).shrink(),
+            _ => e.grow(1.0).min_w(0.0),
+        };
+    }
     match n {
         0 => e
             .w(if kind == InspectorKind::Images {
@@ -1046,6 +1063,9 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>, tabs: El) {
     if let Some(snapshot) = i.data.snapshot() {
         if i.data.kind() == InspectorKind::Images && snapshot.image_total > i.data.rows().len() {
             body=body.child(sk::hint(format!("{} {} / {}",local(s,"Снимок последних вложений; поиск и экспорт только в пределах снимка:","Latest attachments snapshot; search and export are scoped to retained rows:"),i.data.rows().len(),snapshot.image_total)).key("inspector-image-snapshot-info"));
+        }
+        if i.data.kind() == InspectorKind::Events {
+            body=body.child(sk::hint(s.t(i18n("rune.inspector.event-info", "События, известные персонажу в текущей ветке. Номер показывает порядок событий. Персонаж мог узнать о них позже. Содержимое скрыто."))).key("inspector-event-info"));
         }
         if i.data.kind() == InspectorKind::Embeddings {
             body = body.child(

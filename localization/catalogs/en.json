@@ -680,6 +680,42 @@
     "source": "Чтобы продолжить общение, потребуется настроить новый пресет.",
     "translation": "Configure a new preset to continue chatting."
   },
+  "rune.inspector.tab-history": {
+    "source": "История",
+    "translation": "History"
+  },
+  "rune.inspector.tab-events": {
+    "source": "События",
+    "translation": "Events"
+  },
+  "rune.inspector.tab-memory": {
+    "source": "Память",
+    "translation": "Memories"
+  },
+  "rune.inspector.tab-variables": {
+    "source": "Переменные",
+    "translation": "Variables"
+  },
+  "rune.inspector.tab-images": {
+    "source": "Изображения",
+    "translation": "Images"
+  },
+  "rune.inspector.event-kind": {
+    "source": "Событие",
+    "translation": "Event"
+  },
+  "rune.inspector.event-learned": {
+    "source": "Узнала на шаге",
+    "translation": "Learned at step"
+  },
+  "rune.inspector.event-request": {
+    "source": "Запрос",
+    "translation": "Request"
+  },
+  "rune.inspector.event-info": {
+    "source": "События, известные персонажу в текущей ветке. Номер показывает порядок событий. Персонаж мог узнать о них позже. Содержимое скрыто.",
+    "translation": "Events known to the character on this branch. Numbers show event order. The character may have learned about an event later. Contents are hidden."
+  },
   "settings.preset.delete-confirm": {
     "source": "Удалить выбранный пресет? Это действие нельзя отменить.",
     "translation": "Delete the selected preset? This cannot be undone."

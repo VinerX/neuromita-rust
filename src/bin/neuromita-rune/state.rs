@@ -11716,6 +11716,25 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         assert!(row.record.get("image_description").is_none());
         click(&mut rt, "inspector-tab-embeddings");
         screenshots.capture(&mut rt, "character-inspector-embeddings");
+        click(&mut rt, "inspector-tab-events");
+        ready(&mut rt, &rx);
+        let audit = rt
+            .state
+            .characters_ui
+            .data
+            .inspector()
+            .unwrap()
+            .snapshot()
+            .unwrap();
+        assert!(
+            audit
+                .rows(InspectorKind::Events)
+                .iter()
+                .any(|row| row.record["event"] == serde_json::json!(event))
+        );
+        assert!(audit.rows(InspectorKind::Images).is_empty());
+        assert!(!audit.can_edit_captions);
+        screenshots.capture(&mut rt, "character-inspector-events");
         click(&mut rt, "inspector-tab-history");
         wait_for(&mut rt, &rx, |s| {
             s.characters_ui
