@@ -192,6 +192,7 @@ fn personal_native_toggle_in_hardcore_has_no_game_actions() {
         frame(rt);
     };
     assert!(rt.find("chat-input").is_none());
+    click(&mut rt, "sandbox-inspector-toggle");
     click(&mut rt, "history-sandbox");
     let ticket = read(&mut rx, CharacterId::Crazy);
     let mut question = message(10, MessageRole::User);
@@ -226,7 +227,8 @@ fn personal_native_toggle_in_hardcore_has_no_game_actions() {
                 .as_deref()
                 .is_some_and(|text| text.contains("Давай испечём"))
     }));
-    assert!(text(&rt, "history-live-mode").unwrap().contains("Hardcore"));
+    assert_eq!(rt.state.active_chat_mode(), "Hardcore");
+    assert!(!rt.state.personal.viewing_hardcore());
     let origin = rt.state.origin().unwrap();
     let game = request_tick(
         rt.state.chat().conversation().snapshot().unwrap(),
@@ -246,7 +248,7 @@ fn personal_native_toggle_in_hardcore_has_no_game_actions() {
     game.hardcore = false;
     rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(origin, game), tx));
     frame(&mut rt);
-    assert!(!text(&rt, "history-live-mode").unwrap().contains("Hardcore"));
+    assert!(!rt.state.personal.viewing_hardcore());
     let mut game = request_tick(
         rt.state.chat().conversation().snapshot().unwrap(),
         4,
@@ -258,9 +260,10 @@ fn personal_native_toggle_in_hardcore_has_no_game_actions() {
     game.hardcore = true;
     rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(origin, game), tx));
     frame(&mut rt);
-    assert!(text(&rt, "history-live-mode").unwrap().contains("Hardcore"));
+    assert!(rt.state.personal.viewing_hardcore());
     assert!(!rt.state.personal.active);
     assert!(rt.find("personal-composer").is_none());
+    click(&mut rt, "sandbox-inspector-toggle");
     click(&mut rt, "history-sandbox");
     let ticket = read(&mut rx, CharacterId::Crazy);
     rt.update_if(|s, tx| s.apply_rendered(receipt(ticket, false), tx));

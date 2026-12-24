@@ -56,6 +56,7 @@ fn personal_runtime_reply_while_viewing_unity_and_restart() {
     wait_for(&mut rt, &rx, |s| s.personal.viewing_hardcore());
     let game = rt.state.chat.conversation().snapshot().unwrap().at;
     let loaded = |s: &State| s.personal.current().is_some_and(|(_, t)| !t.busy());
+    tap(&mut rt, "sandbox-inspector-toggle");
     tap(&mut rt, "history-sandbox");
     wait_for(&mut rt, &rx, loaded);
     let key = format!("personal-input-{}", who.as_str());
@@ -140,6 +141,7 @@ fn personal_runtime_reply_while_viewing_unity_and_restart() {
     });
     assert!(!rt.state.personal.active);
     if rt.state.personal.viewing_hardcore() {
+        tap(&mut rt, "sandbox-inspector-toggle");
         tap(&mut rt, "history-sandbox");
         wait_for(&mut rt, &rx, loaded);
         verify(&rt.state);

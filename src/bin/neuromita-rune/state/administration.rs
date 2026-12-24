@@ -184,6 +184,9 @@ impl State {
                 self.observe_system_message_visibility(show_system);
             }
             self.settings = Some(next);
+            if let Some(snapshot) = self.chat.conversation().snapshot() {
+                self.restore_history_filter(snapshot.hardcore);
+            }
             self.reconcile_mount(previous_mount);
             if ptt_changed {
                 self.ptt.retire();

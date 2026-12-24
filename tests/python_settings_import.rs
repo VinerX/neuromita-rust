@@ -382,11 +382,7 @@ fn imports_pyqt_chat_presentation_values() {
             max_bubble_width: 0,
             show_timestamps: false,
             show_system_messages: false,
-            structured_expanded_by_default: current
-                .settings
-                .interface
-                .chat_presentation
-                .structured_expanded_by_default
+            ..current.settings.interface.chat_presentation
         }
     );
     for input in [

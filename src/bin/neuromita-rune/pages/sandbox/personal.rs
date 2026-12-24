@@ -20,33 +20,12 @@ pub(super) fn switcher(s: &State) -> El {
         .max_w(CHAT_WIDTH)
         .items_center()
         .gap(6.0)
-        .child(label(
-            s.t(i18n("rune.personal.view", "История")),
-            13.0,
-            600.0,
-            MUTED,
-        ))
         .child(choice("history-hardcore", "Hardcore".to_owned(), true))
         .child(choice(
             "history-sandbox",
             s.t(strings::nav_sandbox()),
             false,
         ))
-        .child(spacer())
-        .child(
-            label(
-                format!(
-                    "{} · {}",
-                    s.t(i18n("rune.personal.game", "Режим игры")),
-                    s.active_chat_mode()
-                ),
-                13.0,
-                650.0,
-                TEXT,
-            )
-            .key("history-live-mode")
-            .truncate(),
-        )
 }
 
 fn picker(s: &State, id: CharacterId, layer: &mut Vec<El>) -> El {

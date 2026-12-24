@@ -67,6 +67,7 @@ struct MediaReadiness {
 
 pub(super) struct SandboxUi {
     inspector: Disclosure<InspectorView>,
+    pub(in crate::desktop) history_filter_mode: Option<bool>,
     all_mitas_history: Disclosure<bool>,
     pub chat_at_bottom: bool,
     pub stream_region: rune::RetainedRegion,
@@ -90,6 +91,7 @@ impl Default for SandboxUi {
     fn default() -> Self {
         Self {
             inspector: Default::default(),
+            history_filter_mode: None,
             all_mitas_history: Default::default(),
             chat_at_bottom: true,
             stream_region: Default::default(),
@@ -163,7 +165,6 @@ impl SandboxUi {
     }
 
     pub fn leave_surface(&mut self) {
-        self.set_all_mitas_history(false);
         self.dismiss_menus();
         self.messages.clear_dialogs();
         self.messages.thumbnails = Default::default();
@@ -231,7 +232,6 @@ impl SandboxUi {
     }
 
     pub fn selection_changed(&mut self) {
-        self.set_all_mitas_history(false);
         self.dismiss_menus();
         self.messages.selection_changed();
         self.thumbnail_retry.reset();

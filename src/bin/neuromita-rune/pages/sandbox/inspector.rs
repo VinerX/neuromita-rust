@@ -951,6 +951,7 @@ fn session(s: &State, _layer: &mut Vec<El>) -> El {
     col()
         .w_full()
         .gap(9.0)
+        .child(super::personal::switcher(s))
         .child(strip(
             local(s, "Сессия", "Session"),
             '',

@@ -49,6 +49,7 @@ fn run(responder: neuromita::character::CharacterId) {
     assert!(!rt.state.personal.active);
     let at = rt.state.chat.conversation().snapshot().unwrap().at;
     let loaded = |s: &State| s.personal.current().is_some_and(|(_, t)| !t.busy());
+    tap(&mut rt, "sandbox-inspector-toggle");
     tap(&mut rt, "history-sandbox");
     wait_for(&mut rt, &rx, loaded);
     let input = format!("personal-input-{}", who.as_str());
@@ -119,6 +120,7 @@ fn run(responder: neuromita::character::CharacterId) {
     }
     let mut screenshots = Screenshots::new();
     screenshots.capture(&mut rt, "hardcore-after-personal");
+    tap(&mut rt, "sandbox-inspector-toggle");
     tap(&mut rt, "history-sandbox");
     wait_for(&mut rt, &rx, loaded);
     let (_, thread) = rt.state.personal.current().unwrap();

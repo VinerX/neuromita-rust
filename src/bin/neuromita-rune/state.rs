@@ -8547,6 +8547,43 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
     }
 
     #[test]
+    fn history_filter_survives_navigation_and_restart() {
+        let _exclusive = crate::CORE_TEST_MUTEX.blocking_lock();
+        let profile =
+            Profile(std::env::temp_dir().join(format!("rune-filter-{}", uuid::Uuid::new_v4())));
+        std::fs::create_dir(&profile.0).unwrap();
+        for restart in [false, true] {
+            let (mut rt, rx) = open(&profile);
+            wait_for(&mut rt, &rx, |s| {
+                s.settings.is_some()
+                    && s.chat.conversation().snapshot().is_some()
+                    && s.standard_editable()
+            });
+            tap(&mut rt, "nav-sandbox");
+            assert_eq!(rt.state.all_mitas_history(), restart);
+            tap(&mut rt, "sandbox-character-trigger");
+            if restart {
+                let who = rt.state.selection.unwrap().character;
+                tap(
+                    &mut rt,
+                    &format!("sandbox-character-choice-item-{}", who.as_str()),
+                );
+            } else {
+                tap(&mut rt, "sandbox-all-mitas");
+            }
+            wait_for(&mut rt, &rx, |s| {
+                s.settings.as_ref().is_some_and(|v| {
+                    let prefs = v.values.interface.chat_presentation;
+                    prefs.hardcore_all_characters && prefs.sandbox_all_characters != restart
+                })
+            });
+            tap(&mut rt, "nav-home");
+            tap(&mut rt, "nav-sandbox");
+            assert_ne!(rt.state.all_mitas_history(), restart);
+        }
+    }
+
+    #[test]
     fn sandbox_workspace_layout_attachment_and_display_clear_use_native_owner() {
         let _exclusive = crate::CORE_TEST_MUTEX.blocking_lock();
         use super::super::sandbox_state::InspectorTab;
@@ -10630,7 +10667,8 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
                 max_bubble_width: 550,
                 show_timestamps: false,
                 show_system_messages: false,
-                structured_expanded_by_default: true
+                structured_expanded_by_default: true,
+                ..Default::default()
             }
         );
         drop(rt);

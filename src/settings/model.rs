@@ -220,6 +220,8 @@ pub enum StructuredDisplayMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ChatPresentationSettings {
+    pub hardcore_all_characters: bool,
+    pub sandbox_all_characters: bool,
     pub max_bubble_width: u16,
     pub show_timestamps: bool,
     pub show_system_messages: bool,
@@ -228,6 +230,8 @@ pub struct ChatPresentationSettings {
 impl Default for ChatPresentationSettings {
     fn default() -> Self {
         Self {
+            hardcore_all_characters: true,
+            sandbox_all_characters: false,
             max_bubble_width: 600,
             show_timestamps: true,
             show_system_messages: true,
@@ -1455,6 +1459,7 @@ mod structured_display_tests {
             show_timestamps: false,
             show_system_messages: false,
             structured_expanded_by_default: true,
+            ..Default::default()
         };
         decoded.validate().unwrap();
         assert_eq!(

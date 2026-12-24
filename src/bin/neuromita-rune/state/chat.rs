@@ -424,6 +424,7 @@ impl State {
                 || old.character != next.character
                 || old.group.as_ref().map(|g| g.roster) != next.group.as_ref().map(|g| g.roster)
         });
+        self.restore_history_filter(next.hardcore);
         let ui = &mut self.sandbox_ui;
         if scope_changed {
             ui.dismiss_menus();
@@ -532,6 +533,43 @@ impl State {
             )
         })
     }
+    pub(super) fn restore_history_filter(&mut self, hardcore: bool) {
+        let ui = &mut self.sandbox_ui;
+        if ui.history_filter_mode != Some(hardcore)
+            && let Some(settings) = &self.settings
+        {
+            let prefs = settings.values.interface.chat_presentation;
+            ui.set_all_mitas_history(if hardcore {
+                prefs.hardcore_all_characters
+            } else {
+                prefs.sandbox_all_characters
+            });
+            ui.history_filter_mode = Some(hardcore);
+        }
+    }
+
+    pub(in crate::desktop) fn choose_history_filter(&mut self, all: bool) {
+        self.sandbox_ui.set_all_mitas_history(all);
+        let Some(settings) = &self.settings else {
+            return;
+        };
+        let Some(snapshot) = self.chat.conversation().snapshot() else {
+            return;
+        };
+        let mut prefs = settings.values.interface.chat_presentation;
+        let flag = if snapshot.hardcore {
+            &mut prefs.hardcore_all_characters
+        } else {
+            &mut prefs.sandbox_all_characters
+        };
+        if *flag != all {
+            *flag = all;
+            self.save_standard(
+                neuromita::presentation::StandardSettingsEdit::ChatPresentation(prefs),
+            );
+        }
+    }
+
     pub fn sandbox_select_roster(&mut self, roster: neuromita::presentation::ChatRoster) {
         if !self.sandbox_connected()
             || !self.media_idle()
@@ -541,14 +579,14 @@ impl State {
             return;
         }
         if self.chat_roster() == Some(roster) {
-            self.sandbox_ui.set_all_mitas_history(false);
+            self.choose_history_filter(false);
             return;
         }
         let ticket = Uuid::new_v4();
         if let Some(origin) = self.origin()
             && self.dispatch(Command::SelectRoster(ticket, origin, roster))
         {
-            self.sandbox_ui.set_all_mitas_history(false);
+            self.choose_history_filter(false);
             self.chat.operations_mut().record_roster(ticket, origin);
         }
     }

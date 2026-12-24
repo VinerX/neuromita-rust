@@ -42,9 +42,12 @@ pub(super) fn status(s: &State) -> Option<El> {
             .key("game-generation-status")
             .w_full()
             .items_center()
-            .gap(12.0)
-            .padding(10.0)
-            .fill(c(CONTROL))
+            .gap(8.0)
+            .px(12.0)
+            .py(6.0)
+            .radius(10.0)
+            .border(1.0, c(DANGER))
+            .fill(c(PANEL))
             .child(label(text, 14.0, 600.0, DANGER).min_w(0.0).grow(1.0).wrap())
             .children(binding.filter(|_| s.engine_live()).map(|binding| {
                 let retry = crate::desktop_common::contracts::GameGeneration {

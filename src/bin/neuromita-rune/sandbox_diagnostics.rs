@@ -350,6 +350,48 @@ fn section_style(name: &str, role: &str) -> Option<(Group, &'static str, char, &
     Some(style)
 }
 
+fn prompt_style(text: &str, head: Option<&str>) -> (char, &'static str) {
+    let line = text.trim_start().lines().next().unwrap_or_default().trim();
+    if line.starts_with("[Runtime Core Directive:") {
+        return ('\u{f518}', BLUE);
+    }
+    let tag = line
+        .strip_prefix('<')
+        .and_then(|line| line.strip_suffix('>'))
+        .map(|s| s.strip_prefix('/').unwrap_or(s))
+        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+    let Some(name) = head.or(tag) else {
+        return (
+            if text.chars().nth(400).is_some() {
+                '\u{f518}'
+            } else {
+                '\u{f013}'
+            },
+            BLUE,
+        );
+    };
+    let key = name.to_ascii_lowercase().replace('_', " ");
+    let has = |parts: &[&str]| parts.iter().any(|part| key.contains(part));
+    match () {
+        _ if has(&["memor"]) => ('\u{f5dc}', GREEN),
+        _ if has(&["summary"]) => ('\u{f70e}', YELLOW),
+        _ if has(&["entity", "graph", "knowledge"]) => ('\u{f542}', PURPLE),
+        _ if has(&["active cognitive", "cognitive effect"]) => ('\u{f06e}', "#F472B6"),
+        _ if has(&["behavior", "behaviour"]) => ('\u{f080}', "#F472B6"),
+        _ if has(&["action"]) => ('\u{f0e7}', AMBER),
+        _ if has(&["participant"]) => ('\u{f500}', YELLOW),
+        _ if has(&["game master directive"]) => ('\u{f11b}', GREEN),
+        _ if has(&["world", "miside"]) => ('\u{f015}', "#4ADE80"),
+        _ if has(&["character environment"]) => ('\u{f06c}', "#2DD4BF"),
+        _ if has(&["unity", "runtime", "intent", "capabilit"]) => ('\u{f11b}', "#8B5CF6"),
+        _ if has(&["system state"]) => ('\u{f1e6}', "#38BDF8"),
+        _ if has(&["game"]) => ('\u{f11b}', GREEN),
+        _ if has(&["state"]) => ('\u{f017}', "#22D3EE"),
+        _ if has(&["past", "context", "history"]) => ('\u{f1da}', BLUE),
+        _ => ('\u{f02b}', MUTED),
+    }
+}
+
 fn classify(
     role: &str,
     text: &str,
@@ -360,11 +402,12 @@ fn classify(
         return (group, head.map(str::to_owned), color, icon, section);
     }
     if role == "system" {
+        let (icon, color) = prompt_style(text, head);
         return (
             Group::Prompt,
             head.map(str::to_owned),
-            BLUE,
-            '\u{f013}',
+            color,
+            icon,
             "character prompts",
         );
     }
@@ -1604,6 +1647,20 @@ mod tests {
 
     #[test]
     fn diagnostic_groups_follow_prompt_semantics() {
+        assert_eq!(
+            classify("system", "[Project Info]\nInfo", false).3,
+            '\u{f02b}'
+        );
+        assert_eq!(
+            classify("system", "<entity_graph>\nInfo", false).3,
+            '\u{f542}'
+        );
+        assert_eq!(classify("system", &"я".repeat(401), false).3, '\u{f518}');
+        assert_eq!(classify("system", &"я".repeat(400), false).3, '\u{f013}');
+        assert_eq!(
+            classify("user", "[Project Info]\nInfo", true).0,
+            Group::Input
+        );
         assert_eq!(
             classify(
                 "user",
