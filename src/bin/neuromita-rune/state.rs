@@ -7601,6 +7601,17 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
                 }) && !s.settings_locked()
             });
         }
+        for control in ["rag-relations", "rag-reranker"] {
+            tap_select_option(&mut rt, control);
+            wait_for(&mut rt, &rx, |s| {
+                s.settings.as_ref().is_some_and(|v| {
+                    let h = v.values.history_generation;
+                    !h.use_relations
+                        && (control == "rag-relations" || !h.use_reranker)
+                        && v.persisted_revision == Some(v.revision)
+                }) && !s.settings_locked()
+            });
+        }
         rt.update_if(|s, _| {
             s.knowledge_ui.profile_name = rune::TextEdit::new("My lexical".to_string());
             true
@@ -7619,10 +7630,19 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
                 .is_some_and(|v| v.values.history_generation.mode == HistoryGenerationMode::Keyword)
                 && !s.settings_locked()
         });
+        tap_select_option(&mut rt, "rag-relations");
+        wait_for(&mut rt, &rx, |s| {
+            s.settings
+                .as_ref()
+                .is_some_and(|v| v.values.history_generation.use_relations)
+                && !s.settings_locked()
+        });
         tap_select_option(&mut rt, "rag-profile-load-0");
         wait_for(&mut rt, &rx, |s| {
             s.settings.as_ref().is_some_and(|v| {
                 v.values.history_generation.mode == HistoryGenerationMode::KeywordFts
+                    && !v.values.history_generation.use_relations
+                    && !v.values.history_generation.use_reranker
                     && v.persisted_revision == Some(v.revision)
             }) && !s.settings_locked()
         });

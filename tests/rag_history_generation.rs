@@ -1374,6 +1374,15 @@ async fn separate_vector_memory_and_keyword_history_do_not_claim_a_joint_ranking
 
 #[tokio::test]
 async fn joint_vector_generation_uses_one_embedding_query_and_one_cross_source_rerank() {
+    check_vector_reranking(true).await;
+}
+
+#[tokio::test]
+async fn joint_vector_generation_can_skip_the_configured_reranker() {
+    check_vector_reranking(false).await;
+}
+
+async fn check_vector_reranking(use_reranker: bool) {
     use neuromita::{
         api::CharacterApi,
         knowledge::{reranking::RerankPolicy, semantic_memory::SemanticMemoryRetriever},
@@ -1431,6 +1440,7 @@ async fn joint_vector_generation_uses_one_embedding_query_and_one_cross_source_r
         settings.revision,
         HistoryGenerationSettings {
             mode: HistoryGenerationMode::Vector,
+            use_reranker,
             max_results: 2,
             active_messages: 1,
             ..settings.value
@@ -1453,8 +1463,14 @@ async fn joint_vector_generation_uses_one_embedding_query_and_one_cross_source_r
     assert!(!evidence.contains(&active.0.to_string()), "{evidence}");
     assert_eq!(embedding.queries.load(Ordering::SeqCst), 1);
     assert_eq!(embedding.documents.load(Ordering::SeqCst), 1);
-    assert_eq!(rerank.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(rerank.candidate_count.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        rerank.calls.load(Ordering::SeqCst),
+        usize::from(use_reranker)
+    );
+    assert_eq!(
+        rerank.candidate_count.load(Ordering::SeqCst),
+        if use_reranker { 2 } else { 0 }
+    );
     call.reply.send("Both".into()).unwrap();
     assert!(matches!(
         timeout(Duration::from_secs(5), request.wait())
@@ -1480,9 +1496,9 @@ async fn joint_vector_generation_uses_one_embedding_query_and_one_cross_source_r
         assert_eq!(row.history, history);
         assert_eq!(row.decision, Decision::Included);
     }
-    assert_eq!(trace.reranked, 2);
+    assert_eq!(trace.reranked, if use_reranker { 2 } else { 0 });
     assert!(trace.native_vectors);
-    assert!(trace.timing.rerank_us.is_some());
+    assert_eq!(trace.timing.rerank_us.is_some(), use_reranker);
     assert!(trace.timing.query_us.is_some());
     assert!(trace.timing.documents_us.is_some());
     assert!(trace.timing.model_wait_us.is_none());
@@ -3728,9 +3744,14 @@ async fn bilingual_names_reach_memory_entities_and_relations_without_exposing_ot
         )
         .await
         .unwrap();
-    for mode in [HistoryGenerationMode::Keyword, HistoryGenerationMode::Fts] {
+    for (mode, use_relations) in [
+        (HistoryGenerationMode::Keyword, true),
+        (HistoryGenerationMode::Fts, true),
+        (HistoryGenerationMode::KeywordFts, false),
+    ] {
         SettingsApi::edit::<HistoryGenerationSettings>(|settings| {
             settings.mode = mode;
+            settings.use_relations = use_relations;
             settings.active_messages = 16;
             settings.query_tail = Some(HistoryQueryTail {
                 messages: 0,
@@ -3757,7 +3778,7 @@ async fn bilingual_names_reach_memory_entities_and_relations_without_exposing_ot
             );
             assert_eq!(
                 evidence.contains("Cappie -> owns -> Compass"),
-                notebook,
+                notebook && use_relations,
                 "{query}: {evidence}"
             );
             assert_eq!(

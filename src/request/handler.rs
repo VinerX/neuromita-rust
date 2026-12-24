@@ -318,6 +318,7 @@ impl MessageHandler {
                 };
                 use crate::knowledge::history_selection::{HistoryRoute, HistorySelection, RetrievalMonitor, RetrievalStage, Selection};
                 let history_policy = settings.values.history_generation;
+                let relations = if history_policy.use_relations { context.memory_relations.as_slice() } else { &[] };
                 let mut game_selection = None;
                 if !profile.knowledge_enabled {
                     record.history_route(HistoryRoute::KnowledgeDisabled);
@@ -387,7 +388,7 @@ impl MessageHandler {
                         let query = LlmConversation::memory_query(&context);
                         let facts = crate::knowledge::KnowledgeRetrieval::lexical()
                             .select_with_relations_at(context.character_id, &context.memories,
-                                &context.memory_islands, &context.memory_relations, &query, context.turn)
+                                &context.memory_islands, relations, &query, context.turn)
                             .await.map_err(|_| GenerationError::Retrieval("private memory retrieval failed".into()))?;
                         reservation = facts.reservation;
                         (None, facts.text)
@@ -441,7 +442,7 @@ impl MessageHandler {
                         None
                     } else {
                         let facts = knowledge
-                            .select_with_relations_at(context.character_id, &context.memories, &context.memory_islands, &context.memory_relations, &query, context.turn)
+                            .select_with_relations_at(context.character_id, &context.memories, &context.memory_islands, relations, &query, context.turn)
                             .await
                             .map_err(|error| GenerationError::Retrieval(
                                 format!("knowledge retrieval failed: {error}")
@@ -463,7 +464,8 @@ impl MessageHandler {
                             character: context.character_id,
                             memories: &context.memories,
                             islands: &context.memory_islands,
-                            relations: &context.memory_relations,
+                            relations,
+                            use_reranker: history_policy.use_reranker,
                             view: &context.view,
                             window,
                             query: &history_query,

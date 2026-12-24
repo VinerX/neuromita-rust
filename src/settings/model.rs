@@ -565,6 +565,8 @@ impl HistoryContinuity {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HistoryGenerationSettings {
+    pub use_relations: bool,
+    pub use_reranker: bool,
     pub mode: HistoryGenerationMode,
     pub max_results: u8,
     pub max_content_chars: u16,
@@ -641,6 +643,8 @@ impl Default for HistoryGenerationSettings {
     fn default() -> Self {
         Self {
             mode: HistoryGenerationMode::Off,
+            use_relations: true,
+            use_reranker: true,
             max_results: 4,
             max_content_chars: 600,
             active_messages: 8,

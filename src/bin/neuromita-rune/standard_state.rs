@@ -1398,6 +1398,22 @@ impl State {
         };
         self.save_standard(change);
     }
+    pub(super) fn knowledge_policy_at(
+        &mut self,
+        stamp: StandardStamp,
+        expected: neuromita::settings::HistoryGenerationSettings,
+        next: neuromita::settings::HistoryGenerationSettings,
+    ) {
+        if self.standard_surface(stamp, StandardSurface::Rag)
+            && self
+                .settings
+                .as_ref()
+                .is_some_and(|s| s.values.history_generation == expected)
+        {
+            self.save_standard(Section::History(next));
+        }
+    }
+
     pub(super) fn knowledge_mode_at(
         &mut self,
         stamp: StandardStamp,

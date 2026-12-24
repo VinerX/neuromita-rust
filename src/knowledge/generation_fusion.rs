@@ -92,6 +92,7 @@ pub(crate) struct GenerationRetrieval<'a> {
     pub window: &'a HistoryWindow,
     pub query: &'a str,
     pub bounds: HistorySearchConfig,
+    pub use_reranker: bool,
 }
 
 /// Choose one bounded set of source-qualified candidates *before* rendering
@@ -165,7 +166,12 @@ pub(crate) async fn select_private_generation(
         character,
         memories: &context.memories,
         islands: &context.memory_islands,
-        relations: &context.memory_relations,
+        relations: if policy.use_relations {
+            &context.memory_relations
+        } else {
+            &[]
+        },
+        use_reranker: policy.use_reranker,
         view,
         window,
         query,
@@ -469,6 +475,11 @@ pub(crate) async fn select_semantic_generation(
             },
         )
         .await?;
+    let rerank_limit = if retrieval.use_reranker {
+        retriever.rerank_candidate_limit()
+    } else {
+        0
+    };
     let mut combined = vector_candidates(
         retrieval,
         VectorCandidates {
@@ -480,20 +491,18 @@ pub(crate) async fn select_semantic_generation(
             history_fusion,
             include_fts: trace.mode.fts(),
             minimum_cosine: None,
-            limit: config.limit.max(retriever.rerank_candidate_limit()),
+            limit: config.limit.max(rerank_limit),
         },
     )?;
     trace.native_vectors = true;
     trace.capture(&combined);
-    let count = combined.len().min(retriever.rerank_candidate_limit());
-    let rerank = retriever.rerank_fused(query, &mut combined, Some(turn));
+    let count = combined.len().min(rerank_limit);
     if count > 0 {
+        let rerank = retriever.rerank_fused(query, &mut combined, Some(turn));
         progress(super::history_selection::RetrievalStage::Reranking);
         super::history_selection::timed(&mut trace.timing.rerank_us, rerank).await?;
         trace.reranked = count;
         trace.reordered(&combined);
-    } else {
-        rerank.await?;
     }
     combined.truncate(config.limit);
     render_generation_selection(retrieval, combined, topic, Some((space, cost)), Some(trace))
@@ -673,6 +682,7 @@ fn render_generation_selection(
         window,
         query,
         bounds: config,
+        ..
     } = retrieval;
     if view.character() != character || !window.matches(view) {
         return Err(GenerationFusionError::StaleSelection);

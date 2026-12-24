@@ -1050,6 +1050,38 @@ pub fn models(s: &State, v: &AppSettings, layer: &mut Vec<El>) -> El {
                     },
                 ));
             }
+            let mut relations = history;
+            relations.use_relations = !history.use_relations;
+            let mut rerank = history;
+            rerank.use_reranker = !history.use_reranker;
+            for (id, label, on, next) in [
+                (
+                    "rag-relations",
+                    s.t(i18n(
+                        "rune.rag.relations",
+                        "Искать по связям между сущностями",
+                    )),
+                    history.use_relations,
+                    relations,
+                ),
+                (
+                    "rag-reranker",
+                    s.t(i18n(
+                        "rune.rag.reranker",
+                        "Применять реранкер AI Hub при векторном поиске",
+                    )),
+                    history.use_reranker,
+                    rerank,
+                ),
+            ] {
+                list = list.child(sk::labeled_checkbox_for(
+                    id,
+                    label,
+                    on,
+                    s.standard_editable(),
+                    move |s: &mut State| s.knowledge_policy_at(stamp, history, next),
+                ));
+            }
             list
         })
         .child(number(
