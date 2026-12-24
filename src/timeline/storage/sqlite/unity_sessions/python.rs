@@ -33,8 +33,45 @@ struct Selection {
     head: u64,
     mode: String,
     ended_event_id: Value,
-    actors: Vec<Value>,
+    actors: Vec<Actor>,
 }
+#[derive(Deserialize)]
+struct Actor {
+    actor_id: String,
+    template_id: String,
+    epoch: u64,
+}
+
+fn validated_actors(
+    selection: &Selection,
+    bindings: &BTreeMap<String, CharacterId>,
+) -> Result<BTreeMap<String, CharacterId>> {
+    let mut actors = BTreeMap::new();
+    let mut owners = BTreeMap::new();
+    for actor in &selection.actors {
+        let template = CharacterId::parse(&actor.template_id).ok_or("Unknown actor template")?;
+        if actor.epoch != 0
+            || !super::memory::valid_actor(&actor.actor_id)
+            || actors.values().any(|id| *id == template)
+            || actors.insert(actor.actor_id.clone(), template).is_some()
+        {
+            return Err("Unsupported actor epoch or ambiguous owner".into());
+        }
+        let scope = serde_json::to_vec(
+            &json!({"instance_id":actor.actor_id,"session_id":selection.session_id}),
+        )?;
+        owners.insert(format!("hc_actor_{}_0", sha256_hex(&scope)), template);
+    }
+    for (owner, template) in bindings {
+        if owner.starts_with("hc_actor_") && owners.get(owner) != Some(template)
+            || !owner.starts_with("hc_actor_") && actors.values().any(|id| id == template)
+        {
+            return Err("Actor history does not match the selected instance".into());
+        }
+    }
+    Ok(actors)
+}
+
 #[derive(Deserialize)]
 struct World {
     checkpoint_id: String,
@@ -148,7 +185,10 @@ fn install(package: &Path, output: &Path) -> Result<()> {
         "sandbox" => false,
         _ => return Err("Unknown mode".into()),
     };
-    if meta.version != 1 || !selection.ended_event_id.is_null() || !selection.actors.is_empty() {
+    if meta.version != 1
+        || !selection.ended_event_id.is_null()
+        || (!hardcore && !selection.actors.is_empty())
+    {
         return Err("Unsupported session lifecycle".into());
     }
     let bytes = read(&package.join("archive.json"))?;
@@ -177,6 +217,7 @@ fn install(package: &Path, output: &Path) -> Result<()> {
             return Err("Repeated binding".into());
         }
     }
+    let actors = validated_actors(&selection, &bindings)?;
     let branch = BranchId(
         source
             .identities
@@ -189,6 +230,14 @@ fn install(package: &Path, output: &Path) -> Result<()> {
     let path = output.join("timeline.sqlite3");
     let assets = TimelineAssetStore::new(output.join("TimelineAssets"), DESKTOP_ASSET_LIMIT)?;
     let mut repo = SqliteTimelineRepository::open(&path)?;
+    // A standalone Hardcore export has no transition from a previous Sandbox.
+    // Create its independent writable history before selecting the protected run.
+    let previous = if hardcore {
+        let (_, sandbox) = repo.open_or_create_session()?;
+        Some(repo.select_branch(sandbox, None)?)
+    } else {
+        None
+    };
     let session = source
         .bind_sqlite(&repo, &bindings)?
         .import_sqlite(&mut repo, &assets)?;
@@ -202,13 +251,26 @@ fn install(package: &Path, output: &Path) -> Result<()> {
                 "INSERT INTO timeline_unity_hardcore_runs(session_id,branch_id) VALUES(?,?)",
                 &[&session.0.to_string(), &branch.0.to_string()],
             )?;
+            for (actor, template) in &actors {
+                super::instances::bind(db, session, actor, *template)?;
+            }
+            super::memory::validate(db, session, branch)?;
         }
-        select_branch_in_transaction(db, branch, None)
+        select_branch_in_transaction(db, branch, previous)
     })?;
     drop(repo);
     let reopened = SqliteTimelineRepository::open(&path)?;
     if reopened.selection()? != Some(chosen) || reopened.hardcore_selected(chosen)? != hardcore {
         return Err("Selection did not survive reopen".into());
+    }
+    let sandbox = reopened
+        .sandbox_repository()?
+        .selection()?
+        .ok_or("Missing Sandbox selection")?;
+    if sandbox.branch_id != previous.unwrap_or(chosen).branch_id
+        || sandbox.generation != chosen.generation
+    {
+        return Err("Incorrect Sandbox selection".into());
     }
     let db = reopened.connection()?;
     let mut found = 0;
