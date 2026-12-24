@@ -896,6 +896,19 @@ async fn keyword_fts_fuses_both_methods_for_memory_and_archived_history_without_
 
 #[cfg(feature = "sqlite-system")]
 async fn verify_lexical_pair(mode: HistoryGenerationMode) {
+    verify_sources(mode, true, true).await;
+}
+
+#[cfg(feature = "sqlite-system")]
+#[tokio::test]
+async fn rag_sources_filter_candidates_before_scoring() {
+    for (memory, history) in [(true, false), (false, true), (false, false)] {
+        verify_sources(HistoryGenerationMode::KeywordFts, memory, history).await;
+    }
+}
+
+#[cfg(feature = "sqlite-system")]
+async fn verify_sources(mode: HistoryGenerationMode, search_memory: bool, search_history: bool) {
     use neuromita::{
         api::CharacterApi,
         memory::{MemoryCommand, MemoryId, MemoryPriority, MemoryRecord},
@@ -932,6 +945,8 @@ async fn verify_lexical_pair(mode: HistoryGenerationMode) {
         settings.revision,
         HistoryGenerationSettings {
             mode,
+            search_memory,
+            search_history,
             use_rrf: !mode.keyword(),
             method_weights: neuromita::retrieval_contract::RankWeights {
                 keyword: 50,
@@ -952,8 +967,16 @@ async fn verify_lexical_pair(mode: HistoryGenerationMode) {
     .unwrap();
     let call = next_call(&mut calls).await;
     let evidence = call.input.prepared_knowledge.as_deref().unwrap_or("");
-    assert!(evidence.contains(&id.0.to_string()), "{evidence}");
-    assert!(evidence.contains(&archived.0.to_string()), "{evidence}");
+    assert_eq!(
+        evidence.contains(&id.0.to_string()),
+        search_memory,
+        "{evidence}"
+    );
+    assert_eq!(
+        evidence.contains(&archived.0.to_string()),
+        search_history,
+        "{evidence}"
+    );
     call.reply.send("Found both".into()).unwrap();
     let done = timeout(Duration::from_secs(5), request.wait())
         .await
@@ -971,10 +994,22 @@ async fn verify_lexical_pair(mode: HistoryGenerationMode) {
     let context = record.trace.view().context.unwrap();
     assert_eq!(context.history_route, Some(HistoryRoute::Joint));
     let trace = context.history_selection.unwrap();
-    assert_eq!(trace.outcome, Selection::Selected);
+    if search_history {
+        assert_eq!(trace.outcome, Selection::Selected);
+    }
     assert!(trace.timing.total_us.is_some());
-    assert_eq!(trace.candidates.len(), 2);
+    assert_eq!(
+        trace.candidates.len(),
+        usize::from(search_memory) + usize::from(search_history)
+    );
     for (id, history) in [(archived.0, true), (id.0, false)] {
+        if !(if history {
+            search_history
+        } else {
+            search_memory
+        }) {
+            continue;
+        }
         let row = trace.candidates.iter().find(|row| row.id == id).unwrap();
         assert_eq!(row.history, history);
         assert!(row.fts.is_some());

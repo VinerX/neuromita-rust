@@ -7608,6 +7608,13 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
                 .is_some_and(|v| !v.values.history_generation.use_rrf)
                 && !s.settings_locked()
         });
+        tap_select_option(&mut rt, "rag-search-memory");
+        wait_for(&mut rt, &rx, |s| {
+            s.settings
+                .as_ref()
+                .is_some_and(|v| !v.values.history_generation.search_memory)
+                && !s.settings_locked()
+        });
         tap_select_option(&mut rt, "rag-weight-fts-up");
         wait_for(&mut rt, &rx, |s| {
             s.settings
@@ -7664,6 +7671,8 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
                 v.values.history_generation.mode == HistoryGenerationMode::KeywordFts
                     && !v.values.history_generation.use_relations
                     && !v.values.history_generation.use_reranker
+                    && !v.values.history_generation.search_memory
+                    && v.values.history_generation.search_history
                     && !v.values.history_generation.use_rrf
                     && v.values.history_generation.method_weights.fts == 105
                     && v.persisted_revision == Some(v.revision)

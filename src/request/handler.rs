@@ -24,8 +24,7 @@ use crate::{
         },
         history_generation::render_archived_history_evidence,
         history_retrieval::{
-            HistorySearchConfig, SemanticHistorySearchConfig, search_archived_history,
-            search_archived_history_fts,
+            SemanticHistorySearchConfig, search_archived_history, search_archived_history_fts,
         },
         history_window::HistoryWindow,
         retrieval_fusion::{FusionMode, RetrievalMethod},
@@ -354,7 +353,7 @@ impl MessageHandler {
                             Ok(())
                         };
                         validate().await?;
-                        let window = HistoryWindow::capture(&context.view, focus, usize::from(history_policy.active_messages));
+                        let window = HistoryWindow::for_retrieval(&context.view, focus, history_policy);
                         if history_policy.continuity.enabled
                             && let TurnIntent::Reply(target) = context.focus.intent
                         {
@@ -383,7 +382,7 @@ impl MessageHandler {
                         record.history_selection(trace);
                         let selected = result.map_err(|_| GenerationError::Retrieval("private history retrieval failed".into()))?;
                         reservation = selected.reservation;
-                        (selected.uses_archive.then_some(window), selected.text)
+                        ((selected.uses_archive || !history_policy.search_history).then_some(window), selected.text)
                     } else {
                         let query = LlmConversation::memory_query(&context);
                         let facts = crate::knowledge::KnowledgeRetrieval::lexical()
@@ -397,7 +396,8 @@ impl MessageHandler {
                     let started = std::time::Instant::now();
                     let progress = |stage| record.retrieval_stage(Some(stage));
                     let mut timing = Default::default();
-                    let lexical_only = history_policy.mode == HistoryGenerationMode::KeywordFts;
+                    let lexical_only = history_policy.mode == HistoryGenerationMode::KeywordFts
+                        || (!history_policy.search_memory && matches!(history_policy.mode, HistoryGenerationMode::Keyword | HistoryGenerationMode::Fts));
                     let lease = if lexical_only {None} else {Some(match self.knowledge.try_read() {
                         Some(ready) => ready,
                         None => {
@@ -410,7 +410,7 @@ impl MessageHandler {
                     let lexical = crate::knowledge::KnowledgeRetrieval::lexical();
                     let knowledge = lease.as_deref().unwrap_or(&lexical);
                     let history_window = (history_policy.mode != HistoryGenerationMode::Off).then(|| {
-                        HistoryWindow::capture(&context.view, focus, usize::from(history_policy.active_messages))
+                        HistoryWindow::for_retrieval(&context.view, focus, history_policy)
                     });
                     let checks_knowledge = !knowledge.is_lexical() || history_policy.mode != HistoryGenerationMode::Off;
                     let latest = matches!(message.at(), crate::timeline::ContextPosition::Latest);
@@ -438,11 +438,14 @@ impl MessageHandler {
                         ),
                         None => LlmConversation::memory_query(&context),
                     };
+                    let searchable = if history_policy.mode == HistoryGenerationMode::Off || history_policy.search_memory {
+                        context.memories.as_slice()
+                    } else { &[] };
                     let mut selected = if joint_lexical || joint_semantic {
                         None
                     } else {
                         let facts = knowledge
-                            .select_with_relations_at(context.character_id, &context.memories, &context.memory_islands, relations, &query, context.turn)
+                            .select_with_relations_at(context.character_id, searchable, &context.memory_islands, relations, &query, context.turn)
                             .await
                             .map_err(|error| GenerationError::Retrieval(
                                 format!("knowledge retrieval failed: {error}")
@@ -456,21 +459,8 @@ impl MessageHandler {
                         } else {
                             query.chars().take(512).collect()
                         };
-                        let bounds = HistorySearchConfig {
-                            limit: usize::from(history_policy.max_results),
-                            max_content_chars: usize::from(history_policy.max_content_chars),
-                        };
-                        let retrieval = GenerationRetrieval {
-                            character: context.character_id,
-                            memories: &context.memories,
-                            islands: &context.memory_islands,
-                            relations,
-                            policy: history_policy,
-                            view: &context.view,
-                            window,
-                            query: &history_query,
-                            bounds,
-                        };
+                        let retrieval = GenerationRetrieval::new(&context, window, &history_query, history_policy);
+                        let bounds = retrieval.bounds;
                         let joint_search = joint_semantic || joint_lexical;
                         record.history_route(if joint_search { HistoryRoute::Joint } else { HistoryRoute::Separate });
                         let mut trace = HistorySelection::new(history_policy, window.archived_count());

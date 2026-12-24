@@ -328,6 +328,47 @@ async fn private_fact_is_available_without_an_archive_hit_and_never_crosses_owne
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_disabled_archive_does_not_restore_the_full_conversation() {
+    let _lock = TEST_LOCK.lock().await;
+    let db = Database::new();
+    let mut game = db.start().await;
+    let (a, b) = game.pair().await;
+    game.accepted(&player(&a, 0, "OtherPrivateNeedle")).await;
+    game.accepted(&player(&b, 0, "PrivateNeedle hidden text"))
+        .await;
+    for mode in [
+        HistoryGenerationMode::KeywordFts,
+        HistoryGenerationMode::Vector,
+    ] {
+        SettingsApi::edit::<HistoryGenerationSettings>(|s| {
+            s.mode = mode;
+            s.active_messages = 1;
+            s.search_history = false;
+        })
+        .unwrap();
+        let request = player(&b, 0, "PrivateNeedle");
+        let (task, call) = game.begin(&request).await;
+        let window = call
+            .context
+            .history_window
+            .as_ref()
+            .expect("retain active window");
+        assert_eq!(window.archived_count(), 0);
+        assert!(call.context.prepared_knowledge.is_none());
+        let messages = call.context.view.messages();
+        assert!(messages.iter().any(|m| m.content.contains("hidden text")));
+        assert!(window.is_active(messages.last().unwrap().event_id));
+        let payload = crate::local_gemini_payload(call.context.clone())
+            .await
+            .to_string();
+        assert!(payload.contains("PrivateNeedle"));
+        assert!(!payload.contains("hidden text") && !payload.contains("OtherPrivateNeedle"));
+        game.finish_turn(&request, &task, call, "confirmed").await;
+    }
+    game.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_private_history_hit_keeps_the_complete_dialogue() {
     let _lock = TEST_LOCK.lock().await;
     let db = Database::new();

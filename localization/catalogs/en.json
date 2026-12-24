@@ -1,4 +1,7 @@
 {
+  "rune.rag.archive": {"source":"Искать по архиву диалогов","translation":"Search archived conversations"},
+  "rune.rag.facts": {"source":"Искать по воспоминаниям","translation":"Search memories"},
+  "rune.rag.sources-help": {"source":"Поиск дополняет активный диалог и память. Отключение источника не удаляет записи.","translation":"Search supplements the active dialogue and memory. Disabling a source preserves its records."},
   "rune.rag.rrf": {"source":"Сглаживать различия между позициями в списках (RRF)","translation":"Smooth differences between list positions (RRF)"},
   "rune.rag.weights": {"source":"Вес метода в общем списке, %. При равных весах все методы влияют одинаково.","translation":"Method weight in the combined list, %. Equal weights give each method equal influence."},
   "rune.rag.relations": {"source":"Искать по связям между сущностями","translation":"Search existing entity relationships"},

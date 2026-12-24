@@ -68,6 +68,19 @@ impl HistoryWindow {
         }
     }
 
+    /// Disabling archive search must not promote old messages to the active dialogue.
+    pub(crate) fn for_retrieval(
+        view: &MitaView,
+        focus: Option<EventId>,
+        policy: crate::settings::HistoryGenerationSettings,
+    ) -> Self {
+        let mut window = Self::capture(view, focus, policy.active_messages.into());
+        if !policy.search_history {
+            window.archived.clear();
+        }
+        window
+    }
+
     pub fn matches(&self, view: &MitaView) -> bool {
         self.character == view.character()
             && self.branch == view.branch

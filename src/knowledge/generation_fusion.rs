@@ -95,6 +95,38 @@ pub(crate) struct GenerationRetrieval<'a> {
     pub policy: crate::settings::HistoryGenerationSettings,
 }
 
+impl<'a> GenerationRetrieval<'a> {
+    pub(crate) fn new(
+        context: &'a crate::character::CharacterContext,
+        window: &'a HistoryWindow,
+        query: &'a str,
+        policy: crate::settings::HistoryGenerationSettings,
+    ) -> Self {
+        Self {
+            character: context.character_id,
+            memories: if policy.search_memory {
+                &context.memories
+            } else {
+                &[]
+            },
+            islands: &context.memory_islands,
+            relations: if policy.use_relations {
+                &context.memory_relations
+            } else {
+                &[]
+            },
+            policy,
+            view: &context.view,
+            window,
+            query,
+            bounds: HistorySearchConfig {
+                limit: usize::from(policy.max_results),
+                max_content_chars: usize::from(policy.max_content_chars),
+            },
+        }
+    }
+}
+
 /// Choose one bounded set of source-qualified candidates *before* rendering
 /// Memory and archived History. This operation is used only for lexical
 /// Keyword/FTS generation; semantic modes have a separate candidate pipeline.
@@ -138,14 +170,15 @@ pub(crate) async fn select_private_generation(
 ) -> Result<RenderedSelection, GenerationFusionError> {
     use crate::settings::HistoryGenerationMode;
 
+    let retrieval = GenerationRetrieval::new(context, window, query, policy);
     let empty_archive = window.archived_count() == 0;
     if empty_archive {
         trace.outcome = Selection::EmptyArchive;
     }
     if tokens(query).is_empty()
         || (empty_archive
-            && context.memory_relations.is_empty()
-            && active_retrieval_facts(&context.memories).next().is_none())
+            && retrieval.relations.is_empty()
+            && active_retrieval_facts(retrieval.memories).next().is_none())
     {
         if !empty_archive {
             trace.outcome = Selection::EmptyQuery;
@@ -156,27 +189,6 @@ pub(crate) async fn select_private_generation(
             uses_archive: false,
         });
     }
-    let character = context.character_id;
-    let view = &context.view;
-    let bounds = HistorySearchConfig {
-        limit: usize::from(policy.max_results),
-        max_content_chars: usize::from(policy.max_content_chars),
-    };
-    let retrieval = GenerationRetrieval {
-        character,
-        memories: &context.memories,
-        islands: &context.memory_islands,
-        relations: if policy.use_relations {
-            &context.memory_relations
-        } else {
-            &[]
-        },
-        policy,
-        view,
-        window,
-        query,
-        bounds,
-    };
     let combined = match policy.mode {
         HistoryGenerationMode::Vector
         | HistoryGenerationMode::Fusion

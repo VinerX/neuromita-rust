@@ -566,6 +566,10 @@ impl HistoryContinuity {
 #[serde(default, deny_unknown_fields)]
 pub struct HistoryGenerationSettings {
     #[serde(skip_serializing_if = "Self::default_enabled")]
+    pub search_history: bool,
+    #[serde(skip_serializing_if = "Self::default_enabled")]
+    pub search_memory: bool,
+    #[serde(skip_serializing_if = "Self::default_enabled")]
     pub use_relations: bool,
     #[serde(skip_serializing_if = "Self::default_enabled")]
     pub use_rrf: bool,
@@ -649,6 +653,8 @@ impl Default for HistoryGenerationSettings {
     fn default() -> Self {
         Self {
             mode: HistoryGenerationMode::Off,
+            search_memory: true,
+            search_history: true,
             use_relations: true,
             use_rrf: true,
             method_weights: Default::default(),
