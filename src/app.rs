@@ -1046,12 +1046,14 @@ impl ApplicationLifecycle {
             crate::game_link::recover_committed_deliveries(&owner)?;
         }
         timing.finished("timeline");
-        let native_knowledge = settings_owner
-            .snapshot_all()?
-            .values
-            .native_knowledge
-            .0
-            .clone();
+        let (native_knowledge, defer_knowledge) = {
+            let settings = settings_owner.snapshot_all()?;
+            (
+                settings.values.native_knowledge.0.clone(),
+                settings.values.history_generation.mode
+                    == crate::settings::HistoryGenerationMode::KeywordFts,
+            )
+        };
         let authority: Arc<crate::knowledge::semantic_memory::DispatchAuthority> = {
             let timeline = Arc::clone(&timeline);
             #[cfg(feature = "sqlite-system")]
@@ -1178,18 +1180,19 @@ impl ApplicationLifecycle {
         let knowledge = Arc::new(knowledge);
         if let Some(selection) = native_knowledge {
             let native = ai_hub_native.clone();
-            owners.push(
-                knowledge
-                    .start_loading(async move {
-                        match native {
-                            Some(native) => native.knowledge_retrieval(selection).await,
-                            None => Err(EmbeddingError::Configuration(
-                                "Native AI Hub unavailable".into(),
-                            )),
-                        }
-                    })
-                    .await,
-            );
+            let load = async move {
+                match native {
+                    Some(native) => native.knowledge_retrieval(selection).await,
+                    None => Err(EmbeddingError::Configuration(
+                        "Native AI Hub unavailable".into(),
+                    )),
+                }
+            };
+            if defer_knowledge {
+                knowledge.defer_loading(load).await;
+            } else {
+                owners.push(knowledge.start_loading(load).await);
+            }
         }
         timing.finished("retrieval_dispatch");
         for id in CharacterId::ALL {

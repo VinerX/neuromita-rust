@@ -33,7 +33,11 @@ impl PrivateModels<'_> {
     }
 }
 
+type DeferredLoad =
+    std::pin::Pin<Box<dyn Future<Output = Result<KnowledgeRetrieval, EmbeddingError>> + Send>>;
+
 pub(crate) struct KnowledgeRuntimeState {
+    deferred: Option<tokio::sync::Mutex<DeferredLoad>>,
     pub(crate) current: Option<Arc<KnowledgeRetrieval>>,
     pub(crate) selection: Option<NativeKnowledgeSelection>,
     pub(crate) failure: Option<String>,
@@ -55,6 +59,7 @@ impl KnowledgeRuntime {
         let failure_view = watch::channel(selection.clone().zip(failure.clone())).0;
         Ok(Self {
             state: RwLock::new(KnowledgeRuntimeState {
+                deferred: None,
                 current,
                 selection,
                 failure,
@@ -70,6 +75,7 @@ impl KnowledgeRuntime {
     ) -> Self {
         Self {
             state: RwLock::new(KnowledgeRuntimeState {
+                deferred: None,
                 current: None,
                 selection: Some(selection),
                 failure: None,
@@ -77,6 +83,48 @@ impl KnowledgeRuntime {
             authority: Some(authority),
             failure_view: watch::channel(None).0,
         }
+    }
+
+    pub(crate) async fn defer_loading(
+        &self,
+        load: impl Future<Output = Result<KnowledgeRetrieval, EmbeddingError>> + Send + 'static,
+    ) {
+        self.state.write().await.deferred = Some(tokio::sync::Mutex::new(Box::pin(load)));
+    }
+
+    async fn loaded_state(
+        &self,
+        waiting: impl FnOnce(),
+    ) -> RwLockReadGuard<'_, KnowledgeRuntimeState> {
+        let mut notify = Some(waiting);
+        let state = match self.state.try_read() {
+            Ok(state) => state,
+            Err(_) => {
+                if let Some(waiting) = notify.take() {
+                    waiting();
+                }
+                self.state.read().await
+            }
+        };
+        if state.deferred.is_none() {
+            return state;
+        }
+        drop(state);
+        if let Some(waiting) = notify {
+            waiting();
+        }
+        let mut state = self.transition().await;
+        // The future stays in the runtime if the first reader is cancelled.
+        if let Some(load) = state.deferred.as_mut() {
+            let result = load.get_mut().as_mut().await;
+            state.deferred = None;
+            match result.and_then(|retrieval| self.bind(retrieval)) {
+                Ok(retrieval) => state.current = Some(retrieval),
+                Err(error) => state.failure = Some(error.to_string()),
+            }
+        }
+        drop(state);
+        self.state.read().await
     }
 
     /// Hand off the write lease before publishing Core. Only retrieval consumers
@@ -108,6 +156,7 @@ impl KnowledgeRuntime {
     pub(crate) fn for_test(initial: Arc<KnowledgeRetrieval>) -> Self {
         Self {
             state: RwLock::new(KnowledgeRuntimeState {
+                deferred: None,
                 current: Some(initial),
                 selection: None,
                 failure: None,
@@ -120,7 +169,7 @@ impl KnowledgeRuntime {
     pub(crate) async fn read(
         &self,
     ) -> Result<RwLockReadGuard<'_, KnowledgeRetrieval>, EmbeddingError> {
-        let guard = self.state.read().await;
+        let guard = self.loaded_state(|| {}).await;
         RwLockReadGuard::try_map(guard, |state| state.current.as_deref()).map_err(|state| {
             EmbeddingError::Configuration(
                 state
@@ -137,13 +186,7 @@ impl KnowledgeRuntime {
         &self,
         waiting: impl FnOnce(),
     ) -> Result<Option<PrivateModels<'_>>, EmbeddingError> {
-        let state = match self.state.try_read() {
-            Ok(state) => state,
-            Err(_) => {
-                waiting();
-                self.state.read().await
-            }
-        };
+        let state = self.loaded_state(waiting).await;
         if state.selection.is_none() {
             return Ok(None);
         }
@@ -225,6 +268,12 @@ impl std::ops::DerefMut for KnowledgeTransition<'_> {
 }
 impl Drop for KnowledgeTransition<'_> {
     fn drop(&mut self) {
+        if self.state.current.is_some()
+            || self.state.failure.is_some()
+            || self.state.selection.is_none()
+        {
+            self.state.deferred = None;
+        }
         let next = self.state.selection.clone().zip(self.state.failure.clone());
         self.owner.failure_view.send_if_modified(|old| {
             if *old == next {
@@ -287,6 +336,49 @@ mod tests {
         let (failed, reason) = runtime.native_failure().unwrap();
         assert_eq!(failed, selected);
         assert!(reason.contains("cold failure"));
+    }
+
+    #[tokio::test]
+    async fn deferred_start_waits_for_demand_and_preserves_a_replacement() {
+        for replace in [false, true] {
+            let runtime = KnowledgeRuntime::pending(
+                NativeKnowledgeSelection {
+                    embedding: crate::settings::InstalledWorkerReference {
+                        model_id: "missing".into(),
+                        package_id: "semantic".into(),
+                    },
+                    cache_entries: 128,
+                    fusion: crate::knowledge::retrieval_fusion::FusionMode::VectorOnly,
+                    reranker: None,
+                },
+                Arc::new(|_, _| Box::pin(async { Err(EmbeddingError::StaleKnowledge) })),
+            );
+            let (send, mut recv) = tokio::sync::oneshot::channel();
+            runtime
+                .defer_loading(async move {
+                    send.send(()).unwrap();
+                    Err(EmbeddingError::Configuration("on demand".into()))
+                })
+                .await;
+            assert!(runtime.try_read().is_none());
+            assert!(matches!(
+                recv.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+            if replace {
+                let mut state = runtime.transition().await;
+                state.selection = None;
+                state.current = Some(Arc::new(KnowledgeRetrieval::lexical()));
+                drop(state);
+                assert!(runtime.read().await.unwrap().is_lexical());
+                assert!(recv.await.is_err());
+            } else {
+                assert!(runtime.read().await.is_err());
+                recv.await.unwrap();
+                assert!(runtime.native_failure().unwrap().1.contains("on demand"));
+                assert!(runtime.read().await.is_err());
+            }
+        }
     }
 
     #[tokio::test]
