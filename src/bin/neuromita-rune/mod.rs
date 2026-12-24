@@ -25,6 +25,7 @@ mod image_policy;
 mod log_document;
 mod log_reader;
 mod log_state;
+mod message_time;
 mod model_catalog;
 mod numeric_policy;
 mod options;

@@ -797,12 +797,10 @@ fn usage_value(value: Option<u64>) -> String {
 }
 fn header(s: &State, v: &DiagnosticView) -> El {
     let provider = v.provider_request.as_ref();
-    let time = super::sandbox_messages::format_timestamp(
-        v.timing.started_at_unix_ms,
-        s.message_timezone(),
-    )
-    .map(|(_, full)| full)
-    .unwrap_or_default();
+    let time =
+        super::message_time::format_timestamp(v.timing.started_at_unix_ms, s.message_timezone())
+            .map(|(_, full)| full)
+            .unwrap_or_default();
     row()
         .w_full()
         .items_center()

@@ -184,7 +184,7 @@ fn timestamp(s: &State, message: &ProjectedMessage) -> Option<(String, String)> 
     {
         return None;
     }
-    crate::desktop::sandbox_messages::format_timestamp(
+    crate::desktop::message_time::format_timestamp(
         message.occurred_at_unix_ms,
         s.message_timezone(),
     )

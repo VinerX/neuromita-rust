@@ -627,6 +627,20 @@ impl Default for HistoryQueryTail {
 #[serde(transparent)]
 pub struct RetrievalProfiles(pub BTreeMap<String, HistoryGenerationSettings>);
 impl RetrievalProfiles {
+    pub fn with_new_profile(
+        &self,
+        name: &str,
+        settings: HistoryGenerationSettings,
+    ) -> Option<Self> {
+        if self.0.contains_key(name) {
+            return None;
+        }
+        let mut next = self.clone();
+        next.0.insert(name.into(), settings);
+        next.validate().ok()?;
+        Some(next)
+    }
+
     pub fn validate(&self) -> Result<(), SettingsError> {
         if self.0.len() > 32 {
             return Err(SettingsError::Validation(

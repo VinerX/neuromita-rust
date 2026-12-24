@@ -2,13 +2,13 @@ use super::*;
 use crate::desktop::standard_state::{RetrievalProfileAction as Action, StandardStamp};
 pub(super) fn panel(s: &State, v: &AppSettings, stamp: StandardStamp) -> El {
     let current = v.history_generation;
-    let draft = &s.knowledge_ui.profile_name;
+    let draft = s.rag_name();
     let name = draft.text.trim().to_owned();
-    let mut profiles = v.retrieval_profiles.clone();
     let editable = s.standard_editable();
     let save = editable
-        && profiles.0.insert(name.clone(), current).is_none()
-        && profiles.validate().is_ok();
+        && v.retrieval_profiles
+            .with_new_profile(&name, current)
+            .is_some();
     let mut panel = col().gap(6.0);
     for (index, (title, &saved)) in v.retrieval_profiles.0.iter().enumerate() {
         let active = saved == current;

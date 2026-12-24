@@ -1379,6 +1379,10 @@ impl State {
             self.save_standard(next);
         }
     }
+    pub(super) fn rag_name(&self) -> &TextEdit {
+        &self.knowledge_ui.profile_name
+    }
+
     pub(super) fn rag_name_at(&mut self, stamp: StandardStamp) -> Option<&mut TextEdit> {
         self.standard_surface(stamp, StandardSurface::Rag)
             .then_some(&mut self.knowledge_ui.profile_name)
@@ -1399,19 +1403,16 @@ impl State {
         if v.history_generation != expected {
             return;
         }
-        let mut profiles = v.retrieval_profiles.clone();
+        let profiles = &v.retrieval_profiles;
         let change = match action {
-            RetrievalProfileAction::Save
-                if !profiles.0.contains_key(name)
-                    && self.knowledge_ui.profile_name.text.trim() == name =>
-            {
-                profiles.0.insert(name.into(), expected);
-                if profiles.validate().is_err() {
+            RetrievalProfileAction::Save if self.rag_name().text.trim() == name => {
+                let Some(next) = profiles.with_new_profile(name, expected) else {
                     return;
-                }
-                Section::RetrievalProfiles(profiles)
+                };
+                Section::RetrievalProfiles(next)
             }
             RetrievalProfileAction::Remove(saved) if profiles.0.get(name) == Some(&saved) => {
+                let mut profiles = profiles.clone();
                 profiles.0.remove(name);
                 Section::RetrievalProfiles(profiles)
             }
