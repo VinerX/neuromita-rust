@@ -179,6 +179,8 @@ struct PythonAsset {
 mod assets;
 mod binding;
 mod conversion;
+#[cfg(feature = "sqlite-system")]
+mod partition;
 pub use conversion::PreparedPythonCanonical;
 mod validation;
 use assets::validate_assets;

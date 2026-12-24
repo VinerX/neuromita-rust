@@ -55,6 +55,23 @@ impl PreparedPythonCanonical {
             .find(|fact| fact.draft.id == id)
     }
 
+    #[cfg(feature = "sqlite-system")]
+    pub(crate) fn into_private_receipts(
+        mut self,
+    ) -> Result<Vec<(String, Receipt)>, PythonArchiveError> {
+        if self.branches.len() != 1 {
+            return Err(PythonArchiveError::Invalid("expected one private branch"));
+        }
+        let mut receipts = self
+            .branches
+            .remove(0)
+            .receipts
+            .into_iter()
+            .collect::<Vec<_>>();
+        receipts.sort_by_key(|(_, r)| r.result.first().map(|f| f.sequence));
+        Ok(receipts)
+    }
+
     pub fn receipt_count(&self) -> usize {
         self.branches
             .iter()

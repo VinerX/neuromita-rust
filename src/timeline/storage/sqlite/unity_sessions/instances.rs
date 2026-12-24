@@ -348,6 +348,54 @@ fn persist(
     Ok(())
 }
 
+/// Only for a newly allocated, empty secondary journal in the import transaction.
+/// Reuse normal replay validation after all death receipts have been installed.
+pub(super) fn restore_private(
+    db: &Connection,
+    branch: BranchId,
+    mut binding: Binding,
+    receipts: Vec<(String, Receipt)>,
+) -> Result<(), TimelineError> {
+    if binding.owner.is_primary() || binding.head != 0 || binding.epoch != 0 {
+        return Err(invalid("expected empty private journal"));
+    }
+    for (key, mut receipt) in receipts {
+        for draft in &mut receipt.drafts {
+            if draft.kind == EventKind::PlayerMessage && draft.actor.as_deref() == Some("Player") {
+                draft.actor = Some("player".into());
+            }
+            if !allowed(draft, binding.owner.template(), true) {
+                return Err(invalid("unsupported private import event"));
+            }
+        }
+        let reset = receipt
+            .drafts
+            .iter()
+            .any(|d| d.kind == EventKind::CharacterContextReset);
+        if receipt.result.len() != receipt.drafts.len() || receipt.drafts.is_empty() {
+            return Err(invalid("empty private operation"));
+        }
+        for (index, (fact, draft)) in receipt.result.iter_mut().zip(&receipt.drafts).enumerate() {
+            if fact.sequence != binding.head + 1 + index as u64
+                || fact.session_id != binding.owner.session()
+                || fact.branch_id != branch
+            {
+                return Err(invalid("private import order"));
+            }
+            fact.draft = draft.clone();
+        }
+        receipt.command = json!({"actor_id":binding.actor,"owner_id":binding.owner.actor().0.to_string(),
+            "epoch":binding.epoch,"operation":receipt.command});
+        let head = binding.head + receipt.drafts.len() as u64;
+        persist(db, &binding, &format!("python:{key}"), receipt, head)?;
+        binding.head = head;
+        if reset {
+            binding.epoch += 1;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn reset(
     db: &Connection,
     branch: BranchId,

@@ -62,7 +62,6 @@ fn validated_actors(
     for actor in &selection.actors {
         let template = CharacterId::parse(&actor.template_id).ok_or("Unknown actor template")?;
         if !super::memory::valid_actor(&actor.actor_id)
-            || actors.values().any(|id| *id == template)
             || actors.insert(actor.actor_id.clone(), template).is_some()
         {
             return Err("Invalid or ambiguous actor".into());
@@ -287,6 +286,37 @@ fn install(package: &Path, output: &Path) -> Result<()> {
         return Err("Wrong session".into());
     }
     let actors = validated_actors(&selection, &bindings)?;
+    // Bind in the same deterministic order as instances::bind below.
+    let mut primaries = std::collections::BTreeSet::new();
+    let mut private = std::collections::BTreeSet::new();
+    let mut owners = BTreeMap::new();
+    for a in &selection.actors {
+        owners.insert(
+            a.actor_id.as_str(),
+            format!("{}0", a.owner_prefix(&selection.session_id)?),
+        );
+    }
+    for (actor, template) in &actors {
+        if !primaries.insert(*template) {
+            private.insert(owners[actor.as_str()].clone());
+        }
+    }
+    let (source, journals) = source.separate_instances(&private, selection.head)?;
+    let mut expected_head = selection.head;
+    let mut prepared = BTreeMap::new();
+    for (owner, journal) in journals {
+        let template = bindings.remove(&owner).ok_or("Missing private binding")?;
+        expected_head = expected_head
+            .checked_sub(journal.event_count() as u64)
+            .ok_or("Invalid private head")?;
+        let canonical = journal
+            .bind_memory(
+                &super::TimelineStore::new(),
+                &BTreeMap::from([(owner.clone(), template)]),
+            )?
+            .prepare_canonical()?;
+        prepared.insert(owner, canonical.into_private_receipts()?);
+    }
     let branch = BranchId(
         source
             .identities
@@ -312,7 +342,7 @@ fn install(package: &Path, output: &Path) -> Result<()> {
         .import_sqlite(&mut repo, &assets)?;
     let chosen = repo.with_write(|db, _| {
         let info = branch_info(db, branch)?;
-        if info.session_id != session || info.head_sequence != selection.head {
+        if info.session_id != session || info.head_sequence != expected_head {
             return Err(invalid("stale Python selection"));
         }
         if hardcore {
@@ -321,7 +351,13 @@ fn install(package: &Path, output: &Path) -> Result<()> {
                 &[&session.0.to_string(), &branch.0.to_string()],
             )?;
             for (actor, template) in &actors {
-                super::instances::bind(db, session, actor, *template)?;
+                let (binding, _) = super::instances::bind(db, session, actor, *template)?;
+                if let Some(receipts) = prepared.remove(&owners[actor.as_str()]) {
+                    super::instances::restore_private(db, branch, binding, receipts)?;
+                }
+            }
+            if !prepared.is_empty() {
+                return Err(invalid("unclaimed private journal"));
             }
             for reset in &resets {
                 reset.install(db, session, branch)?;
