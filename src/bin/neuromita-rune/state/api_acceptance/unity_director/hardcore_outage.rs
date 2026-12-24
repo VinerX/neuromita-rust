@@ -83,6 +83,10 @@ fn respond(listener: &TcpListener, marker: &str, success: bool) {
 }
 
 fn reply(listener: &TcpListener, marker: &str, success: bool, text: &str) {
+    reply_for(listener, marker, success, text, "director-fixture")
+}
+
+fn reply_for(listener: &TcpListener, marker: &str, success: bool, text: &str, model: &str) {
     let until = Instant::now() + Duration::from_secs(15);
     let mut socket = loop {
         match listener.accept() {
@@ -93,7 +97,7 @@ fn reply(listener: &TcpListener, marker: &str, success: bool, text: &str) {
             Err(e) => panic!("missing request {marker}: {e}"),
         }
     };
-    let prompt = read_model_request(&mut socket);
+    let prompt = read_model_request_for(&mut socket, model);
     if marker == "RetryOnceProbe" {
         assert_eq!(prompt.matches(marker).count(), 1, "duplicated player input");
     }
@@ -173,6 +177,46 @@ fn hardcore_retry_exhaustion_shows_http_issue_and_reopens_same_branch() {
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
+}
+
+#[test]
+fn hardcore_retry_uses_the_reassigned_preset_without_replaying_player_input() {
+    let _exclusive = crate::CORE_TEST_MUTEX.blocking_lock();
+    let kind = neuromita::character::CharacterId::Kind;
+    let (_profile, first, mut rt, rx) = start_with_retries(kind, 2);
+    let mut game = Client::connect(&rt);
+    let owner = game.start();
+    game.turn(&owner, "RetryOnceProbe");
+    for _ in 0..3 {
+        respond(&first, "RetryOnceProbe", false);
+    }
+    let failure = game.receive("task_update");
+    assert_eq!(failure["status"], "FAILED_ON_GENERATION");
+    assert_eq!(failure["body"]["result"]["hardcore_retry_available"], true);
+    let replacement = assign_loopback(&mut rt, &rx, kind, 1, "replacement-fixture");
+    let request = &failure["body"]["data"]["req_id"];
+    game.send(
+        json!({"action":"retry_hardcore","failed":failure["uid"],"req_id":request,
+        "hardcore_actor_memory":owner}),
+    );
+    reply_for(
+        &replacement,
+        "RetryOnceProbe",
+        true,
+        "RecoveryConfirmed",
+        "replacement-fixture",
+    );
+    let answer = game.receive("task_update");
+    assert_eq!(answer["status"], "SUCCESS", "{answer}");
+    assert_eq!(answer["body"]["data"]["hardcore_retry_of"], failure["uid"]);
+    assert_eq!(answer["body"]["data"]["hardcore_actor_memory"], owner);
+    assert_eq!(&answer["body"]["data"]["req_id"], request);
+    for listener in [first, replacement] {
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
 }
 
 #[test]

@@ -90,24 +90,34 @@ fn start_with_retries(
     let profile =
         Profile(std::env::temp_dir().join(format!("rune-director-{}", uuid::Uuid::new_v4())));
     std::fs::create_dir(&profile.0).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let address = listener.local_addr().unwrap().to_string();
     let (mut rt, rx) = open_with_capture(&profile, None);
     wait_for(&mut rt, &rx, |s| {
         s.selection.is_some() && s.chat.conversation().snapshot().is_some()
     });
-    tap(&mut rt, "api-add");
-    wait_for(&mut rt, &rx, |s| {
-        s.api_ui.selected.is_some() && !s.api_ui.busy()
+    let listener = assign_loopback(&mut rt, &rx, character, retries, "director-fixture");
+    (profile, listener, rt, rx)
+}
+
+fn assign_loopback(
+    rt: &mut Runtime<State>,
+    rx: &mpsc::Receiver<Update>,
+    character: neuromita::character::CharacterId,
+    retries: u8,
+    model: &'static str,
+) -> TcpListener {
+    let previous = rt.state.api_ui.selected;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    tap(rt, "api-add");
+    wait_for(rt, rx, |s| {
+        s.api_ui.selected.is_some() && s.api_ui.selected != previous && !s.api_ui.busy()
     });
     let preset = rt.state.api_ui.selected.unwrap();
     rt.update_if(|s, _| {
         s.api_ui.choose_template("ollama");
         s.api_ui.field_mut(Field::Endpoint).replace_text(&address);
-        s.api_ui
-            .field_mut(Field::Model)
-            .replace_text("director-fixture");
+        s.api_ui.field_mut(Field::Model).replace_text(model);
         s.api_ui.model_changed();
         s.api_ui
             .field_mut(Field::Retries)
@@ -116,7 +126,7 @@ fn start_with_retries(
         s.api_save();
         true
     });
-    wait_for(&mut rt, &rx, |s| !s.api_ui.busy());
+    wait_for(rt, rx, |s| !s.api_ui.busy());
     assert!(
         rt.state
             .api_ui
@@ -132,19 +142,23 @@ fn start_with_retries(
         s.dispatch(Command::VoiceInLauncher(false));
         true
     });
-    wait_for(&mut rt, &rx, |s| {
+    wait_for(rt, rx, |s| {
         s.chat
             .conversation()
             .snapshot()
-            .is_some_and(|v| v.model.as_ref().is_ok_and(|m| m == "director-fixture"))
+            .is_some_and(|v| v.model.as_ref().is_ok_and(|m| m == model))
             && s.settings
                 .as_ref()
                 .is_some_and(|v| !v.values.voice.in_launcher)
     });
-    (profile, listener, rt, rx)
+    listener
 }
 
-fn read_model_request(mut socket: &mut std::net::TcpStream) -> String {
+fn read_model_request(socket: &mut std::net::TcpStream) -> String {
+    read_model_request_for(socket, "director-fixture")
+}
+
+fn read_model_request_for(mut socket: &mut std::net::TcpStream, expected_model: &str) -> String {
     socket.set_nonblocking(false).unwrap();
     socket
         .set_read_timeout(Some(Duration::from_secs(10)))
@@ -165,7 +179,7 @@ fn read_model_request(mut socket: &mut std::net::TcpStream) -> String {
     let mut body = vec![0; len];
     reader.read_exact(&mut body).unwrap();
     let request: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(request["model"], "director-fixture");
+    assert_eq!(request["model"], expected_model);
     let prompt = request["messages"].to_string();
     prompt
 }
