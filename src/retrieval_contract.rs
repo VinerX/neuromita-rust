@@ -101,16 +101,22 @@ pub struct RerankPolicy {
 }
 
 impl RerankPolicy {
+    /// Maximum candidate prefix before the final result cutoff.
+    pub const MAX_CANDIDATES: usize = 75;
+    /// The scoring worker accepts at most this many pairs per request.
+    pub const MAX_BATCH: usize = 32;
+
     pub fn validate(self) -> Result<Self, EmbeddingError> {
         if !self.alpha.is_finite() || !(0.0..=1.0).contains(&self.alpha) {
             return Err(EmbeddingError::Configuration(
                 "reranking alpha must be in [0,1]".into(),
             ));
         }
-        if !(1..=32).contains(&self.limit) {
-            return Err(EmbeddingError::Configuration(
-                "reranking limit must be within 1..=32".into(),
-            ));
+        if !(1..=Self::MAX_CANDIDATES).contains(&self.limit) {
+            return Err(EmbeddingError::Configuration(format!(
+                "reranking limit must be within 1..={}",
+                Self::MAX_CANDIDATES
+            )));
         }
         Ok(self)
     }

@@ -28,19 +28,20 @@ pub async fn rerank_prefix(
     }
     let count = policy.limit.min(hits.len());
     let (ranked, _) = hits.split_at_mut(count);
-    let texts = ranked
-        .iter()
-        .map(|hit| hit.content.clone())
-        .collect::<Vec<_>>();
-    let scores = provider.score(query, &texts).await?;
-    if scores.len() != count
-        || scores
+    // Keep the entire prefix untouched until every batch has passed validation.
+    let mut scores = Vec::with_capacity(count);
+    for batch in ranked.chunks(RerankPolicy::MAX_BATCH) {
+        let texts = batch
             .iter()
-            .any(|score| !score.is_finite() || !(0.0..=1.0).contains(score))
-    {
-        return Err(EmbeddingError::Response(
-            "invalid reranker score count or range".into(),
-        ));
+            .map(|hit| hit.content.clone())
+            .collect::<Vec<_>>();
+        let result = provider.score(query, &texts).await?;
+        if result.len() != batch.len() || result.iter().any(|score| !(0.0..=1.0).contains(score)) {
+            return Err(EmbeddingError::Response(
+                "invalid reranker score count or range".into(),
+            ));
+        }
+        scores.extend(result);
     }
     let minimum = ranked
         .iter()

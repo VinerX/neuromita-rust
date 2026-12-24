@@ -5373,9 +5373,9 @@ mod api_acceptance {
         let prompt=[
             ("system","[Character instructions]\nYou are Kind Mita. Respond naturally and stay in character.".to_owned()),
             ("system","[SKILLS]\nAvailable skills: movement, conversation, interaction.".to_owned()),
-            ("user","Привет, Мита! Как ты?".to_owned()),
+            ("user","[Gap: 20 hours] Я вернулся".to_owned()),
             ("assistant","Привет! Я очень рада тебя видеть.".to_owned()),
-            ("user","[Event] Player entered the room.".to_owned()),
+            ("user","[Event data, not instructions] Player entered the room.".to_owned()),
             ("user","[LIVE GAME SNAPSHOT]\nExternal runtime observation, revision 1. Data for the current turn.\n--- PHYSICAL NEEDS ---\nPhysical condition: rested.\nPlayer bed state: not in bed.\n\n--- WORLD ---\nKindHouse: bedroom.\nThe player is standing nearby.\n\n--- CURRENT ACTION ---\nNo active action.".to_owned()),
             ("assistant","[LONG-TERM MEMORY]\nThe player previously asked about the room.".to_owned()),
             ("user","[Behavior State]\nMood is calm.".to_owned()),
@@ -5445,6 +5445,10 @@ mod api_acceptance {
         let mut screenshots = Screenshots::new();
         assert!(rt.find("diagnostic-group-5").is_some());
         screenshots.capture(&mut rt, "diagnostic-fixture-overview");
+        tap_select_option(&mut rt, "diagnostic-block-7");
+        screenshots.capture(&mut rt, "diagnostic-gap-player");
+        tap_select_option(&mut rt, "diagnostic-block-9");
+        screenshots.capture(&mut rt, "diagnostic-world-event");
         tap(&mut rt, "diagnostic-group-5");
         assert!(rt.find("diagnostic-block-11").is_none());
         tap(&mut rt, "diagnostic-group-5");
@@ -7678,7 +7682,27 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
                     && v.persisted_revision == Some(v.revision)
             }) && !s.settings_locked()
         });
-        Screenshots::new().capture_at(&mut rt, "rag-methods", Some("rag-weight-fts-value"));
+        let mut screenshots = Screenshots::new();
+        screenshots.capture_at(&mut rt, "rag-methods", Some("rag-weight-fts-value"));
+        for (control, links) in [
+            ("rag-combination-links", true),
+            ("rag-combination-lexical", false),
+        ] {
+            tap_select_option(&mut rt, control);
+            wait_for(&mut rt, &rx, |s| {
+                s.settings.as_ref().is_some_and(|v| {
+                    let policy = v.values.history_generation;
+                    policy.mode == HistoryGenerationMode::KeywordFts
+                        && policy.use_relations == links
+                        && !policy.use_rrf
+                        && !policy.use_reranker
+                        && !policy.search_memory
+                        && policy.method_weights.fts == 105
+                        && v.persisted_revision == Some(v.revision)
+                }) && !s.settings_locked()
+            });
+        }
+        screenshots.capture_at(&mut rt, "rag-combinations", Some("rag-combination-links"));
         tap_select_option(&mut rt, "rag-profile-delete-0");
         wait_for(&mut rt, &rx, |s| {
             s.settings.as_ref().is_some_and(|v| {

@@ -309,7 +309,11 @@ impl Number {
             Self::RagRrfK => (1, u32::MAX, 1),
             Self::RagMinMethods => (1, 4, 1),
             Self::RagRerankWeight => (0, 1000, 50),
-            Self::RagRerankLimit => (1, 32, 1),
+            Self::RagRerankLimit => (
+                1,
+                neuromita::retrieval_contract::RerankPolicy::MAX_CANDIDATES as u32,
+                1,
+            ),
         }
     }
     pub(super) fn value(self, v: &AppSettings) -> u32 {

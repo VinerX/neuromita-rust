@@ -179,10 +179,64 @@ async fn reranking_is_fail_closed_for_provider_and_score_errors() {
         },
         RerankPolicy {
             alpha: 0.5,
-            limit: 33,
+            limit: RerankPolicy::MAX_CANDIDATES + 1,
         },
     ] {
         assert!(policy.validate().is_err());
+    }
+}
+
+#[tokio::test]
+async fn python_reranker_pool_is_global_and_a_late_failure_preserves_every_hit() {
+    struct BatchScores {
+        sizes: std::sync::Mutex<Vec<usize>>,
+        fail_last: bool,
+    }
+    impl RerankProvider for BatchScores {
+        fn score<'a>(&'a self, query: &'a str, candidates: &'a [String]) -> RerankFuture<'a> {
+            Box::pin(async move {
+                assert_eq!(query, "probe");
+                self.sizes.lock().unwrap().push(candidates.len());
+                if self.fail_last && candidates.len() == 11 {
+                    return Ok(vec![0.4; 10]);
+                }
+                Ok(candidates
+                    .iter()
+                    .map(|text| if text == "Memory 74" { 1.0 } else { 0.0 })
+                    .collect())
+            })
+        }
+    }
+    let initial: Vec<_> = (0..80)
+        .map(|i| hit(&i.to_string(), (80 - i) as f64))
+        .collect();
+    for fail_last in [false, true] {
+        let scorer = BatchScores {
+            sizes: Default::default(),
+            fail_last,
+        };
+        let mut hits = initial.clone();
+        let result = rerank_prefix(
+            &scorer,
+            "probe",
+            &mut hits,
+            RerankPolicy {
+                alpha: 0.68,
+                limit: 75,
+            },
+        )
+        .await;
+        assert_eq!(*scorer.sizes.lock().unwrap(), [32, 32, 11]);
+        if fail_last {
+            assert!(result.is_err());
+            assert_eq!(hits, initial);
+        } else {
+            result.unwrap();
+            assert_eq!(hits[0].key.id, "74");
+            assert_eq!(hits[0].score, 0.68);
+            assert_eq!(hits[1].key.id, "0");
+            assert_eq!(&hits[75..], &initial[75..]);
+        }
     }
 }
 

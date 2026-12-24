@@ -9,7 +9,70 @@ pub(super) fn panel(s: &State, v: &AppSettings, stamp: StandardStamp) -> El {
         && v.retrieval_profiles
             .with_new_profile(&name, current)
             .is_some();
-    let mut panel = col().gap(6.0);
+    let native = v.native_knowledge.0.as_ref();
+    let mut combinations = row().gap(6.0);
+    for (id, label, mode, links, rerank) in [
+        (
+            "lexical",
+            String::from("Keyword + FTS"),
+            HistoryGenerationMode::KeywordFts,
+            false,
+            false,
+        ),
+        (
+            "links",
+            s.t(i18n("rune.rag.links", "Со связями")).to_string(),
+            HistoryGenerationMode::KeywordFts,
+            true,
+            false,
+        ),
+        (
+            "vector",
+            String::from("+ Vector"),
+            HistoryGenerationMode::VectorKeywordFts,
+            false,
+            false,
+        ),
+        (
+            "rerank",
+            String::from("+ Vector + reranker"),
+            HistoryGenerationMode::VectorKeywordFts,
+            false,
+            true,
+        ),
+    ] {
+        let next = neuromita::settings::HistoryGenerationSettings {
+            mode,
+            use_relations: links,
+            use_reranker: rerank,
+            use_rrf: false,
+            ..current
+        };
+        let available = editable
+            && current != next
+            && (!mode.vector()
+                || native.is_some_and(|models| !rerank || models.reranker.is_some()));
+        combinations = combinations.child(
+            sk::button_enabled(
+                &format!("rag-combination-{id}"),
+                label.into(),
+                None,
+                current == next,
+                available,
+                std::convert::identity,
+            )
+            .on_press(move |s: &mut State| {
+                if available {
+                    s.knowledge_policy_at(stamp, current, next);
+                }
+            })
+            .build(),
+        );
+    }
+    let mut panel = col().gap(6.0)
+        .child(sk::ink(s.t(i18n("rune.rag.combinations","Сочетания методов"))))
+        .child(combinations)
+        .child(sk::hint(s.t(i18n("rune.rag.quick-help","Основа — Keyword + FTS без RRF. Связи ищутся среди уже сохранённых. Для Vector и reranker сначала выберите модели ниже. Источники и лимиты сохранятся."))).wrap());
     for (index, (title, &saved)) in v.retrieval_profiles.0.iter().enumerate() {
         let active = saved == current;
         let loadable =

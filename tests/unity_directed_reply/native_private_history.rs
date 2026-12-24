@@ -36,7 +36,15 @@ async fn start_native_with_prompts(
 }
 
 fn native_profile(db: &Database) -> AppSettings {
-    let source = PathBuf::from(std::env::var_os("NEUROMITA_TEST_SEMANTIC_ROOT").unwrap());
+    semantic_profile(
+        db,
+        "NEUROMITA_TEST_SEMANTIC_ROOT",
+        "intfloat/multilingual-e5-base",
+    )
+}
+
+fn semantic_profile(db: &Database, root: &str, embedding: &str) -> AppSettings {
+    let source = PathBuf::from(std::env::var_os(root).unwrap());
     let package = "AIData/WorkerPackages/semantic";
     copy_package(&source.join(package), &db.0.join(package));
     let data: Value =
@@ -49,10 +57,7 @@ fn native_profile(db: &Database) -> AppSettings {
     profile.native_knowledge =
         serde_json::from_value(data["settings"]["native_knowledge"].clone()).unwrap();
     let selection = profile.native_knowledge.0.as_ref().unwrap();
-    assert_eq!(
-        selection.embedding.model_id,
-        "intfloat/multilingual-e5-base"
-    );
+    assert_eq!(selection.embedding.model_id, embedding);
     assert_eq!(
         selection.reranker.as_ref().unwrap().model.model_id,
         "qwen3_reranker_0_6b"
@@ -297,6 +302,11 @@ async fn check_private_graph(mut game: Game, mode: HistoryGenerationMode) {
     let (a, b) = game.pair().await;
     SettingsApi::edit::<HistoryGenerationSettings>(|s| {
         s.mode = mode;
+        if mode == HistoryGenerationMode::KeywordFts {
+            s.use_relations = true;
+            s.use_rrf = false;
+            s.use_reranker = false;
+        }
         s.active_messages = 32;
         s.query_tail = Some(neuromita::settings::HistoryQueryTail {
             messages: 0,
@@ -356,6 +366,19 @@ async fn private_graph_follows_the_addressed_owner() {
     };
     let game = Game::connect(ApplicationLifecycle::start(cfg).await.unwrap(), calls).await;
     check_private_graph(game, HistoryGenerationMode::Keyword).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn python_graph_profile_recalls_scoped_links_without_loading_models() {
+    let _lock = TEST_LOCK.lock().await;
+    let db = Database::new();
+    let game = start_profile(
+        &db,
+        AppSettings::initial_profile(),
+        Some(graph_catalog(&db, false)),
+    )
+    .await;
+    check_private_graph(game, HistoryGenerationMode::KeywordFts).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -481,6 +504,112 @@ async fn native_private_rerank_matches_each_actor_prompt() {
                 .map(|row| (row.initial_rank, row.final_score, row.decision))
                 .collect::<Vec<_>>()
         );
+        game.finish_turn(&request, &pending["uid"], call, "confirmed")
+            .await;
+    }
+    game.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires isolated Qwen3 Embedding and Reranker 0.6B in NEUROMITA_TEST_QWEN_ROOT"]
+async fn python_qwen_profiles_keep_actor_evidence_and_select_expected_methods() {
+    let _lock = TEST_LOCK.lock().await;
+    for rerank in [false, true] {
+        let db = Database::new();
+        let mut profile = semantic_profile(&db, "NEUROMITA_TEST_QWEN_ROOT", "qwen3_embedding_0_6b");
+        let models = profile.native_knowledge.0.as_mut().unwrap();
+        if rerank {
+            models.fusion = neuromita::retrieval_contract::FusionMode::TwoStage;
+            let rank = models.reranker.as_mut().unwrap();
+            rank.limit = 75;
+            rank.weight_per_mille = 680;
+        } else {
+            models.fusion = neuromita::retrieval_contract::FusionMode::Union;
+            models.reranker = None;
+        }
+        let game = start_profile(&db, profile, None).await;
+        check_python_sources(game, HistoryGenerationMode::VectorKeywordFts, rerank).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn python_keyword_fts_profile_finds_private_memory_and_history_without_models() {
+    let _lock = TEST_LOCK.lock().await;
+    let db = Database::new();
+    check_python_sources(db.start().await, HistoryGenerationMode::KeywordFts, false).await;
+}
+
+async fn check_python_sources(mut game: Game, mode: HistoryGenerationMode, rerank: bool) {
+    let (a, b) = game.pair().await;
+    policy(HistoryGenerationMode::Off);
+    let actors = [
+        (&a, "AlphaPrivate", "BetaPrivate"),
+        (&b, "BetaPrivate", "AlphaPrivate"),
+    ];
+    for (actor, own, _) in actors {
+        let request = player(actor, 0, "remember quartz");
+        let (task, call) = game.begin(&request).await;
+        let mut answer =
+            neuromita::generation::StructuredResponse::spoken(format!("quartz kept in {own}"));
+        answer.memory_add = Some(vec![format!("normal|quartz hidden at {own}")]);
+        call.reply.structured(answer);
+        let reply = receive_unity(&mut game.read, "task_update", true).await;
+        assert_eq!(reply["uid"], task);
+        assert_eq!(reply["status"], "SUCCESS");
+    }
+    SettingsApi::edit::<HistoryGenerationSettings>(|s| {
+        s.mode = mode;
+        s.use_relations = false;
+        s.use_rrf = false;
+        s.use_reranker = rerank;
+        s.active_messages = 1;
+        s.max_results = 4;
+    })
+    .unwrap();
+    for (actor, own, foreign) in actors {
+        let request = player(actor, 0, "quartz");
+        let (pending, call) = private_call(&mut game, &request).await;
+        let input = &call.context;
+        let summary = game
+            .app
+            .presenter()
+            .chat
+            .latest_diagnostic_view(input.character_id)
+            .unwrap()
+            .context
+            .unwrap();
+        assert_eq!(summary.owner, Some(input.actor_key()));
+        let trace = summary.history_selection.unwrap();
+        eprintln!(
+            "profile={mode:?} native={} reranked={} timing={:?} evidence={:?}",
+            trace.native_vectors,
+            trace.reranked,
+            trace.timing,
+            trace
+                .candidates
+                .iter()
+                .map(|r| (r.history, r.keyword, r.fts, r.vector))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(trace.native_vectors, mode.vector());
+        if rerank {
+            for hit in &trace.candidates {
+                assert_eq!(hit.initial_score, 1.0 / hit.vector.unwrap() as f64);
+            }
+        } else {
+            assert!(trace.candidates.iter().any(|hit| hit.initial_score > 1.0));
+        }
+        assert_eq!(trace.reranked, if rerank { 3 } else { 0 });
+        assert_eq!(trace.candidates.len(), 3);
+        for history in [false, true] {
+            assert!(trace.candidates.iter().any(|r| r.history == history
+                && r.keyword.is_some()
+                && r.fts.is_some()
+                && r.vector.is_some() == mode.vector()
+                && r.decision == Decision::Included));
+        }
+        let prompt = input.prepared_knowledge.as_deref().unwrap();
+        assert!(prompt.contains(own) && !prompt.contains(foreign));
         game.finish_turn(&request, &pending["uid"], call, "confirmed")
             .await;
     }
