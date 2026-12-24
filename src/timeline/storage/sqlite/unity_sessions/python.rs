@@ -1,4 +1,5 @@
 //! Offline only. A package never targets an existing database or live Core.
+mod epochs;
 use super::{
     BranchId, Snapshot, SqliteTimelineRepository, branch_info, checkpoint_records, id, invalid,
     select_branch_in_transaction,
@@ -34,12 +35,22 @@ struct Selection {
     mode: String,
     ended_event_id: Value,
     actors: Vec<Actor>,
+    #[serde(default)]
+    deaths: Vec<epochs::Death>,
 }
 #[derive(Deserialize)]
 struct Actor {
     actor_id: String,
     template_id: String,
     epoch: u64,
+}
+
+impl Actor {
+    fn owner_prefix(&self, session: &str) -> Result<String> {
+        let scope =
+            serde_json::to_vec(&json!({"instance_id": self.actor_id, "session_id": session}))?;
+        Ok(format!("hc_actor_{}_", sha256_hex(&scope)))
+    }
 }
 
 fn validated_actors(
@@ -50,17 +61,16 @@ fn validated_actors(
     let mut owners = BTreeMap::new();
     for actor in &selection.actors {
         let template = CharacterId::parse(&actor.template_id).ok_or("Unknown actor template")?;
-        if actor.epoch != 0
-            || !super::memory::valid_actor(&actor.actor_id)
+        if !super::memory::valid_actor(&actor.actor_id)
             || actors.values().any(|id| *id == template)
             || actors.insert(actor.actor_id.clone(), template).is_some()
         {
-            return Err("Unsupported actor epoch or ambiguous owner".into());
+            return Err("Invalid or ambiguous actor".into());
         }
-        let scope = serde_json::to_vec(
-            &json!({"instance_id":actor.actor_id,"session_id":selection.session_id}),
-        )?;
-        owners.insert(format!("hc_actor_{}_0", sha256_hex(&scope)), template);
+        owners.insert(
+            format!("{}0", actor.owner_prefix(&selection.session_id)?),
+            template,
+        );
     }
     for (owner, template) in bindings {
         if owner.starts_with("hc_actor_") && owners.get(owner) != Some(template)
@@ -258,10 +268,6 @@ fn install(package: &Path, output: &Path) -> Result<()> {
     let mut archive: Value = serde_json::from_slice(&bytes)?;
     let count = meta.checkpoints.len();
     attach_worlds(package, output, &mut archive, meta.checkpoints, &plan)?;
-    let source = inspect_python_archive(&serde_json::to_vec(&archive)?)?;
-    if source.external_session_id() != selection.session_id {
-        return Err("Wrong session".into());
-    }
     let mut bindings = BTreeMap::new();
     for pair in meta.bindings {
         let (key, value) = pair.rsplit_once('=').ok_or("Invalid binding")?;
@@ -274,6 +280,11 @@ fn install(package: &Path, output: &Path) -> Result<()> {
         {
             return Err("Repeated binding".into());
         }
+    }
+    let resets = epochs::project(&selection, &mut archive, &plan, &mut bindings)?;
+    let source = inspect_python_archive(&serde_json::to_vec(&archive)?)?;
+    if source.external_session_id() != selection.session_id {
+        return Err("Wrong session".into());
     }
     let actors = validated_actors(&selection, &bindings)?;
     let branch = BranchId(
@@ -311,6 +322,9 @@ fn install(package: &Path, output: &Path) -> Result<()> {
             )?;
             for (actor, template) in &actors {
                 super::instances::bind(db, session, actor, *template)?;
+            }
+            for reset in &resets {
+                reset.install(db, session, branch)?;
             }
             super::memory::validate(db, session, branch)?;
         }
