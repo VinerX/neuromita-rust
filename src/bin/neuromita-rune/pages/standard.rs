@@ -1056,6 +1056,8 @@ pub fn models(s: &State, v: &AppSettings, layer: &mut Vec<El>) -> El {
             memories.search_memory = !history.search_memory;
             let mut rank = history;
             rank.use_rrf = !history.use_rrf;
+            let mut extraction = history;
+            extraction.inline_graph = !history.inline_graph;
             let mut relations = history;
             relations.use_relations = !history.use_relations;
             let mut rerank = history;
@@ -1077,6 +1079,12 @@ pub fn models(s: &State, v: &AppSettings, layer: &mut Vec<El>) -> El {
                     )),
                     history.use_relations,
                     relations,
+                ),
+                (
+                    "rag-inline-graph",
+                    s.t(i18n("rune.rag.inline-graph","Извлекать связи из новых воспоминаний при включённом поиске")),
+                    history.inline_graph,
+                    extraction,
                 ),
                 (
                     "rag-reranker",

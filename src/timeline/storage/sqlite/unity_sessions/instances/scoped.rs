@@ -155,8 +155,7 @@ impl TimelineRepository for PrivateRepository {
             // resolve checks Unity's death counter. TimelineStore checks the
             // guard against the private sequence of the latest context reset.
             let b = self.check(db)?;
-            let mut store = load(db, branch, &b)?;
-            check_links(&store, branch, character, &drafts)?;
+            let mut store = load_for_append(db, branch, &b, &drafts)?;
             let command = json!({
                 "actor_id": b.actor, "owner_id": b.owner.actor().0.to_string(),
                 "epoch": b.epoch, "operation": command,

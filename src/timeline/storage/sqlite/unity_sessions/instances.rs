@@ -192,17 +192,7 @@ fn allowed(draft: &EventDraft, template: CharacterId, reset: bool) -> bool {
             reset && actor.is_none() && draft.payload.contains_key("hardcore_death_id")
         }
         EventKind::PlayerMessage => actor == Some("player"),
-        EventKind::CharacterMemoryChanged => {
-            use crate::timeline::domain::MemoryChange;
-            actor == Some(template.as_str())
-                && matches!(
-                    draft
-                        .payload
-                        .get("change")
-                        .and_then(|v| serde_json::from_value::<MemoryChange>(v.clone()).ok()),
-                    Some(MemoryChange::Upsert(_) | MemoryChange::UpsertRelation(_))
-                )
-        }
+        EventKind::CharacterMemoryChanged => actor == Some(template.as_str()),
         EventKind::UnityEvent => {
             actor.is_none()
                 && draft.links.is_empty()
@@ -216,6 +206,42 @@ fn allowed(draft: &EventDraft, template: CharacterId, reset: bool) -> bool {
         | EventKind::CharacterWorkingStateReplaced => actor == Some(template.as_str()),
         _ => false,
     }
+}
+
+// Private receipts have their own sequence and reset boundary. Validate links against
+// the owner's projected facts, including earlier changes in this same receipt.
+fn validate_private_memory(
+    book: &mut crate::memory::CharacterMemories,
+    drafts: &[EventDraft],
+) -> Result<(), TimelineError> {
+    for draft in drafts {
+        match draft.kind {
+            EventKind::CharacterContextReset => *book = Default::default(),
+            EventKind::CharacterMemoryChanged => {
+                let change = serde_json::from_value(
+                    draft
+                        .payload
+                        .get("change")
+                        .ok_or_else(|| invalid("missing private memory change"))?
+                        .clone(),
+                )
+                .map_err(|_| invalid("invalid private memory change"))?;
+                use crate::timeline::domain::MemoryChange;
+                if !matches!(
+                    &change,
+                    MemoryChange::Upsert(_)
+                        | MemoryChange::UpsertRelation(_)
+                        | MemoryChange::ReplaceExtractedRelations(_)
+                ) {
+                    return Err(invalid("unsupported private memory change"));
+                }
+                book.apply_committed_at(&change, Some(draft.occurred_at_unix_ms))
+                    .map_err(TimelineError::Invalid)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn check_links(
@@ -243,6 +269,15 @@ pub(super) fn load(
     branch: BranchId,
     b: &Binding,
 ) -> Result<TimelineStore, TimelineError> {
+    load_for_append(db, branch, b, &[])
+}
+
+fn load_for_append(
+    db: &Connection,
+    branch: BranchId,
+    b: &Binding,
+    pending: &[EventDraft],
+) -> Result<TimelineStore, TimelineError> {
     let bad = || invalid("invalid private Hardcore actor receipt");
     let mut store = TimelineStore::load_persisted(vec![super::super::Branch {
         info: super::super::BranchInfo {
@@ -258,6 +293,7 @@ pub(super) fn load(
     }])?;
     let mut head = 0;
     let mut epoch = 0u64;
+    let mut memories = crate::memory::CharacterMemories::default();
     let receipts = db.query(
         "SELECT first_sequence,operation_key,receipt_json
          FROM timeline_unity_actor_receipts WHERE owner_id=? ORDER BY first_sequence",
@@ -293,6 +329,7 @@ pub(super) fn load(
             epoch += 1;
         }
         check_links(&store, branch, b.owner.template(), &r.drafts)?;
+        validate_private_memory(&mut memories, &r.drafts)?;
         let facts = store.append(branch, head, &row[1], r.command, r.drafts)?;
         if facts != r.result {
             return Err(bad());
@@ -302,6 +339,8 @@ pub(super) fn load(
     if head != b.head || epoch != b.epoch {
         return Err(bad());
     }
+    check_links(&store, branch, b.owner.template(), pending)?;
+    validate_private_memory(&mut memories, pending)?;
     Ok(store)
 }
 
@@ -312,8 +351,7 @@ fn append(
     key: &str,
     drafts: Vec<EventDraft>,
 ) -> Result<(Vec<TimelineFact>, bool), TimelineError> {
-    let mut store = load(db, branch, b)?;
-    check_links(&store, branch, b.owner.template(), &drafts)?;
+    let mut store = load_for_append(db, branch, b, &drafts)?;
     let owner = b.owner.actor().0.to_string();
     let command = json!({"actor_id":b.actor,"owner_id":owner,"epoch":b.epoch});
     let facts = store.append(branch, b.head, key, command.clone(), drafts.clone())?;
@@ -359,6 +397,7 @@ pub(super) fn restore_private(
     if binding.owner.is_primary() || binding.head != 0 || binding.epoch != 0 {
         return Err(invalid("expected empty private journal"));
     }
+    let mut memories = crate::memory::CharacterMemories::default();
     for (key, mut receipt) in receipts {
         for draft in &mut receipt.drafts {
             if draft.kind == EventKind::PlayerMessage && draft.actor.as_deref() == Some("Player") {
@@ -368,6 +407,7 @@ pub(super) fn restore_private(
                 return Err(invalid("unsupported private import event"));
             }
         }
+        validate_private_memory(&mut memories, &receipt.drafts)?;
         let reset = receipt
             .drafts
             .iter()

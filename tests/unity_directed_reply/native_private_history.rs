@@ -539,6 +539,161 @@ async fn python_keyword_fts_profile_finds_private_memory_and_history_without_mod
     check_python_sources(db.start().await, HistoryGenerationMode::KeywordFts, false).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires isolated Qwen3 Embedding and Reranker 0.6B in NEUROMITA_TEST_QWEN_ROOT"]
+async fn python_qwen_full_pool_precedes_the_output_limit() {
+    let _lock = TEST_LOCK.lock().await;
+    let db = Database::new();
+    let mut profile = semantic_profile(&db, "NEUROMITA_TEST_QWEN_ROOT", "qwen3_embedding_0_6b");
+    let models = profile.native_knowledge.0.as_mut().unwrap();
+    models.fusion = neuromita::retrieval_contract::FusionMode::TwoStage;
+    let rank = models.reranker.as_mut().unwrap();
+    rank.limit = 75;
+    rank.weight_per_mille = 680;
+    let mut game = start_profile(&db, profile, None).await;
+    let (a, _) = game.pair().await;
+    policy(HistoryGenerationMode::Off);
+    for index in 0..26 {
+        let request = player(&a, 0, &format!("remember quartz sample {index}"));
+        let (task, call) = game.begin(&request).await;
+        let mut answer = neuromita::generation::StructuredResponse::spoken(format!(
+            "quartz sample {index} stored"
+        ));
+        answer.memory_add = Some(vec![format!(
+            "normal|quartz sample {index} hidden in drawer {index}"
+        )]);
+        call.reply.structured(answer);
+        let reply = receive_unity(&mut game.read, "task_update", true).await;
+        assert_eq!(reply["uid"], task);
+        assert_eq!(reply["status"], "SUCCESS");
+    }
+    SettingsApi::edit::<HistoryGenerationSettings>(|s| {
+        s.mode = HistoryGenerationMode::VectorKeywordFts;
+        s.use_relations = false;
+        s.use_rrf = false;
+        s.use_reranker = true;
+        s.active_messages = 1;
+        s.max_results = 4;
+    })
+    .unwrap();
+    let request = player(&a, 0, "where is quartz sample 17?");
+    let (pending, call) = private_call(&mut game, &request).await;
+    let input = &call.context;
+    let summary = game
+        .app
+        .presenter()
+        .chat
+        .latest_diagnostic_view(input.character_id)
+        .unwrap()
+        .context
+        .unwrap();
+    assert_eq!(summary.owner, Some(input.actor_key()));
+    let trace = summary.history_selection.unwrap();
+    eprintln!(
+        "full pool reranked={} visible={} timing={:?}",
+        trace.reranked,
+        trace.candidates.len(),
+        trace.timing
+    );
+    assert_eq!(trace.outcome, Selection::Selected);
+    assert!(trace.native_vectors);
+    assert_eq!(trace.reranked, 75);
+    assert_eq!(trace.limit, 4);
+    assert_eq!(
+        trace
+            .candidates
+            .iter()
+            .filter(|hit| hit.decision == Decision::Included)
+            .count(),
+        4
+    );
+    assert!(
+        input
+            .prepared_knowledge
+            .as_deref()
+            .unwrap()
+            .contains("quartz")
+    );
+    game.finish_turn(&request, &pending["uid"], call, "confirmed")
+        .await;
+    game.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inline_graph_follows_new_memory_and_actor_even_after_policy_change() {
+    let _lock = TEST_LOCK.lock().await;
+    let db = Database::new();
+    let mut game = db.start().await;
+    let (a, b) = game.pair().await;
+    let actors = [(&a, "Ларец", "Сундук"), (&b, "Сундук", "Ларец")];
+    for (actor, own, _) in actors {
+        SettingsApi::edit::<HistoryGenerationSettings>(|s| {
+            s.mode = HistoryGenerationMode::KeywordFts;
+            s.use_relations = true;
+            s.inline_graph = true;
+            s.active_messages = 32;
+            s.query_tail = Some(neuromita::settings::HistoryQueryTail {
+                messages: 0,
+                ..Default::default()
+            });
+        })
+        .unwrap();
+        let request = player(actor, 0, "Запомни место");
+        let (task, call) = game.begin(&request).await;
+        assert!(
+            call.context
+                .text_prompt()
+                .iter()
+                .any(|message| message.text.contains("N|subject|predicate|object"))
+        );
+        SettingsApi::edit::<HistoryGenerationSettings>(|s| s.inline_graph = false).unwrap();
+        let mut answer = neuromita::generation::StructuredResponse::spoken("Запомнила".to_string());
+        answer.memory_add = Some(vec![
+            "normal|В комнате есть окно".into(),
+            format!("high|Сапфир хранится здесь: {own}"),
+        ]);
+        answer.relations = Some(vec![format!("2|Сапфир|лежит|{own}")]);
+        let owner = call.context.character_id;
+        call.reply.structured(answer);
+        let reply = receive_unity(&mut game.read, "task_update", true).await;
+        assert_eq!(reply["uid"], task);
+        assert_eq!(
+            reply["status"],
+            "SUCCESS",
+            "inline memory acceptance: {:?}",
+            game.app
+                .presenter()
+                .chat
+                .latest_diagnostic_view(owner)
+                .and_then(|view| view.outcome.clone())
+        );
+    }
+    for (actor, own, foreign) in actors {
+        let request = player(actor, 0, "Сапфир");
+        let (pending, call) = private_call(&mut game, &request).await;
+        assert!(
+            !call
+                .context
+                .text_prompt()
+                .iter()
+                .any(|message| message.text.contains("N|subject|predicate|object"))
+        );
+        let evidence = call
+            .context
+            .prepared_knowledge
+            .as_deref()
+            .unwrap_or_default();
+        assert!(
+            evidence.contains(&format!("Сапфир -> лежит -> {own}")),
+            "{evidence}"
+        );
+        assert!(!evidence.contains(foreign));
+        game.finish_turn(&request, &pending["uid"], call, "Хорошо")
+            .await;
+    }
+    game.stop().await;
+}
+
 async fn check_python_sources(mut game: Game, mode: HistoryGenerationMode, rerank: bool) {
     let (a, b) = game.pair().await;
     policy(HistoryGenerationMode::Off);

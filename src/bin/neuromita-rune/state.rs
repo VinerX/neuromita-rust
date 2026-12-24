@@ -7694,6 +7694,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
                     let policy = v.values.history_generation;
                     policy.mode == HistoryGenerationMode::KeywordFts
                         && policy.use_relations == links
+                        && policy.inline_graph == links
                         && !policy.use_rrf
                         && !policy.use_reranker
                         && !policy.search_memory

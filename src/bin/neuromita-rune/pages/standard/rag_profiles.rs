@@ -21,7 +21,7 @@ pub(super) fn panel(s: &State, v: &AppSettings, stamp: StandardStamp) -> El {
         ),
         (
             "links",
-            s.t(i18n("rune.rag.links", "Со связями")).to_string(),
+            s.t(i18n("rune.rag.links", "Граф")).to_string(),
             HistoryGenerationMode::KeywordFts,
             true,
             false,
@@ -44,6 +44,7 @@ pub(super) fn panel(s: &State, v: &AppSettings, stamp: StandardStamp) -> El {
         let next = neuromita::settings::HistoryGenerationSettings {
             mode,
             use_relations: links,
+            inline_graph: links,
             use_reranker: rerank,
             use_rrf: false,
             ..current
@@ -72,7 +73,7 @@ pub(super) fn panel(s: &State, v: &AppSettings, stamp: StandardStamp) -> El {
     let mut panel = col().gap(6.0)
         .child(sk::ink(s.t(i18n("rune.rag.combinations","Сочетания методов"))))
         .child(combinations)
-        .child(sk::hint(s.t(i18n("rune.rag.quick-help","Основа — Keyword + FTS без RRF. Связи ищутся среди уже сохранённых. Для Vector и reranker сначала выберите модели ниже. Источники и лимиты сохранятся."))).wrap());
+        .child(sk::hint(s.t(i18n("rune.rag.quick-help","Основа — Keyword + FTS без RRF. «Граф» включает поиск и извлечение связей из новых воспоминаний. Для Vector и reranker сначала выберите модели ниже. Источники и лимиты сохранятся."))).wrap());
     for (index, (title, &saved)) in v.retrieval_profiles.0.iter().enumerate() {
         let active = saved == current;
         let loadable =

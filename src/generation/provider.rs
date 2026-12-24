@@ -60,6 +60,7 @@ pub struct GenerationRequest {
     pub image_description_detail: crate::settings::ImageDescriptionDetail,
     pub image_quality: crate::settings::HistoryImageQuality,
     pub history_image_keep_recent: u8,
+    pub(crate) inline_graph: bool,
     pub model_memory_policy: ModelMemoryAddPolicy,
     pub assets: Option<Arc<crate::timeline::storage::assets::TimelineAssetStore>>,
 }
@@ -87,11 +88,17 @@ impl GenerationRequest {
             image_quality: Default::default(),
             image_description_detail: Default::default(),
             history_image_keep_recent: crate::generation_contract::DEFAULT_RECENT_IMAGES,
+            inline_graph: false,
             model_memory_policy: ModelMemoryAddPolicy::Ordinary,
         }
     }
 
     /// Capture the model-write policy with this request, never from mutable global state.
+    pub fn with_inline_graph(mut self, enabled: bool) -> Self {
+        self.inline_graph = enabled;
+        self
+    }
+
     pub fn with_model_memory_policy(mut self, policy: ModelMemoryAddPolicy) -> Self {
         self.model_memory_policy = policy;
         self
@@ -184,6 +191,7 @@ pub struct GenerationInput {
     pub(crate) image_quality: crate::settings::HistoryImageQuality,
     pub(crate) history_image_keep_recent: u8,
     pub(crate) vision_text: Option<HashMap<crate::identity::EventId, String>>,
+    pub(crate) inline_graph: bool,
     pub(crate) image_target: Option<crate::timeline::domain::ImageDescriptionTarget>,
     pub(crate) native_tool_history: Vec<NativeToolExchange>,
     pub tool_settings: ToolSettings,
@@ -245,6 +253,7 @@ impl ProposedResponse {
             GameExecutor::Native,
             ResponseMode::Speech,
             None,
+            false,
         )
     }
 
@@ -254,6 +263,7 @@ impl ProposedResponse {
         executor: GameExecutor,
         mode: ResponseMode,
         image_target: Option<crate::timeline::domain::ImageDescriptionTarget>,
+        inline_graph: bool,
     ) -> Result<Self, GenerationError> {
         if executor == GameExecutor::Novel {
             structured = super::novel::sanitize_response(structured);
@@ -267,9 +277,18 @@ impl ProposedResponse {
             (!text.is_empty() && text.chars().count() <= MAX_CAPTION_CHARS)
                 .then_some(crate::turn::ResponseEffect::DescribeImage(target, text))
         });
+        let links = if inline_graph {
+            structured.relations.take()
+        } else {
+            None
+        };
         structured.ensure_supported_effects_for(executor)?;
         let text = structured.full_text();
-        let mut effects = structured.proposed_effects_for(policy, executor)?;
+        let mut effects = structured.proposed_effects_for(
+            policy,
+            executor,
+            links.as_deref().unwrap_or_default(),
+        )?;
         effects.extend(caption);
         let segments = match executor {
             GameExecutor::Native => structured
@@ -396,6 +415,8 @@ impl ResponseGenerator {
         });
         let mut input = GenerationInput {
             turn_time: super::turn_context::local_now(),
+            inline_graph: request.inline_graph
+                && GameExecutor::for_context(&request.context) != GameExecutor::Novel,
             image_target: image_target.filter(|_| vision_text.is_none()),
             vision_text,
             timing: request.timing,
@@ -697,6 +718,7 @@ impl ResponseGenerator {
             executor,
             input.response_mode(),
             input.image_target,
+            input.inline_graph,
         ) {
             Ok(response) => Ok(response.with_character_variables(variables)),
             Err(error) => {
@@ -791,6 +813,37 @@ mod tests {
     }
 
     #[test]
+    fn inline_graph_requires_enabled_exact_source_and_valid_triples() {
+        let propose = |links: &[&str], enabled| {
+            let mut answer = StructuredResponse::spoken("ok");
+            answer.memory_add = Some(vec!["normal|first".into(), "high|second".into()]);
+            answer.relations = Some(links.iter().map(|s| s.to_string()).collect());
+            ProposedResponse::from_structured_for(
+                answer,
+                ModelMemoryAddPolicy::Lexical {
+                    threshold_per_mille: 800,
+                },
+                GameExecutor::Unity,
+                ResponseMode::Speech,
+                None,
+                enabled,
+            )
+        };
+        assert!(propose(&["2|Mita|likes|tea"], false).is_err());
+        assert!(propose(&["2|Mita|likes|tea"], true).is_ok());
+        for malformed in [
+            "0|a|b|c",
+            "3|a|b|c",
+            "a|b|c",
+            "1|a| |c",
+            "2|a|b|c|d",
+            "1|a|b|c",
+        ] {
+            assert!(propose(&["1|a|b|c", malformed], true).is_err());
+        }
+    }
+
+    #[test]
     fn model_cannot_attach_a_description_without_a_host_target() {
         let mut structured = StructuredResponse::spoken("reply");
         structured.image_description = Some("unbound".into());
@@ -820,6 +873,7 @@ mod tests {
             GameExecutor::Unity,
             ResponseMode::Speech,
             None,
+            false,
         )
         .unwrap();
         assert_eq!(

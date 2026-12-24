@@ -79,6 +79,7 @@ impl GenerationInput {
 
     fn assemble_text(&self, conversation: LlmConversation) -> TextPrompt<'_> {
         let mut tools = ToolAvailability::for_context(&self.tool_settings, &self.context);
+        tools.inline_graph = self.inline_graph;
         tools.image_description = self.image_target.is_some();
         let caption = tools.image_description.then(|| format!(
             "In the final JSON response include image_description for the current image or ordered series of frames. Describe visible facts and changes in the dialogue language (at most {} characters). {} Keep it separate from speech. Omit it on intermediate tool calls.",
@@ -88,6 +89,11 @@ impl GenerationInput {
             .into_iter()
             .chain(conversation.system_segments(&self.context, self.prompt.as_ref()))
             .chain(tools.skill_sections())
+            .chain(
+                tools
+                    .inline_graph
+                    .then(|| tools::INLINE_RELATIONS.to_owned()),
+            )
             .chain(caption)
             .map(|text| {
                 (

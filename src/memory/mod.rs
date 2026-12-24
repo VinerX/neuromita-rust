@@ -212,6 +212,13 @@ pub enum MemoryCommand {
         days_before_start: Option<u16>,
     },
     LinkEntities(MemoryRelation),
+    /// Resolve the fact and its links together, including the identity selected by deduplication.
+    AddWithRelations {
+        priority: MemoryPriority,
+        content: String,
+        threshold_per_mille: Option<u16>,
+        relations: Vec<MemoryRelation>,
+    },
     /// The extractor must supply the source revision captured before inference.
     /// An edited, forgotten or replaced source must not accept late results.
     ReplaceExtractedRelations {
@@ -346,6 +353,16 @@ pub struct MemoryRelation {
 }
 
 impl MemoryRelation {
+    pub(crate) fn parse_triple(text: &str) -> Option<Self> {
+        let mut fields = text.split('|').map(str::trim);
+        let relation = Self {
+            subject: fields.next()?.to_owned(),
+            predicate: fields.next()?.to_owned(),
+            object: fields.next()?.to_owned(),
+        };
+        (fields.next().is_none() && relation.is_valid()).then_some(relation)
+    }
+
     pub fn is_valid(&self) -> bool {
         [&self.subject, &self.predicate, &self.object]
             .iter()
@@ -784,6 +801,67 @@ impl CharacterMemories {
         Ok(())
     }
 
+    fn add_fact(
+        &mut self,
+        priority: &MemoryPriority,
+        content: &str,
+        threshold: Option<u16>,
+        capacity: Option<EvictionPolicy>,
+        changes: &mut Vec<MemoryChange>,
+    ) -> Result<MemoryId, &'static str> {
+        if let Some(threshold_per_mille) = threshold {
+            if content.trim().is_empty() || content.chars().count() > MAX_FACT_CHARS {
+                return Err("invalid memory record");
+            }
+            let duplicate = lexical_dedup::best_active_fact(
+                self.records.values(),
+                content,
+                threshold_per_mille,
+            )?;
+            if let Some(id) = duplicate {
+                let previous = self.get(id).expect("dedup candidate from records");
+                if previous.protected {
+                    return Err("protected memory cannot be edited before unprotecting");
+                }
+                let mut changed = previous.clone();
+                changed.content = content.to_owned();
+                changed.priority = changed.priority.max(*priority);
+                if changed != *previous {
+                    let change = MemoryChange::Upsert(changed);
+                    self.apply_committed(&change)?;
+                    changes.push(change);
+                }
+                return Ok(id);
+            }
+        }
+        if let Some(previous) = self.records.values().find(|record| {
+            record.kind == MemoryKind::Fact
+                && record.state != MemoryState::Deleted
+                && normalized_content(&record.content) == normalized_content(content)
+        }) {
+            let previous_id = previous.id;
+            if previous.state != MemoryState::Active {
+                return Err("memory is forgotten: restore explicitly");
+            }
+            if *priority > previous.priority {
+                let mut upgraded = previous.clone();
+                upgraded.priority = *priority;
+                let change = MemoryChange::Upsert(upgraded);
+                self.apply_committed(&change)?;
+                changes.push(change);
+            }
+            return Ok(previous_id);
+        }
+        if let Some(limit) = capacity {
+            self.reserve_fact_slot(limit, changes)?;
+        }
+        let id = MemoryId::new();
+        let change = MemoryChange::Upsert(MemoryRecord::fact(id, *priority, content.to_owned()));
+        self.apply_committed(&change)?;
+        changes.push(change);
+        Ok(id)
+    }
+
     pub(crate) fn resolve_batch(
         &self,
         commands: &[MemoryCommand],
@@ -794,66 +872,63 @@ impl CharacterMemories {
         let mut changes = Vec::new();
         for command in commands {
             match command {
-                MemoryCommand::Add { priority, content }
-                | MemoryCommand::AddLexicallyDeduplicated {
-                    priority, content, ..
+                MemoryCommand::Add { priority, content } => {
+                    next.add_fact(priority, content, None, capacity, &mut changes)?;
+                }
+                MemoryCommand::AddLexicallyDeduplicated {
+                    priority,
+                    content,
+                    threshold_per_mille,
                 } => {
-                    if let MemoryCommand::AddLexicallyDeduplicated {
-                        threshold_per_mille,
-                        ..
-                    } = command
+                    next.add_fact(
+                        priority,
+                        content,
+                        Some(*threshold_per_mille),
+                        capacity,
+                        &mut changes,
+                    )?;
+                }
+                MemoryCommand::AddWithRelations {
+                    priority,
+                    content,
+                    threshold_per_mille,
+                    relations,
+                } => {
+                    let source = next.add_fact(
+                        priority,
+                        content,
+                        *threshold_per_mille,
+                        capacity,
+                        &mut changes,
+                    )?;
+                    if next.get(source).is_some_and(|fact| fact.protected) || relations.is_empty() {
+                        return Err("invalid inline graph source");
+                    }
+                    let source_revision = next
+                        .source_revision(source)
+                        .ok_or("missing inline source revision")?;
+                    let mut merged = relations.clone();
+                    if let Some(existing) = next
+                        .extracted
+                        .get(&source)
+                        .filter(|b| b.source_revision == source_revision)
                     {
-                        if content.trim().is_empty() || content.chars().count() > MAX_FACT_CHARS {
-                            return Err("invalid memory record");
+                        let mut combined = existing.relations.clone();
+                        for link in &merged {
+                            if !combined.contains(link) {
+                                combined.push(link.clone());
+                            }
                         }
-                        let duplicate = lexical_dedup::best_active_fact(
-                            next.records.values(),
-                            content,
-                            *threshold_per_mille,
-                        )?;
-                        if let Some(id) = duplicate {
-                            let previous = next.get(id).expect("dedup candidate from records");
-                            if previous.protected {
-                                return Err(
-                                    "protected memory cannot be edited before unprotecting",
-                                );
-                            }
-                            let mut changed = previous.clone();
-                            changed.content = content.clone();
-                            changed.priority = changed.priority.max(*priority);
-                            if changed != *previous {
-                                let change = MemoryChange::Upsert(changed);
-                                next.apply_committed(&change)?;
-                                changes.push(change);
-                            }
+                        if combined == existing.relations {
                             continue;
                         }
+                        merged = combined;
                     }
-                    if let Some(previous) = next.records.values().find(|record| {
-                        record.kind == MemoryKind::Fact
-                            && record.state != MemoryState::Deleted
-                            && normalized_content(&record.content) == normalized_content(content)
-                    }) {
-                        if previous.state != MemoryState::Active {
-                            return Err("memory is forgotten: restore explicitly");
-                        }
-                        if *priority > previous.priority {
-                            let mut upgraded = previous.clone();
-                            upgraded.priority = *priority;
-                            let change = MemoryChange::Upsert(upgraded);
-                            next.apply_committed(&change)?;
-                            changes.push(change);
-                        }
-                        continue;
-                    }
-                    if let Some(limit) = capacity {
-                        next.reserve_fact_slot(limit, &mut changes)?;
-                    }
-                    let change = MemoryChange::Upsert(MemoryRecord::fact(
-                        MemoryId::new(),
-                        *priority,
-                        content.clone(),
-                    ));
+                    let change = MemoryChange::ReplaceExtractedRelations(ExtractedRelations {
+                        source,
+                        source_revision,
+                        relations: merged,
+                    });
                     next.apply_committed(&change)?;
                     changes.push(change);
                 }

@@ -68,17 +68,7 @@ pub fn propose_inline_relations(
     }
     let mut relations = Vec::with_capacity(triples.len());
     for triple in triples {
-        let mut fields = triple.split('|');
-        let (Some(subject), Some(predicate), Some(object), None) =
-            (fields.next(), fields.next(), fields.next(), fields.next())
-        else {
-            return Err(GraphError::InvalidRelations);
-        };
-        relations.push(MemoryRelation {
-            subject: subject.trim().to_owned(),
-            predicate: predicate.trim().to_owned(),
-            object: object.trim().to_owned(),
-        });
+        relations.push(MemoryRelation::parse_triple(triple).ok_or(GraphError::InvalidRelations)?);
     }
     propose_relations(source, relations)
 }

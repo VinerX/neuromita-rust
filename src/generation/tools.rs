@@ -13,6 +13,8 @@ use super::GenerationError;
 use crate::generation_contract::SkillLoadingMode;
 pub use crate::generation_contract::ToolSettings;
 
+pub(super) const INLINE_RELATIONS: &str = "Optional relations: up to 16 strings 'N|subject|predicate|object'. N is the 1-based memory_add item supporting that fact in this final response. Omit without a matching new fact. No guesses or duplicates.";
+
 #[derive(Clone, Copy)]
 pub(crate) struct ToolAvailability<'a> {
     settings: &'a ToolSettings,
@@ -20,6 +22,7 @@ pub(crate) struct ToolAvailability<'a> {
     executor: GameExecutor,
     allows_memory_search: bool,
     secret_pending: bool,
+    pub(super) inline_graph: bool,
     pub(super) image_description: bool,
 }
 
@@ -45,6 +48,7 @@ impl<'a> ToolAvailability<'a> {
         Self {
             settings,
             executor,
+            inline_graph: false,
             image_description: false,
             secret_pending: false,
             allows_memory_search: character != CharacterId::GameMaster
@@ -139,6 +143,12 @@ pub(crate) fn response_schema(settings: ToolAvailability<'_>) -> Value {
             .as_array_mut()
             .expect("message schema required fields")
             .push(Value::String("secret_exposed".into()));
+    }
+    if settings.inline_graph {
+        schema["properties"]["relations"] = serde_json::json!({
+            "type":"array","items":{"type":"string"},
+            "description":INLINE_RELATIONS
+        });
     }
     if settings.image_description {
         schema["properties"]["image_description"] = serde_json::json!({
@@ -528,6 +538,28 @@ impl Arithmetic<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_graph_schema_is_opt_in_and_independent_of_tools() {
+        let settings = ToolSettings::default();
+        let mut available = ToolAvailability::for_settings(&settings);
+        assert!(
+            response_schema(available)["properties"]
+                .get("relations")
+                .is_none()
+        );
+        available.inline_graph = true;
+        let schema = response_schema(available);
+        assert_eq!(
+            schema["properties"]["relations"]["description"],
+            INLINE_RELATIONS
+        );
+        assert_eq!(
+            schema["properties"].get("tool_call"),
+            response_schema(ToolAvailability::for_settings(&settings))["properties"]
+                .get("tool_call")
+        );
+    }
 
     #[test]
     fn calculator_is_bounded_and_evaluates_arithmetic() {

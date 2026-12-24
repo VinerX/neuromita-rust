@@ -619,6 +619,7 @@ impl MessageHandler {
                     .with_image_quality(settings.values.dialogue.image_quality)
                     .with_image_description_detail(settings.values.dialogue.image_description_detail)
                     .with_history_window(history_window)
+                    .with_inline_graph(profile.knowledge_enabled && history_policy.inline_graph && history_policy.mode != HistoryGenerationMode::Off)
                     .with_model_memory_policy(settings.values.memory.model_add_policy())
                     .with_prompt(prompt)
                     .with_post_dsl(post_dsl)

@@ -127,6 +127,86 @@ fn texts(repo: &SqliteTimelineRepository, s: &HardcoreTurnScope) -> Vec<String> 
 }
 
 #[test]
+fn private_graph_rejects_foreign_or_stale_source_without_partial_write() {
+    use crate::memory::{ExtractedRelations, MemoryChange, MemoryRelation};
+    let (run, mut repo) = start();
+    bind(&mut repo, &run.a);
+    bind(&mut repo, &run.b);
+    let primary = repo.hardcore_actor_view(&run.a).unwrap();
+    let foreign = memory("primary only");
+    let own = memory("secondary only");
+    let identity = |draft: &EventDraft| {
+        let MemoryChange::Upsert(record) =
+            serde_json::from_value(draft.payload["change"].clone()).unwrap()
+        else {
+            panic!()
+        };
+        record.id
+    };
+    let other_id = identity(&foreign);
+    let local_id = identity(&own);
+    repo.append_guarded(
+        run.a.branch_id,
+        primary.head,
+        "primary",
+        json!({}),
+        vec![foreign],
+        AppendGuard {
+            selection_generation: primary.selection.generation,
+            context: None,
+            accepted_reply_revision: None,
+        },
+    )
+    .unwrap();
+    let secondary = repo.hardcore_actor_view(&run.b).unwrap();
+    let link = |source, source_revision| {
+        let mut event = memory("link");
+        event.payload.insert(
+            "change".into(),
+            json!(MemoryChange::ReplaceExtractedRelations(
+                ExtractedRelations {
+                    source,
+                    source_revision,
+                    relations: vec![MemoryRelation::parse_triple("stone|inside|box").unwrap()]
+                }
+            )),
+        );
+        event
+    };
+    let mut deletion = memory("disallowed");
+    deletion
+        .payload
+        .insert("change".into(), json!(MemoryChange::Delete(local_id)));
+    for bad in [link(other_id, 1), link(local_id, 2), deletion] {
+        assert!(
+            repo.append_hardcore_instance(&secondary, "bad", vec![own.clone(), bad])
+                .is_err()
+        );
+        assert_eq!(
+            repo.hardcore_actor_view(&run.b).unwrap().head,
+            secondary.head
+        );
+        assert!(memories(&repo, &run.b).is_empty());
+    }
+    repo.append_hardcore_instance(&secondary, "accepted", vec![own, link(local_id, 1)])
+        .unwrap();
+    drop(repo);
+    let repo = SqliteTimelineRepository::open(&run.path).unwrap();
+    assert_eq!(memories(&repo, &run.b), ["secondary only"]);
+    let private = repo.hardcore_actor_view(&run.b).unwrap();
+    let links = private.memories().extracted_relations_at(0);
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].source, local_id);
+    assert!(
+        repo.hardcore_actor_view(&run.a)
+            .unwrap()
+            .memories()
+            .extracted_relations_at(0)
+            .is_empty()
+    );
+}
+
+#[test]
 fn same_template_independent_knowledge_deaths_restart_and_resume() {
     let (mut run, mut repo) = start();
     bind(&mut repo, &run.a);

@@ -206,6 +206,48 @@ mod tests {
     }
 
     #[test]
+    fn inline_graph_uses_resolved_identity_and_invalidates_on_edit() {
+        use super::super::{
+            CharacterMemories, MemoryChange, MemoryCommand, MemoryPriority, MemoryRelation,
+        };
+        let id = MemoryId(uuid::Uuid::from_u128(42));
+        let mut book = CharacterMemories::default();
+        book.apply_committed(&MemoryChange::Upsert(MemoryRecord::fact(
+            id,
+            MemoryPriority::High,
+            "Кошки любят молоко",
+        )))
+        .unwrap();
+        let commands = [MemoryCommand::AddWithRelations {
+            priority: MemoryPriority::Low,
+            content: "Кошка любит молоко".into(),
+            threshold_per_mille: Some(800),
+            relations: vec![MemoryRelation::parse_triple("Кошка|любит|молоко").unwrap()],
+        }];
+        let changes = book.resolve(&commands).unwrap();
+        assert_eq!(changes.len(), 2);
+        for change in changes {
+            book.apply_committed(&change).unwrap();
+        }
+        let links = book.extracted_relations_at(0);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].source, id);
+        assert_eq!(Some(links[0].source_revision), book.source_revision(id));
+        assert!(book.resolve(&commands).unwrap().is_empty());
+        for change in book
+            .resolve(&[MemoryCommand::Update {
+                id,
+                content: "Кошка любит рыбу".into(),
+                priority: None,
+            }])
+            .unwrap()
+        {
+            book.apply_committed(&change).unwrap();
+        }
+        assert!(book.extracted_relations_at(0).is_empty());
+    }
+
+    #[test]
     fn lexical_dedup_updates_same_identity_and_preserves_priority() {
         use super::super::{CharacterMemories, MemoryChange, MemoryCommand, MemoryPriority};
         let id = MemoryId(uuid::Uuid::from_u128(42));

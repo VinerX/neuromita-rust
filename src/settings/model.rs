@@ -574,6 +574,8 @@ pub struct HistoryGenerationSettings {
     pub search_memory: bool,
     #[serde(skip_serializing_if = "Self::default_enabled")]
     pub use_relations: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inline_graph: bool,
     #[serde(skip_serializing_if = "Self::default_enabled")]
     pub use_rrf: bool,
     #[serde(skip_serializing_if = "Self::default_weights")]
@@ -673,6 +675,7 @@ impl Default for HistoryGenerationSettings {
             search_memory: true,
             search_history: true,
             use_relations: true,
+            inline_graph: false,
             use_rrf: true,
             method_weights: Default::default(),
             use_reranker: true,

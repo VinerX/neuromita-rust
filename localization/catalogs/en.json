@@ -1,7 +1,8 @@
 {
   "rune.rag.combinations": {"source":"Сочетания методов","translation":"Method combinations"},
-  "rune.rag.links": {"source":"Со связями","translation":"With links"},
-  "rune.rag.quick-help": {"source":"Основа — Keyword + FTS без RRF. Связи ищутся среди уже сохранённых. Для Vector и reranker сначала выберите модели ниже. Источники и лимиты сохранятся.","translation":"Starts with Keyword + FTS without RRF. Links come from saved data. Select models below to enable Vector and reranking. Sources and limits are preserved."},
+  "rune.rag.inline-graph": {"source":"Извлекать связи из новых воспоминаний при включённом поиске","translation":"Extract links from new memories while retrieval is enabled"},
+  "rune.rag.links": {"source":"Граф","translation":"Graph"},
+  "rune.rag.quick-help": {"source":"Основа — Keyword + FTS без RRF. «Граф» включает поиск и извлечение связей из новых воспоминаний. Для Vector и reranker сначала выберите модели ниже. Источники и лимиты сохранятся.","translation":"Starts with Keyword + FTS without RRF. Graph enables link search and extraction from new memories. Select models below to enable Vector and reranking. Sources and limits are preserved."},
   "rune.rag.archive": {"source":"Искать по архиву диалогов","translation":"Search archived conversations"},
   "rune.rag.facts": {"source":"Искать по воспоминаниям","translation":"Search memories"},
   "rune.rag.sources-help": {"source":"Поиск дополняет активный диалог и память. Отключение источника не удаляет записи.","translation":"Search supplements the active dialogue and memory. Disabling a source preserves its records."},

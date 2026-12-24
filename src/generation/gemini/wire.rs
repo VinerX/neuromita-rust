@@ -125,6 +125,7 @@ fn fixture_input(context: CharacterContext) -> GenerationInput {
         image_description_detail: Default::default(),
         image_quality: Default::default(),
         history_image_keep_recent: 1,
+        inline_graph: false,
         image_target: None,
         vision_text: None,
         native_tool_history: Vec::new(),

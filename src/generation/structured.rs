@@ -13,7 +13,7 @@ pub use crate::character_state::CharacterWorkingState as WorkingState;
 use crate::games::ModelGameAction;
 use crate::{
     character_state::CharacterStateDelta,
-    memory::{MemoryCommand, MemoryId, MemoryPriority},
+    memory::{MemoryCommand, MemoryId, MemoryPriority, MemoryRelation},
 };
 use uuid::Uuid;
 
@@ -252,12 +252,13 @@ impl StructuredResponse {
     }
 
     fn memory_commands(&self) -> Result<Vec<MemoryCommand>, GenerationError> {
-        self.memory_commands_with_policy(ModelMemoryAddPolicy::Ordinary)
+        self.memory_commands_with_policy(ModelMemoryAddPolicy::Ordinary, &[])
     }
 
     fn memory_commands_with_policy(
         &self,
         policy: ModelMemoryAddPolicy,
+        links: &[String],
     ) -> Result<Vec<MemoryCommand>, GenerationError> {
         policy.validate()?;
         let invalid =
@@ -296,7 +297,29 @@ impl StructuredResponse {
             Ok(content.to_owned())
         };
         let mut commands = Vec::new();
-        for raw in self.memory_add.iter().flatten() {
+        if links.len() > 16 {
+            return Err(invalid("too many inline relations"));
+        }
+        let mut grouped = vec![Vec::new(); self.memory_add.as_ref().map_or(0, Vec::len)];
+        for raw in links {
+            let (index, triple) = raw
+                .split_once('|')
+                .ok_or_else(|| invalid("missing memory_add index"))?;
+            let group = index
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .and_then(|n| n.checked_sub(1))
+                .and_then(|i| grouped.get_mut(i))
+                .ok_or_else(|| invalid("unknown memory_add index"))?;
+            let link =
+                MemoryRelation::parse_triple(triple).ok_or_else(|| invalid("invalid relation"))?;
+            if group.contains(&link) {
+                return Err(invalid("duplicate relation"));
+            }
+            group.push(link);
+        }
+        for (raw, relations) in self.memory_add.iter().flatten().zip(grouped) {
             let (priority, content) = raw
                 .split_once('|')
                 .and_then(|(tag, text)| priority(tag).map(|p| (p, text)))
@@ -305,6 +328,21 @@ impl StructuredResponse {
                 return Err(invalid("island upsert not implemented"));
             }
             let content = validate_text(content)?;
+            if !relations.is_empty() {
+                let threshold_per_mille = match policy {
+                    ModelMemoryAddPolicy::Ordinary => None,
+                    ModelMemoryAddPolicy::Lexical {
+                        threshold_per_mille,
+                    } => Some(threshold_per_mille),
+                };
+                commands.push(MemoryCommand::AddWithRelations {
+                    priority,
+                    content,
+                    threshold_per_mille,
+                    relations,
+                });
+                continue;
+            }
             commands.push(match policy {
                 ModelMemoryAddPolicy::Ordinary => MemoryCommand::Add { priority, content },
                 ModelMemoryAddPolicy::Lexical {
@@ -363,13 +401,14 @@ impl StructuredResponse {
         &self,
         policy: ModelMemoryAddPolicy,
     ) -> Result<Vec<ResponseEffect>, GenerationError> {
-        self.proposed_effects_for(policy, crate::game_context::GameExecutor::Native)
+        self.proposed_effects_for(policy, crate::game_context::GameExecutor::Native, &[])
     }
 
     pub(crate) fn proposed_effects_for(
         &self,
         policy: ModelMemoryAddPolicy,
         executor: crate::game_context::GameExecutor,
+        links: &[String],
     ) -> Result<Vec<ResponseEffect>, GenerationError> {
         policy.validate()?;
         let change = CharacterStateDelta {
@@ -384,7 +423,7 @@ impl StructuredResponse {
         if let Some(state) = &self.working_state {
             effects.push(ResponseEffect::ReplaceWorkingState(state.clone()));
         }
-        let memory = self.memory_commands_with_policy(policy)?;
+        let memory = self.memory_commands_with_policy(policy, links)?;
         if !memory.is_empty() {
             effects.push(ResponseEffect::MutateMemory(memory));
         }
