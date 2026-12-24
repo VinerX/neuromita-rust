@@ -309,7 +309,9 @@ mod tests {
         assert_eq!(s.character_data_tab(), Some(Tab::Events));
         let ticket = std::iter::from_fn(|| commands.try_recv().ok())
             .find_map(|c| match c {
-                Command::CharacterInspector(ticket, _, InspectorAction::Events) => Some(ticket),
+                Command::CharacterInspector(ticket, _, InspectorAction::Events(None)) => {
+                    Some(ticket)
+                }
                 _ => None,
             })
             .unwrap();

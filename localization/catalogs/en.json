@@ -712,9 +712,29 @@
     "source": "Запрос для диагностики",
     "translation": "Diagnostic request"
   },
+  "rune.inspector.primary": {
+    "source": "Основной",
+    "translation": "Primary"
+  },
+  "rune.inspector.instance": {
+    "source": "Экземпляр",
+    "translation": "Instance"
+  },
+  "rune.inspector.branch": {
+    "source": "Ветка",
+    "translation": "Branch"
+  },
+  "rune.inspector.search-source": {
+    "source": "Поиск по сессии, ветке или экземпляру",
+    "translation": "Search by session, branch or instance"
+  },
+  "rune.inspector.empty-source": {
+    "source": "Нет совпадений",
+    "translation": "No matches"
+  },
   "rune.inspector.event-info": {
-    "source": "События, известные персонажу в текущей ветке. Номер показывает порядок событий. Персонаж мог узнать о них позже. Содержимое скрыто.",
-    "translation": "Events known to the character on this branch. Numbers show event order. The character may have learned about an event later. Contents are hidden."
+    "source": "● Активная ветка · только чтение",
+    "translation": "● Active branch · read only"
   },
   "settings.preset.delete-confirm": {
     "source": "Удалить выбранный пресет? Это действие нельзя отменить.",

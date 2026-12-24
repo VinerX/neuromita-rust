@@ -1693,6 +1693,15 @@ impl SqliteTimelineRepository {
 }
 
 impl TimelineRepository for SqliteTimelineRepository {
+    fn inspect_events(
+        &self,
+        character: CharacterId,
+        active: BranchId,
+        requested: Option<crate::timeline::domain::inspection::EventTarget>,
+    ) -> Result<crate::timeline::domain::inspection::EventInspection, TimelineError> {
+        self.read_event_inspection(character, active, requested)
+    }
+
     fn create_session(
         &mut self,
         session: SessionId,

@@ -1,3 +1,4 @@
+use super::inspection::{EventInspection, EventTarget};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -11,6 +12,15 @@ use super::{
 /// Semantic timeline operations; SQLite and future CFMD must obey identical laws.
 /// Database revisions must never substitute for explicit branch heads.
 pub trait TimelineRepository {
+    fn inspect_events(
+        &self,
+        _character: CharacterId,
+        _active: BranchId,
+        _requested: Option<EventTarget>,
+    ) -> Result<EventInspection, TimelineError> {
+        Err(TimelineError::Conflict)
+    }
+
     /// Only a repository restricted to one exact instance may supply this binding.
     fn instance_binding(&self) -> Option<(CharacterOwner, &str, u64)> {
         None
@@ -331,6 +341,41 @@ pub trait TimelineRepository {
 }
 
 impl TimelineRepository for TimelineStore {
+    fn inspect_events(
+        &self,
+        character: CharacterId,
+        active: BranchId,
+        requested: Option<EventTarget>,
+    ) -> Result<EventInspection, TimelineError> {
+        use super::inspection::{EventCatalog, EventSource};
+        let sources = self
+            .inspection_branches()
+            .filter_map(|b| {
+                let owner = self
+                    .owners(b.session_id)
+                    .iter()
+                    .copied()
+                    .find(|o| o.is_primary() && o.template() == character)?;
+                Some(EventSource {
+                    target: EventTarget {
+                        branch: b.id,
+                        owner,
+                        epoch: None,
+                    },
+                    through: b.head_sequence,
+                    hardcore: false,
+                })
+            })
+            .collect();
+        let catalog = EventCatalog::resolve(sources, active, requested)?;
+        let events = self.view(
+            catalog.selected.target.branch,
+            character,
+            Some(catalog.selected.through),
+        )?;
+        Ok(EventInspection { catalog, events })
+    }
+
     fn create_session(
         &mut self,
         session: SessionId,

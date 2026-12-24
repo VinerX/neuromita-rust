@@ -95,6 +95,10 @@ impl TimelineStore {
         }
     }
 
+    pub(super) fn inspection_branches(&self) -> impl Iterator<Item = BranchInfo> + '_ {
+        self.branches.values().map(|branch| branch.info)
+    }
+
     pub(crate) fn persisted_branches(&self) -> Vec<Branch> {
         let mut branches: Vec<_> = self.branches.values().cloned().collect();
         branches.sort_by_key(|branch| branch.info.id.0);

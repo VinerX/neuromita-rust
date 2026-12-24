@@ -44,6 +44,7 @@ pub struct InspectorRow {
 pub struct InspectorSnapshot {
     pub character: CharacterId,
     pub fence: TimelineFence,
+    pub event_catalog: Option<crate::timeline::domain::inspection::EventCatalog>,
     events: Vec<InspectorRow>,
     variables: Vec<InspectorRow>,
     images: Vec<InspectorRow>,
@@ -300,6 +301,7 @@ impl InspectorSnapshot {
         Self {
             character,
             fence,
+            event_catalog: None,
             events: Vec::new(),
             variables,
             images,
@@ -311,10 +313,13 @@ impl InspectorSnapshot {
     }
     /// Metadata only. Payloads, free-form actor names and external IDs may contain private data.
     pub(crate) fn event_log(
-        owner: crate::timeline::domain::CharacterOwner,
+        inspection: crate::timeline::domain::inspection::EventInspection,
         fence: TimelineFence,
-        mut known: Vec<crate::timeline::domain::KnownEvent>,
     ) -> Self {
+        let catalog = inspection.catalog;
+        let target = catalog.selected.target;
+        let owner = target.owner;
+        let mut known = inspection.events;
         known.sort_by_key(|item| (item.fact.sequence, item.learned_at));
         let positions = known
             .iter()
@@ -336,7 +341,7 @@ impl InspectorSnapshot {
                 ],
                 record: json!({
                     "session":owner.session(), "actor":owner.actor(), "character":owner.template(),
-                    "selected_branch":fence.at.branch_id, "source_branch":fact.branch_id,
+                    "selected_branch":target.branch.0, "actor_epoch":target.epoch, "source_branch":fact.branch_id,
                     "event":draft.id, "kind":draft.kind, "sequence":fact.sequence,
                     "learned_at":item.learned_at, "occurred_at_unix_ms":draft.occurred_at_unix_ms,
                     "request_id":request.map(|id| id.0), "diagnostic_request_id":diagnostic.map(|id| id.0), "links":causes
@@ -347,6 +352,7 @@ impl InspectorSnapshot {
         Self {
             character: owner.template(),
             fence,
+            event_catalog: Some(catalog),
             events,
             variables: Vec::new(),
             images: Vec::new(),
@@ -370,7 +376,18 @@ impl InspectorSnapshot {
         let rows = self.rows(kind);
         let matches = query.indices(rows);
         let records = matches.iter().map(|&i| &rows[i].record).collect::<Vec<_>>();
-        let value = json!({"format":"neuromita-character-inspection","version":1,"character":self.character,"anchor":self.fence.at,"selection_generation":self.fence.selection.generation,"section":kind.key(),"snapshot_rows":rows.len(),"total_rows":if kind == InspectorKind::Images { self.image_total } else { rows.len() },"filter":{"column_filter":query.filter,"text":query.text,"column":query.column,"exact":query.exact,"case_sensitive":query.case_sensitive,"sort_column":query.sort_column,"descending":query.descending},"rows":records});
+        let anchor = self
+            .event_catalog
+            .as_ref()
+            .map(|catalog| crate::timeline::ContextAnchor {
+                branch_id: catalog.selected.target.branch.0,
+                through: catalog.selected.through,
+            })
+            .unwrap_or(self.fence.at);
+        let mut value = json!({"format":"neuromita-character-inspection","version":1,"character":self.character,"anchor":anchor,"selection_generation":self.fence.selection.generation,"section":kind.key(),"snapshot_rows":rows.len(),"total_rows":if kind == InspectorKind::Images { self.image_total } else { rows.len() },"filter":{"column_filter":query.filter,"text":query.text,"column":query.column,"exact":query.exact,"case_sensitive":query.case_sensitive,"sort_column":query.sort_column,"descending":query.descending},"rows":records});
+        if let Some(catalog) = &self.event_catalog {
+            value["inspection_target"] = json!(catalog.selected.target);
+        }
         let mut bytes = serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?;
         bytes.push(b'\n');
         if bytes.len() > EXPORT_LIMIT {
@@ -433,8 +450,29 @@ mod tests {
             },
             learned_at: sequence,
         };
-        let snapshot =
-            InspectorSnapshot::event_log(owner, fence, vec![known(3, reply), known(1, input)]);
+        let snapshot = {
+            use crate::timeline::domain::inspection::*;
+            let selected = EventSource {
+                target: EventTarget {
+                    owner,
+                    branch: branch_id,
+                    epoch: None,
+                },
+                through: 3,
+                hardcore: false,
+            };
+            InspectorSnapshot::event_log(
+                EventInspection {
+                    catalog: EventCatalog {
+                        sources: vec![selected],
+                        selected,
+                        active_branch: branch_id,
+                    },
+                    events: vec![known(3, reply), known(1, input)],
+                },
+                fence,
+            )
+        };
         let rows = snapshot.rows(InspectorKind::Events);
         assert_eq!(rows[0].columns[3], local.to_string());
         assert_eq!(rows[1].columns[3], origin.to_string());

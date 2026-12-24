@@ -9,6 +9,7 @@ use super::{
 };
 use crate::desktop_common::contracts::{Command, InspectorAction, InspectorOutcome};
 use neuromita::localization::i18n;
+use neuromita::timeline::domain::inspection::{EventCatalog, EventTarget};
 use neuromita::{
     character::{CharacterId, character_definition},
     presentation::character_inspector::{InspectorKind, InspectorSnapshot},
@@ -30,6 +31,8 @@ struct InspectorScope {
 }
 pub(super) struct InspectorUi {
     data: InspectorData,
+    event_combo: ScopedComboboxState,
+    event_target: Option<EventTarget>,
     filter_combo: ScopedComboboxState,
     operator_combo: ScopedComboboxState,
     search_combo: ScopedComboboxState,
@@ -54,6 +57,8 @@ impl InspectorUi {
         });
         Self {
             data: InspectorData::new(character, kind),
+            event_combo: Default::default(),
+            event_target: None,
             filter_combo: Default::default(),
             operator_combo: Default::default(),
             search_combo: Default::default(),
@@ -81,6 +86,7 @@ impl InspectorUi {
         self.ready_observed = false;
     }
     fn retire_controls(&mut self) {
+        self.event_combo.retire();
         self.filter_combo.retire();
         self.operator_combo.retire();
         self.search_combo.retire();
@@ -177,7 +183,7 @@ impl State {
                 Pending::Caption,
             ),
             Intent::Read if i.kind() == InspectorKind::Events => {
-                (InspectorAction::Events, Pending::Read)
+                (InspectorAction::Events(i.event_target), Pending::Read)
             }
             Intent::Read => (InspectorAction::Read, Pending::Read),
             Intent::Image(fence, image) => (InspectorAction::Image(fence, image), Pending::Image),
@@ -201,6 +207,9 @@ impl State {
         let Some(i) = self.inspector_at(scope) else {
             return;
         };
+        if i.ready() && i.data.error().is_some() && i.data.snapshot().is_none() {
+            i.event_target = None;
+        }
         if !i.data.refresh() {
             return;
         }
@@ -496,6 +505,108 @@ impl Combo {
         }
     }
 }
+fn event_source_picker(
+    s: &State,
+    i: &InspectorUi,
+    catalog: &EventCatalog,
+    enabled: bool,
+    layer: &mut Vec<El>,
+) -> El {
+    let scope = i.scope(s.navigation_epoch());
+    let mut options = Vec::new();
+    let mut current = String::new();
+    let mut shown = String::new();
+    for (n, source) in catalog.sources.iter().enumerate() {
+        let target = source.target;
+        let mode = if source.hardcore {
+            "Hardcore".to_owned()
+        } else {
+            s.t(i18n("rune.inspector.sandbox", "Песочница"))
+        };
+        let actor = if target.owner.is_primary() {
+            s.t(i18n("rune.inspector.primary", "Основной"))
+        } else {
+            s.t(i18n("rune.inspector.instance", "Экземпляр"))
+        };
+        let active = if target.branch == catalog.active_branch {
+            "● "
+        } else {
+            ""
+        };
+        let branch = s.t(i18n("rune.inspector.branch", "Ветка"));
+        let title = format!(
+            "{active}{mode} {:.8} · {branch} {:.8} · {actor} {:.8} · № {}",
+            target.owner.session().0.to_string(),
+            target.branch.0.to_string(),
+            target.owner.actor().0.to_string(),
+            source.through
+        );
+        if target == catalog.selected.target {
+            current = n.to_string();
+            shown = title.clone();
+        }
+        options.push(ComboboxOption::new(n.to_string(), title));
+    }
+    let picker = ScopedCombo {
+        key: "inspector-source",
+        title: shown.clone(),
+        search: s.t(i18n(
+            "rune.inspector.search-source",
+            "Поиск по сессии, ветке или экземпляру",
+        )),
+        empty: s.t(i18n("rune.inspector.empty-source", "Нет совпадений")),
+        current: Some(current),
+        options,
+        trigger: sk::field_trigger(s, "inspector-source-value", shown, None).w_full(),
+        width: 550.0,
+        max_height: 220.0,
+        disabled: !enabled,
+        render_option: None,
+    }
+    .build(
+        &i.event_combo,
+        move |s: &mut State| Some(&mut s.inspector_at(scope).filter(|i| i.ready())?.event_combo),
+        move |s: &mut State, id, _| {
+            let Some(i) = s.inspector_at(scope).filter(|i| i.ready()) else {
+                return;
+            };
+            let Some(catalog) = i
+                .data
+                .snapshot()
+                .and_then(|snap| snap.event_catalog.as_ref())
+            else {
+                return;
+            };
+            let Some(source) = id
+                .parse::<usize>()
+                .ok()
+                .and_then(|n| catalog.sources.get(n))
+            else {
+                return;
+            };
+            if source.target == catalog.selected.target {
+                return;
+            }
+            i.event_target = Some(source.target);
+            s.inspector_refresh(scope);
+        },
+        &sk::form_kit(),
+        layer,
+    );
+    row()
+        .w_full()
+        .items_center()
+        .gap(8.0)
+        .child(picker.grow(1.0).min_w(0.0))
+        .child(
+            sk::hint(s.t(i18n(
+                "rune.inspector.event-info",
+                "● Активная ветка · только чтение",
+            )))
+            .key("inspector-event-info"),
+        )
+}
+
 fn combo(s: &State, i: &InspectorUi, kind: Combo, enabled: bool, layer: &mut Vec<El>) -> El {
     let mut options = Vec::new();
     if matches!(kind, Combo::Operator) {
@@ -1067,8 +1178,8 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>, tabs: El) {
         if i.data.kind() == InspectorKind::Images && snapshot.image_total > i.data.rows().len() {
             body=body.child(sk::hint(format!("{} {} / {}",local(s,"Снимок последних вложений; поиск и экспорт только в пределах снимка:","Latest attachments snapshot; search and export are scoped to retained rows:"),i.data.rows().len(),snapshot.image_total)).key("inspector-image-snapshot-info"));
         }
-        if i.data.kind() == InspectorKind::Events {
-            body=body.child(sk::hint(s.t(i18n("rune.inspector.event-info", "События, известные персонажу в текущей ветке. Номер показывает порядок событий. Персонаж мог узнать о них позже. Содержимое скрыто."))).key("inspector-event-info"));
+        if let Some(catalog) = &snapshot.event_catalog {
+            body = body.child(event_source_picker(s, i, catalog, enabled, &mut menus));
         }
         if i.data.kind() == InspectorKind::Embeddings {
             body = body.child(

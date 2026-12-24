@@ -164,11 +164,66 @@ fn same_template_independent_knowledge_deaths_restart_and_resume() {
     assert_eq!(texts(&repo, &run.b), ["only-b"]);
     assert_eq!(memories(&repo, &run.a), ["only-a"]);
     assert_eq!(memories(&repo, &run.b), ["only-b"]);
+    let active = repo.selection().unwrap();
+    let inspect = repo
+        .inspect_events(CharacterId::Kind, run.a.branch_id, None)
+        .unwrap();
+    assert_eq!(inspect.catalog.selected.target.owner, primary.owner());
+    let other = inspect
+        .catalog
+        .sources
+        .iter()
+        .find(|s| s.target.owner == secondary.owner())
+        .unwrap()
+        .target;
+    let sibling = repo
+        .inspect_events(CharacterId::Kind, run.a.branch_id, Some(other))
+        .unwrap();
+    let expected = repo.hardcore_actor_view(&run.b).unwrap();
+    assert_eq!(sibling.events.as_slice(), expected.known());
+    assert!(sibling.events.iter().all(|e| {
+        !inspect
+            .events
+            .iter()
+            .any(|a| a.fact.draft.id == e.fact.draft.id)
+    }));
+    assert!(
+        repo.inspect_events(CharacterId::Crazy, run.a.branch_id, Some(other))
+            .is_err()
+    );
+    let sandbox = inspect
+        .catalog
+        .sources
+        .iter()
+        .find(|s| !s.hardcore)
+        .unwrap()
+        .target;
+    let alternate = repo
+        .inspect_events(CharacterId::Kind, run.a.branch_id, Some(sandbox))
+        .unwrap();
+    assert!(alternate.events.is_empty());
+    let restricted = repo.sandbox_repository().unwrap();
+    assert!(
+        restricted
+            .inspect_events(CharacterId::Kind, sandbox.branch, Some(other))
+            .is_err()
+    );
+    let local = restricted
+        .inspect_events(CharacterId::Kind, sandbox.branch, None)
+        .unwrap();
+    assert_eq!(local.catalog.sources.len(), 1);
+    assert_eq!(local.catalog.selected.target, sandbox);
+    assert_eq!(repo.selection().unwrap(), active);
     let b_before = repo.hardcore_actor_view(&run.b).unwrap();
+
     let death_b = death(&run.b, Uuid::new_v4());
     let receipt = repo
         .unity_session_command("hardcore_actor_death", death_b.clone())
         .unwrap();
+    assert!(
+        repo.inspect_events(CharacterId::Kind, run.a.branch_id, Some(other))
+            .is_err()
+    );
     assert!(repo.hardcore_actor_view(&run.b).is_err());
     assert!(
         repo.append_hardcore_instance(&b_before, "late", vec![observation("late")])

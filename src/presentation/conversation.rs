@@ -1689,23 +1689,24 @@ impl ConversationPresenter {
     pub async fn inspect_character_events(
         &self,
         character: CharacterId,
+        requested: Option<crate::timeline::domain::inspection::EventTarget>,
     ) -> Result<super::character_inspector::InspectorSnapshot, ConversationError> {
         let timeline = Arc::clone(&self.timeline);
         let fence = self
             .current_fence()
             .map_err(|_| ConversationError::TimelineUnavailable)?;
         let result = tokio::task::spawn_blocking(move || {
-            let (owner, events) = {
+            let inspection = {
                 let timeline = timeline
                     .lock()
                     .map_err(|_| ConversationError::TimelineUnavailable)?;
                 if timeline.selection() != fence.selection {
                     return Err(ConversationError::StalePreview);
                 }
-                timeline.inspect_primary_events(character, fence.at)?
+                timeline.inspect_events(character, requested)?
             };
             Ok(super::character_inspector::InspectorSnapshot::event_log(
-                owner, fence, events,
+                inspection, fence,
             ))
         })
         .await
@@ -2186,7 +2187,10 @@ mod capture_tests {
             )
             .unwrap();
         let before = presenter.inspect_character_data(character).await.unwrap();
-        let events = presenter.inspect_character_events(character).await.unwrap();
+        let events = presenter
+            .inspect_character_events(character, None)
+            .await
+            .unwrap();
         let log = events.rows(InspectorKind::Events);
         assert!(
             log.iter()
@@ -2207,7 +2211,7 @@ mod capture_tests {
                 && !report.contains("original")
         );
         let other = presenter
-            .inspect_character_events(CharacterId::Crazy)
+            .inspect_character_events(CharacterId::Crazy, None)
             .await
             .unwrap();
         assert!(

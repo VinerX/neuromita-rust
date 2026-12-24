@@ -4,6 +4,7 @@ pub(crate) use knowledge::knowledge_change;
 mod knowledge;
 #[cfg(feature = "sqlite-system")]
 pub(crate) use index::WorldLookup;
+pub mod inspection;
 mod messages;
 mod model;
 mod projection;

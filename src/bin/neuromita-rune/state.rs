@@ -11716,6 +11716,16 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         assert!(row.record.get("image_description").is_none());
         click(&mut rt, "inspector-tab-embeddings");
         screenshots.capture(&mut rt, "character-inspector-embeddings");
+        use neuromita::timeline::{
+            domain::{BranchId, SessionId, TimelineRepository},
+            storage::SqliteTimelineRepository,
+        };
+        let alternate = BranchId::new();
+        let mut external =
+            SqliteTimelineRepository::open(profile.0.join("timeline.sqlite3")).unwrap();
+        external
+            .create_session(SessionId::new(), alternate)
+            .unwrap();
         click(&mut rt, "inspector-tab-events");
         ready(&mut rt, &rx);
         let audit = rt
@@ -11734,7 +11744,49 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         );
         assert!(audit.rows(InspectorKind::Images).is_empty());
         assert!(!audit.can_edit_captions);
+
+        let catalog = audit.event_catalog.as_ref().unwrap();
+        let position = catalog
+            .sources
+            .iter()
+            .position(|s| s.target.branch == alternate)
+            .unwrap();
+        let original = catalog.selected.target;
         screenshots.capture(&mut rt, "character-inspector-events");
+        click(&mut rt, "inspector-source-value");
+        screenshots.capture(&mut rt, "character-inspector-sources");
+        tap(&mut rt, &format!("inspector-source-option-{position}"));
+        ready(&mut rt, &rx);
+        let other = rt
+            .state
+            .characters_ui
+            .data
+            .inspector()
+            .unwrap()
+            .snapshot()
+            .unwrap();
+        assert_eq!(
+            other.event_catalog.as_ref().unwrap().selected.target.branch,
+            alternate
+        );
+        assert!(other.rows(InspectorKind::Events).is_empty());
+        assert_eq!(other.fence.at.branch_id, original.branch.0);
+        let export: serde_json::Value = serde_json::from_slice(
+            &other
+                .export(InspectorKind::Events, &Default::default())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            export["anchor"]["branch_id"],
+            serde_json::json!(alternate.0)
+        );
+        assert_eq!(
+            export["inspection_target"]["branch"],
+            serde_json::json!(alternate.0)
+        );
+        assert_eq!(rt.state.selection.unwrap(), active);
+
         click(&mut rt, "inspector-tab-history");
         wait_for(&mut rt, &rx, |s| {
             s.characters_ui

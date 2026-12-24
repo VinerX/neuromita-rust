@@ -1,6 +1,7 @@
 //! Durable joint Unity transitions. Unity owns its world snapshot bytes;
 //! the Timeline owns its snapshot descriptor, branch and decision receipt.
 mod cartridges;
+mod inspection;
 pub(super) mod instances;
 mod memory;
 mod python;
