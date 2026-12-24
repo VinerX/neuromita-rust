@@ -141,6 +141,7 @@ fn game_generation_retry_requires_exact_session_and_attempt() {
     );
     settle(&mut rt);
     assert!(contains(&rt, "Добрая Мита") && contains(&rt, "Повторить ответ"));
+    assert!(!contains(&rt, "Если игра на паузе"));
     let (x, y) = rt.find("game-generation-retry").unwrap();
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
@@ -167,7 +168,9 @@ fn game_generation_lower_status_localizes_dismisses_and_recovers_by_session() {
     use neuromita::request::RequestId;
     use uuid::Uuid;
 
-    let mut rt = runtime(State::fixture());
+    let (mut state, _rx) = State::fixture_with_command_channel();
+    state.connection = Connection::Connected("fixture".into());
+    let mut rt = runtime(state);
     let failure = GameGeneration {
         character: neuromita::character::CharacterId::Kind,
         session: Uuid::new_v4(),
@@ -187,6 +190,18 @@ fn game_generation_lower_status_localizes_dismisses_and_recovers_by_session() {
     });
     settle(&mut rt);
     assert!(contains(&rt, "Retry later"));
+    publish(
+        &mut rt,
+        Update::UnityRetry(Some(neuromita::game_link::UnityRetry {
+            origin: failure.session,
+            recipient: failure.session,
+            failed: failure.request.0,
+            restored_character: None,
+        })),
+    );
+    settle(&mut rt);
+    assert!(rt.find("game-generation-retry").is_some());
+    super::api_acceptance::Screenshots::new().capture(&mut rt, "sandbox-http-retry");
     let (status, _) = rt.presented("game-generation-status").unwrap();
     let (input, _) = rt.presented("chat-input").unwrap();
     assert!(status[1] + status[3] <= input[1], "{status:?} {input:?}");

@@ -37,18 +37,32 @@ pub(super) fn status(s: &State) -> Option<El> {
     let binding = s
         .unity_retry
         .filter(|b| b.origin == event.session && b.failed == event.request.0);
+    let text = if binding.is_none()
+        && s.chat()
+            .conversation()
+            .snapshot()
+            .is_some_and(|v| v.hardcore)
+    {
+        s.t(neuromita::localization::i18n(
+            "rune.generation.hardcore-continue",
+            "{error} Если игра на паузе, нажмите «Продолжить» в игре для повтора.",
+        )
+        .arg("error", text))
+    } else {
+        text
+    };
     Some(
         row()
             .key("game-generation-status")
             .w_full()
             .items_center()
             .gap(8.0)
-            .px(12.0)
-            .py(6.0)
+            .px(10.0)
+            .py(4.0)
             .radius(10.0)
-            .border(1.0, c(DANGER))
             .fill(c(PANEL))
-            .child(label(text, 14.0, 600.0, DANGER).min_w(0.0).grow(1.0).wrap())
+            .child(components::control_visuals::glyph('\u{f06a}', 15.0, DANGER))
+            .child(label(text, 13.0, 500.0, DANGER).min_w(0.0).grow(1.0).wrap())
             .children(binding.filter(|_| s.engine_live()).map(|binding| {
                 let retry = crate::desktop_common::contracts::GameGeneration {
                     session: binding.recipient,
@@ -72,10 +86,13 @@ pub(super) fn status(s: &State) -> Option<El> {
                 .build()
             }))
             .child(
-                components::button(
+                components::control_visuals::icon_button(
                     "game-generation-dismiss",
                     s.t(strings::api_close()),
-                    std::convert::identity,
+                    '\u{f00d}',
+                    30.0,
+                    true,
+                    false,
                 )
                 .on_press(move |s: &mut State| {
                     if s.generation_error == Some(event) {

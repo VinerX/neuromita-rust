@@ -3800,6 +3800,10 @@
     "source": "Проверьте квоту и повторите позже.",
     "translation": "Check your quota and retry later."
   },
+  "rune.generation.hardcore-continue": {
+    "source": "{error} Если игра на паузе, нажмите «Продолжить» в игре для повтора.",
+    "translation": "{error} If the game is paused, select Continue in the game to retry."
+  },
   "rune.generation.service": {
     "source": "Сервис недоступен. Повторите позже или смените модель.",
     "translation": "Service unavailable. Retry later or switch models."

@@ -138,6 +138,10 @@ fn hardcore_retry_exhaustion_shows_http_issue_and_reopens_same_branch() {
     rt.frame(0.016);
     assert!(rt.find("game-generation-status").is_some());
     assert!(rt.find("game-generation-retry").is_none());
+    assert!(rt.elements().iter().any(|e| !e.exiting
+        && e.text.as_deref().is_some_and(
+            |t| t.contains("HTTP 503") && (t.contains("Продолжить") || t.contains("Continue"))
+        )));
     Screenshots::new().capture(&mut rt, "hardcore-http-503");
     drop(game);
     drop(rt);
