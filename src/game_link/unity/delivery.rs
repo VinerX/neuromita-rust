@@ -152,6 +152,7 @@ impl Entry {
 struct State {
     // Only the current failed attempt owns the captured game context.
     retry: Option<retry::Failure>,
+    hardcore: Option<retry::ExactAttempt>,
     games: Vec<Peer>,
     cartridges: cartridge_link::Cartridges,
     cartridge_attempt: Option<(Uuid, cartridge_runtime::Turn)>,
@@ -217,6 +218,7 @@ impl Hub {
         if let Some(peer) = state.games.last_mut() {
             peer.deactivate();
         }
+        state.hardcore = None;
         let mut peer = Peer {
             api: Arc::downgrade(api),
             session,
@@ -237,6 +239,7 @@ impl Hub {
             return;
         };
         if index + 1 == state.games.len() {
+            state.hardcore = None;
             self.retry_available.send_replace(None);
         }
         state.games.remove(index).deactivate();
@@ -258,6 +261,7 @@ impl Hub {
     pub(in crate::game_link) fn revoke_tasks(&self) {
         let mut state = self.state();
         self.clear_retry(&mut state);
+        state.hardcore = None;
         for entry in state.requests.values_mut() {
             entry.revoked = true;
         }
@@ -458,6 +462,10 @@ impl Hub {
         if durable {
             self.clear_retry(&mut state);
         }
+        state.hardcore = entry
+            .access
+            .exact()
+            .then_some(retry::ExactAttempt::Running(uid));
         state.uids.insert(uid, id);
         state.requests.insert(id, entry);
         if let Some(peer) = state.owner(lease.connection) {
@@ -684,6 +692,29 @@ impl Hub {
             } else {
                 state.cartridge_attempt = None;
             }
+        }
+        if matches!(state.hardcore, Some(retry::ExactAttempt::Running(active)) if active == uid) {
+            state.hardcore = state.requests.get(&id).and_then(|entry| {
+                let Authority::Actor(access) = &entry.access else {
+                    return None;
+                };
+                if !generation_failed
+                    || entry.revoked
+                    || route.hardcore.is_none()
+                    || frame["status"] != "FAILED_ON_GENERATION"
+                    || state.owner(connection).is_none()
+                {
+                    return None;
+                }
+                let current =
+                    Access::capture(&api, access.turn.character, access.exact.clone()).ok()?;
+                frame["body"]["result"]["hardcore_retry_available"] = json!(true);
+                Some(retry::ExactAttempt::Failed {
+                    uid,
+                    turn: current.turn,
+                    route: Box::new(route.clone()),
+                })
+            });
         }
         let entry = state.requests.get_mut(&id).expect("locked Unity entry");
         let retry = if generation_failed

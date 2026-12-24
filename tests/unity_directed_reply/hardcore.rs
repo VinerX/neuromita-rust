@@ -1318,7 +1318,7 @@ async fn two_invalid_gift_decisions_fail_without_a_third_call_or_accepted_reply(
     assert_eq!(reply["status"], "FAILED_ON_GENERATION", "{reply}");
     assert_eq!(
         reply["body"]["result"],
-        json!({"hardcore_provider_failure":true})
+        json!({"hardcore_provider_failure":true,"hardcore_retry_available":true})
     );
     assert_eq!(
         *game.app.game_link().unwrap().observe_unity_retry().borrow(),

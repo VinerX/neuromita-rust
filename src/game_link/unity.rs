@@ -55,6 +55,11 @@ enum Command {
         client_role: String,
         sandbox_retry: Option<RetryConfirmation>,
     },
+    RetryHardcore {
+        req_id: String,
+        failed: Uuid,
+        hardcore_actor_memory: HardcoreTurnScope,
+    },
     RetryCartridge {
         req_id: String,
         failed: Uuid,
@@ -297,6 +302,26 @@ impl Connection {
                     .await;
                 }
                 super::unity_music::handle(request, beats, lease, tx).await
+            }
+            Command::RetryHardcore {
+                req_id,
+                failed,
+                hardcore_actor_memory,
+            } => {
+                match hub.retry_hardcore(
+                    lease.connection,
+                    api,
+                    &req_id,
+                    failed,
+                    &hardcore_actor_memory,
+                ) {
+                    Ok(()) => Ok(()),
+                    Err(_) => send(
+                        tx,
+                        json!({"type":"hardcore_retry_rejected","req_id":req_id,"failed":failed}),
+                    )
+                    .await,
+                }
             }
             Command::RetryCartridge {
                 req_id,
@@ -1328,6 +1353,7 @@ impl Task {
         {
             return Err("invalid Unity runtime recipient".into());
         }
+        let exact = scope.is_some();
         let mut context = self.game_context(scope)?;
         let source = RequestSource::Game(session);
         let audience = self.response_audience(Some(&self.sender));
@@ -1385,6 +1411,9 @@ impl Task {
                 let reply = ReplyRequest::new(self.character, message.id, source)
                     .with_audience(audience)
                     .with_game_context(context);
+                if exact {
+                    route.hardcore = Some(ExactCommand::Reply(reply.clone()));
+                }
                 if durable.is_some() && !drawing {
                     route.retry = Some((session, reply.clone()));
                 }
@@ -1415,6 +1444,9 @@ impl Task {
                 if let Some(fence) = fence {
                     reply = reply.with_admission_fence(fence);
                 }
+                if exact {
+                    route.hardcore = Some(ExactCommand::Reply(reply.clone()));
+                }
                 api.chat.send(reply)
             }
             "react" => {
@@ -1441,18 +1473,20 @@ impl Task {
                         )
                         .map_err(|error| error.to_string())?;
                 }
-                api.chat.send(
-                    ReactRequest::new(self.character, event_id, "React naturally to the observed events as one current moment.", source)
+                let request = ReactRequest::new(self.character, event_id, "React naturally to the observed events as one current moment.", source)
                         .with_audience(audience)
-                        .with_game_context(context),
-                )
+                        .with_game_context(context);
+                if exact { route.hardcore = Some(ExactCommand::React(request.clone())); }
+                api.chat.send(request)
             }
             "camera_snapshot_result" => {
                 Arc::make_mut(&mut context).current_observation =
                     self.publish_camera_frames(api, session, CameraMode::OnDemand)?;
-                api.chat.send(InitiateRequest::new(self.character,
+                let request = InitiateRequest::new(self.character,
                     "A snapshot from your own eyes has arrived. Respond based on the received image; do not request another snapshot in this turn.", source)
-                    .with_audience(audience).with_game_context(context))
+                    .with_audience(audience).with_game_context(context);
+                if exact { route.hardcore = Some(ExactCommand::Initiate(request.clone())); }
+                api.chat.send(request)
             }
             "continue" | "idle_timeout" => {
                 if self.kind == "idle_timeout" {
@@ -1465,11 +1499,11 @@ impl Task {
                         "The player has been silent for a while. React naturally to this silence."
                     }
                 });
-                api.chat.send(
-                    InitiateRequest::new(self.character, instruction, source)
+                let request = InitiateRequest::new(self.character, instruction, source)
                         .with_audience(audience)
-                        .with_game_context(context),
-                )
+                        .with_game_context(context);
+                if exact { route.hardcore = Some(ExactCommand::Initiate(request.clone())); }
+                api.chat.send(request)
             }
             _ => return Err(format!("unsupported Unity task type {}", self.kind)),
         }
@@ -1481,7 +1515,15 @@ impl Task {
 }
 
 #[derive(Clone)]
+enum ExactCommand {
+    Reply(ReplyRequest),
+    React(ReactRequest),
+    Initiate(InitiateRequest),
+}
+
+#[derive(Clone)]
 pub(super) struct TaskRoute {
+    hardcore: Option<ExactCommand>,
     retry: Option<(Uuid, ReplyRequest)>,
     data: Value,
     kind: &'static str,
@@ -1491,6 +1533,7 @@ impl TaskRoute {
     pub(super) fn new(req_id: impl serde::Serialize, character: &str, event: &str) -> Self {
         Self {
             retry: None,
+            hardcore: None,
             data: json!({"req_id": req_id, "character": character, "event_type": event}),
             kind: match event {
                 "react" => "react",

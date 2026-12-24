@@ -44,7 +44,86 @@ impl Failure {
     }
 }
 
+pub(super) enum ExactAttempt {
+    Running(Uuid),
+    Failed {
+        uid: Uuid,
+        turn: TimelineTurn,
+        route: Box<TaskRoute>,
+    },
+}
+
 impl Hub {
+    // Reuse the admitted cause and audience. Replaying create_task would append the input again.
+    pub(in crate::game_link::unity) fn retry_hardcore(
+        self: &Arc<Self>,
+        connection: Uuid,
+        api: &Arc<GameLinkServices>,
+        request: &str,
+        failed: Uuid,
+        expected: &HardcoreTurnScope,
+    ) -> Result<(), &'static str> {
+        let mut state = self.state();
+        let id = request_identity(request);
+        let entry = state.lookup(connection, failed, api).ok_or("expired")?;
+        let Authority::Actor(access) = &entry.access else {
+            return Err("actor required");
+        };
+        let Some(ExactAttempt::Failed { uid, turn, route }) = &state.hardcore else {
+            return Err("not failed");
+        };
+        if *uid != failed
+            || entry.uid != failed
+            || state.uids.get(&failed) != Some(&id)
+            || entry.latest["status"] != "FAILED_ON_GENERATION"
+            || access.exact.as_ref() != Some(expected)
+            || route.data["req_id"] != request
+            || Access::capture(api, access.turn.character, access.exact.clone())
+                .map_err(|_| "expired")?
+                .turn
+                != *turn
+        {
+            return Err("stale");
+        }
+        let fence = TimelineFence {
+            selection: turn.selection,
+            at: crate::timeline::ContextAnchor {
+                branch_id: turn.selection.branch_id.0,
+                through: turn.context_head,
+            },
+        };
+        let mut route = (**route).clone();
+        let handle = match route.hardcore.clone().ok_or("missing cause")? {
+            ExactCommand::Reply(command) => api.chat.send(command.with_admission_fence(fence)),
+            ExactCommand::React(command) => api.chat.send(command.with_admission_fence(fence)),
+            ExactCommand::Initiate(command) => api.chat.send(command.with_admission_fence(fence)),
+        }
+        .map_err(|_| "admission rejected")?;
+        let attempt = handle.id().0;
+        route.data["hardcore_retry_of"] = json!(failed);
+        let entry = state.requests.get_mut(&id).expect("locked Hardcore entry");
+        entry.uid = attempt;
+        entry.completed = None;
+        entry.latest = route.frame(attempt, 0, "PENDING", json!({}), None);
+        let pending = entry.frame(entry.recipient);
+        state.hardcore = Some(ExactAttempt::Running(attempt));
+        state.uids.remove(&failed);
+        state.uids.insert(attempt, id);
+        if let Some(peer) = state.owner(connection) {
+            peer.send(pending);
+        }
+        tokio::spawn(self.clone().follow(
+            api.clone(),
+            Job::Request(handle),
+            route,
+            id,
+            attempt,
+            false,
+            connection,
+        ));
+        Ok(())
+    }
+
     // Only the terminal holding this insertion may explicitly restart its latest failed turn.
     pub(in crate::game_link::unity) fn retry_cartridge(
         self: &Arc<Self>,

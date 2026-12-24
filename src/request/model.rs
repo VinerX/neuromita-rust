@@ -132,8 +132,9 @@ impl GenerationCommand for ReplyRequest {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ReactRequest {
+    fence: Option<TimelineFence>,
     character_id: CharacterId,
     event: EventId,
     guidance: Arc<str>,
@@ -143,6 +144,11 @@ pub struct ReactRequest {
     game_context: Option<Arc<GameRuntimeContext>>,
 }
 impl ReactRequest {
+    pub(crate) fn with_admission_fence(mut self, fence: TimelineFence) -> Self {
+        self.fence = Some(fence);
+        self
+    }
+
     pub fn new(
         character: CharacterId,
         event: EventId,
@@ -150,6 +156,7 @@ impl ReactRequest {
         source: RequestSource,
     ) -> Self {
         Self {
+            fence: None,
             character_id: character,
             event,
             guidance: instruction.into(),
@@ -173,6 +180,9 @@ impl ReactRequest {
     }
 }
 impl GenerationCommand for ReactRequest {
+    fn timeline_fence(&self) -> Option<TimelineFence> {
+        self.fence
+    }
     fn character_id(&self) -> CharacterId {
         self.character_id
     }
@@ -196,7 +206,7 @@ impl GenerationCommand for ReactRequest {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct InitiateRequest {
     fence: Option<TimelineFence>,
     character_id: CharacterId,

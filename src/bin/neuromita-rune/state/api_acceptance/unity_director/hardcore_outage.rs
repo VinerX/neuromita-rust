@@ -90,6 +90,9 @@ fn respond(listener: &TcpListener, marker: &str, success: bool) {
         }
     };
     let prompt = read_model_request(&mut socket);
+    if marker == "RetryOnceProbe" {
+        assert_eq!(prompt.matches(marker).count(), 1, "duplicated player input");
+    }
     assert!(
         prompt.contains(marker),
         "unexpected generation before {marker}"
@@ -158,6 +161,56 @@ fn hardcore_retry_exhaustion_shows_http_issue_and_reopens_same_branch() {
     drop(game);
     wait_for(&mut rt, &rx, |s| s.games_ui.link_sessions == Some(0));
     assert!(rt.state.generation_error.is_none());
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn hardcore_retry_keeps_one_input_and_only_accepts_the_exact_failed_attempt() {
+    let _exclusive = crate::CORE_TEST_MUTEX.blocking_lock();
+    let (_profile, listener, rt, _rx) =
+        start_with_retries(neuromita::character::CharacterId::Kind, 2);
+    let mut game = Client::connect(&rt);
+    let owner = game.start();
+    game.turn(&owner, "RetryOnceProbe");
+    for _ in 0..3 {
+        respond(&listener, "RetryOnceProbe", false);
+    }
+    let failure = game.receive("task_update");
+    assert_eq!(
+        failure["body"]["result"]["hardcore_retry_available"], true,
+        "{failure}"
+    );
+    let request = &failure["body"]["data"]["req_id"];
+    let retry = json!({"action":"retry_hardcore","failed":failure["uid"],"req_id":request,
+        "hardcore_actor_memory":owner});
+    let mut wrong = retry.clone();
+    wrong["hardcore_actor_memory"]["actor_instance_id"] = json!(id());
+    game.send(wrong);
+    assert_eq!(
+        game.receive("hardcore_retry_rejected")["failed"],
+        failure["uid"]
+    );
+    game.send(retry.clone());
+    game.send(retry.clone());
+    assert_eq!(
+        game.receive("hardcore_retry_rejected")["failed"],
+        failure["uid"]
+    );
+    respond(&listener, "RetryOnceProbe", true);
+    let answer = game.receive("task_update");
+    assert_eq!(answer["status"], "SUCCESS", "{answer}");
+    assert_ne!(answer["uid"], failure["uid"]);
+    assert_eq!(answer["body"]["data"]["hardcore_retry_of"], failure["uid"]);
+    assert_eq!(answer["body"]["data"]["hardcore_actor_memory"], owner);
+    assert_eq!(&answer["body"]["data"]["req_id"], request);
+    game.send(retry);
+    assert_eq!(
+        game.receive("hardcore_retry_rejected")["failed"],
+        failure["uid"]
+    );
     assert_eq!(
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
