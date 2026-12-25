@@ -119,23 +119,42 @@ struct State {
     save_generation: u64,
     asr_policy_epoch: u64,
 }
+
+#[derive(Clone, Copy)]
+pub(crate) struct SectionKey(std::any::TypeId);
+
+impl SectionKey {
+    pub(crate) fn of<T: SettingsSection>() -> Self {
+        Self(std::any::TypeId::of::<T>())
+    }
+}
+
 enum RevisionScope {
     All,
-    Section(std::any::TypeId),
+    Section(SectionKey),
     MemoryProfile,
     WorkerConfiguration { conversion: bool },
     WorkerRecipe,
 }
 
 impl State {
+    fn check_revision(&self, expected: u64, last_change: u64) -> Result<(), SettingsError> {
+        if expected > self.snapshot.revision || expected < last_change {
+            return Err(SettingsError::Conflict {
+                expected,
+                actual: self.snapshot.revision,
+            });
+        }
+        Ok(())
+    }
+
     fn section_revision<T: SettingsSection>(&self) -> u64 {
-        self.sections
-            .last(std::any::TypeId::of::<T>(), self.initial_revision)
+        self.last_change(RevisionScope::Section(SectionKey::of::<T>()))
     }
     fn last_change(&self, scope: RevisionScope) -> u64 {
         match scope {
             RevisionScope::All => self.snapshot.revision,
-            RevisionScope::Section(key) => self.sections.last(key, self.initial_revision),
+            RevisionScope::Section(key) => self.sections.last(key.0, self.initial_revision),
             RevisionScope::MemoryProfile => self
                 .section_revision::<MemorySettings>()
                 .max(self.section_revision::<HistoryGenerationSettings>()),
@@ -190,6 +209,25 @@ impl SettingsOwner {
         }
         Ok(Arc::clone(&state.snapshot))
     }
+
+    /// Checks all dependencies against one state, including changes reverted since the snapshot.
+    pub(crate) fn check_sections_since(
+        &self,
+        expected: u64,
+        sections: &[SectionKey],
+    ) -> Result<(), SettingsError> {
+        let state = self.state.lock().expect("settings mutex poisoned");
+        if state.closed {
+            return Err(SettingsError::Stopped);
+        }
+        let last_change = sections
+            .iter()
+            .map(|&key| state.last_change(RevisionScope::Section(key)))
+            .max()
+            .ok_or_else(|| SettingsError::Validation("no settings sections specified".into()))?;
+        state.check_revision(expected, last_change)
+    }
+
     pub(crate) fn observe(&self) -> Result<watch::Receiver<Arc<SettingsSnapshot>>, SettingsError> {
         let state = self.state.lock().expect("settings mutex poisoned");
         if state.closed {
@@ -222,7 +260,7 @@ impl SettingsOwner {
     ) -> Result<SectionSnapshot<T>, SettingsError> {
         let snapshot = self.try_change_owned(
             Some(expected_revision),
-            RevisionScope::Section(std::any::TypeId::of::<T>()),
+            RevisionScope::Section(SectionKey::of::<T>()),
             false,
             move |settings| {
                 value.replace(settings);
@@ -385,14 +423,8 @@ impl SettingsOwner {
         if state.closed {
             return Err(SettingsError::Stopped);
         }
-        let last_change = state.last_change(scope);
-        if let Some(expected) = expected
-            && (expected > state.snapshot.revision || expected < last_change)
-        {
-            return Err(SettingsError::Conflict {
-                expected,
-                actual: state.snapshot.revision,
-            });
+        if let Some(expected) = expected {
+            state.check_revision(expected, state.last_change(scope))?;
         }
         let mut values = state.snapshot.values.clone();
         change(&mut values)?;
@@ -582,6 +614,67 @@ mod tests {
         assert_eq!(
             owner.snapshot::<VoiceSettings>().unwrap().value.volume,
             Volume::new(31).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn section_revision_check_is_read_only_and_rejects_stale_dependencies() {
+        let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
+            source: SettingsSource::initial(AppSettings::initial_profile()),
+            repository: Arc::new(MemorySettingsRepository::new()),
+        })
+        .await
+        .unwrap();
+        let owner = lifecycle.owner();
+        let link = SectionKey::of::<GameLinkSettings>();
+        let capture = SectionKey::of::<CaptureSettings>();
+        let original = owner.snapshot_all().unwrap().revision;
+        owner
+            .edit::<VoiceSettings>(|voice| voice.volume = Volume::new(31).unwrap())
+            .unwrap();
+        let current = owner.snapshot_all().unwrap();
+        let updates = owner.subscribe();
+        let generation = owner.state.lock().unwrap().save_generation;
+        assert_eq!(
+            owner.check_sections_since(original, &[link, capture]),
+            Ok(())
+        );
+        assert!(matches!(
+            owner.check_sections_since(current.revision + 1, &[link]),
+            Err(SettingsError::Conflict { .. })
+        ));
+        assert!(matches!(
+            owner.check_sections_since(original, &[]),
+            Err(SettingsError::Validation(_))
+        ));
+        assert!(Arc::ptr_eq(&current, &owner.snapshot_all().unwrap()));
+        assert_eq!(owner.state.lock().unwrap().save_generation, generation);
+        assert!(!updates.has_changed().unwrap());
+
+        for _ in 0..2 {
+            owner
+                .edit::<CaptureSettings>(|c| c.game_images_allowed = !c.game_images_allowed)
+                .unwrap();
+        }
+        let restored = owner.snapshot_all().unwrap();
+        assert_eq!(current.values.capture, restored.values.capture);
+        assert_eq!(owner.check_sections_since(original, &[link]), Ok(()));
+        for dependencies in [[link, capture], [capture, link]] {
+            assert_eq!(
+                owner.check_sections_since(original, &dependencies),
+                Err(SettingsError::Conflict {
+                    expected: original,
+                    actual: restored.revision,
+                })
+            );
+        }
+        owner
+            .check_sections_since(restored.revision, &[link, capture])
+            .unwrap();
+        owner.close();
+        assert_eq!(
+            owner.check_sections_since(restored.revision, &[link, capture]),
+            Err(SettingsError::Stopped)
         );
     }
 

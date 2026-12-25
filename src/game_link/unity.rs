@@ -9,7 +9,7 @@ use crate::{
         InitiateRequest, ReactRequest, ReplyRequest, RequestHandle, RequestOutcome,
         RequestSnapshot, RequestSource, RequestState, SubmitError, TimelineFence,
     },
-    settings::SettingsSnapshot,
+    settings::{CaptureSettings, GameLinkSettings, SectionKey, SettingsOwner, SettingsSnapshot},
     timeline::{
         camera_observation::{CameraFrame, CameraMode, CameraObservation},
         conversation::{ConversationAudience, ConversationMessage, ConversationSpeaker},
@@ -742,6 +742,50 @@ fn timeline_command(
     Ok(result)
 }
 
+#[derive(Clone, Copy)]
+enum VisualContent {
+    Images,
+    Metadata,
+}
+
+struct VisualAccess<'a> {
+    owner: &'a SettingsOwner,
+    initial: Arc<SettingsSnapshot>,
+}
+
+impl<'a> VisualAccess<'a> {
+    fn begin(owner: &'a SettingsOwner) -> Result<Self, String> {
+        let initial = owner.snapshot_all().map_err(|error| error.to_string())?;
+        let link = &initial.values.game_link;
+        if !link.enabled || link.ignore_requests {
+            return Err("Blocked by settings".into());
+        }
+        Ok(Self { owner, initial })
+    }
+
+    fn capture(&self) -> &CaptureSettings {
+        &self.initial.values.capture
+    }
+
+    fn current(&self, content: VisualContent) -> bool {
+        let link = SectionKey::of::<GameLinkSettings>();
+        let revision = self.initial.revision;
+        match content {
+            VisualContent::Images => {
+                self.capture().game_images_allowed
+                    && self
+                        .owner
+                        .check_sections_since(
+                            revision,
+                            &[link, SectionKey::of::<CaptureSettings>()],
+                        )
+                        .is_ok()
+            }
+            VisualContent::Metadata => self.owner.check_sections_since(revision, &[link]).is_ok(),
+        }
+    }
+}
+
 impl Task {
     fn audience(&self) -> ConversationAudience {
         let mut audience = ConversationAudience::player_to(self.character);
@@ -971,12 +1015,8 @@ impl Task {
         };
         use base64::{Engine as _, engine::general_purpose::STANDARD};
 
-        let settings = api
-            .settings
-            .snapshot_all()
-            .map_err(|error| error.to_string())?;
-        if settings.values.game_link.ignore_requests || !settings.values.capture.game_images_allowed
-        {
+        let access = VisualAccess::begin(&api.settings)?;
+        if !access.capture().game_images_allowed {
             return Err("Blocked by settings".into());
         }
         if self.context.get("image_source").and_then(Value::as_str) != Some("easel")
@@ -1022,15 +1062,6 @@ impl Task {
             }],
         )
         .map_err(|error| error.to_string())?;
-        if api
-            .settings
-            .snapshot_all()
-            .map_err(|error| error.to_string())?
-            .revision
-            != settings.revision
-        {
-            return Err("settings changed during easel drawing import".into());
-        }
 
         let mut text =
             "[Easel drawing] The player is showing you their drawing from the in-game easel."
@@ -1047,8 +1078,11 @@ impl Task {
                     .map(|asset| TimelineMessagePart::Image { asset }),
             )
             .collect::<Vec<_>>();
-        message.content =
-            serde_json::to_value(parts).expect("typed message parts serialize to JSON");
+        let content = serde_json::to_value(parts).expect("typed message parts serialize to JSON");
+        if !access.current(VisualContent::Images) {
+            return Err("settings changed during easel drawing import".into());
+        }
+        message.content = content;
         message.visual_provenance = Some(prepared.provenance);
         Ok(())
     }
@@ -1083,13 +1117,9 @@ impl Task {
         };
         use base64::{Engine as _, engine::general_purpose::STANDARD};
 
-        let settings = api
-            .settings
-            .snapshot_all()
-            .map_err(|error| error.to_string())?;
-        let camera = settings.values.capture.effective_game_camera();
+        let access = VisualAccess::begin(&api.settings)?;
+        let camera = access.capture().effective_game_camera();
         let enabled = camera.enabled
-            && !settings.values.game_link.ignore_requests
             && match mode {
                 CameraMode::Continuous => camera.continuous,
                 CameraMode::OnDemand => camera.on_demand,
@@ -1170,13 +1200,6 @@ impl Task {
             &inputs,
         )
         .map_err(|error| error.to_string())?;
-        let current = api
-            .settings
-            .snapshot_all()
-            .map_err(|error| error.to_string())?;
-        if current.revision != settings.revision {
-            return Err("camera settings changed during capture".into());
-        }
         let event_id = if mode == CameraMode::OnDemand {
             EventId(self.req_id)
         } else {
@@ -1204,9 +1227,11 @@ impl Task {
                 })
                 .collect(),
         };
-        api.timeline
-            .lock()
-            .map_err(|_| "timeline poisoned")?
+        let mut timeline = api.timeline.lock().map_err(|_| "timeline poisoned")?;
+        if !access.current(VisualContent::Images) {
+            return Err("camera settings changed during capture".into());
+        }
+        timeline
             .publish_camera_observation(admission, observation)
             .map_err(|error| error.to_string())?;
         Ok(Some(event_id))
@@ -1237,13 +1262,7 @@ impl Task {
         if context.hardcore_scope.is_some() {
             return Err("TV observations require the Sandbox task route".into());
         }
-        let settings = api
-            .settings
-            .snapshot_all()
-            .map_err(|error| error.to_string())?;
-        if settings.values.game_link.ignore_requests {
-            return Err("Blocked by settings".into());
-        }
+        let access = VisualAccess::begin(&api.settings)?;
         let automatic = self.kind == "react";
         let admission = {
             let timeline = api.timeline.lock().map_err(|_| "timeline poisoned")?;
@@ -1255,7 +1274,7 @@ impl Task {
                 .map_err(|error| error.to_string())?
         };
         let mut frames = Vec::new();
-        let observation = if tv_images && settings.values.capture.game_images_allowed {
+        let observation = if tv_images && access.capture().game_images_allowed {
             if self
                 .context
                 .get("image_manifest_path")
@@ -1316,19 +1335,16 @@ impl Task {
         } else {
             TvObservation::from_wire(metadata, 0, automatic)?
         };
-        if api
-            .settings
-            .snapshot_all()
-            .map_err(|error| error.to_string())?
-            .revision
-            != settings.revision
-        {
+        let mut timeline = api.timeline.lock().map_err(|_| "timeline poisoned")?;
+        let content = if frames.is_empty() {
+            VisualContent::Metadata
+        } else {
+            VisualContent::Images
+        };
+        if !access.current(content) {
             return Err("settings changed during TV observation".into());
         }
-        let fact = api
-            .timeline
-            .lock()
-            .map_err(|_| "timeline poisoned")?
+        let fact = timeline
             .publish_tv_observation(
                 admission,
                 self.character,
@@ -1673,6 +1689,105 @@ fn accepted(response: &AcceptedResponse) -> Value {
 mod tests {
     use super::*;
     use crate::{character_state::CharacterState, request::TurnIntent, timeline::ContextAnchor};
+
+    async fn visual_settings() -> Arc<SettingsOwner> {
+        use crate::settings::{
+            AppSettings, MemorySettingsRepository, SettingsConfig, SettingsLifecycle,
+            SettingsSource,
+        };
+        let mut profile = AppSettings::initial_profile();
+        profile.capture.game_images_allowed = true;
+        profile.capture.game_camera.enabled = true;
+        profile.capture.game_camera.continuous = true;
+        SettingsLifecycle::prepare(SettingsConfig {
+            source: SettingsSource::initial(profile),
+            repository: Arc::new(MemorySettingsRepository::new()),
+        })
+        .await
+        .unwrap()
+        .owner()
+    }
+
+    #[tokio::test]
+    async fn unity_visual_access_ignores_unrelated_edits_without_publishing_settings() {
+        use crate::settings::{VoiceSettings, Volume};
+
+        let owner = visual_settings().await;
+        let access = VisualAccess::begin(&owner).unwrap();
+        owner
+            .edit::<VoiceSettings>(|voice| voice.volume = Volume::new(31).unwrap())
+            .unwrap();
+        let latest = owner.snapshot_all().unwrap();
+        assert_ne!(access.initial.revision, latest.revision);
+        let updates = owner.subscribe();
+        assert!(access.current(VisualContent::Images));
+        assert!(access.current(VisualContent::Metadata));
+        assert!(Arc::ptr_eq(&latest, &owner.snapshot_all().unwrap()));
+        assert!(!updates.has_changed().unwrap());
+    }
+
+    #[tokio::test]
+    async fn unity_visual_access_revocation_survives_restore_and_keeps_tv_metadata() {
+        let owner = visual_settings().await;
+        let access = VisualAccess::begin(&owner).unwrap();
+        owner
+            .edit::<CaptureSettings>(|capture| capture.game_images_allowed = false)
+            .unwrap();
+        assert!(!access.current(VisualContent::Images));
+        assert!(access.current(VisualContent::Metadata));
+        let denied = VisualAccess::begin(&owner).unwrap();
+        assert!(!denied.current(VisualContent::Images));
+        owner
+            .edit::<CaptureSettings>(|capture| capture.game_images_allowed = true)
+            .unwrap();
+        let restored = owner.snapshot_all().unwrap();
+        let updates = owner.subscribe();
+        assert!(!access.current(VisualContent::Images));
+        assert!(access.current(VisualContent::Metadata));
+        assert!(!denied.current(VisualContent::Images));
+        assert!(Arc::ptr_eq(&restored, &owner.snapshot_all().unwrap()));
+        assert!(!updates.has_changed().unwrap());
+        let fresh = VisualAccess::begin(&owner).unwrap();
+        assert!(fresh.current(VisualContent::Images));
+        owner
+            .edit::<CaptureSettings>(|capture| capture.game_camera.continuous = false)
+            .unwrap();
+        assert!(!fresh.current(VisualContent::Images));
+        assert!(fresh.current(VisualContent::Metadata));
+    }
+
+    #[tokio::test]
+    async fn unity_visual_access_rejects_disabled_or_ignored_link_even_after_restore() {
+        for disable in [false, true] {
+            let owner = visual_settings().await;
+            let access = VisualAccess::begin(&owner).unwrap();
+            owner
+                .edit::<GameLinkSettings>(|link| {
+                    if disable {
+                        link.enabled = false;
+                    } else {
+                        link.ignore_requests = true;
+                    }
+                })
+                .unwrap();
+            assert!(VisualAccess::begin(&owner).is_err());
+            assert!(!access.current(VisualContent::Images));
+            assert!(!access.current(VisualContent::Metadata));
+            owner
+                .edit::<GameLinkSettings>(|link| {
+                    link.enabled = true;
+                    link.ignore_requests = false;
+                })
+                .unwrap();
+            assert!(!access.current(VisualContent::Images));
+            assert!(!access.current(VisualContent::Metadata));
+            let fresh = VisualAccess::begin(&owner).unwrap();
+            assert!(fresh.current(VisualContent::Images));
+            owner.close();
+            assert!(!fresh.current(VisualContent::Images));
+            assert!(!fresh.current(VisualContent::Metadata));
+        }
+    }
 
     fn reaction_task(data: Value) -> Task {
         serde_json::from_value(json!({

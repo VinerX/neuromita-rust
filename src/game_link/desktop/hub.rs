@@ -11,9 +11,13 @@ use std::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+// Delivery is serialized with withdrawal. Consumers must be nonblocking and never reenter Hub.
+type FrameConsumer = Arc<dyn Fn(&CapturedJpeg) -> bool + Send + Sync>;
+
 pub(crate) struct Hub {
     capture: Option<VideoCapture>,
     source: VideoSource,
+    consumer: Option<FrameConsumer>,
     state: Mutex<State>,
 }
 
@@ -27,24 +31,29 @@ struct State {
 struct Worker {
     settings: CaptureSettings,
     stop: CancellationToken,
-    latest: Arc<Mutex<Option<CapturedJpeg>>>,
+    observed: Arc<Mutex<bool>>,
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
         self.stop.cancel();
-        self.latest.lock().expect("desktop frame poisoned").take();
+        *self.observed.lock().expect("desktop observation poisoned") = false;
     }
 }
 
 impl Worker {
-    fn start(capture: VideoCapture, source: VideoSource, settings: CaptureSettings) -> Self {
+    fn start(
+        capture: VideoCapture,
+        source: VideoSource,
+        settings: CaptureSettings,
+        consume: FrameConsumer,
+    ) -> Self {
         let worker = Self {
             settings: settings.clone(),
             stop: CancellationToken::new(),
-            latest: Arc::default(),
+            observed: Arc::default(),
         };
-        let latest = worker.latest.clone();
+        let observed = worker.observed.clone();
         let stop = worker.stop.clone();
         tokio::spawn(async move {
             let interval = Duration::from_millis(u64::from(settings.interval_ms));
@@ -56,11 +65,18 @@ impl Worker {
                         result.ok().and_then(|mut frames| frames.pop()),
                 };
                 {
-                    let mut current = latest.lock().expect("desktop frame poisoned");
+                    let mut current = observed.lock().expect("desktop observation poisoned");
                     if stop.is_cancelled() {
                         return;
                     }
-                    *current = frame;
+                    *current = false;
+                    if let Some(frame) = frame {
+                        if !consume(&frame) {
+                            stop.cancel();
+                            return;
+                        }
+                        *current = true;
+                    }
                 }
                 tokio::select! {
                     _ = stop.cancelled() => return,
@@ -87,7 +103,11 @@ fn permitted(settings: &SettingsSnapshot) -> bool {
 impl State {
     fn reconcile(&mut self, hub: &Hub, settings: &SettingsSnapshot) {
         let prefs = &settings.values.capture;
-        if !permitted(settings) || self.requests.is_empty() || hub.capture.is_none() {
+        let Some((capture, consumer)) = hub.capture.as_ref().zip(hub.consumer.as_ref()) else {
+            self.capture = None;
+            return;
+        };
+        if !permitted(settings) || self.requests.is_empty() {
             self.capture = None;
         } else if self
             .capture
@@ -95,10 +115,12 @@ impl State {
             .is_none_or(|worker| worker.settings != *prefs)
         {
             self.capture = None;
-            self.capture = hub
-                .capture
-                .clone()
-                .map(|capture| Worker::start(capture, hub.source.clone(), prefs.clone()));
+            self.capture = Some(Worker::start(
+                capture.clone(),
+                hub.source.clone(),
+                prefs.clone(),
+                consumer.clone(),
+            ));
         }
     }
 
@@ -111,11 +133,10 @@ impl State {
 
     fn watching(&self) -> bool {
         self.capture.as_ref().is_some_and(|worker| {
-            worker
-                .latest
+            *worker
+                .observed
                 .lock()
-                .expect("desktop frame poisoned")
-                .is_some()
+                .expect("desktop observation poisoned")
         })
     }
 }
@@ -125,6 +146,8 @@ impl Hub {
         Self {
             capture,
             source: VideoSource::Screen,
+            // Desktop turns currently carry state only. A watch request is not a frame consumer.
+            consumer: None,
             state: Mutex::default(),
         }
     }
@@ -249,6 +272,7 @@ mod tests {
         let hub = Hub {
             capture: Some(VideoCapture::test_ffmpeg()),
             source: VideoSource::Fixture,
+            consumer: Some(Arc::new(|frame| !frame.bytes().is_empty())),
             state: Mutex::default(),
         };
         let mut prefs = settings();
@@ -264,10 +288,10 @@ mod tests {
         })
         .await
         .unwrap();
-        let (token, latest) = {
+        let (token, observed) = {
             let state = hub.state.lock().unwrap();
             let worker = state.capture.as_ref().unwrap();
-            (worker.stop.clone(), worker.latest.clone())
+            (worker.stop.clone(), worker.observed.clone())
         };
         assert!(a.watch(false, &prefs));
         assert!(!a.observing());
@@ -275,7 +299,7 @@ mod tests {
         assert!(!token.is_cancelled());
         drop(b);
         assert!(token.is_cancelled());
-        assert!(latest.lock().unwrap().is_none());
+        assert!(!*observed.lock().unwrap());
         assert!(!a.watch(true, &prefs));
         prefs.values.capture.screen_allowed = false;
         assert!(!a.watch(true, &prefs));
