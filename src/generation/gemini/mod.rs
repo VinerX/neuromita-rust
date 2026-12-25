@@ -35,15 +35,25 @@ impl GeminiProvider {
     ) -> Result<super::StructuredResponse, GenerationError> {
         let mode = context.response_mode();
         let encoded = wire::encode_observed(&context, &template)?;
-        self.send_encoded(encoded, template, mode, None, context.retries, observer)
-            .await
+        self.send_encoded(
+            encoded,
+            template,
+            super::memory_refs::ResponseScope {
+                mode,
+                records: &context.context.memories,
+            },
+            None,
+            context.retries,
+            observer,
+        )
+        .await
     }
 
     async fn send_encoded(
         &self,
         encoded: wire::EncodedRequest,
         template: GeminiTemplate,
-        mode: ResponseMode,
+        scope: super::memory_refs::ResponseScope<'_>,
         permission: Option<super::VirtualPrompt<'_>>,
         policy: crate::settings::DialogueRetries,
         observer: &mut dyn GenerationObserver,
@@ -76,7 +86,7 @@ impl GeminiProvider {
         });
         match tokio::time::timeout(template.settings().timeout(), async {
             let result = if permission.is_none()
-                && mode != ResponseMode::GameMasterObservation
+                && scope.mode != ResponseMode::GameMasterObservation
                 && template.options().stream
                 && template
                     .options()
@@ -104,7 +114,7 @@ impl GeminiProvider {
                 } else if let Some(call) = streamed.native_call {
                     wire::native_structured(call)
                 } else {
-                    super::StructuredResponse::parse_for(&streamed.text, mode)
+                    super::StructuredResponse::parse_for(&streamed.text, scope)
                 }
             } else {
                 let bytes = super::http::send_json(
@@ -119,7 +129,7 @@ impl GeminiProvider {
                     wire::observation_metadata,
                 )
                 .await?;
-                wire::decode(&bytes, mode)
+                wire::decode(&bytes, scope)
             };
             match result {
                 Ok(response) => Ok(response),
@@ -166,7 +176,7 @@ impl GenerationProvider for GeminiProvider {
             self.send_encoded(
                 encoded,
                 template,
-                ResponseMode::Speech,
+                ResponseMode::Speech.into(),
                 Some(prompt),
                 Default::default(),
                 observer,

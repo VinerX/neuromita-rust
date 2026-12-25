@@ -680,7 +680,7 @@ impl LlmConversation {
         {
             messages.push(LlmMessage {
                 role: LlmRole::Assistant,
-                text: text.to_owned(),
+                text: super::memory_refs::model_knowledge(text, &context.memories),
                 source: None,
             });
         }

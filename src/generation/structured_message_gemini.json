@@ -97,21 +97,21 @@
       }
     },
     "memory_update": {
-      "description": "Update by stable ID: uuid|priority|content or uuid|content",
+      "description": "Copy memory ID: id|priority|content or id|content",
       "type": "array",
       "items": {
         "type": "string"
       }
     },
     "memory_delete": {
-      "description": "Delete by stable UUID",
+      "description": "Copy one memory ID per entry",
       "type": "array",
       "items": {
         "type": "string"
       }
     },
     "memory_merge": {
-      "description": "Merge: target_uuid,source_uuid:optional merged content",
+      "description": "Merge: target_id,source_id:optional merged content",
       "type": "array",
       "items": {
         "type": "string"

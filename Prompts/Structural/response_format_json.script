@@ -89,8 +89,8 @@ SET LOCAL p_schema_fields = """  "segments": [
   "boredom_change": <number, usually -2..2; 0 is normal>,
   "stress_change": <number, usually -2..2; 0 is normal>,
   "memory_add": ["priority|content", ...],
-  "memory_update": ["number|priority|content", ...],
-  "memory_delete": ["number" or "start-end", ...],
+  "memory_update": ["id|priority|content", ...],
+  "memory_delete": ["id", ...],
   "memory_merge": ["id1,id2,...:merged text", ...],
   "reminder_add": ["YYYY-MM-DDTHH:MM:SS|text", ...],
   "reminder_delete": ["id", ...],
@@ -120,8 +120,8 @@ SET LOCAL p_graph_schema_fields = """  "segments": [
   "boredom_change": <number, usually -2..2; 0 is normal>,
   "stress_change": <number, usually -2..2; 0 is normal>,
   "memory_add": ["priority|content" or "priority|content|entity1,entity2", ...],
-  "memory_update": ["number|priority|content", ...],
-  "memory_delete": ["number" or "start-end", ...],
+  "memory_update": ["id|priority|content", ...],
+  "memory_delete": ["id", ...],
   "memory_merge": ["id1,id2,...:merged text", ...],
   "reminder_add": ["YYYY-MM-DDTHH:MM:SS|text", ...],
   "reminder_delete": ["id", ...],
@@ -155,8 +155,8 @@ Rules:
 - Running summaries (memory islands): "island:<type>|content" in memory_add UPDATES the single island of that type instead of adding a duplicate. Types: relationship, opinion, preferences, commitments_conflicts, language. Use islands for the big picture; use ordinary memories for specific facts.
 - `language` stores the Player's primary conversation language. If absent, infer it from the first clear natural-language Player message and create the language island. Keep it stable; change it only on an explicit request to switch. A second language, isolated words, quotes, code, names, slang, emojis, wrong keyboard layout, or system/game events do not change it. Reply in the stored language.
 - memory_add format: "priority|content" where priority is one of: low, normal, high, critical
-- memory_update format: "number|priority|content" where priority is one of: low, normal, high, critical
-- memory_delete format: single number "5", comma-separated "5,6,7", or range "5-9"
+- memory_update format: "id|priority|content" where priority is one of: low, normal, high, critical
+- memory_delete format: copy one exact memory ID per entry, without ranges
 - memory_merge format: "id1,id2,...:merged text" — merges into first ID (rest deleted); content optional (auto-combined if omitted)
 - reminder_add/reminder_delete: TOP-LEVEL fields ONLY. Omit entirely if no reminder operations needed (do NOT output empty arrays).
 - reminder_add format: "YYYY-MM-DDTHH:MM:SS|text", e.g. "2026-04-05T18:00:00|Remind player about dinner"
@@ -191,8 +191,8 @@ Rules:
 - Running summaries (memory islands): "island:<type>|content" in memory_add UPDATES the single island of that type instead of adding a duplicate. Types: relationship, opinion, preferences, commitments_conflicts, language. Use islands for the big picture; use ordinary memories for specific facts.
 - `language` stores the Player's primary conversation language. If absent, infer it from the first clear natural-language Player message and create the language island. Keep it stable; change it only on an explicit request to switch. A second language, isolated words, quotes, code, names, slang, emojis, wrong keyboard layout, or system/game events do not change it. Reply in the stored language.
 - memory_add format: "priority|content" or "priority|content|entity1,entity2"  priority = low | normal | high | critical
-- memory_update format: "number|priority|content" where priority is one of: low, normal, high, critical
-- memory_delete format: single number "5", comma-separated "5,6,7", or range "5-9"
+- memory_update format: "id|priority|content" where priority is one of: low, normal, high, critical
+- memory_delete format: copy one exact memory ID per entry, without ranges
 - memory_merge format: "id1,id2,...:merged text" — merges into first ID (rest deleted); content optional (auto-combined if omitted)
 - reminder_add/reminder_delete: TOP-LEVEL fields ONLY. Omit entirely if no reminder operations needed (do NOT output empty arrays).
 - reminder_add format: "YYYY-MM-DDTHH:MM:SS|text"

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use super::GeminiTemplate;
 use crate::generation::{
     GenerationError, GenerationInput, PromptMessage, PromptRole, ProviderUsage,
-    structured::{ResponseMode, StructuredResponse},
+    structured::StructuredResponse,
     transforms::{TrackedPrompt, apply_tracked_transforms},
 };
 
@@ -13,6 +13,7 @@ use crate::generation::{
 use crate::{
     character::CharacterContext,
     generation::conversation::{LlmConversation, LlmRole, message_text, project_history},
+    generation::structured::ResponseMode,
     timeline::view::MitaView,
 };
 
@@ -649,9 +650,9 @@ pub(super) fn stream_event(
     StreamParser::default().event(data)
 }
 
-pub(super) fn decode(
+pub(super) fn decode<'a>(
     bytes: &[u8],
-    mode: ResponseMode,
+    scope: impl Into<super::super::memory_refs::ResponseScope<'a>>,
 ) -> Result<StructuredResponse, GenerationError> {
     let raw: Value = serde_json::from_slice(bytes)
         .map_err(|_| GenerationError::Response("invalid Gemini JSON".into()))?;
@@ -699,7 +700,7 @@ pub(super) fn decode(
             "candidate has no answer text".into(),
         ));
     }
-    StructuredResponse::parse_for(&text, mode)
+    StructuredResponse::parse_for(&text, scope)
 }
 
 type ResponseObservation = crate::generation::http::ResponseMetadata;
@@ -1089,6 +1090,83 @@ mod tests {
                     .any(|m| m.text.as_ref() == "selected memory")
             );
         }
+    }
+
+    #[test]
+    fn provider_memory_references_round_trip_without_rewriting_the_evidence() {
+        use crate::generation::{live_multimodal::LiveDialect, memory_refs::ResponseScope};
+        let (mut context, ids) = reply_fixture();
+        let id = "f3d9f05d-487e-4689-aeef-b9e600abcdef";
+        let content = "Remember jasmine tea";
+        context.memories.push(
+            serde_json::from_value(json!({"id":id,"priority":"high","content":content})).unwrap(),
+        );
+        let mut input = fixture_input(context);
+        let facts = crate::knowledge::memory_context::render_memory_context(
+            &input.context.memories,
+            "jasmine",
+        )
+        .unwrap();
+        let evidence = format!(
+            "{facts}\n[RETRIEVED TIMELINE EVIDENCE]\nevent={} text=\"Quoted tea\"\n[/RETRIEVED TIMELINE EVIDENCE]",
+            ids[0].0
+        );
+        input.prepared_knowledge = Some(evidence.clone());
+        for dialect in [
+            LiveDialect::Gemini,
+            LiveDialect::OpenAiChat,
+            LiveDialect::OpenAiResponses,
+        ] {
+            let (prompt, _) = input.provider_prompt(dialect).unwrap();
+            let block = prompt
+                .messages
+                .iter()
+                .find(|m| m.text.contains(content))
+                .unwrap();
+            assert!(
+                block.text.contains("m00abcdef (High)") && block.text.contains("\"Quoted tea\"")
+            );
+            assert_eq!(evidence.len() - block.text.len(), 75);
+        }
+        let template = GeminiTemplate::google(
+            "test-model",
+            "test-key",
+            super::super::GenerationSettings::new(0.5, 64, std::time::Duration::from_secs(2))
+                .unwrap(),
+        )
+        .unwrap();
+        let payload =
+            serde_json::to_string(&encode_observed(&input, &template).unwrap().body).unwrap();
+        assert!(
+            payload.contains("m00abcdef")
+                && !payload.contains(id)
+                && !payload.contains(&ids[0].0.to_string())
+        );
+        assert_eq!(input.prepared_knowledge.as_deref(), Some(evidence.as_str()));
+        let raw = json!({"segments":[{"text":"ok"}],"memory_update":["m00abcdef|high|new tea"]})
+            .to_string();
+        let reply =
+            json!({"candidates":[{"content":{"parts":[{"text":raw}]},"finishReason":"STOP"}]})
+                .to_string();
+        let parsed = decode(
+            reply.as_bytes(),
+            ResponseScope {
+                mode: ResponseMode::Speech,
+                records: &input.context.memories,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.memory_update.unwrap(),
+            [format!("{id}|high|new tea")]
+        );
+        assert_eq!(
+            observation_metadata(reply.as_bytes())
+                .answer_text
+                .as_deref(),
+            Some(raw.as_str())
+        );
+        assert!(decode(reply.as_bytes(), ResponseMode::Speech).is_err());
     }
 
     #[test]

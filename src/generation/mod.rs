@@ -1,4 +1,5 @@
 mod conversation;
+mod memory_refs;
 mod turn_context;
 pub(crate) use conversation::LlmConversation;
 mod credentials;

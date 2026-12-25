@@ -80,7 +80,11 @@ impl StructuredResponse {
         Self::parse_for(raw, ResponseMode::Speech)
     }
 
-    pub(crate) fn parse_for(raw: &str, mode: ResponseMode) -> Result<Self, GenerationError> {
+    pub(super) fn parse_for<'a>(
+        raw: &str,
+        scope: impl Into<super::memory_refs::ResponseScope<'a>>,
+    ) -> Result<Self, GenerationError> {
+        let super::memory_refs::ResponseScope { mode, records } = scope.into();
         let raw = raw.trim();
         let body = raw
             .split_once('\n')
@@ -93,7 +97,7 @@ impl StructuredResponse {
                 (end.trim() == "```").then_some(body)
             })
             .unwrap_or(raw);
-        let result: Self = serde_json::from_str(body).map_err(|error| {
+        let mut result: Self = serde_json::from_str(body).map_err(|error| {
             let format = match body.trim_start().chars().next() {
                 None => "empty",
                 Some('`') => "markdown",
@@ -112,6 +116,13 @@ impl StructuredResponse {
             return Err(GenerationError::Response(
                 "GameMaster observation requires explicit segments".into(),
             ));
+        }
+        if !records.is_empty()
+            && (result.memory_update.is_some()
+                || result.memory_delete.is_some()
+                || result.memory_merge.is_some())
+        {
+            super::memory_refs::MemoryRefs::new(records).resolve(&mut result)?;
         }
         result.validate_for(mode)?;
         Ok(result)
@@ -357,7 +368,7 @@ impl StructuredResponse {
         for raw in self.memory_update.iter().flatten() {
             let (id, remainder) = raw
                 .split_once('|')
-                .ok_or_else(|| invalid("update requires UUID|content"))?;
+                .ok_or_else(|| invalid("update requires ID|content"))?;
             let id = parse_id(id)?;
             let (priority, content) = remainder
                 .split_once('|')

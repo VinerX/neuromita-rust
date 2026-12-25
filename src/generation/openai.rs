@@ -323,15 +323,25 @@ impl OpenAiProvider {
             body,
             media_present: media.is_some(),
         };
-        self.send_encoded(encoded, template, mode, None, input.retries, observer)
-            .await
+        self.send_encoded(
+            encoded,
+            template,
+            super::memory_refs::ResponseScope {
+                mode,
+                records: &input.context.memories,
+            },
+            None,
+            input.retries,
+            observer,
+        )
+        .await
     }
 
     async fn send_encoded(
         &self,
         encoded: EncodedRequest,
         template: OpenAiTemplate,
-        mode: ResponseMode,
+        scope: super::memory_refs::ResponseScope<'_>,
         permission: Option<super::VirtualPrompt<'_>>,
         policy: crate::settings::DialogueRetries,
         observer: &mut dyn GenerationObserver,
@@ -407,7 +417,7 @@ impl OpenAiProvider {
                     (OpenAiProtocol::Responses, None)
                         if result.finish_reason.as_deref() == Some("completed") =>
                     {
-                        StructuredResponse::parse_for(&result.text, mode)
+                        StructuredResponse::parse_for(&result.text, scope)
                     }
                     (_, Some(call))
                         if result.finish_reason.as_deref() == Some("tool_calls")
@@ -416,7 +426,7 @@ impl OpenAiProvider {
                         native_structured(call)
                     }
                     (_, None) if result.finish_reason.as_deref() == Some("stop") => {
-                        StructuredResponse::parse_for(&result.text, mode)
+                        StructuredResponse::parse_for(&result.text, scope)
                     }
                     _ => Err(GenerationError::Response(
                         "provider did not finish stream successfully".into(),
@@ -431,7 +441,7 @@ impl OpenAiProvider {
                     |bytes| observe(bytes, config.protocol),
                 )
                 .await?;
-                decode(&bytes, config.protocol, mode)
+                decode(&bytes, config.protocol, scope)
             };
             if let Err(error) = &result
                 && !matches!(error, GenerationError::EmptySpoken)
@@ -512,7 +522,7 @@ impl GenerationProvider for OpenAiProvider {
             self.send_encoded(
                 encoded,
                 template,
-                ResponseMode::Speech,
+                ResponseMode::Speech.into(),
                 Some(prompt),
                 Default::default(),
                 observer,
@@ -1028,10 +1038,10 @@ fn observe(bytes: &[u8], protocol: OpenAiProtocol) -> ResponseMetadata {
     }
 }
 
-fn decode(
+fn decode<'a>(
     bytes: &[u8],
     protocol: OpenAiProtocol,
-    mode: ResponseMode,
+    scope: impl Into<super::memory_refs::ResponseScope<'a>>,
 ) -> Result<StructuredResponse, GenerationError> {
     let body: Value = serde_json::from_slice(bytes)
         .map_err(|_| GenerationError::Response("provider returned invalid JSON".into()))?;
@@ -1077,7 +1087,7 @@ fn decode(
         .answer_text
         .filter(|text| !text.trim().is_empty())
         .ok_or_else(|| GenerationError::Response("provider has no answer text".into()))?;
-    StructuredResponse::parse_for(&text, mode)
+    StructuredResponse::parse_for(&text, scope)
 }
 
 #[cfg(test)]
