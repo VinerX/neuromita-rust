@@ -138,6 +138,8 @@ fn validate_speech_model(model: &SpeechModelReference) -> Result<(), SettingsErr
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpeechSettings {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    inactive_voices: Vec<LocalVoiceProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_set: Option<crate::ai_contract::VoiceSetReference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -152,6 +154,133 @@ pub struct SpeechSettings {
     pub tts_model: Option<SpeechModelReference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asr_model: Option<SpeechModelReference>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalVoiceProfile {
+    model: SpeechModelReference,
+    voice_set: Option<crate::ai_contract::VoiceSetReference>,
+    rvc_model: Option<super::InstalledWorkerReference>,
+    language: String,
+    default_voice_id: String,
+    character_voice_ids: BTreeMap<crate::identity::CharacterId, String>,
+}
+
+impl SpeechSettings {
+    fn current_voice_profile(&self, model: SpeechModelReference) -> LocalVoiceProfile {
+        LocalVoiceProfile {
+            model,
+            voice_set: self.voice_set.clone(),
+            rvc_model: self.rvc_model.clone(),
+            language: self.tts.local_language.clone(),
+            default_voice_id: self.tts.default_voice_id.clone(),
+            character_voice_ids: self.tts.character_voice_ids.clone(),
+        }
+    }
+
+    fn select_tts(&mut self, next: Option<SpeechModelReference>) {
+        if self.tts_model == next {
+            return;
+        }
+        // The legacy fields are the only live copy. An unseen model inherits
+        // their current values once, including choices made before installation.
+        let restored = next.as_ref().and_then(|model| {
+            let at = self
+                .inactive_voices
+                .iter()
+                .position(|p| &p.model == model)?;
+            Some(self.inactive_voices.remove(at))
+        });
+        if let Some(previous) = self.tts_model.take() {
+            self.inactive_voices
+                .push(self.current_voice_profile(previous));
+        }
+        if let Some(profile) = restored {
+            self.voice_set = profile.voice_set;
+            self.rvc_model = profile.rvc_model;
+            self.tts.local_language = profile.language;
+            self.tts.default_voice_id = profile.default_voice_id;
+            self.tts.character_voice_ids = profile.character_voice_ids;
+        }
+        self.tts_model = next;
+    }
+
+    pub(crate) fn conversion_for(
+        &self,
+        target: Option<&SpeechModelReference>,
+    ) -> Option<&super::InstalledWorkerReference> {
+        self.inactive_voices
+            .iter()
+            .find(|p| Some(&p.model) == target)
+            .map_or(self.rvc_model.as_ref(), |p| p.rvc_model.as_ref())
+    }
+
+    pub(super) fn select_conversion_for(
+        &mut self,
+        target: Option<&SpeechModelReference>,
+        selection: super::InstalledWorkerReference,
+    ) {
+        if let Some(model) = target
+            && self.tts_model.as_ref() != Some(model)
+        {
+            if let Some(profile) = self.inactive_voices.iter_mut().find(|p| &p.model == model) {
+                profile.rvc_model = Some(selection);
+                return;
+            }
+            // Before the first TTS selection keep the initial engine available
+            // as a default, but remember which worker was configured.
+            if self.tts_model.is_none()
+                && self.rvc_model.is_none()
+                && self.inactive_voices.is_empty()
+            {
+                self.rvc_model = Some(selection.clone());
+            }
+            let mut profile = self.current_voice_profile(model.clone());
+            profile.rvc_model = Some(selection);
+            self.inactive_voices.push(profile);
+            return;
+        }
+        self.rvc_model = Some(selection);
+    }
+
+    fn validate_inactive_voices(&self) -> Result<(), SettingsError> {
+        let mut seen = std::collections::HashSet::new();
+        if self.inactive_voices.len() + usize::from(self.tts_model.is_some()) > 256 {
+            return Err(SettingsError::Validation(
+                "too many local voice profiles".into(),
+            ));
+        }
+        for profile in &self.inactive_voices {
+            validate_speech_model(&profile.model)?;
+            if self.tts_model.as_ref() == Some(&profile.model)
+                || !seen.insert(&profile.model)
+                || profile.voice_set.as_ref().is_some_and(|s| !s.valid())
+                || profile.rvc_model.as_ref().is_some_and(|r| !r.validate())
+                || !valid_local_voice(
+                    &profile.language,
+                    &profile.default_voice_id,
+                    &profile.character_voice_ids,
+                )
+            {
+                return Err(SettingsError::Validation(
+                    "invalid local voice profile".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn valid_local_voice(
+    language: &str,
+    default_voice: &str,
+    characters: &BTreeMap<crate::identity::CharacterId, String>,
+) -> bool {
+    default_voice.len() <= 512
+        && characters.len() <= crate::identity::CharacterId::ALL.len()
+        && characters.values().all(|voice| voice.len() <= 512)
+        && matches!(language, "ru" | "en" | "auto" | "")
 }
 
 impl SpeechSettings {
@@ -194,7 +323,7 @@ impl SpeechSettings {
             validate_speech_model(model)?;
         }
         match service {
-            crate::ai_contract::AiService::Tts => self.tts_model = model,
+            crate::ai_contract::AiService::Tts => self.select_tts(model),
             crate::ai_contract::AiService::Asr => {
                 self.asr.enabled &= model.is_some();
                 self.asr_model = model;
@@ -230,6 +359,7 @@ impl SpeechSettings {
 
 impl SpeechSettings {
     pub fn validate(&self) -> Result<(), SettingsError> {
+        self.validate_inactive_voices()?;
         if self.asr.enabled
             && self.asr_model.as_ref().is_none_or(|model| {
                 model.implementation != WorkerImplementation::Rust || model.source.is_none()
@@ -280,12 +410,11 @@ impl SpeechSettings {
             || [t.api_profile.as_str(), t.api_model.as_str()]
                 .iter()
                 .any(|value| value.len() > 128)
-            || !matches!(t.local_language.as_str(), "ru" | "en" | "auto" | "")
-            || t.default_voice_id.len() > 512
-            || t.character_voice_ids.len() > crate::identity::CharacterId::ALL.len()
-            || t.character_voice_ids
-                .iter()
-                .any(|(_, value)| value.len() > 512)
+            || !valid_local_voice(
+                &t.local_language,
+                &t.default_voice_id,
+                &t.character_voice_ids,
+            )
         {
             return Err(SettingsError::Validation("invalid TTS preferences".into()));
         }
@@ -436,6 +565,92 @@ mod tests {
         assert_eq!(presenter.asr.model.get(), None);
         assert_eq!(presenter.tts.model.get(), None);
     }
+    #[test]
+    fn local_profiles_restore_exact_source_and_explicit_empty_after_restart() {
+        use crate::ai_contract::{AiService::Tts, VoiceSetReference};
+        use crate::settings::InstalledWorkerReference;
+        let a = SpeechModelReference::rust("voice", "silero-tts");
+        let b = SpeechModelReference::rust("voice", "f5-tts");
+        let mut saved = SpeechSettings::default();
+        saved.select_model(Tts, Some(a.clone())).unwrap();
+        let voices = VoiceSetReference {
+            id: "primary".into(),
+            revision: "a".repeat(64),
+        };
+        let rvc = InstalledWorkerReference {
+            package_id: "rvc-v2".into(),
+            model_id: "rvc_v2".into(),
+        };
+        saved.voice_set = Some(voices.clone());
+        let kind = crate::identity::CharacterId::Kind;
+        saved.tts.default_voice_id = "primary".into();
+        saved
+            .tts
+            .character_voice_ids
+            .insert(kind, "secondary".into());
+        saved.rvc_model = Some(rvc.clone());
+        saved.set_rvc_enabled(&a, true).unwrap();
+        let legacy = serde_json::to_value(&saved).unwrap();
+        assert!(legacy.get("inactive_voices").is_none());
+        let mut saved: SpeechSettings = serde_json::from_value(legacy).unwrap();
+        saved.select_model(Tts, Some(b.clone())).unwrap();
+        assert_eq!(saved.voice_set.as_ref(), Some(&voices));
+        saved.voice_set = None;
+        saved.rvc_model = None;
+        saved.tts.local_language = "en".into();
+        saved.tts.default_voice_id.clear();
+        saved.tts.character_voice_ids.clear();
+        saved.select_model(Tts, None).unwrap();
+        saved.validate().unwrap();
+        let mut loaded: SpeechSettings =
+            serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+        loaded.select_model(Tts, Some(a.clone())).unwrap();
+        assert_eq!(loaded.voice_set, Some(voices));
+        assert_eq!(loaded.rvc_model, Some(rvc));
+        assert_eq!(loaded.tts.local_language, "ru");
+        assert_eq!(loaded.tts.default_voice_id, "primary");
+        assert_eq!(loaded.tts.character_voice_ids[&kind], "secondary");
+        assert!(loaded.rvc_enabled_for(&a));
+        assert_eq!(loaded.conversion_for(Some(&b)), None);
+        loaded.select_model(Tts, Some(b.clone())).unwrap();
+        assert_eq!(loaded.voice_set, None);
+        assert_eq!(loaded.rvc_model, None);
+        assert!(!loaded.rvc_enabled_for(&b));
+        assert_eq!(loaded.tts.local_language, "en");
+        assert!(
+            loaded.tts.default_voice_id.is_empty() && loaded.tts.character_voice_ids.is_empty()
+        );
+        loaded.validate().unwrap();
+        let mut invalid = loaded.clone();
+        invalid
+            .inactive_voices
+            .push(invalid.inactive_voices[0].clone());
+        assert!(invalid.validate().is_err());
+        loaded.inactive_voices[0].model = b;
+        assert!(loaded.validate().is_err());
+    }
+    #[test]
+    fn configuring_two_workers_before_selection_preserves_both_engines() {
+        let mut speech = SpeechSettings::default();
+        let a = SpeechModelReference::rust("voice", "f5-tts");
+        let b = SpeechModelReference::rust("voice", "silero-tts");
+        let engine = |id: &str| crate::settings::InstalledWorkerReference {
+            package_id: "rvc-v2".into(),
+            model_id: id.into(),
+        };
+        speech.select_conversion_for(Some(&a), engine("first"));
+        speech.select_conversion_for(Some(&b), engine("second"));
+        speech
+            .select_model(crate::ai_contract::AiService::Tts, Some(b))
+            .unwrap();
+        assert_eq!(speech.rvc_model, Some(engine("second")));
+        speech
+            .select_model(crate::ai_contract::AiService::Tts, Some(a))
+            .unwrap();
+        assert_eq!(speech.rvc_model, Some(engine("first")));
+        speech.validate().unwrap();
+    }
+
     #[test]
     fn rvc_preferences_are_scoped_to_worker_and_model() {
         let first = SpeechModelReference::rust("voice", "silero-tts");

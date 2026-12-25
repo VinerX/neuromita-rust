@@ -688,6 +688,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn editing_an_inactive_tts_never_retargets_the_active_conversion() {
+        use crate::ai_contract::AiService::Tts;
+        let a = SpeechModelReference::rust("voice", "silero-tts");
+        let b = SpeechModelReference::rust("voice", "f5-tts");
+        let mut initial = AppSettings::initial_profile();
+        initial.speech.select_model(Tts, Some(a.clone())).unwrap();
+        let repository = Arc::new(MemorySettingsRepository::new());
+        let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
+            source: SettingsSource::initial(initial),
+            repository: repository.clone(),
+        })
+        .await
+        .unwrap();
+        let owner = lifecycle.owner();
+        let rvc = InstalledWorkerReference {
+            package_id: "rvc-v2".into(),
+            model_id: "rvc_v2".into(),
+        };
+        let revision = owner.snapshot_all().unwrap().revision;
+        owner
+            .commit_worker_configuration(
+                revision,
+                "f5-tts",
+                "voice",
+                None,
+                vec![],
+                WorkerConversionCommit {
+                    edits: vec![WorkerVoiceConversionEdit {
+                        model: b.clone(),
+                        enabled: true,
+                    }],
+                    rvc_selection: Some((rvc.clone(), None)),
+                },
+            )
+            .unwrap();
+        let snapshot = owner.snapshot_all().unwrap();
+        assert_eq!(snapshot.values.speech.rvc_model, None);
+        assert_eq!(snapshot.values.speech.conversion_for(Some(&b)), Some(&rvc));
+        owner
+            .commit_speech_selection(Tts, Some(a.clone()), Some(b.clone()), None)
+            .unwrap();
+        assert!(
+            owner
+                .commit_rvc_selection(Some(&a), None, Some(rvc.clone()), rvc.clone(), None)
+                .is_err()
+        );
+        lifecycle.persist().await.unwrap();
+        let mut speech = repository.load().unwrap().settings.speech;
+        assert_eq!(speech.rvc_model, Some(rvc));
+        speech.select_model(Tts, Some(a)).unwrap();
+        assert_eq!(speech.rvc_model, None);
+    }
+    #[tokio::test]
     async fn rvc_selection_persists_receipt_and_execution_together() {
         let repository = Arc::new(MemorySettingsRepository::new());
         let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
@@ -706,12 +759,12 @@ mod tests {
         };
         lifecycle
             .owner
-            .commit_rvc_selection(None, model.clone(), Some(preference))
+            .commit_rvc_selection(None, None, None, model.clone(), Some(preference))
             .unwrap();
         assert!(
             lifecycle
                 .owner
-                .commit_rvc_selection(None, model.clone(), None)
+                .commit_rvc_selection(None, None, None, model.clone(), None)
                 .is_err()
         );
         lifecycle.persist().await.unwrap();

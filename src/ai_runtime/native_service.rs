@@ -1478,7 +1478,11 @@ impl AiHubNativeService {
         }
         let rvc_selection = if conversions.iter().any(|edit| edit.enabled) {
             let observed = self.observe_catalog().await?;
-            Some(self.rvc_selection_candidate(&observed, None).await?)
+            let target = AiModelIdentity::rust(&request.model_id, &request.package_id);
+            Some(
+                self.rvc_selection_candidate(&observed, Some(&target), None)
+                    .await?,
+            )
         } else {
             None
         };
@@ -3227,7 +3231,7 @@ impl AiHubNativeService {
     ) -> Result<(), String> {
         self.validate_tts_conversion(model, enabled)?;
         if enabled {
-            self.ensure_rvc_selection(None).await?;
+            self.ensure_conversion_for(Some(model), None).await?;
         }
         Ok(())
     }
@@ -3347,19 +3351,32 @@ impl AiHubNativeService {
         &self,
         requested: Option<&InstalledWorkerReference>,
     ) -> Result<InstalledWorkerReference, String> {
+        self.ensure_conversion_for(None, requested).await
+    }
+
+    async fn ensure_conversion_for(
+        &self,
+        target: Option<&AiModelIdentity>,
+        requested: Option<&InstalledWorkerReference>,
+    ) -> Result<InstalledWorkerReference, String> {
         let settings = self
             .settings
             .as_ref()
             .ok_or("RVC requires profile settings")?;
         let observed = self.observe_catalog().await?;
-        let previous = observed
+        let speech = &observed
             .settings
             .as_ref()
-            .and_then(|values| values.speech.rvc_model.clone());
-        let (reference, suggestion) = self.rvc_selection_candidate(&observed, requested).await?;
+            .ok_or("RVC requires profile settings")?
+            .speech;
+        let active = speech.tts_model.as_ref();
+        let previous = speech.conversion_for(target).cloned();
+        let (reference, suggestion) = self
+            .rvc_selection_candidate(&observed, target, requested)
+            .await?;
         if previous.as_ref() != Some(&reference) || suggestion.is_some() {
             settings
-                .commit_rvc_selection(previous, reference.clone(), suggestion)
+                .commit_rvc_selection(active, target, previous, reference.clone(), suggestion)
                 .map_err(|error| error.to_string())?;
         }
         settings.flush().await.map_err(|error| error.to_string())?;
@@ -3369,12 +3386,13 @@ impl AiHubNativeService {
     async fn rvc_selection_candidate(
         &self,
         observed: &CatalogObservation,
+        target: Option<&AiModelIdentity>,
         requested: Option<&InstalledWorkerReference>,
     ) -> Result<(InstalledWorkerReference, Option<WorkerExecutionPreference>), String> {
         let previous = observed
             .settings
             .as_ref()
-            .and_then(|values| values.speech.rvc_model.as_ref());
+            .and_then(|values| values.speech.conversion_for(target));
         let mut candidates = Vec::new();
         for plan in self.rvc_plans(observed).await? {
             for receipt in &plan.service_installations {
@@ -3440,7 +3458,7 @@ impl AiHubNativeService {
             };
         }
         if self.voice_requirements_of(model, enabled)?.rvc {
-            self.ensure_rvc_selection(None).await?;
+            self.ensure_conversion_for(Some(model), None).await?;
         }
         Ok(())
     }

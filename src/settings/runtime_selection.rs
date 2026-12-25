@@ -38,7 +38,10 @@ impl SettingsOwner {
                         preference,
                     );
                 }
-                values.speech.rvc_model = Some(reference);
+                let target = SpeechModelReference::rust(model, package);
+                values
+                    .speech
+                    .select_conversion_for(Some(&target), reference);
             }
             Ok(())
         })?;
@@ -80,12 +83,16 @@ impl SettingsOwner {
 
     pub(crate) fn commit_rvc_selection(
         &self,
+        active: Option<&SpeechModelReference>,
+        target: Option<&SpeechModelReference>,
         expected: Option<InstalledWorkerReference>,
         model: InstalledWorkerReference,
         suggestion: Option<WorkerExecutionPreference>,
     ) -> Result<(), SettingsError> {
         self.try_change(None, |values| {
-            if values.speech.rvc_model != expected {
+            if values.speech.tts_model.as_ref() != active
+                || values.speech.conversion_for(target) != expected.as_ref()
+            {
                 return Err(SettingsError::Validation(
                     "RVC selection changed; retry".into(),
                 ));
@@ -104,7 +111,7 @@ impl SettingsOwner {
                     .native_workers
                     .set("rvc-v2".into(), model.model_id.clone(), preference);
             }
-            values.speech.rvc_model = Some(model);
+            values.speech.select_conversion_for(target, model);
             Ok(())
         })?;
         Ok(())

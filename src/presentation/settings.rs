@@ -586,11 +586,19 @@ impl SettingsPresenter {
         native: &super::NativeHubApi,
         selection: Option<crate::ai_runtime::voice_set::VoiceSetReference>,
     ) -> Result<(), String> {
+        let before = self.snapshot().map_err(|e| e.to_string())?;
         if let Some(selection) = &selection {
             native.validate_voice_set(selection).await?;
         }
         self.owner
             .edit_checked::<SpeechSettings>(|speech| {
+                if speech.tts_model != before.values.speech.tts_model
+                    || speech.voice_set != before.values.speech.voice_set
+                {
+                    return Err(SettingsError::Validation(
+                        "Voice selection changed; retry".into(),
+                    ));
+                }
                 speech.voice_set = selection;
                 Ok(())
             })
