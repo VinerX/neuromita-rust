@@ -1321,6 +1321,11 @@ impl CharacterHandler {
         proposed: TurnProposal,
         audience: ConversationAudience,
     ) -> Result<AcceptedResponse, CharacterError> {
+        let stale = |reason: &'static str| {
+            tracing::warn!(target: "neuromita::diagnostics::acceptance",
+                request_id = %request, reason, "response rejected after context changed");
+            CharacterError::StaleState
+        };
         let mut timeline = self
             .timeline
             .lock()
@@ -1328,20 +1333,20 @@ impl CharacterHandler {
         self.assert_owner_turn(&timeline, context.turn)?;
         let current_at = timeline.anchor();
         if context.require_exact_timeline_prefix && current_at != context.anchor {
-            return Err(CharacterError::StaleState);
+            return Err(stale("exact_prefix"));
         }
         let current = timeline
             .inspect_context_at(self.character.id, current_at)
             .map_err(CharacterError::Internal)?;
         self.character.state = current.state;
         if context.state_revision != self.character.state.revision {
-            return Err(CharacterError::StaleState);
+            return Err(stale("character_revision"));
         }
         timeline
             .assert_turn(context.turn)
-            .map_err(|_| CharacterError::StaleState)?;
+            .map_err(|_| stale("turn"))?;
         if context.game_guard != current.game_token {
-            return Err(CharacterError::StaleState);
+            return Err(stale("game_guard"));
         }
         let branch = timeline.selection().branch_id;
         let mut next_game = current.game;
@@ -1355,7 +1360,7 @@ impl CharacterHandler {
                 self.check_game_start(GameId::SeaBattle)?;
             }
             if context.game != current.game_token {
-                return Err(CharacterError::StaleState);
+                return Err(stale("game_action"));
             }
             let applied = next_game
                 .apply_model(branch, actions, uuid::Uuid::new_v4().as_u128() as u64)
@@ -1382,7 +1387,7 @@ impl CharacterHandler {
                         | crate::reminder_contract::DeliveryState::Retrying
                 )
             {
-                return Err(CharacterError::StaleState);
+                return Err(stale("delivery"));
             }
         }
         let current_behavior = CharacterBehavior {
@@ -1475,7 +1480,7 @@ impl CharacterHandler {
                     )
                     .map_err(|error| CharacterError::Internal(error.to_string()))?;
                     if captured.reminder_state() != projection.reminder_state() {
-                        return Err(CharacterError::StaleState);
+                        return Err(stale("reminder_state"));
                     }
                     let (changes, diagnostic) = resolve_requests(
                         &mut projection,
@@ -1528,7 +1533,7 @@ impl CharacterHandler {
             )
             .map_err(|error| match error {
                 crate::timeline::domain::TimelineError::ConcurrentWrite => {
-                    CharacterError::StaleState
+                    stale("concurrent_write")
                 }
                 other => CharacterError::Internal(other.to_string()),
             })?;

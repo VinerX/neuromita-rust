@@ -288,8 +288,15 @@ pub enum RequestOutcome {
     InternalError(InternalFailure),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InternalFailureKind {
+    ContextChanged,
+    Other,
+}
+
 #[derive(Debug, Clone)]
 pub struct InternalFailure {
+    pub kind: InternalFailureKind,
     pub message: Arc<str>,
     pub partial_text: Option<Arc<str>>,
 }
@@ -301,6 +308,7 @@ impl fmt::Display for InternalFailure {
 impl From<Arc<str>> for InternalFailure {
     fn from(message: Arc<str>) -> Self {
         Self {
+            kind: InternalFailureKind::Other,
             message,
             partial_text: None,
         }

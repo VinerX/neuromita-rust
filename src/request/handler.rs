@@ -840,9 +840,11 @@ impl MessageHandler {
                     None,
                     SampleOutcome::AcceptanceFailed,
                 );
-                record.finish(RequestOutcome::InternalError(
-                    record.failure(error.to_string()),
-                ));
+                let mut failure = record.failure(error.to_string());
+                if matches!(error, CharacterError::StaleState) {
+                    failure.kind = InternalFailureKind::ContextChanged;
+                }
+                record.finish(RequestOutcome::InternalError(failure));
                 return;
             }
         };

@@ -751,6 +751,7 @@ impl RequestRecord {
     }
     pub(crate) fn failure(&self, message: String) -> InternalFailure {
         InternalFailure {
+            kind: InternalFailureKind::Other,
             message: Arc::from(message),
             partial_text: self
                 .inner

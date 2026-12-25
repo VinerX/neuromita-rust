@@ -39,6 +39,8 @@ pub mod game;
 #[cfg(feature = "rune-ui")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GenerationIssue {
+    ContextChanged,
+    Internal,
     Restored,
     Retrieval,
     Http(u16),

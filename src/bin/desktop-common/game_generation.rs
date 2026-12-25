@@ -2,7 +2,7 @@ use super::contracts::{GameGeneration, GenerationIssue, Update};
 use neuromita::{
     generation::GenerationError,
     presentation::ChatModel,
-    request::{RequestId, RequestOutcome, RequestSource, RequestState},
+    request::{InternalFailureKind, RequestId, RequestOutcome, RequestSource, RequestState},
 };
 use std::collections::HashSet;
 
@@ -41,7 +41,10 @@ impl Cursor {
                     Some(classify(error, || status(request)))
                 }
                 RequestOutcome::Success(_) | RequestOutcome::VoiceGenerationFailed { .. } => None,
-                RequestOutcome::InternalError(_) => continue,
+                RequestOutcome::InternalError(error) => Some(match error.kind {
+                    InternalFailureKind::ContextChanged => GenerationIssue::ContextChanged,
+                    InternalFailureKind::Other => GenerationIssue::Internal,
+                }),
             };
             publish(Update::GameGeneration(GameGeneration {
                 character: row.metadata.character_id,
@@ -148,6 +151,24 @@ mod tests {
                 row(RequestSource::Client(session), failed.clone()),
                 row(game, RequestState::Cancelled),
                 row(game, failed),
+                row(
+                    game,
+                    RequestState::Finished(RequestOutcome::InternalError(
+                        neuromita::request::InternalFailure {
+                            kind: InternalFailureKind::ContextChanged,
+                            message: "private details".into(),
+                            partial_text: None,
+                        },
+                    )),
+                ),
+                row(
+                    game,
+                    RequestState::Finished(RequestOutcome::InternalError(
+                        neuromita::request::InternalFailure::from(std::sync::Arc::<str>::from(
+                            "character state changed since context preparation",
+                        )),
+                    )),
+                ),
             ],
         };
         let mut cursor = Cursor::default();
@@ -164,12 +185,26 @@ mod tests {
         cursor.observe(&model, |_| None, &publish);
         assert_eq!(
             events.into_inner(),
-            [GameGeneration {
-                character: model.requests[2].metadata.character_id,
-                session,
-                request: model.requests[2].metadata.id,
-                issue: Some(GenerationIssue::Http(503))
-            }]
+            [
+                GameGeneration {
+                    character: model.requests[2].metadata.character_id,
+                    session,
+                    request: model.requests[2].metadata.id,
+                    issue: Some(GenerationIssue::Http(503))
+                },
+                GameGeneration {
+                    character: model.requests[3].metadata.character_id,
+                    session,
+                    request: model.requests[3].metadata.id,
+                    issue: Some(GenerationIssue::ContextChanged)
+                },
+                GameGeneration {
+                    character: model.requests[4].metadata.character_id,
+                    session,
+                    request: model.requests[4].metadata.id,
+                    issue: Some(GenerationIssue::Internal)
+                }
+            ]
         );
     }
 }

@@ -3896,6 +3896,14 @@
     "source": "Не удалось получить контекст. Проверьте настройки RAG и доступность моделей в AI Hub.",
     "translation": "Context retrieval failed. Check RAG settings and model availability in AI Hub."
   },
+  "rune.generation.context-changed": {
+    "source": "{character} — за время ответа состояние изменилось. Ответ не применён. Повторите запрос в игре.",
+    "translation": "{character} — the context changed while responding. The reply was not applied. Retry in the game."
+  },
+  "rune.generation.internal": {
+    "source": "{character} — не удалось обработать запрос. Проверьте журнал приложения.",
+    "translation": "{character} — the request could not be processed. Check the application log."
+  },
   "rune.generation.restored": {
     "source": "{character} — предыдущий ответ не удалось создать. Игра подтвердила запрос. Повторить?",
     "translation": "{character} — the previous response failed. The game confirmed the request. Retry?"

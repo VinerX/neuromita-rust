@@ -7,6 +7,10 @@ fn message(character: String, issue: GenerationIssue) -> neuromita::localization
     use neuromita::localization::i18n;
 
     let advice = match issue {
+        ContextChanged => return i18n("rune.generation.context-changed", "{character} — за время ответа состояние изменилось. Ответ не применён. Повторите запрос в игре.")
+            .arg("character", character),
+        Internal => return i18n("rune.generation.internal", "{character} — не удалось обработать запрос. Проверьте журнал приложения.")
+            .arg("character", character),
         Restored => return i18n("rune.generation.restored", "{character} — предыдущий ответ не удалось создать. Игра подтвердила запрос. Повторить?")
             .arg("character", character),
         Http(401 | 403) => i18n("rune.generation.access", "Проверьте ключ API и доступ к модели."),
