@@ -632,7 +632,7 @@ impl PresetActivation {
                 }
             }
         } else if prepared {
-            let mut old = Vec::with_capacity(names.len());
+            let mut restore = Vec::with_capacity(names.len());
             for (i, name) in names.iter().enumerate() {
                 let limit = target_limit(i);
                 let snapshot = read_file(&journal.join(format!("old-{i}")), limit)?;
@@ -643,18 +643,20 @@ impl PresetActivation {
                 let next = read_file(&journal.join(format!("new-{i}")), limit)?
                     .ok_or(PresetActivationError::RecoveryRequired)?;
                 let current = read_file(&active.join(name), limit)?;
+                if current == snapshot {
+                    continue;
+                }
                 if let Some(current) = current.as_deref()
-                    && Some(current) != snapshot.as_deref()
                     && current != next
                 {
                     // An external writer changed the file after the crash.
                     // Refuse recovery rather than overwriting unrelated data.
                     return Err(PresetActivationError::SnapshotConflict);
                 }
-                old.push(snapshot);
+                restore.push((i, *name, snapshot));
             }
-            for (i, (name, previous)) in names.iter().zip(&old).enumerate() {
-                match previous {
+            for (i, name, previous) in restore {
+                match previous.as_deref() {
                     Some(bytes) => install_bytes(&journal, active, name, bytes)?,
                     None => remove_target(&journal, active, name)?,
                 }
@@ -833,6 +835,8 @@ fn remove_target(journal: &Path, active: &Path, name: &str) -> Result<(), Preset
             target,
             journal.join(format!("discard-{}", uuid::Uuid::new_v4().simple())),
         )?;
+        #[cfg(test)]
+        crash_test_checkpoint(&format!("removed-{name}"));
     }
     Ok(())
 }
@@ -1278,8 +1282,11 @@ mod tests {
     fn real_three_file_crashes_recover_every_boundary() {
         for marker in [
             "prepared",
+            "removed-presets.json",
             "installed-0",
+            "removed-preset-credentials.json",
             "installed-1",
+            "removed-settings.json",
             "installed-2",
             "committed",
         ] {
@@ -1310,6 +1317,41 @@ mod tests {
                 PresetRecovery::NoJournal
             );
         }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn interrupted_rollback_only_restores_the_missing_file_on_retry() {
+        let root = Root::new();
+        let (review, active, old, _) = three_file_crash_fixture(&root);
+        abort_process_at("installed-1", &review, &active, true);
+        abort_process_at("removed-preset-credentials.json", &review, &active, true);
+        assert!(!active.join(FULL_NAMES[1]).exists());
+
+        // The first file was already restored. The third was never installed.
+        for i in [0, 2] {
+            assert_eq!(fs::read(active.join(FULL_NAMES[i])).unwrap(), old[i]);
+        }
+        #[cfg(windows)]
+        let _readers = [0, 2].map(|i| {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::File::options()
+                .read(true)
+                .share_mode(1)
+                .open(active.join(FULL_NAMES[i]))
+                .unwrap()
+        });
+        assert_eq!(
+            PresetActivation::recover(&active).unwrap(),
+            PresetRecovery::RolledBack
+        );
+        for (name, bytes) in FULL_NAMES.iter().zip(old.iter()) {
+            assert_eq!(fs::read(active.join(name)).unwrap(), *bytes);
+        }
+        assert_eq!(
+            PresetActivation::recover(&active).unwrap(),
+            PresetRecovery::NoJournal
+        );
     }
 
     #[test]
@@ -1373,7 +1415,7 @@ mod tests {
             return;
         };
         let active = std::path::PathBuf::from(std::env::var_os("NEUROMITA_TEST_ACTIVE").unwrap());
-        if marker == "recovered-0" {
+        if active.join(JOURNAL).is_dir() {
             PresetActivation::recover(&active).unwrap();
         } else {
             let review =
