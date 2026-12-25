@@ -18,6 +18,22 @@ use neuromita::{
 };
 
 pub type Key = PublishedWorkerPackageKey;
+
+pub fn package_description(package_id: &str) -> neuromita::localization::LocalizedText {
+    use super::strings as tr;
+    match package_id {
+        "f5-tts" => tr::hub_desc_f5(),
+        "fish-speech-1.5" => tr::hub_desc_fish(),
+        "omnivoice" => tr::hub_desc_omni(),
+        "silero-tts" => tr::hub_desc_silero(),
+        "gigaam-v3" => tr::hub_desc_gigaam(),
+        "whisper" => tr::hub_desc_whisper(),
+        "semantic" => tr::hub_desc_semantic(),
+        "beat-this" => tr::hub_desc_beat(),
+        "rvc-v2" => tr::hub_desc_rvc(),
+        _ => tr::hub_runtime_desc(),
+    }
+}
 #[derive(Clone, PartialEq, Eq)]
 pub struct Card {
     pub key: Option<Key>,
@@ -78,6 +94,10 @@ pub struct Model {
     pub automatic_download: bool,
 }
 impl Model {
+    pub fn voice_controls(&self, package: &Package) -> Option<neuromita::settings::VoiceControls> {
+        neuromita::settings::VoiceControls::for_model(&package.key.package_id, &self.id)
+    }
+
     pub fn recipe_installable(&self) -> bool {
         self.automatic_download && !self.readiness.weights_ready
     }

@@ -9,8 +9,8 @@ use neuromita::{
     character::CharacterId,
     presentation::ai_hub_catalog::SpeechHubResourceState,
     settings::{
-        InferenceParameter, SileroVoice, SpeechModelReference, WorkerInferenceEdit,
-        WorkerVoiceConversionEdit, silero_speakers,
+        InferenceParameter, SpeechModelReference, VoiceControls, WorkerInferenceEdit,
+        WorkerVoiceConversionEdit,
     },
 };
 use rune::TextEdit;
@@ -296,6 +296,10 @@ impl HubBrowser {
     pub fn voice_pitch(&self) -> &TextEdit {
         &self.voice_pitch
     }
+    fn voice_controls(&self, catalog: &ModelCatalog) -> Option<VoiceControls> {
+        self.model(catalog)?.voice_controls(self.package(catalog)?)
+    }
+
     pub fn pitch_edit(
         &mut self,
         catalog: &ModelCatalog,
@@ -304,10 +308,7 @@ impl HubBrowser {
     ) -> Option<&mut TextEdit> {
         if !self.admits_detail(locked, scope)
             || self.detail_tab != DetailTab::Parameters
-            || !self
-                .package(catalog)
-                .is_some_and(|p| p.key.package_id == "silero-tts")
-            || self.model(catalog).is_none()
+            || self.voice_controls(catalog).is_none()
         {
             return None;
         }
@@ -382,25 +383,15 @@ impl HubBrowser {
                 edits.push(WorkerInferenceEdit::Parameter(k, value));
             }
         }
-        if p.key.package_id == "silero-tts" {
-            let speaker = self
-                .voice_speaker
-                .clone()
-                .filter(|v| silero_speakers(&m.id).contains(v))
+        if let Some(controls) = m.voice_controls(p) {
+            let speaker = self.voice_speaker.as_deref().ok_or(())?;
+            let pitch = self.voice_pitch.text.parse::<i32>().map_err(|_| ())?;
+            let edit = controls
+                .edit(self.voice_character, speaker, pitch)
                 .ok_or(())?;
-            let pitch = self
-                .voice_pitch
-                .text
-                .parse::<i32>()
-                .ok()
-                .filter(|v| (-24..=24).contains(v))
-                .ok_or(())?;
-            let voice = SileroVoice { speaker, pitch };
-            if voice != m.inference.voice(&m.id, self.voice_character) {
-                edits.push(WorkerInferenceEdit::SileroVoice(
-                    self.voice_character,
-                    voice,
-                ));
+            let current = m.inference.voice(&m.id, self.voice_character);
+            if current.speaker != speaker || current.pitch != pitch {
+                edits.push(edit);
             }
         }
         Ok(edits)
@@ -533,6 +524,8 @@ impl HubBrowser {
         self.paths.clear();
         self.parameters.clear();
         self.conversion_draft.clear();
+        self.voice_speaker = None;
+        self.voice_pitch.replace_text(String::new());
         let Some(p) = self.package(catalog) else {
             self.backend = None;
             self.gpu = None;
@@ -555,7 +548,9 @@ impl HubBrowser {
             .iter()
             .map(|&k| (k, TextEdit::new(m.inference.value(k).to_string())))
             .collect();
-        let v = m.inference.voice(&m.id, self.voice_character);
+        let voice = m
+            .voice_controls(p)
+            .map(|_| m.inference.voice(&m.id, self.voice_character));
         self.backend = backend;
         if !has_local_artifacts {
             self.detail_tab = DetailTab::Parameters;
@@ -565,8 +560,13 @@ impl HubBrowser {
         if !self.backend(catalog).is_some_and(|b| b.gpu) {
             self.gpu = None;
         }
-        self.voice_speaker = Some(v.speaker);
-        self.voice_pitch.replace_text(v.pitch.to_string());
+        self.voice_pitch.replace_text(
+            voice
+                .as_ref()
+                .map(|v| v.pitch.to_string())
+                .unwrap_or_default(),
+        );
+        self.voice_speaker = voice.map(|v| v.speaker);
     }
 
     pub fn has_draft_changes(&self, catalog: &ModelCatalog) -> bool {
@@ -581,7 +581,6 @@ impl HubBrowser {
             .filter(|e| Some(e.0) == expected_backend)
             .and_then(|e| e.1.clone());
         let expected_gpu = Self::default_gpu(p, expected_backend, expected_gpu.as_deref());
-        let voice = m.inference.voice(&m.id, self.voice_character);
         self.backend != expected_backend
             || self.gpu != expected_gpu
             || !self.paths.is_empty()
@@ -590,9 +589,7 @@ impl HubBrowser {
                 .parameters
                 .iter()
                 .any(|(k, t)| t.text != m.inference.value(*k).to_string())
-            || (p.key.package_id == "silero-tts"
-                && (self.voice_speaker.as_ref() != Some(&voice.speaker)
-                    || self.voice_pitch.text != voice.pitch.to_string()))
+            || self.voice_changed(catalog)
     }
 
     pub fn show_catalog_category(&mut self, category: Category) {
@@ -706,8 +703,8 @@ impl HubBrowser {
     pub fn choose_speaker(&mut self, catalog: &ModelCatalog, locked: bool, id: &str) {
         if !locked
             && self
-                .model(catalog)
-                .is_some_and(|m| silero_speakers(&m.id).iter().any(|speaker| speaker == id))
+                .voice_controls(catalog)
+                .is_some_and(|controls| controls.speakers().iter().any(|speaker| speaker == id))
         {
             self.voice_speaker = Some(id.to_owned());
         }
@@ -768,15 +765,20 @@ impl HubBrowser {
         }
     }
 
+    fn voice_changed(&self, catalog: &ModelCatalog) -> bool {
+        self.voice_controls(catalog).is_some()
+            && self.model(catalog).is_some_and(|m| {
+                let v = m.inference.voice(&m.id, self.voice_character);
+                self.voice_speaker.as_ref() != Some(&v.speaker)
+                    || self.voice_pitch.text != v.pitch.to_string()
+            })
+    }
+
     pub fn change_voice_character(&mut self, catalog: &ModelCatalog, character: CharacterId) {
-        if self.voice_character == character {
+        if self.voice_character == character || self.voice_controls(catalog).is_none() {
             return;
         }
-        if self.model(catalog).is_some_and(|m| {
-            let v = m.inference.voice(&m.id, self.voice_character);
-            self.voice_speaker.as_ref() != Some(&v.speaker)
-                || self.voice_pitch.text != v.pitch.to_string()
-        }) {
+        if self.voice_changed(catalog) {
             self.set_confirmation(Some(Confirm::Character(character)));
             return;
         }
@@ -784,6 +786,9 @@ impl HubBrowser {
     }
 
     pub fn reset_voice_character(&mut self, catalog: &ModelCatalog, character: CharacterId) {
+        if self.voice_controls(catalog).is_none() {
+            return;
+        }
         self.invalidate_detail();
         self.voice_character = character;
         self.detail_menu = None;

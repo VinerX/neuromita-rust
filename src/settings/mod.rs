@@ -18,7 +18,7 @@ pub use python_folder::{PythonFolderReview, PythonUndo};
 mod worker_inference;
 mod workers;
 pub use worker_inference::{
-    InferenceParameter, SileroVoice, WorkerInferenceEdit, WorkerInferenceOptions,
+    InferenceParameter, SileroVoice, VoiceControls, WorkerInferenceEdit, WorkerInferenceOptions,
     WorkerInferenceSettings, WorkerVoiceConversionEdit, silero_speakers,
 };
 

@@ -45,13 +45,61 @@ pub struct SileroVoice {
     pub pitch: i32,
 }
 
-pub fn silero_speakers(model: &str) -> Vec<String> {
+fn speaker_names(model: &str) -> &'static [String] {
+    use std::sync::LazyLock;
+    static EN: LazyLock<Vec<String>> =
+        LazyLock::new(|| (0..118).map(|id| format!("en_{id}")).collect());
+    static RU: LazyLock<[String; 5]> =
+        LazyLock::new(|| ["aidar", "baya", "eugene", "kseniya", "xenia"].map(str::to_owned));
     match model {
-        "v3_en" => (0..118).map(|speaker| format!("en_{speaker}")).collect(),
-        "v5_ru" => ["aidar", "baya", "eugene", "kseniya", "xenia"]
-            .map(str::to_owned)
-            .into(),
-        _ => Vec::new(),
+        "v3_en" => EN.as_slice(),
+        "v5_ru" => RU.as_slice(),
+        _ => &[],
+    }
+}
+
+pub fn silero_speakers(model: &str) -> Vec<String> {
+    speaker_names(model).to_vec()
+}
+
+#[derive(Clone, Copy)]
+pub struct VoiceControls {
+    speakers: &'static [String],
+}
+
+impl VoiceControls {
+    pub fn for_model(package: &str, model: &str) -> Option<Self> {
+        let speakers = speaker_names(model);
+        (package == "silero-tts" && !speakers.is_empty()).then_some(Self { speakers })
+    }
+
+    pub fn speakers(self) -> &'static [String] {
+        self.speakers
+    }
+
+    pub fn pitch_range(self) -> std::ops::RangeInclusive<i32> {
+        -24..=24
+    }
+
+    fn accepts(self, speaker: &str, pitch: i32) -> bool {
+        self.pitch_range().contains(&pitch) && self.speakers.iter().any(|name| name == speaker)
+    }
+
+    pub fn edit(
+        self,
+        character: CharacterId,
+        speaker: &str,
+        pitch: i32,
+    ) -> Option<WorkerInferenceEdit> {
+        self.accepts(speaker, pitch).then(|| {
+            WorkerInferenceEdit::SileroVoice(
+                character,
+                SileroVoice {
+                    speaker: speaker.to_owned(),
+                    pitch,
+                },
+            )
+        })
     }
 }
 
@@ -111,8 +159,11 @@ impl WorkerInferenceOptions {
         character: CharacterId,
         voice: SileroVoice,
     ) -> Result<(), String> {
-        if !(-24..=24).contains(&voice.pitch)
-            || (!voice.speaker.is_empty() && !silero_speakers(model).contains(&voice.speaker))
+        let controls =
+            VoiceControls::for_model("silero-tts", model).ok_or("Недопустимая модель Silero")?;
+        // Imported profiles may leave the speaker unset to use a default.
+        if !controls.pitch_range().contains(&voice.pitch)
+            || (!voice.speaker.is_empty() && !controls.speakers().contains(&voice.speaker))
         {
             return Err("Недопустимый голос или высота тона Silero".into());
         }
@@ -182,7 +233,6 @@ impl WorkerInferenceSettings {
                         .any(|(&p, &v)| validated.set_parameter(package, p, v).is_err())
                         || options.voices.iter().any(|(&character, voice)| {
                             package != "silero-tts"
-                                || !matches!(model.as_str(), "v3_en" | "v5_ru")
                                 || validated
                                     .set_voice(model, character, voice.clone())
                                     .is_err()
@@ -195,5 +245,37 @@ impl WorkerInferenceSettings {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn voice_controls_validate_the_package_model_and_character_together() {
+        assert!(VoiceControls::for_model("f5-tts", "v5_ru").is_none());
+        assert!(VoiceControls::for_model("silero-tts", "unknown").is_none());
+        let mut settings = WorkerInferenceSettings::default();
+        for (model, count, valid, invalid) in [
+            ("v5_ru", 5, "aidar", "en_0"),
+            ("v3_en", 118, "en_117", "aidar"),
+        ] {
+            let controls = VoiceControls::for_model("silero-tts", model).unwrap();
+            assert_eq!(controls.speakers().len(), count);
+            assert!(controls.edit(CharacterId::Kind, invalid, 0).is_none());
+            for pitch in [-25, 25] {
+                assert!(controls.edit(CharacterId::Kind, valid, pitch).is_none());
+            }
+            for pitch in [-24, 24] {
+                let edit = controls.edit(CharacterId::Kind, valid, pitch).unwrap();
+                settings.edit("silero-tts", model, edit).unwrap();
+                settings.validate().unwrap();
+                let options = settings.options("silero-tts", model);
+                let voice = options.voice(model, CharacterId::Kind);
+                assert_eq!((voice.speaker.as_str(), voice.pitch), (valid, pitch));
+                assert_eq!(options.voice(model, CharacterId::Crazy).pitch, 0);
+            }
+        }
     }
 }

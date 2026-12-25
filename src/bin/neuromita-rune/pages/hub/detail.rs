@@ -13,7 +13,7 @@ use crate::desktop::{
 use neuromita::{
     ai_runtime::AiService,
     character::{CharacterId, character_definition},
-    settings::{InferenceParameter, silero_speakers},
+    settings::InferenceParameter,
 };
 
 struct OptionRow {
@@ -590,7 +590,8 @@ fn apply_settings(s: &State) -> El {
         )
 }
 fn inference(s: &State, p: &Package, m: &Model, layer: &mut Vec<El>) -> Option<El> {
-    if s.hub.browser().parameters().is_empty() && p.key.package_id != "silero-tts" {
+    let controls = m.voice_controls(p);
+    if s.hub.browser().parameters().is_empty() && controls.is_none() {
         return None;
     }
     let mut result = group("hub-inference", s.t(tr::hub_inference()));
@@ -617,7 +618,7 @@ fn inference(s: &State, p: &Package, m: &Model, layer: &mut Vec<El>) -> Option<E
                 })),
         ));
     }
-    if p.key.package_id == "silero-tts" {
+    if let Some(controls) = controls {
         let character = selector(
             s,
             DetailMenu::Character,
@@ -643,14 +644,16 @@ fn inference(s: &State, p: &Package, m: &Model, layer: &mut Vec<El>) -> Option<E
             "hub-speaker",
             s.t(tr::hub_speaker()),
             s.hub.browser().voice_speaker(),
-            silero_speakers(&m.id)
-                .into_iter()
-                .map(|v| OptionRow::new(&v, &v))
+            controls
+                .speakers()
+                .iter()
+                .map(|v| OptionRow::new(v, v))
                 .collect(),
             220.0,
             layer,
             |s, id| s.hub.choose_speaker(id),
         );
+        let pitch_range = controls.pitch_range();
         let pitch_scope = s.hub.detail_scope();
         let pitch_epoch = s.navigation_epoch();
         result = result
@@ -658,7 +661,7 @@ fn inference(s: &State, p: &Package, m: &Model, layer: &mut Vec<El>) -> Option<E
             .child(line(s.t(tr::hub_speaker()), None, speaker))
             .child(line(
                 s.t(tr::hub_pitch()),
-                None,
+                Some(format!("{} – {}", pitch_range.start(), pitch_range.end())),
                 field(s.hub.browser().voice_pitch(), "0".into())
                     .key("hub-pitch")
                     .h(34.0)

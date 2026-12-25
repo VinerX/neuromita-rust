@@ -1902,6 +1902,31 @@ mod tests {
     }
 
     #[test]
+    fn voice_controls_follow_selected_model_and_ignore_stale_speaker_edits() {
+        let mut hub = open("silero-tts");
+        let initial = hub.browser.voice_speaker().unwrap().to_owned();
+        hub.choose_speaker("en_0");
+        assert_eq!(hub.browser.voice_speaker(), Some(initial.as_str()));
+        let stale = hub.detail_scope();
+        hub.browser.reset_draft(&hub.catalog, None);
+        assert!(hub.browser.voice_speaker().is_none());
+        assert!(hub.pitch_edit(&stale).is_none());
+        let mut other = open("f5-tts");
+        let character = other.browser.voice_character();
+        other.choose_speaker("xenia");
+        other.change_voice_character(neuromita::character::CharacterId::Kind);
+        assert_eq!(other.browser.voice_character(), character);
+        assert!(other.browser.voice_speaker().is_none());
+        assert!(
+            other
+                .browser
+                .inference_edits(&other.catalog)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn silero_prefers_russian_and_cpu_has_no_gpu() {
         let hub = open("silero-tts");
         assert_eq!(hub.browser.model_id(), Some("v5_ru"));

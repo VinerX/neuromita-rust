@@ -2,7 +2,7 @@
 use super::super::{
     components::{action, button, primary},
     hub_state::{Category, Confirm, RecipeSession, RecipeStage},
-    model_catalog::{Card, Key},
+    model_catalog::{Card, Key, package_description},
     state::State,
     strings as tr,
     theme::*,
@@ -74,20 +74,6 @@ fn category_icon(key: &str) -> &'static str {
         "voices" => "tts",
         _ => "hub",
     }
-}
-fn description(s: &State, card: &Card) -> String {
-    s.t(match card.id.as_str() {
-        "f5-tts" => tr::hub_desc_f5(),
-        "fish-speech-1.5" => tr::hub_desc_fish(),
-        "omnivoice" => tr::hub_desc_omni(),
-        "silero-tts" => tr::hub_desc_silero(),
-        "gigaam-v3" => tr::hub_desc_gigaam(),
-        "whisper" => tr::hub_desc_whisper(),
-        "semantic" => tr::hub_desc_semantic(),
-        "beat-this" => tr::hub_desc_beat(),
-        "rvc-v2" => tr::hub_desc_rvc(),
-        _ => tr::hub_runtime_desc(),
-    })
 }
 fn language_name(value: &str) -> &str {
     match value {
@@ -230,7 +216,7 @@ fn card_view(s: &State, card: &Card) -> El {
             if card.issue.is_some() {
                 s.t(tr::hub_issue())
             } else {
-                description(s, card)
+                s.t(package_description(&card.id))
             },
             12.0,
             400.0,
@@ -1179,12 +1165,9 @@ fn recipe_dialog(s: &State, key: &Key, layer: &mut Vec<El>) -> El {
         (None, _) => {
             content = content
                 .child(
-                    body(
-                        card.map(|card| description(s, card))
-                            .unwrap_or_else(|| worker_label(&key.package_id).1.into()),
-                    )
-                    .wrap()
-                    .key("recipe-description"),
+                    body(s.t(package_description(&key.package_id)))
+                        .wrap()
+                        .key("recipe-description"),
                 )
                 .child(
                     body(s.t(tr::hub_recipe_info_hint()))
