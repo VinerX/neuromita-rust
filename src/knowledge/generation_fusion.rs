@@ -801,3 +801,108 @@ fn render_generation_selection(
         uses_archive: !history.hits.is_empty(),
     })
 }
+
+#[cfg(all(test, feature = "sqlite-system"))]
+mod personal_lore_tests {
+    use super::*;
+    use crate::{
+        memory::{MemoryId, MemoryPriority},
+        prompts::{PromptCatalog, PromptInitializationDeclaration},
+    };
+
+    #[test]
+    fn stock_lore_reaches_keyword_and_fts_buckets_in_character_scope() {
+        let catalog =
+            PromptCatalog::new(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Prompts"));
+        for (actor, query, expected) in [
+            (
+                CharacterId::Crazy,
+                "Исследователь Ядра",
+                "картридж остался в Ядре",
+            ),
+            (
+                CharacterId::Kind,
+                "клетке подвала кольцо",
+                "В логах описано",
+            ),
+            (
+                CharacterId::Cappie,
+                "Добрая кольцо игра",
+                "Эту встречу я помню сама",
+            ),
+            (CharacterId::ShortHair, "арсенал Кепочка", "Со слов других"),
+            (
+                CharacterId::Mila,
+                "Добрая убила Безумная",
+                "лишь со слов Доброй",
+            ),
+            (
+                CharacterId::Sleepy,
+                "ручки одновременно",
+                "Вдвоём мы справились",
+            ),
+            (
+                CharacterId::Creepy,
+                "пуговицу пальцы",
+                "Я разжала ей пальцы",
+            ),
+            (
+                CharacterId::Ghost,
+                "шесть кусочков",
+                "разбросаны по комнате",
+            ),
+            (CharacterId::TwoD, "смяла окошко", "мнутся слова"),
+        ] {
+            let rendered = catalog
+                .render(
+                    actor,
+                    Some("Default"),
+                    BTreeMap::from([("SEED_CHARACTER_MEMORIES".into(), serde_json::json!(true))]),
+                    "main_template.txt",
+                )
+                .unwrap();
+            let records: Vec<_> = rendered
+                .initialization
+                .into_iter()
+                .filter_map(|decl| {
+                    let PromptInitializationDeclaration::Memory {
+                        content,
+                        entities,
+                        rag_only: true,
+                        ..
+                    } = decl
+                    else {
+                        return None;
+                    };
+                    let mut record =
+                        MemoryRecord::fact(MemoryId::new(), MemoryPriority::Normal, content);
+                    record.kind = MemoryKind::RagOnly;
+                    record.entities = entities;
+                    Some(record)
+                })
+                .collect();
+            let hits = fts_facts(actor, &records, query).unwrap();
+            assert!(
+                hits.iter()
+                    .take(5)
+                    .any(|hit| hit.content.contains(expected)),
+                "FTS {actor}"
+            );
+            assert!(
+                keyword_generation_facts(&records, query)
+                    .iter()
+                    .take(5)
+                    .any(|record| record.content.contains(expected)),
+                "keyword {actor}"
+            );
+            if actor != CharacterId::Crazy {
+                assert!(
+                    fts_facts(actor, &records, "Исследователем")
+                        .unwrap()
+                        .iter()
+                        .all(|hit| !hit.content.contains("Исследователем Ядра"))
+                );
+            }
+        }
+    }
+}

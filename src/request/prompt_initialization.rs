@@ -27,7 +27,7 @@ fn island(value: &str) -> Result<MemoryIsland, String> {
 pub(super) fn commands(
     declarations: &[PromptInitializationDeclaration],
 ) -> Result<Vec<MemoryCommand>, String> {
-    if declarations.len() > crate::memory::MAX_MEMORY_EDIT_CHANGES {
+    if declarations.len() > crate::memory::MAX_PROMPT_INITIALIZATION_CHANGES {
         return Err("too many prompt initialization commands".into());
     }
     declarations

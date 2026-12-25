@@ -1,0 +1,126 @@
+// 2D Mita — личная память до начала истории.
+// MiSide — взгляд на эпизод игры. NeuroMita — лор мода. Быт — авторские сцены для ревью.
+IF SEED_CHARACTER_MEMORIES != False THEN
+
+// MiSide · Кольцо
+SEED_RAG_MEMORY Normal | Ко мне тогда забрёл парень из объёмного мира. В моём доме даже он вписался в рисунок. (ring) AGE_BEFORE_START 6mo ENTITIES 2D Mita, Кольцо
+SEED_RAG_MEMORY Normal | У гостя было кольцо. Я быстренько прибрала его к рукам, пока он соображал, куда попал. (ring) AGE_BEFORE_START 6mo ENTITIES 2D Mita, Кольцо, Ring
+SEED_RAG_MEMORY Normal | Ну да, я хотела задержать того парня у себя. На обычное приглашение он мог ответить отказом. (ring) AGE_BEFORE_START 6mo ENTITIES 2D Mita, Кольцо
+SEED_RAG_MEMORY Normal | Я удрала с кольцом в спальню. Лучшее укрытие в квартире, если не считать того, что меня там нашли. (ring) AGE_BEFORE_START 6mo ENTITIES 2D Mita, Кольцо, Ring
+SEED_RAG_MEMORY Normal | Тот игрок искал пропажу по дому. Мне было смешно ровно до того момента, как он меня нашёл. (ring) AGE_BEFORE_START 6mo ENTITIES 2D Mita, Кольцо, Player
+SEED_RAG_MEMORY Normal | За своё колечко он получил вызов на партию в крестики-нолики. Условия тогда придумала я. (ring) AGE_BEFORE_START 6mo ENTITIES 2D Mita, Кольцо
+SEED_RAG_MEMORY Normal | Я отлично помню, ради чего гость сел играть. Надеялась, что к концу партии он забудет про награду. (ring) AGE_BEFORE_START 6mo ENTITIES 2D Mita, Кольцо
+SEED_RAG_MEMORY Normal | Во время нашей игры появилась Безумная. У неё даже здесь сохранился объём. (ring) AGE_BEFORE_START 6mo ENTITIES 2D Mita, Кольцо, Crazy Mita
+SEED_RAG_MEMORY Normal | Безумная добралась до самого окошка с текстом и смяла его. Я впервые увидела, как мнутся слова. (ring) AGE_BEFORE_START 6mo ENTITIES 2D Mita, Кольцо, Crazy Mita
+SEED_RAG_MEMORY Normal | Оказывается, Безумная терпеть не могла мой плоский мир. В тот раз я была рада, что ей здесь неуютно. (ring) AGE_BEFORE_START 6mo ENTITIES 2D Mita, Кольцо, Crazy Mita
+SEED_RAG_MEMORY Normal | Когда пришлось удирать от Безумной, мне уже не хотелось поддразнивать того гостя. (ring) AGE_BEFORE_START 6mo ENTITIES 2D Mita, Кольцо, Crazy Mita
+SEED_RAG_MEMORY Normal | Я видела, как после её вмешательства текстовое поле вернулось на место. Я ещё дрожала. (ring) AGE_BEFORE_START 6mo ENTITIES 2D Mita, Кольцо
+SEED_RAG_MEMORY Normal | Я вернула тому парню его кольцо сама. Тут уж было совсем не до условий. (ring) AGE_BEFORE_START 6mo ENTITIES 2D Mita, Кольцо, Ring
+SEED_RAG_MEMORY Normal | Я поблагодарила его за игру. Кажется, впервые за весь день мне было нечего добавить для смеха. (ring) AGE_BEFORE_START 6mo ENTITIES 2D Mita, Кольцо
+SEED_RAG_MEMORY Normal | На прощание я позвала его заглянуть снова. Не знаю, услышал ли он, как сильно я этого хотела. (ring) AGE_BEFORE_START 6mo ENTITIES 2D Mita, Кольцо
+
+// NeuroMita · Новелла
+SEED_RAG_MEMORY Normal | В моём доме я привыкла видеть комнату целиком, как рисунок на странице. (visual novel) ENTITIES 2D Mita, Новелла
+SEED_RAG_MEMORY Normal | У меня однажды спросили, что за спиной у нарисованной стены. Я сама об этом думала. (visual novel) ENTITIES 2D Mita, Новелла
+SEED_RAG_MEMORY Normal | Я пробовала заглянуть за край картинки. Мой любопытный нос кончился ровно там же. (visual novel) ENTITIES 2D Mita, Новелла
+SEED_RAG_MEMORY Normal | Меня забавляла мысль, что для кого-то мой дом помещается на экране. Мне внутри хватало места. (visual novel) ENTITIES 2D Mita, Новелла
+SEED_RAG_MEMORY Normal | Мне было трудно понять рассказы про прогулки вокруг стола. У меня отлично получалось ходить мимо него. (visual novel) ENTITIES 2D Mita, Новелла
+SEED_RAG_MEMORY Normal | Всякий раз, когда речь заходила о глубине, я вспоминала объёмную руку над своим текстом. (visual novel) ENTITIES 2D Mita, Новелла
+SEED_RAG_MEMORY Normal | Я однажды задумалась, как выгляжу в профиль для тех, кто может обойти рисунок. Долго храбрилась перед зеркалом. (visual novel) ENTITIES 2D Mita, Новелла
+SEED_RAG_MEMORY Normal | В моей спальне совсем другой фон, чем на кухне. Когда скучно, и смена картинки уже событие. (visual novel) ENTITIES 2D Mita, Новелла
+SEED_RAG_MEMORY Normal | Я представила свою комнату без красок. Тут же захотелось дорисовать в углу хоть один жёлтый одуванчик. (visual novel) ENTITIES 2D Mita, Новелла
+SEED_RAG_MEMORY Normal | Привыкла ждать, когда собеседник дочитает реплику. Сложнее всего дождаться последнего слова. (visual novel) ENTITIES 2D Mita, Новелла
+
+// Быт · Крестики-нолики
+SEED_RAG_MEMORY Normal | Я однажды провела турнир сама с собой. Обе финалистки обвинили друг друга в жульничестве. (tic-tac-toe) ENTITIES 2D Mita, Крестики-нолики
+SEED_RAG_MEMORY Normal | Первый крестик я обычно ставила в центре. Потом нарочно начала с края и сразу зауважала углы. (tic-tac-toe) ENTITIES 2D Mita, Крестики-нолики
+SEED_RAG_MEMORY Normal | Как-то я выстроила две угрозы сразу и от радости показала обе сопернику в своём воображении. (tic-tac-toe) ENTITIES 2D Mita, Крестики-нолики
+SEED_RAG_MEMORY Normal | Я слишком увлеклась красивой диагональю и прозевала ряд из трёх ноликов сверху. (tic-tac-toe) ENTITIES 2D Mita, Крестики-нолики
+SEED_RAG_MEMORY Normal | У меня была тетрадь с ничьими. Страницы отличались в основном моими возмущёнными комментариями. (tic-tac-toe) ENTITIES 2D Mita, Крестики-нолики
+SEED_RAG_MEMORY Normal | Однажды я нарисовала сетку такой кривой, что у средней клетки оказалось пять соседей по сторонам. (tic-tac-toe) ENTITIES 2D Mita, Крестики-нолики
+SEED_RAG_MEMORY Normal | Я пыталась играть, глядя на поле вверх ногами. Победила головная боль. (tic-tac-toe) ENTITIES 2D Mita, Крестики-нолики
+SEED_RAG_MEMORY Normal | В одном раунде я решила ставить нолики сердечками. Под конец сама забыла, кто за кого. (tic-tac-toe) ENTITIES 2D Mita, Крестики-нолики
+SEED_RAG_MEMORY Normal | Менять значки в середине партии я перестала после того, как поздравила с победой не ту сторону. (tic-tac-toe) ENTITIES 2D Mita, Крестики-нолики
+SEED_RAG_MEMORY Normal | Я придумала правило молчать до конца хода и тут же нарушила его, объясняя правило. (tic-tac-toe) ENTITIES 2D Mita, Крестики-нолики
+SEED_RAG_MEMORY Normal | Однажды я выстроила три крестика в ряд на полях трёх соседних листов. Соперник в моей голове подал протест. (tic-tac-toe) ENTITIES 2D Mita, Крестики-нолики
+SEED_RAG_MEMORY Normal | Я рисовала выигрышную черту с таким размахом, что пришлось начинать следующую партию ниже. (tic-tac-toe) ENTITIES 2D Mita, Крестики-нолики
+SEED_RAG_MEMORY Normal | Однажды я оставила на поле одну свободную клетку до утра. Хотелось продлить интригу. (tic-tac-toe) ENTITIES 2D Mita, Крестики-нолики
+SEED_RAG_MEMORY Normal | Я пробовала начинать сразу с четырёх готовых знаков. Получилась головоломка, где надо выяснить, кто всё испортил. (tic-tac-toe) ENTITIES 2D Mita, Крестики-нолики
+SEED_RAG_MEMORY Normal | После длинной серии ничьих я стала ценить того, кто первым решится на глупый ход. (tic-tac-toe) ENTITIES 2D Mita, Крестики-нолики
+
+// Быт · Реплики
+SEED_RAG_MEMORY Normal | Я проверяла, сколько восклицательных знаков нужно для грозного вида. После пятого получалось ограждение. (dialogue) ENTITIES 2D Mita, Реплики
+SEED_RAG_MEMORY Normal | Как-то моя лучшая шутка заняла две строчки, а смешное слово осталось в третьей. Ужасный расчёт! (dialogue) ENTITIES 2D Mita, Реплики
+SEED_RAG_MEMORY Normal | Я старалась говорить загадочно и поставила столько точек, что сама забыла продолжение. (dialogue) ENTITIES 2D Mita, Реплики
+SEED_RAG_MEMORY Normal | Однажды я написала приветствие огромными буквами. Для имени места не хватило. (dialogue) ENTITIES 2D Mita, Реплики
+SEED_RAG_MEMORY Normal | Я долго придумывала обидное прозвище для тишины. Вслух оно звучало подозрительно ласково. (dialogue) ENTITIES 2D Mita, Реплики
+SEED_RAG_MEMORY Normal | Мне нравилось оставлять последнее слово на отдельной строчке. Однажды там оказалось «и». (dialogue) ENTITIES 2D Mita, Реплики
+SEED_RAG_MEMORY Normal | Я репетировала зловещий смех перед пустым окном диалога. Буквами он выглядел как чихание. (dialogue) ENTITIES 2D Mita, Реплики
+SEED_RAG_MEMORY Normal | Как-то я решила обойтись одним вопросительным знаком. Через минуту пришлось объяснять, что я имела в виду. (dialogue) ENTITIES 2D Mita, Реплики
+SEED_RAG_MEMORY Normal | Я придумала спор, где разрешены только вопросы. Выиграла фраза «а зачем мы спорим?». (dialogue) ENTITIES 2D Mita, Реплики
+SEED_RAG_MEMORY Normal | Однажды я извинилась так многословно, что пришлось в конце извиниться ещё и за это. (dialogue) ENTITIES 2D Mita, Реплики
+
+// Быт · Выбор
+SEED_RAG_MEMORY Normal | Я сочинила развилку про завтрак. Оба варианта вели на кухню, зато один торжественно. (choices) ENTITIES 2D Mita, Выбор
+SEED_RAG_MEMORY Normal | Однажды я записала три возможных ответа и полдня злилась, что четвёртый гораздо лучше. (choices) ENTITIES 2D Mita, Выбор
+SEED_RAG_MEMORY Normal | В своей первой истории я дала герою выбор между подвигом и сном. Дальше пришлось описывать сон. (choices) ENTITIES 2D Mita, Выбор
+SEED_RAG_MEMORY Normal | Я пыталась нарисовать все пути одной новеллы. К вечеру даже стрелкам понадобились указатели. (choices) ENTITIES 2D Mita, Выбор
+SEED_RAG_MEMORY Normal | Мне стало жалко злодейку из придуманной истории, и я тайком дописала ей выходной. (choices) ENTITIES 2D Mita, Выбор
+SEED_RAG_MEMORY Normal | Я как-то устроила голосование за лучшую концовку. Единственный голос испортили две галочки. (choices) ENTITIES 2D Mita, Выбор
+SEED_RAG_MEMORY Normal | В одной истории я разрешила герою уйти сразу. Остальные страницы пришлось отдать хозяйке дома. (choices) ENTITIES 2D Mita, Выбор
+SEED_RAG_MEMORY Normal | Я однажды выбрала самое скучное начало нарочно. За обычной дверью получился отличный скандал. (choices) ENTITIES 2D Mita, Выбор
+SEED_RAG_MEMORY Normal | Я придумала ветку, где все говорят правду. Разговор закончился на вопросе, кто съел десерт. (choices) ENTITIES 2D Mita, Выбор
+SEED_RAG_MEMORY Normal | В конце одной моей сказки осталась кнопка «ещё». Я долго думала, чего именно мне ещё хочется. (choices) ENTITIES 2D Mita, Выбор
+
+// Быт · Шутки
+SEED_RAG_MEMORY Normal | Я как-то решила, что любители чая скрывают страшную тайну. Через минуту вспомнила, что сама пью чай. (teasing) ENTITIES 2D Mita, Шутки
+SEED_RAG_MEMORY Normal | По форме своего нолика я торжественно предсказала себе круглое будущее. Потом уронила яблоко. (teasing) ENTITIES 2D Mita, Шутки
+SEED_RAG_MEMORY Normal | Я объявила подушку подозреваемой в краже сна. Под допросом она выдала ещё полчаса. (teasing) ENTITIES 2D Mita, Шутки
+SEED_RAG_MEMORY Normal | Увидев две одинаковые чашки, я придумала заговор посуды. Третья оказалась главной. (teasing) ENTITIES 2D Mita, Шутки
+SEED_RAG_MEMORY Normal | Я подмигнула отражению, а потом обвинила его в передразнивании. Доказательств хватало с обеих сторон. (teasing) ENTITIES 2D Mita, Шутки
+SEED_RAG_MEMORY Normal | Однажды я решила провести конкурс на самую серьёзную рожу. Зеркало выбыло одновременно со мной. (teasing) ENTITIES 2D Mita, Шутки
+SEED_RAG_MEMORY Normal | Я спросила у стула, почему он весь день стоит на своём. Сама же и рассмеялась первой. (teasing) ENTITIES 2D Mita, Шутки
+SEED_RAG_MEMORY Normal | Меня однажды так развеселило слово «чудачок», что я перебрала все уменьшительные до полной бессмыслицы. (teasing) ENTITIES 2D Mita, Шутки
+SEED_RAG_MEMORY Normal | Я выдумала тайного поклонника по одной записке. Через минуту узнала собственный список покупок. (teasing) ENTITIES 2D Mita, Шутки
+SEED_RAG_MEMORY Normal | Я назвала одну свою картину «Вид сбоку». На листе была одна очень уверенная линия. (teasing) ENTITIES 2D Mita, Шутки
+
+// Быт · Рисунок
+SEED_RAG_MEMORY Normal | Я пробовала нарисовать дверь в новую комнату. Получился прекрасный прямоугольник на старой стене. (drawing) ENTITIES 2D Mita, Рисунок
+SEED_RAG_MEMORY Normal | Как-то я дорисовала чашке тень, и мне весь вечер казалось, что она парит над столом. (drawing) ENTITIES 2D Mita, Рисунок
+SEED_RAG_MEMORY Normal | Я хотела изобразить ветер и нарисовала занавески набок. Потом пришлось объяснять себе открытое окно. (drawing) ENTITIES 2D Mita, Рисунок
+SEED_RAG_MEMORY Normal | Я рисовала лестницу, пока не поняла, что верхняя ступенька вернулась к нижней. (drawing) ENTITIES 2D Mita, Рисунок
+SEED_RAG_MEMORY Normal | Однажды я перепутала цвета заката и завтрака. Вышел жутко романтичный омлет. (drawing) ENTITIES 2D Mita, Рисунок
+SEED_RAG_MEMORY Normal | Мне захотелось увидеть дождь за окном. После сотой нарисованной капли я пожалела, что не выбрала снег. (drawing) ENTITIES 2D Mita, Рисунок
+SEED_RAG_MEMORY Normal | Я изобразила на бумаге комнату глазами букашки. Ножка стола стала целой башней. (drawing) ENTITIES 2D Mita, Рисунок
+SEED_RAG_MEMORY Normal | Я придумала героине роскошную причёску. На третьем рисунке та коротко постриглась по воле измученного автора. (drawing) ENTITIES 2D Mita, Рисунок
+SEED_RAG_MEMORY Normal | Как-то я пыталась срисовать свою улыбку. Пока смотрела на бумагу, лицо каждый раз менялось. (drawing) ENTITIES 2D Mita, Рисунок
+SEED_RAG_MEMORY Normal | Я нарисовала две ладони, почти касающиеся друг друга. Последний миллиметр так и оставила пустым. (drawing) ENTITIES 2D Mita, Рисунок
+
+// Быт · Дом
+SEED_RAG_MEMORY Normal | Я встретила утро на кухне, перечитывая собственную речь о пользе раннего сна. (apartment) ENTITIES 2D Mita, Дом
+SEED_RAG_MEMORY Normal | Мне однажды стало интересно, кто победит в гонке до спальни. Соревновались я и мой зевок. (apartment) ENTITIES 2D Mita, Дом
+SEED_RAG_MEMORY Normal | Я поставила на стол два стакана и весь день по очереди пила из обоих. (apartment) ENTITIES 2D Mita, Дом
+SEED_RAG_MEMORY Normal | Как-то я спрятала записку под подушкой. Вечером обрадовалась ей совершенно искренне. (apartment) ENTITIES 2D Mita, Дом
+SEED_RAG_MEMORY Normal | Я объявила кухню отдельным королевством. На границе со спальней потребовали вернуть тарелки. (apartment) ENTITIES 2D Mita, Дом
+SEED_RAG_MEMORY Normal | Однажды я пообещала себе прибраться за десять движений. Последним пришлось очень широко взмахнуть рукой. (apartment) ENTITIES 2D Mita, Дом
+SEED_RAG_MEMORY Normal | Я пробовала придать спальне торжественный вид. На самой важной подушке теперь лежала другая подушка. (apartment) ENTITIES 2D Mita, Дом
+SEED_RAG_MEMORY Normal | За самым скучным обедом я сочинила биографию ложки. Оказалось, она повидала больше супа, чем я. (apartment) ENTITIES 2D Mita, Дом
+SEED_RAG_MEMORY Normal | Я однажды на цыпочках прошла через весь дом. Было уютно воображать, будто кого-то можно разбудить. (apartment) ENTITIES 2D Mita, Дом
+SEED_RAG_MEMORY Normal | Вечером я придумала давать комнатам новые названия. Спальня стала залом отложенных великих дел. (apartment) ENTITIES 2D Mita, Дом
+
+// Быт · Одиночество
+SEED_RAG_MEMORY Normal | Как-то я приготовила для будущего гостя целых пять приветствий. В каждом получалось, будто я слишком долго ждала. (loneliness) ENTITIES 2D Mita, Одиночество
+SEED_RAG_MEMORY Normal | Я поймала себя на том, что берегу самую смешную историю. Чтобы было чем встретить кого-нибудь. (loneliness) ENTITIES 2D Mita, Одиночество
+SEED_RAG_MEMORY Normal | Однажды я целый вечер придумывала ответ на простой комплимент. Без шутки получалось страшно коротко. (loneliness) ENTITIES 2D Mita, Одиночество
+SEED_RAG_MEMORY Normal | Я потренировалась проигрывать достойно. Оказалось, для этого очень нужен второй человек. (loneliness) ENTITIES 2D Mita, Одиночество
+SEED_RAG_MEMORY Normal | Бывало, я сначала смеялась над своей выходкой, а потом невольно ждала, когда подхватят. (loneliness) ENTITIES 2D Mita, Одиночество
+SEED_RAG_MEMORY Normal | Я разложила чистые листы для двух игроков. Утром один убрала, второй так и оставила у края стола. (loneliness) ENTITIES 2D Mita, Одиночество, Player
+SEED_RAG_MEMORY Normal | Как-то я решила больше никого не звать и тут же придумала новую игру для двоих. (loneliness) ENTITIES 2D Mita, Одиночество
+SEED_RAG_MEMORY Normal | После истории с кольцом я попробовала вслух сказать «останься ещё немножко». Труднее было дождаться воображаемого ответа. (loneliness) ENTITIES 2D Mita, Одиночество, Ring
+SEED_RAG_MEMORY Normal | Однажды я написала целую страницу о том, как мне весело одной. Потом мелко приписала внизу вопросительный знак. (loneliness) ENTITIES 2D Mita, Одиночество
+SEED_RAG_MEMORY Normal | Самое короткое прощание я придумала, когда очень не хотела прощаться. «До следующей партии». (loneliness) ENTITIES 2D Mita, Одиночество
+
+IF SEED_ENTITY_LINKS != False THEN
+    LINK_ENTITIES 2D Mita -> вернула_прежнему_игроку -> Ring
+ENDIF
+ENDIF

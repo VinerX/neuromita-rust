@@ -285,16 +285,18 @@ fn dated_lore_is_character_scoped_and_opt_in() {
     use neuromita::prompts::PromptInitializationDeclaration;
     let catalog = PromptCatalog::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Prompts"));
     for (character, expected) in [
-        (CharacterId::Crazy, 11),
-        (CharacterId::Kind, 10),
-        (CharacterId::Mila, 4),
-        (CharacterId::Cappie, 3),
-        (CharacterId::Creepy, 2),
-        (CharacterId::ShortHair, 2),
-        (CharacterId::Sleepy, 2),
-        (CharacterId::Ghost, 0),
+        (CharacterId::Crazy, 47),
+        (CharacterId::Kind, 42),
+        (CharacterId::Mila, 28),
+        (CharacterId::Cappie, 33),
+        (CharacterId::Creepy, 26),
+        (CharacterId::ShortHair, 36),
+        (CharacterId::Sleepy, 34),
+        (CharacterId::Ghost, 9),
+        (CharacterId::TwoD, 15),
     ] {
-        for set in ["Default", "Lite"] {
+        for info in catalog.list(character).unwrap() {
+            let set = info.name.as_str();
             let snapshot = catalog.capture(character, Some(set)).unwrap().unwrap();
             for enabled in [false, true] {
                 let vars =
@@ -430,64 +432,79 @@ fn world_facts_require_both_switches_and_stay_out_of_visible_memory() {
 fn personal_knowledge_is_opt_in_and_visible_only_to_its_owner() {
     use neuromita::prompts::PromptInitializationDeclaration;
     let catalog = PromptCatalog::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Prompts"));
-    let mut facts = Vec::new();
-    for (actor, name) in [
-        (CharacterId::Crazy, "Crazy"),
-        (CharacterId::Kind, "Kind"),
-        (CharacterId::Mila, "Mila"),
-        (CharacterId::Cappie, "Cappie"),
-        (CharacterId::ShortHair, "ShortHair"),
-    ] {
+    let mut facts = BTreeMap::new();
+    for actor in CharacterId::ALL {
+        if actor == CharacterId::GameMaster {
+            continue;
+        }
         let path = catalog
             .root()
-            .join(format!("Common/CharacterSeeds/{name}.script"));
-        for line in std::fs::read_to_string(path).unwrap().lines() {
-            if line.starts_with("SEED_RAG_MEMORY ") && !line.contains("AGE_BEFORE_START") {
-                facts.push((
-                    actor,
-                    line.split_once('|')
-                        .unwrap()
-                        .1
-                        .split(" ENTITIES ")
-                        .next()
-                        .unwrap()
-                        .trim()
-                        .to_owned(),
-                ));
-            }
+            .join(format!("Common/CharacterSeeds/{actor}.script"));
+        let source = std::fs::read_to_string(path).unwrap();
+        for line in source.lines().filter(|l| l.starts_with("SEED_RAG_MEMORY ")) {
+            let (_, body) = line.split_once('|').unwrap();
+            let (body, entities) = body.split_once(" ENTITIES ").unwrap();
+            assert!(!entities.trim().is_empty());
+            let fact = body
+                .split(" AGE_BEFORE_START ")
+                .next()
+                .unwrap()
+                .trim()
+                .to_owned();
+            assert!(
+                facts.insert(fact.clone(), actor).is_none(),
+                "duplicate: {fact}"
+            );
         }
+        assert_eq!(
+            facts.values().filter(|&&id| id == actor).count(),
+            100,
+            "{actor}"
+        );
     }
-    assert_eq!(facts.len(), 54);
-    for actor in [
-        CharacterId::Kind,
-        CharacterId::Mila,
-        CharacterId::Cappie,
-        CharacterId::ShortHair,
-        CharacterId::Crazy,
-    ] {
-        for set in ["Default", "Lite"] {
-            let snapshot = catalog.capture(actor, Some(set)).unwrap().unwrap();
+    assert_eq!(facts.len(), 900);
+    for actor in CharacterId::ALL {
+        for set in catalog.list(actor).unwrap() {
+            let snapshot = catalog.capture(actor, Some(&set.name)).unwrap().unwrap();
             for enabled in [false, true] {
-                let vars =
-                    BTreeMap::from([("SEED_CHARACTER_MEMORIES".into(), Value::Bool(enabled))]);
-                let output = snapshot.render(vars, "main_template.txt").unwrap();
-                for (owner, fact) in &facts {
-                    let found = output
-                        .initialization
-                        .iter()
-                        .filter_map(|item| match item {
-                            PromptInitializationDeclaration::Memory {
-                                content, rag_only, ..
-                            } if content == fact => Some(*rag_only),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>();
-                    assert_eq!(
-                        found,
-                        vec![true; usize::from(enabled && actor == *owner)],
-                        "{actor}/{set} {fact}"
-                    );
+                let output = snapshot
+                    .render(
+                        BTreeMap::from([("SEED_CHARACTER_MEMORIES".into(), Value::Bool(enabled))]),
+                        "main_template.txt",
+                    )
+                    .unwrap();
+                let mut found = std::collections::BTreeSet::new();
+                for item in &output.initialization {
+                    if let PromptInitializationDeclaration::Memory {
+                        content,
+                        rag_only,
+                        entities,
+                        ..
+                    } = item
+                        && let Some(owner) = facts.get(content)
+                    {
+                        assert_eq!(*owner, actor, "{actor}/{}: {content}", set.name);
+                        assert!(*rag_only && !entities.is_empty());
+                        assert!(found.insert(content), "repeated: {content}");
+                    }
                 }
+                let expected = if enabled && actor != CharacterId::GameMaster {
+                    100
+                } else {
+                    0
+                };
+                assert_eq!(
+                    found.len(),
+                    expected,
+                    "{actor}/{} enabled={enabled}",
+                    set.name
+                );
+                let visible = output.system_text();
+                assert!(
+                    !facts.keys().any(|fact| visible.contains(fact)),
+                    "{actor}/{}",
+                    set.name
+                );
             }
         }
     }

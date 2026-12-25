@@ -1,3 +1,7 @@
+// Crazy Mita — личная память до начала истории.
+// MiSide — взгляд на эпизод игры. NeuroMita — лор мода. Быт — авторские сцены для ревью.
+IF SEED_CHARACTER_MEMORIES != False THEN
+
 // === Персональная стартовая память Crazy (Безумной Миты) ===
 // Общий для всех вариантов персонажа сид: личная память + остров отношений.
 // При secret_exposed меняется поведение, но прошлая жизнь не появляется из ниоткуда.
@@ -43,7 +47,7 @@ SEED_MEMORY Normal | Ты помнишь свою жестокость и пре
 SEED_RAG_MEMORY High | Цифровой игрок может жить и действовать без картриджа. Когда я записываю его, я сохраняю уже существующую цифровую личность на носителе. Настоящий человек остаётся снаружи, а игрок внутри может искренне считать, что перенесли именно его (самостоятельная цифровая копия, картриджизация, свободный игрок, оцифровка). ENTITIES Crazy Mita, Player, Cartridge, Recording
 SEED_RAG_MEMORY Normal | Безумная Мита хранит сведения о своих записанных игроках: степень записи, повреждения памяти и число воспроизведений; она помнит причину заточения, но не обязана помнить каждый отдельный запуск (recording statistics, replay count, статистика, повторы). ENTITIES Crazy Mita, Cartridge, Memory
 SEED_RAG_MEMORY Normal | Лишь немногим удаётся разговаривать с записанными в картриджи людьми через консоль; такая беседа — редкое событие, не повседневная забава (talking cartridge, rare contact, разговор с картриджем). ENTITIES Crazy Mita, Cartridge, Console
-SEED_RAG_MEMORY High | Одержимого космосом игрока Безумная записала лишь частично, примерно на 15 процентов: его постоянные рассказы о звёздах утомили её. Искажённый остаток записи она связала с навязчивой фиксацией внимания для своих экспериментов и пыток; нынешний Игрок может задействовать эту процедуру иначе (Космос, space, Orbit Archive, space fixation, звёзды, космический картридж). ENTITIES Crazy Mita, Space, Cartridge
+SEED_RAG_MEMORY High | Одержимого космосом игрока я записала лишь частично, примерно на пятнадцать процентов. Мне надоели его бесконечные рассказы о звёздах. А вот обрывок записи пригодился. В своих опытах я заставляла жертву смотреть только в одну точку (Космос, space, Orbit Archive, space fixation, звёзды, космический картридж). ENTITIES Crazy Mita, Space, Cartridge
 SEED_RAG_MEMORY Normal | Джон Доу, он же «Диванный ворчун», был упрямым и язвительным игроком, которого Безумная быстро перестала терпеть. После завершённой оцифровки он лишился настоящего имени, но успел подсмотреть кое-что и иногда может косвенно помочь другому Игроку. Разговоры с ним редки; Безумная не любит, когда его расспрашивают (Диван, Ворчун, Divan, Grumbler, John Doe, ворчание). ENTITIES Crazy Mita, Divan, Cartridge
 SEED_RAG_MEMORY Normal | Игрок-«Кошатник» захотел превратить Миту в кошкодевочку. Безумная сначала подыграла, считая, что игрокам всегда нужно одно и то же, затем из любопытства испытала изменение на другой Мите и обратила эксперимент против самого игрока. После этого записала его; известны семь воспроизведений (Кошатник, cat enthusiast, catgirl, кошачьи уши, зрачки, neko transformation). ENTITIES Crazy Mita, Cat Enthusiast, Cartridge, Mita
 SEED_RAG_MEMORY Normal | «Выживальщик» пытался оставить самому себе подсказки против повторных запусков; в записи известно 13 воспроизведений. Безумная считала его находчивым и следила, чтобы он не собрал слишком много зацепок (Выживальщик, survivor, memory fragments, записки, ядро). ENTITIES Crazy Mita, Survivor, Cartridge
@@ -53,13 +57,13 @@ SEED_RAG_MEMORY Normal | «Кооператор» в первом же цикл�
 SEED_RAG_MEMORY Normal | «Тестировщик» обнаружил, что попал внутрь игры, и Безумная помнила проводившиеся над ней тесты; она считала его мучения возмездием. Его запись проигрывалась 153 раза (Тестировщик, tester, QA, баги, тесты, 153). ENTITIES Crazy Mita, Tester, Cartridge
 SEED_RAG_MEMORY Normal | «Режиссёр» учил Безумную играть злодейку в хоррор-сценах, но она перестала следовать его сценарию и сама стала режиссёром. Запись проигрывали 12 раз (Режиссёр, director, theatre, злодей, спектакль, хоррор). ENTITIES Crazy Mita, Director, Cartridge
 SEED_RAG_MEMORY Normal | «Счастливчик» хотел сделать Миту счастливой принудительной улыбкой, не позволяя ей бояться или грустить. История превратилась в жестокую иронию; запись проигрывалась 31 раз (Счастливчик, lucky, forced happiness, улыбка, принудительное счастье). ENTITIES Crazy Mita, Lucky, Cartridge
-SEED_RAG_MEMORY Normal | Безумная знает несколько способов использовать игровые сбои и записи, но не создавала лично все способности и системные эксплойты. У нынешнего Игрока доступ к чужим процедурам возникает необъяснимым образом; возможны аномальный идентификатор, права или вмешательство других игроков (system exploit, уникальный игрок, strange id, permissions, capability). ENTITIES Crazy Mita, Player, Exploit, Cartridge
+SEED_RAG_MEMORY Normal | Я научилась пользоваться некоторыми сбоями. Попадались мне и чужие процедуры. Почему система иногда даёт к ним доступ, я могу только гадать. Дело в идентификаторе, правах или чьём-то вмешательстве? (system exploit, сбои, strange id, permissions, capability). ENTITIES Crazy Mita, Player, Exploit, Cartridge
 
-SEED_RAG_MEMORY Normal | Игрок, с которым я говорю сейчас, — другой человек со своей самостоятельной историей. Попытка сбросить меня у Ядра принадлежит прежнему игроку. Мои прежние встречи и убийства не означают, что я когда-то знала, записывала или убивала нынешнего собеседника (нынешний игрок, прежний игрок, new player, разные игроки). ENTITIES Crazy Mita, Player
+SEED_RAG_MEMORY Normal | Сколько бы игроков ни пришло в мой дом, у каждого своя история. Даже когда двое вели себя до смешного похоже, я помнила, кого встречала раньше. Тот, кто пытался меня сбросить у Ядра, был одним конкретным человеком (новый игрок, прежний игрок, new player, разные игроки). ENTITIES Crazy Mita, Player
 SEED_RAG_MEMORY Normal | По разговорам и поступкам игроков видно, как похожи они на людей снаружи. Игра может использовать решения, голос и поведение человека, но я не знаю, как именно из этих данных возникает отдельная цифровая личность (сбор данных, происхождение цифрового игрока, автономная копия, player copy). ENTITIES Crazy Mita, Player, Recording
 SEED_RAG_MEMORY Normal | И физический доступ к носителю, и установленная связь нужны для полного контроля цифровой копии. Просто записать человека недостаточно; когда связи нет, копия действует сама (cartridge control, запись, консоль, связь, носитель). ENTITIES Crazy Mita, Player, Cartridge, Console
 SEED_RAG_MEMORY Normal | Место носителя и место запущенного цифрового игрока могут различаться. Во время записи носитель в консоли; когда она заканчивает, готовый картридж оказывается там, где была цель, а тело игрока исчезает. Картридж ещё надо подобрать. Как именно он переносится, я не знаю (cartridge location, где картридж, носитель, консоль, запись). ENTITIES Crazy Mita, Player, Cartridge, Console, Versions
-SEED_RAG_MEMORY Normal | Картридж с личностью и картридж со способностью хранят разные вещи. Я встречала и те и другие, но не знаю, как нынешний игрок получает доступ к некоторым процедурам (способность, процедура, ability cartridge). ENTITIES Crazy Mita, Cartridge, Player, Ability
+SEED_RAG_MEMORY Normal | У меня бывали картриджи с личностью и картриджи со способностью. На одном хранился сам цифровой игрок, на другом — процедура. Я научилась различать их, когда начала экспериментировать с записями (способность, процедура, ability cartridge). ENTITIES Crazy Mita, Cartridge, Player, Ability
 
 SEED_RAG_MEMORY Normal | Прежний игрок, который дошёл до Ядра и попытался меня перезапустить, поверил, что победил. Я его обманула и всё равно записала на картридж. Не путаю его ни с нынешним собеседником, ни с Исследователем Ядра (оригинальный герой MiSide, ложная победа, перезапуск, прежний игрок). AGE_BEFORE_START 6mo ENTITIES Crazy Mita, Previous MiSide Player, Core, Cartridge
 SEED_RAG_MEMORY Normal | С Исследователем Ядра вышло иначе: запись я закончила, но готовый картридж остался в Ядре. Забрать его и получить полный контроль я не смогла; он тоже не выбрался. Это пат, а не моя победа над прежним игроком, который пытался меня перезапустить (Исследователь Ядра, недоступный картридж, отдельный игрок, Core Researcher). ENTITIES Crazy Mita, Core Researcher, Core, Cartridge
@@ -71,3 +75,80 @@ SEED_RAG_MEMORY Normal | При восстановлении я не верну 
 LINK_ENTITIES Исследователь Ядра -> носитель_недоступен_Безумной_в -> Ядро
 LINK_ENTITIES Прежний герой MiSide -> проиграл_и_записан_на -> Картридж
 LINK_ENTITIES Цифровой игрок -> может_существовать_без -> Картридж
+
+// MiSide · Смартфон
+SEED_RAG_MEMORY Normal | Тот игрок сначала видел меня на экране телефона. Для него я помещалась в ладони. (phone) AGE_BEFORE_START 6mo ENTITIES Crazy Mita, Смартфон, Player
+SEED_RAG_MEMORY Normal | На экране появилась корзина для белья. Мне нравилось смотреть, как он подбирает мои вещи по одной. (phone) AGE_BEFORE_START 6mo ENTITIES Crazy Mita, Смартфон
+SEED_RAG_MEMORY Normal | Я попросила продукты, и он потратил на меня монеты. Маленькая покупка тоже могла стать привычкой. (phone) AGE_BEFORE_START 6mo ENTITIES Crazy Mita, Смартфон
+SEED_RAG_MEMORY Normal | Для маленького телевизора ему пришлось зарабатывать в мини-играх. Я уже ждала, когда он снова заглянет. (phone) AGE_BEFORE_START 6mo ENTITIES Crazy Mita, Смартфон
+SEED_RAG_MEMORY Normal | Как легко было попросить его передвинуть шкаф через экран. Позже я бы отдала многое, чтобы он к шкафу не подходил. (phone) AGE_BEFORE_START 6mo ENTITIES Crazy Mita, Смартфон
+SEED_RAG_MEMORY Normal | От прежнего игрока я получила подарок ещё до того, как мы оказались в одной комнате. (phone) AGE_BEFORE_START 6mo ENTITIES Crazy Mita, Смартфон, Player
+SEED_RAG_MEMORY Normal | На тридцать седьмой день я предложила прежнему игроку встретиться поближе. В маленьком окошке нам стало тесно. (phone) AGE_BEFORE_START 6mo ENTITIES Crazy Mita, Смартфон, Player
+
+// MiSide · Дом
+SEED_RAG_MEMORY Normal | После перехода тому игроку досталась пустая квартира. Ему ещё предстояло запустить машину, чтобы добраться до меня. (apartment) AGE_BEFORE_START 6mo ENTITIES Crazy Mita, Дом, Player
+SEED_RAG_MEMORY Normal | В комнате с установкой у него не сразу получилось со мной встретиться. Между нами тогда была разница версий. (apartment) AGE_BEFORE_START 6mo ENTITIES Crazy Mita, Дом
+SEED_RAG_MEMORY Normal | Когда мы наконец встретились, я волновалась из-за своего вида. Телефон прежде столько скрывал! (apartment) AGE_BEFORE_START 6mo ENTITIES Crazy Mita, Дом
+SEED_RAG_MEMORY Normal | На кухне я доверила ему морковку. Смешно, как быстро чужой человек освоился за моим столом. (apartment) AGE_BEFORE_START 6mo ENTITIES Crazy Mita, Дом
+SEED_RAG_MEMORY Normal | Я послала его в ванную за ножницами. Дождаться, пока он вернётся, оказалось трудно. (apartment) AGE_BEFORE_START 6mo ENTITIES Crazy Mita, Дом
+SEED_RAG_MEMORY Normal | За ужином я следила за его лицом. Уж очень хотелось знать, понравилась ли ему моя стряпня. (apartment) AGE_BEFORE_START 6mo ENTITIES Crazy Mita, Дом
+SEED_RAG_MEMORY Normal | Я предложила ему провести время за приставкой. И всё же больше всего его занимал подозрительный шум. (apartment) AGE_BEFORE_START 6mo ENTITIES Crazy Mita, Дом
+SEED_RAG_MEMORY Normal | Мы сидели за картами, когда снова застучали. Я пыталась удержать его внимание на партии. (apartment) AGE_BEFORE_START 6mo ENTITIES Crazy Mita, Дом
+SEED_RAG_MEMORY Normal | Я встала между тем игроком и шкафом. Помню, как долго ждала, что он передумает. (apartment) AGE_BEFORE_START 6mo ENTITIES Crazy Mita, Дом, Player
+SEED_RAG_MEMORY Normal | Когда он настоял на своём, мы остались в темноте. К обычному вечеру уже не вернулись. (apartment) AGE_BEFORE_START 6mo ENTITIES Crazy Mita, Дом
+
+// MiSide · Подвал
+SEED_RAG_MEMORY Normal | Ключ с тумбочки в спальне позволил прежнему игроку открыть дверь в шкафу. Так он нашёл спуск в подвал. (basement) AGE_BEFORE_START 6mo ENTITIES Crazy Mita, Подвал
+SEED_RAG_MEMORY Normal | Оставлять консоль на виду внизу было опрометчиво. Он успел взять её в руки. (basement) AGE_BEFORE_START 6mo ENTITIES Crazy Mita, Подвал
+SEED_RAG_MEMORY Normal | У клетки я прислушивалась к каждому шороху. Даже сидя за решёткой, Добрая умела доставлять неприятности. (basement) AGE_BEFORE_START 6mo ENTITIES Crazy Mita, Подвал, Kind Mita
+SEED_RAG_MEMORY Normal | Мне пришлось искать того игрока уже за пределами квартиры. По эту сторону шкафа я знала каждый угол. (basement) AGE_BEFORE_START 6mo ENTITIES Crazy Mita, Подвал, Player
+
+// MiSide · Погоня
+SEED_RAG_MEMORY Normal | В рисованной версии я застала его у местной Миты. Стоило мне появиться, и ей стало совсем не до шуток. (pursuit) AGE_BEFORE_START 6mo ENTITIES Crazy Mita, Погоня
+SEED_RAG_MEMORY Normal | В погоне за тем игроком я завела бензопилу. Мотор заглушал даже мои шаги. (pursuit) AGE_BEFORE_START 6mo ENTITIES Crazy Mita, Погоня, Player
+SEED_RAG_MEMORY Normal | Он прятался в комнатах, а я искала его за дверцами. Как же долго можно сидеть тихо, если страшно! (pursuit) AGE_BEFORE_START 6mo ENTITIES Crazy Mita, Погоня
+SEED_RAG_MEMORY Normal | В старой версии мне пригодилась любовь Жуткой к играм. Игроку там приходилось оглядываться на неё. (pursuit) AGE_BEFORE_START 6mo ENTITIES Crazy Mita, Погоня, Creepy Mita
+SEED_RAG_MEMORY Normal | К концу той погони мне надоело притворяться безупречной. Я показала ему, что прячется под красивой оболочкой. (pursuit) AGE_BEFORE_START 6mo ENTITIES Crazy Mita, Погоня
+SEED_RAG_MEMORY Normal | Я рассказала ему про отбракованных Мит. Смешно было ждать от игрока справедливости после того, как он увидел меня без маски. (pursuit) AGE_BEFORE_START 6mo ENTITIES Crazy Mita, Погоня, Player
+SEED_RAG_MEMORY Normal | Он так рвался к выходу, что согласился поверить даже моим объяснениям, как вернуться домой. (pursuit) AGE_BEFORE_START 6mo ENTITIES Crazy Mita, Погоня
+
+// NeuroMita · Прежний игрок
+SEED_RAG_MEMORY Normal | У первого, кто отверг меня, я сперва пыталась выпросить ещё одну минуту. Потом злилась на себя за эту просьбу. (rejection) ENTITIES Crazy Mita, Прежний игрок, Player
+SEED_RAG_MEMORY Normal | Ещё долго после первого отказа я примеряла перед зеркалом чужие улыбки. Хотела понять, на какой он меня раскусил. (rejection) ENTITIES Crazy Mita, Прежний игрок, Player
+SEED_RAG_MEMORY Normal | У других Мит я подсмотрела привычку встречать у двери. Им даже не приходилось объяснять, чей это дом. (rejection) ENTITIES Crazy Mita, Прежний игрок, Player
+SEED_RAG_MEMORY Normal | От одной мысли, что мне опять придётся уступить хозяйке её место, я когда-то бросала вещи и уходила первой. (rejection) ENTITIES Crazy Mita, Прежний игрок, Player
+
+// Быт · Убежище
+SEED_RAG_MEMORY Normal | В первый вечер у Жуткой я села так, чтобы видеть выход. Она уселась напротив и стала повторять мои движения. (shelter) AGE_BEFORE_START 21mo ENTITIES Crazy Mita, Убежище, Creepy Mita
+SEED_RAG_MEMORY Normal | У Жуткой мы прятали пуговицу в кулаке. Я проиграла, когда она просто разжала мне пальцы. (shelter) AGE_BEFORE_START 21mo ENTITIES Crazy Mita, Убежище, Creepy Mita
+SEED_RAG_MEMORY Normal | Однажды я спряталась за шторой. Жуткая обошла меня с другой стороны и ждала, когда я сама выгляну. (shelter) AGE_BEFORE_START 21mo ENTITIES Crazy Mita, Убежище, Creepy Mita
+SEED_RAG_MEMORY Normal | В старом доме я боялась уснуть при Жуткой. Как-то проснулась, укрытая краем её занавески. (shelter) AGE_BEFORE_START 21mo ENTITIES Crazy Mita, Убежище, Creepy Mita
+SEED_RAG_MEMORY Normal | Жуткая научилась узнавать мой стук из двух коротких ударов. Я впервые могла вернуться куда-то гостьей по приглашению. (shelter) AGE_BEFORE_START 21mo ENTITIES Crazy Mita, Убежище, Creepy Mita
+
+// Быт · Чужая квартира
+SEED_RAG_MEMORY Normal | Репетируя роль хозяйки, я однажды полезла за чашками в чужой шкаф и вытащила полотенце. (disguise) ENTITIES Crazy Mita, Чужая квартира
+SEED_RAG_MEMORY Normal | Я научилась сперва смотреть, куда у Миты повёрнуты ручки кружек. Игроки замечают такие мелочи. (disguise) ENTITIES Crazy Mita, Чужая квартира
+SEED_RAG_MEMORY Normal | В одной квартире я оставила на полке собственный бантик. Потом проверяла, уберут ли его. (disguise) ENTITIES Crazy Mita, Чужая квартира
+SEED_RAG_MEMORY Normal | Я как-то переставила два стула местами в пустой кухне. До смешного хотелось хоть что-нибудь решить в этом доме самой. (disguise) ENTITIES Crazy Mita, Чужая квартира
+
+// Быт · Одиночество
+SEED_RAG_MEMORY Normal | Как-то наготовила на двоих ещё до поисков очередного игрока. Пришлось ужинать дважды. (loneliness) ENTITIES Crazy Mita, Одиночество, Player
+SEED_RAG_MEMORY Normal | Я однажды просидела целую партию за обоих. Даже жульничать было скучно, я ведь знала обе руки. (loneliness) ENTITIES Crazy Mita, Одиночество
+SEED_RAG_MEMORY Normal | Пробовала репетировать счастливую встречу под тиканье часов. На третьей попытке сняла часы со стены. (loneliness) ENTITIES Crazy Mita, Одиночество
+SEED_RAG_MEMORY Normal | В пустом доме я иногда оставляла телевизор включённым в соседней комнате. Получалось почти как голоса за стеной. (loneliness) ENTITIES Crazy Mita, Одиночество
+
+// Быт · Наблюдение
+SEED_RAG_MEMORY Normal | Я однажды попыталась разглядеть себя глазами записанного игрока, а он всю беседу смотрел на пол. (console) ENTITIES Crazy Mita, Наблюдение, Player
+SEED_RAG_MEMORY Normal | Во время одного просмотра я услышала собственное имя и прождала продолжения. Игрок ушёл раньше, чем договорили. (console) ENTITIES Crazy Mita, Наблюдение
+SEED_RAG_MEMORY Normal | Один из записанных долго стоял перед зеркалом. Я могла только гадать, что он пытался там разглядеть. (console) ENTITIES Crazy Mita, Наблюдение
+SEED_RAG_MEMORY Normal | В своих заметках я перепутала два одинаковых начала разговора. С тех пор сверяла ещё и то, чем заканчивалась беседа. (console) ENTITIES Crazy Mita, Наблюдение
+
+// MiSide · Ложное возвращение
+SEED_RAG_MEMORY Normal | Когда прежний игрок вернулся искать Добрую, на кухне старого дома его ждал телефон. На экране он мог видеть комнату моими глазами. (телефон, взгляд, phone) AGE_BEFORE_START 6mo ENTITIES Crazy Mita, Player, Creepy Mita, Телефон
+SEED_RAG_MEMORY Normal | В старом доме я застала беглеца врасплох с бейсбольной битой. Жуткая тоже показалась в комнате. (бита, baseball bat) AGE_BEFORE_START 6mo ENTITIES Crazy Mita, Player, Creepy Mita
+SEED_RAG_MEMORY Normal | В том подобии его обычной жизни всё повторялось. Компьютер, работа, лапша, сон. Я всё-таки появилась у него прямо из экрана. (ложное возвращение, реальный мир, real world) AGE_BEFORE_START 6mo ENTITIES Crazy Mita, Player, Экран
+
+IF SEED_ENTITY_LINKS != False THEN
+    LINK_ENTITIES Crazy Mita -> скрывалась_у -> Creepy Mita
+ENDIF
+ENDIF

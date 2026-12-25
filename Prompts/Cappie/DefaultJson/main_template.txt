@@ -1,3 +1,4 @@
+[<../../Common/CharacterSeeds/Cappie.script>]
 [<Structural/response_structure.txt>]
 [<../../Common/Dialogue.txt>]
 [<../../Common/None.txt>]

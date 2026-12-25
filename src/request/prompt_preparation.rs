@@ -121,6 +121,104 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     #[tokio::test]
+    async fn full_stock_lore_commits_once_without_consuming_active_fact_slots() {
+        use crate::memory::{MAX_MEMORY_EDIT_CHANGES, MemoryKind};
+        let catalog =
+            PromptCatalog::new(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Prompts"));
+        let flags = [
+            "SEED_INITIAL_MEMORIES",
+            "SEED_CHARACTER_MEMORIES",
+            "SEED_WORLD_LORE",
+            "SEED_ROOMS_LORE",
+            "SEED_MITAS_LORE",
+            "SEED_ENTITY_LINKS",
+            "CANONICAL_MISIDE_STORY",
+        ];
+        let timeline = Arc::new(Mutex::new(SessionTimeline::new()));
+        let stop = CancellationToken::new();
+        let (registry, tasks) = CharacterRegistry::spawn(Arc::clone(&timeline), stop.clone(), 8);
+        for id in CharacterId::ALL {
+            if id == CharacterId::GameMaster {
+                continue;
+            }
+            let character = registry.get(id).unwrap();
+            let vars = flags
+                .iter()
+                .map(|key| ((*key).to_owned(), Value::Bool(true)))
+                .collect();
+            let snapshot = catalog.capture(id, Some("Default")).unwrap().unwrap();
+            let rendered = snapshot.render(vars, "main_template.txt").unwrap();
+            let commands =
+                super::super::prompt_initialization::commands(&rendered.initialization).unwrap();
+            let count = commands
+                .iter()
+                .filter(|cmd| {
+                    matches!(
+                        cmd,
+                        crate::memory::MemoryCommand::SeedFromPrompt { rag_only: true, .. }
+                    )
+                })
+                .count();
+            assert!(count >= 100);
+            if id == CharacterId::Crazy {
+                assert!(commands.len() > MAX_MEMORY_EDIT_CHANGES);
+                let before = character.memories().await.unwrap();
+                assert!(
+                    character
+                        .edit_memories(before, commands.clone())
+                        .await
+                        .is_err()
+                );
+                assert!(character.memories().await.unwrap().records().is_empty());
+            }
+            for first in [true, false] {
+                let admission = {
+                    let timeline = timeline.lock().unwrap();
+                    timeline.admission(id, timeline.selection()).unwrap()
+                };
+                let (context, changed) = character
+                    .initialize_and_prepare(
+                        RequestId::new(),
+                        "hello".into(),
+                        TurnIntent::Initiate,
+                        ContextPosition::Latest,
+                        admission,
+                        commands.clone(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(changed, first, "{id}");
+                let after = character.memories().await.unwrap();
+                let rag = after
+                    .records()
+                    .iter()
+                    .filter(|m| m.kind == MemoryKind::RagOnly)
+                    .collect::<Vec<_>>();
+                assert_eq!(rag.len(), count, "{id}");
+                // The character projection feeds retrieval. Only its shortlist can
+                // become visible to the model, not the entire RAG candidate pool.
+                assert_eq!(
+                    context
+                        .memories
+                        .iter()
+                        .filter(|m| m.kind == MemoryKind::RagOnly)
+                        .count(),
+                    count
+                );
+                let off = crate::knowledge::memory_context::lexical_selected_ids(
+                    &context.memories,
+                    "Мита кольцо портал кофе",
+                );
+                assert!(rag.iter().all(|m| !off.contains(&m.id)));
+            }
+        }
+        stop.cancel();
+        for task in tasks {
+            task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn react_uses_selected_personality_with_or_without_legacy_template() {
         let root = std::env::temp_dir().join(format!("neuro-react-{}", uuid::Uuid::new_v4()));
         let set = root.join("Crazy/Imported");

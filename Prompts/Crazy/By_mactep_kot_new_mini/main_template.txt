@@ -1,5 +1,6 @@
 support_intents=True
 behavior_state=custom
+[<../../Common/CharacterSeeds/Crazy.script>]
 [<Scripts/init.script>]
 [<Structural/response_structure.txt>]
 [<Structural/VariableEffects.script>]

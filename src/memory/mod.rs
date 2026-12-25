@@ -13,6 +13,9 @@ pub const MAX_ACTIVE_FACTS: usize = 256;
 pub const MAX_FACT_CHARS: usize = 2_000;
 pub const MAX_RETAINED_MEMORIES: usize = 1024;
 pub const MAX_MEMORY_EDIT_CHANGES: usize = MAX_ACTIVE_FACTS;
+/// A full prompt also initializes RAG-only lore and graph edges. Commit the
+/// whole seed atomically, without increasing user edit or active fact limits.
+pub(crate) const MAX_PROMPT_INITIALIZATION_CHANGES: usize = 512;
 pub const MAX_SOURCE_RELATIONS: usize = 128;
 pub const MAX_EXTRACTED_RELATIONS: usize = 1024;
 

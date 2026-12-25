@@ -211,10 +211,12 @@ fn apply_memory_batch(
     if expected.character != character {
         return Err(TimelineError::ConcurrentWrite);
     }
-    if commands.is_empty() || commands.len() > MAX_MEMORY_EDIT_CHANGES {
-        return Err(TimelineError::Invalid(
-            "memory edit requires 1..256 operations",
-        ));
+    let limit = match &batch {
+        MemoryBatch::Initialize(_) => crate::memory::MAX_PROMPT_INITIALIZATION_CHANGES,
+        MemoryBatch::Edit(_) => MAX_MEMORY_EDIT_CHANGES,
+    };
+    if commands.is_empty() || commands.len() > limit {
+        return Err(TimelineError::Invalid("invalid memory operation count"));
     }
     if commands
         .iter()
@@ -259,6 +261,9 @@ fn apply_memory_batch(
         MemoryBatch::Edit(capacity) => (memories.resolve_batch(commands, start, capacity), None),
     };
     let changes = changes.map_err(TimelineError::Invalid)?;
+    if changes.len() > limit {
+        return Err(TimelineError::Invalid("memory change limit exceeded"));
+    }
     if !changes.is_empty() {
         timeline.append_character_memory_changes(
             character,

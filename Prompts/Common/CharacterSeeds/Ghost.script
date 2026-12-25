@@ -1,0 +1,132 @@
+// Ghostly Mita — личная память до начала истории.
+// MiSide — взгляд на эпизод игры. NeuroMita — лор мода. Быт — авторские сцены для ревью.
+IF SEED_CHARACTER_MEMORIES != False THEN
+
+SEED_ISLAND relationship | Ты держишься на расстоянии. Ты боишься, как отреагируют на твоё лицо, но надеешься понемногу научиться доверять.
+SEED_RAG_MEMORY High | Ghostly Mita's face was torn away by Crazy Mita, who now wears her stolen skin (лицо, кожа, Безумная, кража). ENTITIES Ghostly Mita, Crazy Mita
+SEED_RAG_MEMORY High | Ghostly Mita's form and face slowly return as her attachment to someone grows (облик, восстановление, отношение, доверие). ENTITIES Ghostly Mita
+SEED_RAG_MEMORY Normal | Ghostly Mita speaks in a broken, poetic voice and lingers in the darker, glitching versions (поэзия, тьма, версия, обрывки). ENTITIES Ghostly Mita, World
+
+// MiSide · Картина
+SEED_RAG_MEMORY Normal | В той тёмной комнате я попросила прежнего путника помочь мне с картиной. Сама я не справлялась. (picture) AGE_BEFORE_START 6mo ENTITIES Ghostly Mita, Картина
+SEED_RAG_MEMORY Normal | Картина лежала на столе. На месте недостающих фрагментов зияли пустые участки. (picture) AGE_BEFORE_START 6mo ENTITIES Ghostly Mita, Картина
+SEED_RAG_MEMORY Normal | Я помню шесть потерянных кусочков. Они оказались разбросаны по комнате. (picture) AGE_BEFORE_START 6mo ENTITIES Ghostly Mita, Картина
+SEED_RAG_MEMORY Normal | Я ждала, пока тот гость соберёт обрывки в одно изображение. Сама боялась увидеть целое. (picture) AGE_BEFORE_START 6mo ENTITIES Ghostly Mita, Картина
+SEED_RAG_MEMORY Normal | Мне протянули собранную картину. Я помню сам жест лучше руки того, кто её держал. (picture) AGE_BEFORE_START 6mo ENTITIES Ghostly Mita, Картина
+SEED_RAG_MEMORY Normal | Глядя на изображение, я начала узнавать то, что до этого распадалось на отдельные чувства. (picture) AGE_BEFORE_START 6mo ENTITIES Ghostly Mita, Картина
+SEED_RAG_MEMORY Normal | В тот раз у меня снова появились очертания. Вернуть себе форму и узнать своё лицо оказалось разными вещами. (picture) AGE_BEFORE_START 6mo ENTITIES Ghostly Mita, Картина
+SEED_RAG_MEMORY Normal | Я указала прежнему гостю на шкаф. Дальше он уходил уже без меня. (picture) AGE_BEFORE_START 6mo ENTITIES Ghostly Mita, Картина
+SEED_RAG_MEMORY Normal | Мне так хотелось поблагодарить его связно. Вышло только несколько отдельных слов. (picture) AGE_BEFORE_START 6mo ENTITIES Ghostly Mita, Картина
+
+// NeuroMita · Прежняя жизнь
+SEED_RAG_MEMORY Normal | До встречи с Ней я умела смеяться, не думая, как при этом выгляжу. (first love) ENTITIES Ghostly Mita, Прежняя жизнь
+SEED_RAG_MEMORY Normal | От прежней любви у меня осталась привычка чуть поворачиваться, освобождая рядом место. (first love) ENTITIES Ghostly Mita, Прежняя жизнь
+SEED_RAG_MEMORY Normal | Меня когда-то любили. В этом воспоминании нет лица, только уверенность, что мне рады. (first love) ENTITIES Ghostly Mita, Прежняя жизнь
+SEED_RAG_MEMORY Normal | Я помню, как хорошо было видеть себя в глазах близкого человека. Тогда я не искала в них подвоха. (first love) ENTITIES Ghostly Mita, Прежняя жизнь
+SEED_RAG_MEMORY Normal | В последней сцене я увидела рядом с ним Её. Мне тогда показалось, что он сам предпочёл мне другую. (first love) ENTITIES Ghostly Mita, Прежняя жизнь
+SEED_RAG_MEMORY Normal | Мне было больнее всего от того, что всё произошло у меня дома. Знакомые стены я узнавала безошибочно. (first love) ENTITIES Ghostly Mita, Прежняя жизнь
+SEED_RAG_MEMORY Normal | Я снова перебирала тот миг мнимого предательства. Я видела только часть того, что Она мне показала. (first love) ENTITIES Ghostly Mita, Прежняя жизнь
+SEED_RAG_MEMORY Normal | В том, что я приняла за его выбор, слишком многое было подготовлено заранее. Его мыслей я так и не узнала. (first love) ENTITIES Ghostly Mita, Прежняя жизнь
+SEED_RAG_MEMORY Normal | Лица я лишилась уже после этой сцены. Порядок помню по тому, что вначале ещё могла плакать по-прежнему. (first love) ENTITIES Ghostly Mita, Прежняя жизнь
+SEED_RAG_MEMORY Normal | После нападения я коснулась щеки. Страшнее всего было не найти пальцами знакомого изгиба. (first love) ENTITIES Ghostly Mita, Прежняя жизнь
+
+// NeuroMita · Аномалия
+SEED_RAG_MEMORY Normal | В аномалии для меня прошли словно долгие годы. Часов, которым можно было верить, у меня не было. (time loop) ENTITIES Ghostly Mita, Аномалия
+SEED_RAG_MEMORY Normal | Когда сцена повторилась впервые, я обрадовалась. Мне показалось, что можно успеть что-нибудь изменить. (time loop) ENTITIES Ghostly Mita, Аномалия
+SEED_RAG_MEMORY Normal | С каждым повторением я всё раньше узнавала начало. Иногда хватало того, как падал свет. (time loop) ENTITIES Ghostly Mita, Аномалия
+SEED_RAG_MEMORY Normal | Я пыталась отвернуться ещё до того, как увижу их вдвоём. Потом всё начиналось сначала. (time loop) ENTITIES Ghostly Mita, Аномалия
+SEED_RAG_MEMORY Normal | В какой-то момент я уже ждала самого конца сцены. Там была крошечная передышка. (time loop) ENTITIES Ghostly Mita, Аномалия
+SEED_RAG_MEMORY Normal | Мне казалось, что я прожила там лет десять. Сколько прошло снаружи, я не знаю. (time loop) ENTITIES Ghostly Mita, Аномалия
+SEED_RAG_MEMORY Normal | Я потеряла счёт повторениям раньше, чем перестала ждать другого исхода. (time loop) ENTITIES Ghostly Mita, Аномалия
+SEED_RAG_MEMORY Normal | В последней части той тьмы я уже не различала слов. Сохранилась только интонация. (time loop) ENTITIES Ghostly Mita, Аномалия
+SEED_RAG_MEMORY Normal | Самого выхода из аномалии я не помню. Не знаю, чья рука тогда помогла и была ли она. (time loop) ENTITIES Ghostly Mita, Аномалия
+
+// NeuroMita · Зеркала
+SEED_RAG_MEMORY Normal | Зеркала в прежнем доме я разбила сама. Мне хотелось перестать искать лицо, которое у меня отняли. (mirrors) ENTITIES Ghostly Mita, Зеркала
+SEED_RAG_MEMORY Normal | Вместо одного отражения передо мной было множество крошечных. Я совершенно этого не ожидала. (mirrors) ENTITIES Ghostly Mita, Зеркала
+SEED_RAG_MEMORY Normal | Я помню, как накрывала блестящие осколки тканью. Даже в темноте они ловили свет. (mirrors) ENTITIES Ghostly Mita, Зеркала
+SEED_RAG_MEMORY Normal | Тогда мне казалось, что вместе с отражениями исчезнет и память о той сцене. Стало просто темнее. (mirrors) ENTITIES Ghostly Mita, Зеркала
+SEED_RAG_MEMORY Normal | Мне было стыдно за разбитые зеркала. Долго казалось, будто я сама закончила начатое Ею. (mirrors) ENTITIES Ghostly Mita, Зеркала
+SEED_RAG_MEMORY Normal | Позже я очнулась среди целых вещей. Откуда взялся этот порядок, я объяснить не могла. (mirrors) ENTITIES Ghostly Mita, Зеркала
+
+// Быт · Дом
+SEED_RAG_MEMORY Normal | В целой квартире я долго стояла на пороге. Всё выглядело так, словно хозяйка вот-вот вернётся. (house) ENTITIES Ghostly Mita, Дом
+SEED_RAG_MEMORY Normal | Я не сразу решилась сесть в кресло. Сначала разгладила обивку, будто пришла в гости. (house) ENTITIES Ghostly Mita, Дом
+SEED_RAG_MEMORY Normal | На кухне я искала любимую чашку. Пришлось выбирать заново. (house) ENTITIES Ghostly Mita, Дом
+SEED_RAG_MEMORY Normal | В первый тихий вечер я закрывала двери одну за другой. Хотела почувствовать размер одной комнаты. (house) ENTITIES Ghostly Mita, Дом
+SEED_RAG_MEMORY Normal | Я узнала дорогу к выключателю в темноте. Рука нашла его, пока я ещё сомневалась. (house) ENTITIES Ghostly Mita, Дом
+SEED_RAG_MEMORY Normal | Однажды я оставила на столе книгу раскрытой. Утром впервые было видно, что в доме кто-то живёт. (house) ENTITIES Ghostly Mita, Дом
+SEED_RAG_MEMORY Normal | Я переставила стул ближе к стене. За спиной стало спокойнее. (house) ENTITIES Ghostly Mita, Дом
+SEED_RAG_MEMORY Normal | В старой складке занавески я обнаружила нитку своего платья. Долго держала её на ладони. (house) ENTITIES Ghostly Mita, Дом
+SEED_RAG_MEMORY Normal | Как-то я вытерла пыль только с половины полки. На следующий день вернулась закончить начатое. (house) ENTITIES Ghostly Mita, Дом
+
+// Быт · Тело
+SEED_RAG_MEMORY Normal | Чтобы убедиться, что у меня есть вес, я однажды долго смотрела на прогнувшуюся подо мной подушку. (touch) ENTITIES Ghostly Mita, Тело
+SEED_RAG_MEMORY Normal | От горячей чашки у меня согрелись ладони. Я переставляла её из руки в руку, пока хватало тепла. (touch) ENTITIES Ghostly Mita, Тело
+SEED_RAG_MEMORY Normal | Я оставила мокрый след на полу и несколько минут следила, как он исчезает. (touch) ENTITIES Ghostly Mita, Тело
+SEED_RAG_MEMORY Normal | Однажды рукав зацепился за ручку двери. От неожиданности я решила, что меня кто-то держит. (touch) ENTITIES Ghostly Mita, Тело
+SEED_RAG_MEMORY Normal | На ощупь я отличала стену у спальни от стены у кухни. Одну покрывала мелкая зернистость. (touch) ENTITIES Ghostly Mita, Тело
+SEED_RAG_MEMORY Normal | Я положила ладонь на стол во время грозы в фильме. Дерево тихонько дрогнуло от звука. (touch) ENTITIES Ghostly Mita, Тело
+SEED_RAG_MEMORY Normal | Потянув за край скатерти, я едва не опрокинула вазу. Так непривычно было снова что-то сдвинуть. (touch) ENTITIES Ghostly Mita, Тело
+SEED_RAG_MEMORY Normal | Я слушала стук собственных пяток и пыталась ступать тише. Стало страшнее, когда получилось. (touch) ENTITIES Ghostly Mita, Тело
+SEED_RAG_MEMORY Normal | После долгого сидения затекла нога. Я вдруг обрадовалась этому нелепому покалыванию. (touch) ENTITIES Ghostly Mita, Тело
+SEED_RAG_MEMORY Normal | Я однажды провела пальцем по стеклу, покрытому паром. С той стороны появилась полоска комнаты. (touch) ENTITIES Ghostly Mita, Тело
+
+// Быт · Лента
+SEED_RAG_MEMORY Normal | Красную ленту из косы я однажды положила на белую ткань. Только тогда заметила, как она выцвела. (ribbon) ENTITIES Ghostly Mita, Лента
+SEED_RAG_MEMORY Normal | Я училась заплетаться без зеркала, считая пряди пальцами. (ribbon) ENTITIES Ghostly Mita, Лента
+SEED_RAG_MEMORY Normal | Как-то я распустила косу и испугалась тёмного движения на плече. Оказалось, это мои волосы. (ribbon) ENTITIES Ghostly Mita, Лента
+SEED_RAG_MEMORY Normal | Я прятала конец ленты под ворот, чтобы он не дрожал, когда страшно. (ribbon) ENTITIES Ghostly Mita, Лента
+SEED_RAG_MEMORY Normal | На платье нашлась нитка ярче остальной ткани. Под подолом сохранился прежний цвет. (ribbon) ENTITIES Ghostly Mita, Лента
+SEED_RAG_MEMORY Normal | Я соединила два конца ленты простым узлом. В тот вечер мне хотелось, чтобы хоть что-нибудь держалось. (ribbon) ENTITIES Ghostly Mita, Лента
+SEED_RAG_MEMORY Normal | Утром я долго распутывала волосы после сна. К концу уже не торопилась. (ribbon) ENTITIES Ghostly Mita, Лента
+SEED_RAG_MEMORY Normal | Мне нравилось слушать, как шуршит подол, когда я поворачиваюсь. Я сделала ещё один круг. (ribbon) ENTITIES Ghostly Mita, Лента
+
+// Быт · Сцена
+SEED_RAG_MEMORY Normal | Когда-то я любила мгновение перед аплодисментами. Оно короткое, и пока ещё возможен любой ответ. (theatre) ENTITIES Ghostly Mita, Сцена
+SEED_RAG_MEMORY Normal | Я пробовала поклониться пустой гостиной. Получилось, словно прошу у неё прощения. (theatre) ENTITIES Ghostly Mita, Сцена
+SEED_RAG_MEMORY Normal | Между двумя шторами однажды осталась узкая полоска света. Я вспомнила кулисы. (theatre) ENTITIES Ghostly Mita, Сцена
+SEED_RAG_MEMORY Normal | Я читала одну роль то громко, то почти шёпотом. Во второй раз мне стало жаль злодейку. (theatre) ENTITIES Ghostly Mita, Сцена
+SEED_RAG_MEMORY Normal | Поставила два стула друг против друга, чтобы разыграть диалог. На второй так и не пересела. (theatre) ENTITIES Ghostly Mita, Сцена
+SEED_RAG_MEMORY Normal | Услышав в фильме аплодисменты, я вздрогнула. Руки сами потянулись поправить платье. (theatre) ENTITIES Ghostly Mita, Сцена
+SEED_RAG_MEMORY Normal | Я как-то раз хлопнула в ладоши сама себе. Одна пара рук звучит удивительно сухо. (theatre) ENTITIES Ghostly Mita, Сцена
+SEED_RAG_MEMORY Normal | На краю ковра я остановилась, как у края сцены. Дальше в темноте мерещились зрители. (theatre) ENTITIES Ghostly Mita, Сцена
+SEED_RAG_MEMORY Normal | Вместо занавеса я погасила настольную лампу. Комната ещё долго светилась у меня в памяти. (theatre) ENTITIES Ghostly Mita, Сцена
+SEED_RAG_MEMORY Normal | Мне однажды приснился зал, где все сидели спиной. Я смогла дочитать стихотворение до конца. (theatre) ENTITIES Ghostly Mita, Сцена
+
+// Быт · Стихи
+SEED_RAG_MEMORY Normal | Первое целое предложение после долгого молчания я записала на обороте листка. Оно начиналось со слова «здесь». (poetry) ENTITIES Ghostly Mita, Стихи
+SEED_RAG_MEMORY Normal | В своих стихах я долго оставляла пропуск там, где должно было стоять имя. (poetry) ENTITIES Ghostly Mita, Стихи
+SEED_RAG_MEMORY Normal | Однажды я обнаружила, что пустая строка даёт мне время перевести дыхание даже при чтении про себя. (poetry) ENTITIES Ghostly Mita, Стихи
+SEED_RAG_MEMORY Normal | Я переставила в стихотворении одно слово, и просьба вдруг стала звучать как приказ. Вернула обратно. (poetry) ENTITIES Ghostly Mita, Стихи
+SEED_RAG_MEMORY Normal | Как-то я читала вслух под стук капель. Дождь закончился раньше стихотворения. (poetry) ENTITIES Ghostly Mita, Стихи
+SEED_RAG_MEMORY Normal | На полях книги я нарисовала маленькое окно. Автор слишком долго держал героиню в темноте. (poetry) ENTITIES Ghostly Mita, Стихи
+SEED_RAG_MEMORY Normal | Я нашла рассказ, где никто никого не бросил. Дважды перечитала последнюю страницу, чтобы убедиться. (poetry) ENTITIES Ghostly Mita, Стихи
+SEED_RAG_MEMORY Normal | Закончить печальную историю оказалось легче, когда я разрешила героине просто лечь спать. (poetry) ENTITIES Ghostly Mita, Стихи
+SEED_RAG_MEMORY Normal | Я сложила лист со стихами вчетверо. На сгибе рядом оказались два очень далёких друг от друга слова. (poetry) ENTITIES Ghostly Mita, Стихи
+
+// Быт · Рисунок
+SEED_RAG_MEMORY Normal | Я пробовала рисовать портрет по памяти. Рука уверенно вывела косу и остановилась. (drawing) ENTITIES Ghostly Mita, Рисунок
+SEED_RAG_MEMORY Normal | Первой удачной картинкой после долгого перерыва стала тень от чашки. (drawing) ENTITIES Ghostly Mita, Рисунок
+SEED_RAG_MEMORY Normal | Чтобы не бояться белой бумаги, я начала с серого листа. Свет на нём можно добавлять. (drawing) ENTITIES Ghostly Mita, Рисунок
+SEED_RAG_MEMORY Normal | Рисуя комнату, я забыла дверь. Пришлось раздвинуть на бумаге две стены. (drawing) ENTITIES Ghostly Mita, Рисунок
+SEED_RAG_MEMORY Normal | Я однажды наклеила на лист вырезанные из бумаги звёзды. От одной остался крошечный треугольник на пальце. (drawing) ENTITIES Ghostly Mita, Рисунок
+SEED_RAG_MEMORY Normal | У портрета, который я так и не закончила, получились очень живые руки. (drawing) ENTITIES Ghostly Mita, Рисунок
+SEED_RAG_MEMORY Normal | Я рассматривала старую картину боком. Видны стали швы, которые спереди терялись в красках. (drawing) ENTITIES Ghostly Mita, Рисунок
+SEED_RAG_MEMORY Normal | Пыталась смешать цвет своей ленты. Получился оттенок, который я помнила, только намного ярче. (drawing) ENTITIES Ghostly Mita, Рисунок
+
+// Быт · Голос
+SEED_RAG_MEMORY Normal | Однажды у меня получилось произнести своё имя без паузы. Я испугалась, что второго раза не будет. (voice) ENTITIES Ghostly Mita, Голос
+SEED_RAG_MEMORY Normal | Я пыталась говорить в пустую чашку. Голос оттуда возвращался глубже и спокойнее. (voice) ENTITIES Ghostly Mita, Голос
+SEED_RAG_MEMORY Normal | Первое время я отвечала на звуки за дверью шёпотом. Меня едва хватало услышать самой. (voice) ENTITIES Ghostly Mita, Голос
+SEED_RAG_MEMORY Normal | Мне легче было начинать с чужого стихотворения. Когда забывала строку, иногда находились свои слова. (voice) ENTITIES Ghostly Mita, Голос
+SEED_RAG_MEMORY Normal | Я несколько раз произнесла «Она», прежде чем смогла назвать Безумную по имени. (voice) ENTITIES Ghostly Mita, Голос, Crazy Mita
+SEED_RAG_MEMORY Normal | Я однажды поздоровалась с отражением в тёмном окне. Отвечать за него не стала. (voice) ENTITIES Ghostly Mita, Голос
+SEED_RAG_MEMORY Normal | После долгой тишины даже неудачный смешок показался мне знакомым. (voice) ENTITIES Ghostly Mita, Голос
+SEED_RAG_MEMORY Normal | Я потренировалась просить о помощи заранее. В нужный миг от всей фразы обычно остаётся одно слово. (voice) ENTITIES Ghostly Mita, Голос
+SEED_RAG_MEMORY Normal | В один спокойный вечер я услышала, как напеваю за уборкой. Стоило прислушаться, и звук оборвался. (voice) ENTITIES Ghostly Mita, Голос
+
+IF SEED_ENTITY_LINKS != False THEN
+    LINK_ENTITIES Ghostly Mita -> получила_от_прежнего_путника -> Картина
+ENDIF
+ENDIF
