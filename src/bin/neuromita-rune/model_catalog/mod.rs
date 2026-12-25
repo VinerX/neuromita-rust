@@ -7,7 +7,8 @@ use neuromita::{
         AiService,
         native_model::NativeBackend,
         native_worker_package::{
-            IndexedCatalog, IndexedModelReadiness, WorkerBackendDependency, WorkerPackagePlan,
+            IndexedCatalog, IndexedModelReadiness, WorkerBackendDependency, WorkerPackage,
+            WorkerPackagePlan,
         },
         voice_set::{VoiceRequirements, VoiceSetInventory},
     },
@@ -301,6 +302,44 @@ impl ModelCatalog {
     pub fn packages(&self) -> &[Package] {
         &self.packages
     }
+    pub fn package_title<'a>(&'a self, key: &'a Key) -> &'a str {
+        self.archive_title(&key.package_id, &key.archive_sha256)
+    }
+
+    pub fn recipe_package_title<'a>(&'a self, package: &'a WorkerPackage) -> &'a str {
+        self.archive_title(&package.package_id, &package.archive.sha256)
+    }
+
+    fn archive_title<'a>(&'a self, id: &'a str, sha256: &str) -> &'a str {
+        let matches = |key: &Key| key.package_id == id && key.archive_sha256 == sha256;
+        self.cards
+            .iter()
+            .find(|card| card.key.as_ref().is_some_and(matches))
+            .map(|card| card.title.as_str())
+            .or_else(|| {
+                self.packages
+                    .iter()
+                    .find(|package| matches(&package.key))
+                    .map(|package| package.title.as_str())
+            })
+            .unwrap_or_else(|| worker_label(id).0)
+    }
+
+    pub fn installed_voice_conversion_title(&self) -> Option<&str> {
+        let mut installed = self.packages.iter().filter(|package| {
+            package
+                .models
+                .iter()
+                .flat_map(|m| &m.receipts)
+                .any(|r| r.service == AiService::VoiceConversion && r.selectable)
+        });
+        let package = installed.next()?;
+        installed
+            .next()
+            .is_none()
+            .then(|| self.package_title(&package.key))
+    }
+
     pub fn loaded(&self) -> bool {
         self.loaded
     }

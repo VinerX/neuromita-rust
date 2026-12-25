@@ -14,7 +14,7 @@ use neuromita::{
         native_worker_recipe::RvcOffer,
         native_worker_runtime::{CudaRuntimePlan, TENSORRT_LICENSE_URL, TensorRtRuntimePlan},
     },
-    presentation::ai_hub_catalog::{SpeechHubResourceState, worker_label},
+    presentation::ai_hub_catalog::SpeechHubResourceState,
 };
 use rune::{Align, El, ScrollSpec, Side, TextEdit, TextStyle, col, el, row, text_input};
 
@@ -815,12 +815,8 @@ fn recipe_review(s: &State, recipe: &RecipeSession, layer: &mut Vec<El>) -> El {
     let Some(selection) = &recipe.selection else {
         return body(s.t(tr::hub_issue()));
     };
-    let Some(package) = s
-        .model_catalog()
-        .packages()
-        .iter()
-        .find(|p| p.key == recipe.key)
-    else {
+    let catalog = s.model_catalog();
+    let Some(package) = catalog.packages().iter().find(|p| p.key == recipe.key) else {
         return body(s.t(tr::hub_issue()));
     };
     let busy = s.hub.busy();
@@ -987,13 +983,17 @@ fn recipe_review(s: &State, recipe: &RecipeSession, layer: &mut Vec<El>) -> El {
             tr::hub_recipe_rvc_optional()
         });
         result = if package.rvc_available {
+            let installed_title = catalog
+                .installed_voice_conversion_title()
+                .map(str::to_owned)
+                .unwrap_or_else(|| s.t(tr::hub_rvc_conversion()));
             result.child(
                 row()
                     .key("hub-recipe-rvc-installed")
                     .items_center()
                     .gap(8.0)
                     .h(30.0)
-                    .child(label("RVC v2", 13.0, 500.0, TEXT).grow(1.0))
+                    .child(label(installed_title, 13.0, 500.0, TEXT).grow(1.0))
                     .child(label(s.t(tr::hub_installed()), 11.0, 500.0, SUCCESS)),
             )
         } else {
@@ -1053,7 +1053,7 @@ fn recipe_review(s: &State, recipe: &RecipeSession, layer: &mut Vec<El>) -> El {
         for entry in &plan.entries {
             let title = format!(
                 "{} {}",
-                worker_label(&entry.package.package_id).0,
+                catalog.recipe_package_title(&entry.package),
                 entry.package.package_version
             );
             let mut branch = col().w_full().gap(3.0).child(line(
@@ -1084,7 +1084,11 @@ fn recipe_review(s: &State, recipe: &RecipeSession, layer: &mut Vec<El>) -> El {
                 col()
                     .w_full()
                     .gap(3.0)
-                    .child(line("RVC v2".into(), mb(package.archive.size_bytes), false))
+                    .child(line(
+                        catalog.recipe_package_title(package).into(),
+                        mb(package.archive.size_bytes),
+                        false,
+                    ))
                     .child(label(s.t(tr::hub_recipe_discover_hint()), 11.0, 400.0, MUTED).wrap()),
             );
         }
@@ -1146,9 +1150,7 @@ fn recipe_dialog(s: &State, key: &Key, layer: &mut Vec<El>) -> El {
         .cards()
         .iter()
         .find(|card| card.key.as_ref() == Some(key));
-    let title = card
-        .map(|c| c.title.clone())
-        .unwrap_or_else(|| worker_label(&key.package_id).0.into());
+    let title = s.model_catalog().package_title(key).to_owned();
     let heading_text = stage
         .map(|stage| recipe_caption(s, stage))
         .unwrap_or_else(|| s.t(tr::hub_recipe_info()));
@@ -1737,7 +1739,7 @@ fn operation_status(s: &State) -> Option<El> {
         let progress = transferring.then(|| recipe_percent(s)).flatten();
         let caption = format!(
             "{} — {}",
-            worker_label(&key.package_id).0,
+            s.model_catalog().package_title(&key),
             recipe_caption(s, recipe.stage)
         );
         status = status.child(

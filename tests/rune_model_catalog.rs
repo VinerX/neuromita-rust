@@ -8,9 +8,12 @@ use neuromita::{
     ai_runtime::{
         AiService,
         native_model::NativeBackend,
-        native_worker_package::{IndexedCatalog, IndexedModelReadiness, WorkerBackendDependency},
+        native_worker_package::{
+            IndexedCatalog, IndexedModelReadiness, WorkerBackendDependency, WorkerPackage,
+        },
         voice_set::{VoiceSetInventory, VoiceSetReference, VoiceSetSummary},
     },
+    presentation::ai_hub_catalog::worker_label,
     settings::{InstalledWorkerReference, SpeechModelReference},
 };
 
@@ -71,6 +74,118 @@ fn package(id: &str, model: &str, service: AiService) -> Package {
             missing: None,
             errors: vec![],
         }],
+    }
+}
+
+fn published_workers() -> Vec<WorkerPackage> {
+    #[derive(serde::Deserialize)]
+    struct Index {
+        packages: Vec<WorkerPackage>,
+    }
+
+    serde_json::from_str::<Index>(include_str!(
+        "../resources/native-workers/staged-release-index.json"
+    ))
+    .unwrap()
+    .packages
+}
+
+#[test]
+fn hub_titles_follow_the_exact_archive_even_before_discovery() {
+    let mut pending = published_workers()
+        .into_iter()
+        .find(|p| p.package_id == "rvc-v2")
+        .unwrap();
+    let mut catalog = ModelCatalog::default();
+    let expected = worker_label(&pending.package_id).0.to_owned();
+    assert_eq!(catalog.recipe_package_title(&pending), expected);
+
+    catalog.replace_catalog(&IndexedCatalog {
+        discovered: vec![pending.clone()],
+        ..Default::default()
+    });
+    let card = catalog
+        .fixture_cards_mut()
+        .iter_mut()
+        .find(|c| c.id == pending.package_id)
+        .unwrap();
+    card.title = "Renamed conversion package".into();
+    let key = card.key.clone().unwrap();
+    assert_eq!(catalog.package_title(&key), "Renamed conversion package");
+    assert_eq!(
+        catalog.recipe_package_title(&pending),
+        catalog.package_title(&key)
+    );
+
+    pending.archive.sha256 = "b".repeat(64);
+    assert_eq!(catalog.recipe_package_title(&pending), expected);
+    pending.package_id = "future-worker".into();
+    assert_eq!(catalog.recipe_package_title(&pending), "future-worker");
+}
+
+#[test]
+fn hub_installed_conversion_uses_selectable_service_receipts_without_guessing() {
+    let unrelated = package("rvc-v2", "voice", AiService::Tts);
+    let mut converter = package("new-engine", "voice", AiService::VoiceConversion);
+    converter.title = "Catalog conversion title".into();
+    converter.models[0].receipts[0].selectable = false;
+    let mut catalog = ModelCatalog::fixture(vec![], vec![unrelated, converter]);
+    assert_eq!(catalog.installed_voice_conversion_title(), None);
+
+    let converter = &mut catalog.fixture_packages_mut()[1];
+    converter.models[0].receipts[0].selectable = true;
+    let duplicate = converter.models[0].receipts[0].clone();
+    converter.models[0].receipts.push(duplicate);
+    assert_eq!(
+        catalog.installed_voice_conversion_title(),
+        Some("Catalog conversion title")
+    );
+
+    catalog.fixture_packages_mut().push(package(
+        "other-engine",
+        "voice",
+        AiService::VoiceConversion,
+    ));
+    assert_eq!(catalog.installed_voice_conversion_title(), None);
+}
+
+#[test]
+fn hub_languages_preserve_order_skip_duplicates_and_collapse_multilingual() {
+    let mut worker = package("new-engine", "voice", AiService::Tts);
+    let model = worker.models[0].clone();
+    worker.models = ["fr", "", "ru", "fr"]
+        .into_iter()
+        .map(|language| Model {
+            language: language.into(),
+            ..model.clone()
+        })
+        .collect();
+    assert_eq!(worker.catalog_languages(), ["fr", "ru"]);
+    worker.models[1].language = "MULTI".into();
+    assert_eq!(worker.catalog_languages(), ["MULTI"]);
+}
+
+#[test]
+fn hub_widgets_do_not_embed_published_worker_ids_or_titles() {
+    let workers = published_workers();
+    assert!(!workers.is_empty());
+    for page in [
+        include_str!("../src/bin/neuromita-rune/pages/hub.rs"),
+        include_str!("../src/bin/neuromita-rune/pages/hub/detail.rs"),
+    ] {
+        assert!(
+            !page.contains("worker_label"),
+            "resolve titles in model_catalog"
+        );
+        for worker in &workers {
+            let id = worker.package_id.as_str();
+            for value in [id, worker_label(id).0] {
+                assert!(
+                    !page.contains(&format!("\"{value}\"")),
+                    "worker literal in Hub: {value}"
+                );
+            }
+        }
     }
 }
 

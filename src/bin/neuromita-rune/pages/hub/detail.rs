@@ -921,9 +921,9 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>) -> El {
     let back_scope = s.hub.detail_scope();
     let title = s
         .hub
-        .package()
-        .map(|p| p.title.clone())
-        .or_else(|| s.hub.browser().selected().map(|k| k.package_id.clone()))
+        .browser()
+        .selected()
+        .map(|key| s.model_catalog().package_title(key).to_owned())
         .unwrap_or_default();
     let version = s
         .hub
