@@ -24,6 +24,7 @@ impl Field {
 }
 
 pub struct TelegramFeature {
+    hide_private: bool,
     edits: BTreeMap<Field, TextEdit>,
     secrets: BTreeMap<Field, SecretInput>,
     phase: i32,
@@ -58,6 +59,7 @@ impl Default for TelegramFeature {
                     (f, input)
                 })
                 .collect(),
+            hide_private: true,
             phase: 0,
             epoch: 0,
             status: String::new(),
@@ -243,10 +245,22 @@ impl TelegramFeature {
         self.set(Field::Phone, values.phone);
     }
 
+    pub fn observe_privacy(&mut self, hide_private: bool) {
+        if self.hide_private != hide_private {
+            self.hide_private = hide_private;
+            self.close_secret_fields();
+        }
+    }
+
     pub fn close_secret_fields(&mut self) {
         self.advance();
         for (field, secret) in &mut self.secrets {
-            secret.set_revealed(*field == Field::Code);
+            let visible = match field {
+                Field::Code => true,
+                Field::ApiId | Field::Hash | Field::Phone => !self.hide_private,
+                _ => false,
+            };
+            secret.set_revealed(visible);
         }
     }
     pub fn observe_telegram_auth(&mut self, phase: i32, status: String) -> bool {
@@ -302,6 +316,32 @@ impl TelegramFeature {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn telegram_privacy_applies_to_credentials_only_across_reopen() {
+        let mut ui = TelegramFeature::default();
+        for field in [Field::ApiId, Field::Hash, Field::Phone] {
+            ui.secret_mut(field).replace_str("fixture");
+            assert!(!ui.secret(field).is_revealed());
+        }
+        let epoch = ui.epoch();
+        ui.observe_privacy(false);
+        assert!(!ui.matches(epoch));
+        ui.close_secret_fields();
+        for field in [Field::ApiId, Field::Hash, Field::Phone] {
+            assert!(ui.secret(field).is_revealed());
+        }
+        assert!(!ui.secret(Field::Password).is_revealed());
+        assert!(ui.secret(Field::Code).is_revealed());
+        let epoch = ui.epoch();
+        ui.observe_privacy(false);
+        assert!(ui.matches(epoch));
+        ui.observe_privacy(true);
+        for field in [Field::ApiId, Field::Hash, Field::Phone] {
+            assert!(!ui.secret(field).is_revealed());
+            assert!(!ui.secret(field).is_empty());
+        }
+    }
 
     #[test]
     fn secret_voice_draft_visibility_and_auth_phase_lifecycle() {

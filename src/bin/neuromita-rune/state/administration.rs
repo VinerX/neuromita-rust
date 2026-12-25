@@ -157,6 +157,8 @@ impl State {
             }
             self.observe_voice_controls(&next.values);
             if values_changed {
+                self.telegram_ui
+                    .observe_privacy(next.values.interface.hide_private);
                 self.observe_standard(&next.values);
                 self.sandbox_ui.messages.set_structured_default(
                     next.values
