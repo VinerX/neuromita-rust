@@ -1,6 +1,7 @@
 //! Offline preset/settings transfer and recoverable publication.
 mod preset_activation;
 mod python_presets;
+pub mod python_providers;
 mod python_schemas;
 
 pub use preset_activation::{

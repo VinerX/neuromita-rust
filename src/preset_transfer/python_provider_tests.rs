@@ -201,3 +201,22 @@ fn fish_conflicts_require_opt_in_and_survive_restart() {
     let same = FishReview::inspect(dir, &reopened).unwrap();
     assert_eq!((same.key_conflicts, same.updated(), same.added), (0, 0, 0));
 }
+
+#[test]
+fn fresh_profile_preserves_full_custom_catalog_without_an_extra_default() {
+    let root = Folder::new();
+    let mut input = catalog(3);
+    let mut rows = Vec::new();
+    for _ in 0..32 {
+        let mut row = input["presets"][0].clone();
+        row["id"] = json!(Uuid::new_v4().to_string());
+        rows.push(row);
+    }
+    input["active_id"] = rows[31]["id"].clone();
+    input["presets"] = json!(rows);
+    fs::write(root.0.join("Settings/remote_voice.json"), input.to_string()).unwrap();
+    let result = initial_fish_catalog(root.0.clone()).unwrap();
+    assert_eq!(result.presets.len(), 32);
+    assert_eq!(result.active_id, input["active_id"].as_str().unwrap());
+    assert!(result.presets.iter().all(|p| p.id != "fish_audio_default"));
+}

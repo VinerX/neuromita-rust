@@ -1079,7 +1079,7 @@ async fn profile_action(
         | ProfileAction::FishApply(_, _)
         | ProfileAction::TelegramFolder(_)
         | ProfileAction::TelegramPrepare(_) => tokio::task::spawn_blocking(move || {
-            use neuromita::settings::python_providers::{FishReview, TelegramReview};
+            use neuromita::preset_transfer::python_providers::{FishReview, TelegramReview};
             let owner = || remote.as_ref().ok_or("Fish Audio unavailable".to_owned());
             match action {
                 ProfileAction::FishFolder(root) => Ok(ProfileResult::FishReview(

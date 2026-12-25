@@ -219,7 +219,7 @@ impl TelegramFeature {
     }
     pub fn import_credentials(
         &mut self,
-        values: neuromita::settings::python_providers::TelegramCredentials,
+        values: neuromita::preset_transfer::python_providers::TelegramCredentials,
     ) {
         self.close_secret_fields();
         self.set(Field::ApiId, values.api_id);

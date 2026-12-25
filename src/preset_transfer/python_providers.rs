@@ -2,7 +2,7 @@
 #[cfg(test)]
 #[path = "python_provider_tests.rs"]
 mod tests;
-use super::python_folder::read_file;
+use crate::settings::python_folder::read_file;
 use crate::{
     identity::CharacterId,
     import_json::parse_unique_json,
@@ -221,6 +221,9 @@ fn merged(
         }
     }
     let active = active.ok_or_else(invalid)?;
+    if current.presets.is_empty() {
+        next.active_id.clone_from(&active);
+    }
     next.validate().map_err(|_| invalid())?;
     if serde_json::to_vec(&next).map_err(|_| invalid())?.len() > 128 * 1024 {
         return Err(invalid());
@@ -233,6 +236,14 @@ fn merged(
         conflicts,
         key_only,
     })
+}
+
+/// Build an offline catalog for a fresh profile without starting the provider.
+pub fn initial_fish_catalog(root: PathBuf) -> Result<RemoteVoiceConfig, String> {
+    let (_, bytes) = Source::open(root, "remote_voice.json")?;
+    let mut empty = RemoteVoiceConfig::default();
+    empty.presets.clear();
+    Ok(merged(&bytes, &empty, false)?.config)
 }
 
 pub struct FishReview {

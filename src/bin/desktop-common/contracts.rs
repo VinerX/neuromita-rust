@@ -208,9 +208,12 @@ pub enum ChatSubmission {
 
 pub enum ProfileAction {
     FishFolder(std::path::PathBuf),
-    FishApply(neuromita::settings::python_providers::FishReview, bool),
+    FishApply(
+        neuromita::preset_transfer::python_providers::FishReview,
+        bool,
+    ),
     TelegramFolder(std::path::PathBuf),
-    TelegramPrepare(neuromita::settings::python_providers::TelegramReview),
+    TelegramPrepare(neuromita::preset_transfer::python_providers::TelegramReview),
     CatalogFolder(std::path::PathBuf),
     CatalogApply(Box<neuromita::generation::PythonCatalogReview>),
     CatalogUndo(Box<neuromita::generation::PythonCatalogUndo>),
@@ -224,10 +227,13 @@ pub enum ProfileAction {
 }
 
 pub enum ProfileResult {
-    FishReview(neuromita::settings::python_providers::FishReview, bool),
+    FishReview(
+        neuromita::preset_transfer::python_providers::FishReview,
+        bool,
+    ),
     FishApplied,
-    TelegramReview(neuromita::settings::python_providers::TelegramReview),
-    TelegramDraft(neuromita::settings::python_providers::TelegramCredentials),
+    TelegramReview(neuromita::preset_transfer::python_providers::TelegramReview),
+    TelegramDraft(neuromita::preset_transfer::python_providers::TelegramCredentials),
     TelegramPrepared,
     CatalogReview(Box<neuromita::generation::PythonCatalogReview>),
     CatalogApplied(Box<neuromita::generation::PythonCatalogUndo>),

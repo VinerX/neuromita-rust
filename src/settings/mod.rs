@@ -11,7 +11,6 @@ mod speech;
 pub use persistence::SettingsDomain;
 mod profile;
 pub(crate) mod python_folder;
-pub mod python_providers;
 pub(crate) mod storage;
 mod transfer;
 pub use profile::{ModelRequirement, ProfileRequirements};
