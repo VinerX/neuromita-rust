@@ -130,6 +130,29 @@ pub struct Package {
     pub backends: Vec<Backend>,
 }
 impl Package {
+    pub fn catalog_languages(&self) -> Vec<&str> {
+        if self.models.iter().any(|model| model.language == "MULTI") {
+            return vec!["MULTI"];
+        }
+        let mut languages = Vec::new();
+        for model in &self.models {
+            let language = model.language.as_str();
+            if !language.is_empty() && !languages.contains(&language) {
+                languages.push(language);
+            }
+        }
+        languages
+    }
+
+    pub fn rvc_repair_available(&self) -> bool {
+        rvc_repair_available(
+            neuromita::ai_runtime::native_worker_recipe::RvcOffer::for_package(
+                &self.key.package_id,
+            ),
+            self.rvc_available,
+        )
+    }
+
     fn project(plan: &WorkerPackagePlan) -> Self {
         let id = &plan.package.package_id;
         let models = plan
@@ -466,5 +489,43 @@ impl ModelCatalog {
             self.packages.push(p);
         }
         Some(key)
+    }
+}
+
+fn rvc_repair_available(
+    offer: Option<neuromita::ai_runtime::native_worker_recipe::RvcOffer>,
+    available: bool,
+) -> bool {
+    use neuromita::ai_runtime::native_worker_recipe::RvcOffer;
+    offer == Some(RvcOffer::Recommended) && !available
+}
+
+#[cfg(test)]
+mod rvc_projection_tests {
+    use super::*;
+    use neuromita::ai_runtime::native_worker_recipe::RvcOffer;
+
+    #[test]
+    fn repair_requires_missing_recommended_rvc() {
+        for offer in [None, Some(RvcOffer::Optional), Some(RvcOffer::Recommended)] {
+            for available in [false, true] {
+                assert_eq!(
+                    rvc_repair_available(offer, available),
+                    matches!(offer, Some(RvcOffer::Recommended)) && !available
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn repair_policy_uses_core_offers() {
+        for package in ["silero-tts", "f5-tts", "whisper", "unknown"] {
+            let offer = RvcOffer::for_package(package);
+            assert_eq!(
+                rvc_repair_available(offer, false),
+                offer == Some(RvcOffer::Recommended)
+            );
+            assert!(!rvc_repair_available(offer, true));
+        }
     }
 }

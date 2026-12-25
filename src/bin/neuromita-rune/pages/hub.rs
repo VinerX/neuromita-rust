@@ -187,15 +187,7 @@ fn card_view(s: &State, card: &Card) -> El {
                 backends.push(backend.title());
             }
         }
-        for model in &p.models {
-            let lang = language_name(&model.language);
-            if !lang.is_empty() && !languages.contains(&lang) {
-                languages.push(lang);
-            }
-        }
-    }
-    if languages.contains(&"Multilingual") {
-        languages.retain(|v| *v == "Multilingual");
+        languages.extend(p.catalog_languages().into_iter().map(language_name));
     }
     let mut title = row()
         .items_center()
