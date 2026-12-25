@@ -1135,10 +1135,12 @@ impl ApplicationLifecycle {
         } else {
             voice
         };
+        let request_archive =
+            request_diagnostics_root.and_then(crate::request::RequestArchive::open);
         let registry = Arc::new(RequestRegistry::with_archive(
             limits.discovery_buffer.get(),
             crate::request::DiagnosticsLimits::default(),
-            request_diagnostics_root.clone(),
+            request_archive.clone(),
         ));
         let workers_stop = CancellationToken::new();
         let owners_stop = CancellationToken::new();
@@ -1297,7 +1299,7 @@ impl ApplicationLifecycle {
         let personal_registry = Arc::new(RequestRegistry::with_archive(
             limits.discovery_buffer.get(),
             crate::request::DiagnosticsLimits::default(),
-            request_diagnostics_root,
+            request_archive,
         ));
         let personal_api = start_chat(
             &personal_timeline,

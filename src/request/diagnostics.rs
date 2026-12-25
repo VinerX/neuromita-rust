@@ -828,17 +828,17 @@ impl RequestTrace {
         self.provider_started = Some(Instant::now());
         let archive = self.archive.is_some();
         let limit = if archive {
-            usize::MAX
+            super::archive::PROMPT_BYTES
         } else {
             self.limits.max_text_bytes
         };
         let body_limit = if archive {
-            usize::MAX
+            super::archive::BODY_BYTES
         } else {
             self.limits.max_body_bytes
         };
         let messages_limit = if archive {
-            usize::MAX
+            super::archive::MESSAGE_COUNT
         } else {
             self.limits.max_messages
         };
@@ -858,15 +858,27 @@ impl RequestTrace {
             messages: Vec::new(),
             messages_truncated: false,
         };
+        let mut remaining = super::archive::PROMPT_BYTES.saturating_sub(
+            prompt
+                .system_instruction
+                .as_ref()
+                .map_or(0, |text| text.text.len()),
+        );
         for message in request.prompt.iter().skip(usize::from(leading_system)) {
-            if prompt.messages.len() >= messages_limit {
+            if prompt.messages.len() >= messages_limit || (archive && remaining == 0) {
                 prompt.messages_truncated = true;
                 break;
             }
+            let text = BoundedText::capture(
+                &mut self.redactor,
+                &message.text,
+                if archive { remaining } else { limit },
+            );
+            remaining = remaining.saturating_sub(text.bytes);
             prompt.messages.push(PromptMessageTrace {
                 index: prompt.messages.len(),
                 role: prompt_role_name(message.role).into(),
-                text: BoundedText::capture(&mut self.redactor, &message.text, limit),
+                text,
             });
         }
         self.usage.estimated.set_input(
@@ -912,7 +924,8 @@ impl RequestTrace {
                         text: message.text.bounded(self.limits.max_text_bytes),
                     })
                     .collect(),
-                messages_truncated: prompt.messages.len() > self.limits.max_messages,
+                messages_truncated: prompt.messages_truncated
+                    || prompt.messages.len() > self.limits.max_messages,
             });
             self.provider_request = Some(ProviderRequestTrace {
                 body: provider_request.body.bounded(self.limits.max_body_bytes),
@@ -942,7 +955,7 @@ impl RequestTrace {
                 &mut self.redactor,
                 &reply.raw_body,
                 if self.archive.is_some() {
-                    usize::MAX
+                    super::archive::BODY_BYTES
                 } else {
                     self.limits.max_body_bytes
                 },
@@ -952,7 +965,7 @@ impl RequestTrace {
                     &mut self.redactor,
                     answer,
                     if self.archive.is_some() {
-                        usize::MAX
+                        super::archive::BODY_BYTES
                     } else {
                         limit
                     },
