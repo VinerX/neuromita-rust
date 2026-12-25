@@ -1,4 +1,4 @@
-use super::{MAX_TRANSCRIPT_BYTES, deliver};
+use super::{CaptureInput, MAX_TRANSCRIPT_BYTES, deliver};
 use crate::{
     ai_contract::speech::Transcript,
     ai_runtime::{AiService, runtime_status::RuntimePhase},
@@ -35,7 +35,7 @@ fn idle(phase: SpeechSessionPhase) -> bool {
 
 struct ContinuousConversation {
     session: String,
-    preferences: AsrPreferences,
+    input: CaptureInput,
     settings: watch::Receiver<Arc<SettingsSnapshot>>,
     speaking: watch::Receiver<bool>,
     stop: CancellationToken,
@@ -55,10 +55,10 @@ impl SpeechConversation for ContinuousConversation {
                     let snapshot = self.settings.borrow();
                     if self.stop.is_cancelled()
                         || self.connection.is_cancelled()
-                        || snapshot.closed
-                        || snapshot.values.speech.asr != self.preferences
-                        || !continuous_enabled(&self.preferences)
-                        || (self.preferences.pause_while_speaking && *self.speaking.borrow())
+                        || !self.input.matches(&snapshot)
+                        || snapshot.values.speech.asr != self.input.preferences
+                        || !continuous_enabled(&self.input.preferences)
+                        || (self.input.preferences.pause_while_speaking && *self.speaking.borrow())
                     {
                         return Ok(());
                     }
@@ -71,7 +71,7 @@ impl SpeechConversation for ContinuousConversation {
                             "game transcript exceeded the capture limit".into(),
                         ));
                     }
-                    let delay = self.preferences.auto_send_delay();
+                    let delay = self.input.preferences.auto_send_delay();
                     deliver(
                         &self.output,
                         &self.connection,
@@ -95,7 +95,7 @@ impl SpeechConversation for ContinuousConversation {
 
 struct RunningCapture {
     stamp: SpeechSessionStamp,
-    preferences: AsrPreferences,
+    input: CaptureInput,
     stop: CancellationToken,
 }
 
@@ -138,13 +138,14 @@ async fn run(
         if connection.is_cancelled() {
             break;
         }
-        let preferences = {
+        let input = {
             let snapshot = settings.borrow_and_update();
             if snapshot.closed {
                 break;
             }
-            snapshot.values.speech.asr.clone()
+            CaptureInput::new(&snapshot.values.speech)
         };
+        let preferences = &input.preferences;
         let protected = preferences.pause_while_speaking && *speaking.borrow_and_update();
         let now = Instant::now();
         if was_protected && !protected {
@@ -153,13 +154,13 @@ async fn run(
         was_protected = protected;
 
         let stamp = observation.borrow_and_update().stamp();
-        let available = continuous_enabled(&preferences)
+        let available = continuous_enabled(preferences)
             && services.runtime.snapshot().service(AiService::Asr).phase
                 == RuntimePhase::ModelReady;
         let wanted = available && !protected && now >= resume_at;
         if let Some(active) = &running {
             let still_owned = stamp.generation == active.stamp.generation && !idle(stamp.phase);
-            if !wanted || !still_owned || active.preferences != preferences {
+            if !wanted || !still_owned || active.input != input {
                 if still_owned {
                     retry_at = now;
                 } else {
@@ -175,7 +176,7 @@ async fn run(
             let stop = connection.child_token();
             let destination = Arc::new(ContinuousConversation {
                 session: session.clone(),
-                preferences: preferences.clone(),
+                input: input.clone(),
                 settings: settings.clone(),
                 speaking: speaking.clone(),
                 stop: stop.clone(),
@@ -183,16 +184,12 @@ async fn run(
                 output: output.clone(),
             });
             match services
-                .start_game_capture(destination, None, stop.clone())
+                .start_game_capture(&input, destination, None, stop.clone())
                 .await
             {
                 Ok(stamp) => {
                     last_error = None;
-                    running = Some(RunningCapture {
-                        stamp,
-                        preferences,
-                        stop,
-                    });
+                    running = Some(RunningCapture { stamp, input, stop });
                 }
                 Err(error) => {
                     stop.cancel();
@@ -251,7 +248,7 @@ mod tests {
         let stop = connection.child_token();
         let target = ContinuousConversation {
             session: "unity-session".into(),
-            preferences,
+            input: CaptureInput::new(&snapshot.values.speech),
             settings,
             speaking,
             stop: stop.clone(),
@@ -287,6 +284,15 @@ mod tests {
         let mut changed = snapshot.clone();
         changed.values.speech.asr.input_mode = "radio".into();
         settings_tx.send_replace(Arc::new(changed));
+        target.reply(&stream.ticket(), &transcript).await.unwrap();
+        assert!(received.try_recv().is_err());
+
+        let mut switched = snapshot.clone();
+        switched.values.speech.asr_model = Some(crate::settings::SpeechModelReference::rust(
+            "replacement",
+            "b".repeat(64),
+        ));
+        settings_tx.send_replace(Arc::new(switched));
         target.reply(&stream.ticket(), &transcript).await.unwrap();
         assert!(received.try_recv().is_err());
 

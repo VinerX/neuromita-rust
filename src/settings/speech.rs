@@ -88,6 +88,17 @@ pub enum AsrRecognitionMode {
 }
 
 impl AsrPreferences {
+    pub(crate) fn same_capture_input(&self, other: &Self) -> bool {
+        if self == other {
+            return true;
+        }
+        let mut input = self.clone();
+        input.instant_send = other.instant_send;
+        input.delayed_send = other.delayed_send;
+        input.send_delay_ms = other.send_delay_ms;
+        &input == other
+    }
+
     /// None keeps a draft. Zero submits immediately. Preserve the saved delay while disabled.
     pub fn auto_send_delay(&self) -> Option<std::time::Duration> {
         self.instant_send.then(|| {

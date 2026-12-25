@@ -75,6 +75,26 @@ impl Default for MicrophoneMonitor {
 }
 
 impl MicrophoneMonitor {
+    #[cfg(test)]
+    pub(crate) fn start_fixture(&mut self, device: &str) {
+        assert!(self.active.is_none());
+        let stop = CancellationToken::new();
+        let cancelled = stop.clone();
+        let updates = self.updates.clone();
+        updates.send_replace(MonitorSnapshot {
+            running: true,
+            device: device.into(),
+            ..Default::default()
+        });
+        self.active = Some((
+            stop,
+            tokio::spawn(async move {
+                cancelled.cancelled().await;
+                updates.send_replace(MonitorSnapshot::default());
+            }),
+        ));
+    }
+
     pub fn observe(&self) -> watch::Receiver<MonitorSnapshot> {
         self.updates.subscribe()
     }

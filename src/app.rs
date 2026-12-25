@@ -1385,15 +1385,23 @@ impl ApplicationLifecycle {
                 .unwrap_or_default(),
             Arc::downgrade(&knowledge),
         );
-        let speech_controller = Arc::new(tokio::sync::Mutex::new(
-            crate::audio::controller::SpeechSessionController::default(),
-        ));
+        let speech_controller =
+            Arc::new(tokio::sync::Mutex::new(live_speech.as_ref().map_or_else(
+                crate::audio::controller::SpeechSessionController::default,
+                |live| {
+                    crate::audio::controller::SpeechSessionController::with_sources(
+                        bindings.settings.subscribe(),
+                        live.observe(),
+                    )
+                },
+            )));
         let speech_view = crate::presentation::SpeechSessionPresenter::new(
             speech_controller.lock().await.observe(),
         );
         let stop = CancellationToken::new();
         let audio_input = Arc::new(crate::audio::input_owner::AudioInputOwner::new(
             Arc::clone(&speech_controller),
+            bindings.settings.subscribe(),
             audio_media_root,
             stop.child_token(),
         ));
@@ -1660,6 +1668,7 @@ impl ApplicationLifecycle {
         config: crate::audio::controller::SpeechCaptureConfig,
         conversation: Arc<dyn crate::audio::session::SpeechConversation>,
     ) -> Result<(), crate::audio::controller::SpeechCaptureError> {
+        let config = self.audio_input.bind_capture(config)?;
         let runtime = self.presenter.ai_runtime.refresh_status().await;
         if runtime.service(crate::ai_runtime::AiService::Asr).phase
             != crate::ai_runtime::runtime_status::RuntimePhase::ModelReady
@@ -1689,6 +1698,7 @@ impl ApplicationLifecycle {
         config: crate::audio::controller::SpeechCaptureConfig,
         character: CharacterId,
     ) -> Result<(), crate::audio::controller::SpeechCaptureError> {
+        let config = self.audio_input.bind_capture(config)?;
         let runtime = self.presenter.ai_runtime.refresh_status().await;
         if runtime.service(crate::ai_runtime::AiService::Asr).phase
             != crate::ai_runtime::runtime_status::RuntimePhase::ModelReady

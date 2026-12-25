@@ -12,12 +12,14 @@ use uuid::Uuid;
 use crate::{
     ai_contract::speech::Transcript,
     audio::{
-        controller::{SpeechSessionObservation, SpeechSessionPhase, SpeechSessionStamp},
+        controller::{
+            CaptureInput, SpeechSessionObservation, SpeechSessionPhase, SpeechSessionStamp,
+        },
         session::{SpeechConversation, SpeechFuture, SpeechSessionError},
         ticket::SpeechTicket,
     },
     presentation::speech_capture::SharedSpeechCapture,
-    settings::{AsrPreferences, SettingsOwner},
+    settings::{AsrPreferences, SettingsSnapshot},
     voice::AudioArtifact,
 };
 
@@ -229,11 +231,17 @@ impl ManualCapture {
             return;
         }
 
-        let preferences = match services.settings.snapshot_all() {
-            Ok(snapshot) if manual_enabled(&snapshot.values.speech.asr) => {
-                snapshot.values.speech.asr.clone()
-            }
-            _ => {
+        let Ok(settings) = services.settings.observe() else {
+            deliver(
+                output,
+                connection,
+                ack(&session, generation, false, Some("microphone_disabled")),
+            );
+            return;
+        };
+        let input = {
+            let snapshot = settings.borrow();
+            if snapshot.closed || !manual_enabled(&snapshot.values.speech.asr) {
                 deliver(
                     output,
                     connection,
@@ -241,6 +249,7 @@ impl ManualCapture {
                 );
                 return;
             }
+            CaptureInput::new(&snapshot.values.speech)
         };
         let key = CaptureKey {
             session,
@@ -262,7 +271,7 @@ impl ManualCapture {
             return;
         }
         let stamp = match services
-            .start_game_capture(buffer.clone(), Some(key.id), stop.clone())
+            .start_game_capture(&input, buffer.clone(), Some(key.id), stop.clone())
             .await
         {
             Ok(stamp) => stamp,
@@ -291,14 +300,14 @@ impl ManualCapture {
         let task = tokio::spawn(observe_capture(
             key.clone(),
             buffer,
-            preferences,
+            input,
             observer,
             stamp,
             updates,
             stop.clone(),
             output.clone(),
             connection.clone(),
-            services.settings.clone(),
+            settings,
         ));
         self.active = Some(Capture {
             key,
@@ -312,88 +321,198 @@ impl ManualCapture {
 async fn observe_capture(
     key: CaptureKey,
     buffer: Arc<TranscriptBuffer>,
-    preferences: AsrPreferences,
+    input: CaptureInput,
     mut observer: watch::Receiver<SpeechSessionObservation>,
     stamp: SpeechSessionStamp,
     mut activity: watch::Receiver<Option<Instant>>,
     stop: CancellationToken,
     output: mpsc::Sender<Value>,
     connection: CancellationToken,
-    settings: Arc<SettingsOwner>,
+    mut settings_updates: watch::Receiver<Arc<SettingsSnapshot>>,
 ) {
     let _stop_capture = stop.clone().drop_guard();
-    let Ok(mut settings_updates) = settings.observe() else {
-        deliver(
-            &output,
-            &connection,
-            key.status("cancelled", false, 3, 0, Some("capture_cancelled")),
-        );
-        return;
-    };
+    let mut allow_auto = input.preferences.instant_send;
     let error = loop {
         if stop.is_cancelled() {
             return;
         }
         let deadline = *activity.borrow_and_update();
-        let current = observer.borrow_and_update().clone();
-        if current.generation != stamp.generation {
-            break Some("capture_cancelled");
-        }
-        match current.snapshot.phase {
-            SpeechSessionPhase::Failed => break Some("recognition_failed"),
-            SpeechSessionPhase::Stopped if deadline.is_none() => break None,
-            SpeechSessionPhase::Stopped => break Some("capture_cancelled"),
-            _ => {}
-        }
         {
+            let current = observer.borrow_and_update();
             let settings = settings_updates.borrow_and_update();
-            let current = &settings.values.speech.asr;
-            if !manual_enabled(current) || current.input_mode != preferences.input_mode {
-                break Some("capture_cancelled");
+            if current.generation != stamp.generation || !input.matches(&settings) {
+                break "capture_cancelled";
+            }
+            allow_auto &= settings.values.speech.asr.instant_send;
+            match current.snapshot.phase {
+                SpeechSessionPhase::Failed => break "recognition_failed",
+                SpeechSessionPhase::Stopped if deadline.is_none() => {
+                    let mut policy = settings.values.speech.asr.clone();
+                    // A later opt-in must not submit an earlier draft.
+                    policy.instant_send = allow_auto;
+                    let text = buffer
+                        .0
+                        .lock()
+                        .map(|mut b| std::mem::take(&mut *b))
+                        .unwrap_or_default();
+                    if stop.is_cancelled() {
+                        return;
+                    }
+                    if !text.is_empty() {
+                        deliver(&output, &connection, key.text(text, &policy));
+                    }
+                    deliver(
+                        &output,
+                        &connection,
+                        key.status("completed", false, 3, 0, None),
+                    );
+                    return;
+                }
+                SpeechSessionPhase::Stopped => break "capture_cancelled",
+                _ => {}
             }
         }
         tokio::select! {
             biased;
             _ = stop.cancelled() => return,
             result = activity.changed() => if result.is_err() { return; },
-            result = observer.changed() => if result.is_err() { break Some("capture_cancelled"); },
+            result = observer.changed() => if result.is_err() { break "capture_cancelled"; },
             _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
-                break Some("capture_connection_lost");
+                break "capture_connection_lost";
             },
-            result = settings_updates.changed() => if result.is_err() { break Some("capture_cancelled"); },
+            result = settings_updates.changed() => if result.is_err() { break "capture_cancelled"; },
         }
     };
     if stop.is_cancelled() {
         return;
     }
-    match error {
-        Some(error) => deliver(
-            &output,
-            &connection,
-            key.status("cancelled", false, 3, 0, Some(error)),
-        ),
-        None => {
-            let text = buffer
-                .0
-                .lock()
-                .map(|mut buffer| std::mem::take(&mut *buffer))
-                .unwrap_or_default();
-            if !text.is_empty() {
-                deliver(&output, &connection, key.text(text, &preferences));
-            }
-            deliver(
-                &output,
-                &connection,
-                key.status("completed", false, 3, 0, None),
-            );
-        }
-    }
+    deliver(
+        &output,
+        &connection,
+        key.status("cancelled", false, 3, 0, Some(error)),
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::audio::ticket::SpeechStream;
+
+    async fn released_frames(
+        initial_auto: bool,
+        stopped_first: bool,
+        change: impl FnOnce(&mut SettingsSnapshot),
+    ) -> Vec<Value> {
+        use crate::settings::{AppSettings, PersistenceState};
+        let mut values = AppSettings::initial_profile();
+        values.speech.asr = AsrPreferences {
+            enabled: true,
+            input_mode: "push_to_talk".into(),
+            instant_send: initial_auto,
+            delayed_send: false,
+            ..Default::default()
+        };
+        let input = CaptureInput::new(&values.speech);
+        let mut snapshot = SettingsSnapshot {
+            closed: false,
+            revision: 1,
+            values,
+            persisted_revision: None,
+            persistence: PersistenceState::Pending,
+        };
+        let (settings, updates) = watch::channel(Arc::new(snapshot.clone()));
+        let mut observation = SpeechSessionObservation::default();
+        observation.snapshot.phase = SpeechSessionPhase::Listening;
+        let stamp = observation.stamp();
+        let (session, observer) = watch::channel(observation.clone());
+        let (_activity, activity) = watch::channel(None);
+        let (out, mut received) = mpsc::channel(4);
+        change(&mut snapshot);
+        snapshot.revision += 1;
+        observation.snapshot.phase = SpeechSessionPhase::Stopped;
+        if stopped_first {
+            session.send_replace(observation.clone());
+        }
+        settings.send_replace(Arc::new(snapshot));
+        if !stopped_first {
+            session.send_replace(observation);
+        }
+        let connection = CancellationToken::new();
+        observe_capture(
+            CaptureKey {
+                session: "test".into(),
+                press: 1,
+                id: Uuid::new_v4(),
+            },
+            Arc::new(TranscriptBuffer(Mutex::new("draft".into()))),
+            input,
+            observer,
+            stamp,
+            activity,
+            connection.child_token(),
+            out,
+            connection,
+            updates,
+        )
+        .await;
+        let mut frames = Vec::new();
+        while let Ok(frame) = received.try_recv() {
+            frames.push(frame);
+        }
+        frames
+    }
+
+    #[tokio::test]
+    async fn manual_final_uses_current_delay_and_never_promotes_a_draft() {
+        for initial in [true, false] {
+            let frames = released_frames(initial, initial, |s| {
+                s.values.speech.asr.instant_send = !initial
+            })
+            .await;
+            assert_eq!(frames.len(), 2);
+            assert_eq!(frames[0]["text"], "draft");
+            assert_eq!(frames[0]["autosend"], false);
+            assert_eq!(frames[0]["delay_sec"], 0.0);
+            assert_eq!(frames[1]["phase"], "completed");
+        }
+        let frames = released_frames(true, false, |s| {
+            s.values.speech.asr.delayed_send = true;
+            s.values.speech.asr.send_delay_ms = 2750;
+        })
+        .await;
+        assert_eq!(frames[0]["autosend"], true);
+        assert_eq!(frames[0]["delay_sec"], 2.75);
+    }
+
+    #[tokio::test]
+    async fn manual_final_rejects_stale_input_even_when_already_stopped() {
+        let changes: [fn(&mut SettingsSnapshot); 6] = [
+            |s| s.closed = true,
+            |s| s.values.speech.asr.enabled = false,
+            |s| s.values.speech.asr.input_mode = "radio".into(),
+            |s| s.values.speech.asr.device_id.push_str("-other"),
+            |s| {
+                s.values.speech.asr_model = Some(crate::settings::SpeechModelReference::rust(
+                    "other",
+                    "a".repeat(64),
+                ))
+            },
+            |s| {
+                s.values
+                    .speech
+                    .asr_model_options
+                    .insert("fixture".into(), json!(true));
+            },
+        ];
+        for change in changes {
+            for stopped_first in [true, false] {
+                let frames = released_frames(true, stopped_first, change).await;
+                assert_eq!(frames.len(), 1);
+                assert_eq!(frames[0]["phase"], "cancelled");
+                assert!(frames[0].get("text").is_none());
+            }
+        }
+    }
 
     #[tokio::test]
     async fn scoped_transcripts_accumulate_once_and_preserve_unity_capture_identity() {

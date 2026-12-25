@@ -710,7 +710,8 @@ impl SpeechTranscriber for RoutedSpeechTranscriber {
                 .snapshot_all()
                 .map_err(|e| SpeechSessionError::Asr(e.to_string()))?;
             if current.values.speech.model_for(super::AiService::Asr) != Some(model)
-                || current.values.speech.asr != speech.asr
+                || current.closed
+                || !current.values.speech.asr.same_capture_input(&speech.asr)
                 || current.values.speech.asr_model_options != speech.asr_model_options
             {
                 return Err(SpeechSessionError::Asr(
@@ -766,7 +767,8 @@ impl SpeechTranscriber for RoutedSpeechTranscriber {
                 .map_err(|error| SpeechSessionError::Asr(error.to_string()))?;
             if current.values.speech.model_for(super::AiService::Asr)
                 != speech.model_for(super::AiService::Asr)
-                || current.values.speech.asr != speech.asr
+                || current.closed
+                || !current.values.speech.asr.same_capture_input(&speech.asr)
                 || current.values.speech.asr_model_options != speech.asr_model_options
             {
                 return Err(SpeechSessionError::Asr(

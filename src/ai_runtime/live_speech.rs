@@ -14,9 +14,7 @@ use super::{
     service_workers::{ServiceModel, ServiceWorkerRegistry},
 };
 use crate::{
-    audio::controller::{
-        SpeechCaptureError, SpeechSessionController, SpeechSessionPhase, SuspendedCapture,
-    },
+    audio::controller::{CapturePause, SpeechCaptureError, SpeechSessionController},
     settings::{
         SettingsOwner, SpeechModelReference, SpeechSettings, TtsBackend, WorkerImplementation,
     },
@@ -33,14 +31,14 @@ struct Selection {
 
 #[derive(Default)]
 struct CaptureReconfiguration {
-    pending: Option<SuspendedCapture>,
     previous: Option<SpeechSettings>,
 }
 
 impl CaptureReconfiguration {
     fn input_changed(&self, speech: &SpeechSettings) -> bool {
         self.previous.as_ref().is_some_and(|previous| {
-            previous.asr != speech.asr || previous.asr_model_options != speech.asr_model_options
+            !previous.asr.same_capture_input(&speech.asr)
+                || previous.asr_model_options != speech.asr_model_options
         })
     }
 
@@ -50,36 +48,34 @@ impl CaptureReconfiguration {
         speech: &SpeechSettings,
     ) {
         if self.input_changed(speech) {
-            self.pending = None;
             capture.lock().await.stop().await;
         }
         self.previous = Some(speech.clone());
     }
 
     async fn suspend(&mut self, capture: &Mutex<SpeechSessionController>) {
-        let mut controller = capture.lock().await;
-        if self.pending.is_some() && controller.snapshot().phase == SpeechSessionPhase::Stopped {
-            return;
-        }
-        self.pending = controller.suspend().await;
-        if self.pending.is_none() {
-            controller.stop().await;
-        }
+        capture
+            .lock()
+            .await
+            .pause_capture(CapturePause::Reconfiguration)
+            .await;
     }
 
     async fn stop(&mut self, controller: &mut SpeechSessionController) {
         controller.stop_if_active().await;
-        self.pending = None;
+        let _ = controller
+            .finish_pause(CapturePause::Reconfiguration, false)
+            .await;
     }
 
     async fn settle(&mut self, controller: &mut SpeechSessionController, phase: RuntimePhase) {
         match phase {
             RuntimePhase::Starting | RuntimePhase::WorkerRunning => {}
             RuntimePhase::ModelReady => {
-                let Some(session) = self.pending.take() else {
-                    return;
-                };
-                match controller.resume(session).await {
+                match controller
+                    .finish_pause(CapturePause::Reconfiguration, true)
+                    .await
+                {
                     Ok(()) | Err(SpeechCaptureError::StaleSuspension) => {}
                     Err(error) => {
                         tracing::warn!(%error, "failed to restore speech capture after ASR reconfiguration");
@@ -355,6 +351,9 @@ impl LiveSpeechRuntime {
             return;
         }
         let phase = self.snapshot().service(AiService::Asr).phase;
+        if phase == RuntimePhase::ModelReady {
+            controller.reconciled_input(speech);
+        }
         reconfiguration.settle(&mut controller, phase).await;
     }
 
@@ -725,7 +724,9 @@ async fn watch_service(
 mod tests {
     use super::*;
 
-    use crate::audio::controller::{fixture_config_with_mode, start_fixture_with_config};
+    use crate::audio::controller::{
+        SpeechSessionPhase, fixture_config_with_mode, start_fixture_with_config,
+    };
 
     async fn start_reconfigurable_capture(
         capture: &Mutex<SpeechSessionController>,
@@ -740,6 +741,97 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn capture_reconfiguration_delivery_policy_preserves_game_hold() {
+        let capture = Mutex::new(SpeechSessionController::default());
+        let mut change = CaptureReconfiguration::default();
+        let mut speech = SpeechSettings::default();
+        speech.asr.enabled = true;
+        speech.asr.input_mode = "push_to_talk".into();
+        speech.asr.instant_send = true;
+        change.observe_input(&capture, &speech).await;
+        let _send = start_fixture_with_config(
+            &mut *capture.lock().await,
+            Some(uuid::Uuid::new_v4()),
+            fixture_config_with_mode("push_to_talk").with_one_shot_hold(),
+        )
+        .await;
+        let listening = capture.lock().await.observation();
+        speech.asr.instant_send = false;
+        change.observe_input(&capture, &speech).await;
+        let mut controller = capture.lock().await;
+        assert_eq!(controller.observation(), listening);
+        controller.stop().await;
+    }
+
+    #[tokio::test]
+    async fn capture_reconfiguration_waits_for_both_microphone_owners() {
+        for test_first in [true, false] {
+            for ready_first in [true, false] {
+                let capture = Mutex::new(SpeechSessionController::default());
+                let _send = start_reconfigurable_capture(&capture, "continuous").await;
+                let mut change = CaptureReconfiguration::default();
+                if test_first {
+                    capture
+                        .lock()
+                        .await
+                        .pause_capture(CapturePause::MicrophoneTest)
+                        .await;
+                }
+                change.suspend(&capture).await;
+                if !test_first {
+                    capture
+                        .lock()
+                        .await
+                        .pause_capture(CapturePause::MicrophoneTest)
+                        .await;
+                }
+                let mut controller = capture.lock().await;
+                let paused = controller.observation();
+                assert_eq!(paused.snapshot.phase, SpeechSessionPhase::Stopped);
+                for first in [true, false] {
+                    if first == ready_first {
+                        change
+                            .settle(&mut controller, RuntimePhase::ModelReady)
+                            .await;
+                    } else {
+                        controller
+                            .finish_pause(CapturePause::MicrophoneTest, true)
+                            .await
+                            .unwrap();
+                    }
+                    if first {
+                        assert_eq!(controller.observation(), paused);
+                        assert!(controller.has_pending_capture());
+                    }
+                }
+                assert_eq!(controller.snapshot().phase, SpeechSessionPhase::Listening);
+                assert!(!controller.has_pending_capture());
+                controller.stop().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn capture_reconfiguration_monitor_release_revokes_hold() {
+        let capture = Mutex::new(SpeechSessionController::default());
+        let _send = start_reconfigurable_capture(&capture, "radio").await;
+        let mut change = CaptureReconfiguration::default();
+        change.suspend(&capture).await;
+        let mut controller = capture.lock().await;
+        controller.pause_capture(CapturePause::MicrophoneTest).await;
+        change
+            .settle(&mut controller, RuntimePhase::ModelReady)
+            .await;
+        controller.press(false).await.unwrap();
+        controller
+            .finish_pause(CapturePause::MicrophoneTest, true)
+            .await
+            .unwrap();
+        assert_eq!(controller.snapshot().phase, SpeechSessionPhase::Stopped);
+        assert!(!controller.has_pending_capture());
+    }
+
+    #[tokio::test]
     async fn capture_reconfiguration_restores_continuous_and_manual_modes() {
         for mode in ["continuous", "radio", "push_to_talk"] {
             let capture = Mutex::new(SpeechSessionController::default());
@@ -751,7 +843,7 @@ mod tests {
             for phase in [RuntimePhase::Starting, RuntimePhase::WorkerRunning] {
                 change.settle(&mut controller, phase).await;
                 assert_eq!(controller.snapshot().phase, SpeechSessionPhase::Stopped);
-                assert!(change.pending.is_some());
+                assert!(controller.has_pending_capture());
             }
             change
                 .settle(&mut controller, RuntimePhase::ModelReady)
@@ -759,7 +851,7 @@ mod tests {
             let observation = controller.observation();
             assert_eq!(observation.snapshot.phase, SpeechSessionPhase::Listening);
             assert_eq!(observation.manual_hold, mode == "push_to_talk");
-            assert!(change.pending.is_none());
+            assert!(!controller.has_pending_capture());
             controller.stop().await;
         }
     }
@@ -779,12 +871,21 @@ mod tests {
                 change
                     .settle(&mut controller, RuntimePhase::ModelReady)
                     .await;
-                assert!(change.pending.is_none());
+                assert!(!controller.has_pending_capture());
                 assert_eq!(controller.snapshot().phase, SpeechSessionPhase::Stopped);
             }
         }
         let _send = start_reconfigurable_capture(&capture, "continuous").await;
         change.suspend(&capture).await;
+        {
+            let mut controller = capture.lock().await;
+            assert!(matches!(
+                controller.validate_request(&fixture_config_with_mode("push_to_talk")),
+                Err(SpeechCaptureError::AlreadyRunning)
+            ));
+            assert!(controller.has_pending_capture());
+            change.stop(&mut controller).await;
+        }
         let _replacement = start_reconfigurable_capture(&capture, "push_to_talk").await;
         let mut controller = capture.lock().await;
         let replacement = controller.observation();
@@ -824,7 +925,7 @@ mod tests {
                 .settle(&mut controller, RuntimePhase::ModelReady)
                 .await;
             assert_eq!(controller.snapshot().phase, SpeechSessionPhase::Stopped);
-            assert!(change.pending.is_none());
+            assert!(!controller.has_pending_capture());
         }
     }
 
@@ -846,7 +947,7 @@ mod tests {
             .await;
             let mut change = CaptureReconfiguration::default();
             change.suspend(&capture).await;
-            assert!(change.pending.is_none());
+            assert!(!capture.lock().await.has_pending_capture());
             let mut controller = capture.lock().await;
             change
                 .settle(&mut controller, RuntimePhase::ModelReady)
@@ -881,7 +982,7 @@ mod tests {
             assert_ne!(old, Selection::read(&speech, AiService::Asr));
             change.observe_input(&capture, &speech).await;
             change.suspend(&capture).await;
-            assert!(change.pending.is_some());
+            assert!(capture.lock().await.has_pending_capture());
             if disable {
                 speech.asr.enabled = false;
             } else {
@@ -894,7 +995,7 @@ mod tests {
                 .settle(&mut controller, RuntimePhase::ModelReady)
                 .await;
             assert_eq!(controller.snapshot().phase, SpeechSessionPhase::Stopped);
-            assert!(change.pending.is_none());
+            assert!(!controller.has_pending_capture());
         }
     }
 
@@ -947,7 +1048,7 @@ mod tests {
             change.observe_input(&capture, &before).await;
             let _send = start_reconfigurable_capture(&capture, mode).await;
             change.suspend(&capture).await;
-            assert!(change.pending.is_some());
+            assert!(capture.lock().await.has_pending_capture());
             let stop = CancellationToken::new();
             if cancel {
                 stop.cancel();
@@ -955,7 +1056,7 @@ mod tests {
             live.settle_asr(&desired, &owner, &capture, &mut change, &stop)
                 .await;
             assert_eq!(capture.lock().await.snapshot().phase, expected);
-            assert!(change.pending.is_none());
+            assert!(!capture.lock().await.has_pending_capture());
             capture.lock().await.stop().await;
         }
         native.shutdown().await;

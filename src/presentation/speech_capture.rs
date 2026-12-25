@@ -2,13 +2,17 @@ use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
 
-use crate::{ai_runtime::AiService, audio::controller::SpeechSessionStamp, identity::CharacterId};
+use crate::{
+    ai_runtime::AiService,
+    audio::controller::{CaptureInput, SpeechSessionStamp},
+    identity::CharacterId,
+};
 
-enum CaptureTrigger {
+enum CaptureTrigger<'a> {
     Configured,
     VoiceActivity,
-    GameHold,
-    GameVoiceActivity,
+    GameHold(&'a CaptureInput),
+    GameVoiceActivity(&'a CaptureInput),
 }
 
 /// Shared application speech capture administration for GUI, MCP and Unity clients.
@@ -59,6 +63,7 @@ impl SharedSpeechCapture {
 
     pub(crate) async fn start_game_capture(
         &self,
+        input: &CaptureInput,
         destination: Arc<dyn crate::audio::session::SpeechConversation>,
         hold: Option<uuid::Uuid>,
         stop: CancellationToken,
@@ -76,9 +81,9 @@ impl SharedSpeechCapture {
             Default::default(),
             Default::default(),
             if hold.is_some() {
-                CaptureTrigger::GameHold
+                CaptureTrigger::GameHold(input)
             } else {
-                CaptureTrigger::GameVoiceActivity
+                CaptureTrigger::GameVoiceActivity(input)
             },
             Some(expected),
             hold,
@@ -92,7 +97,7 @@ impl SharedSpeechCapture {
         destination: Arc<dyn crate::audio::session::SpeechConversation>,
         ffmpeg: std::path::PathBuf,
         ffplay: std::path::PathBuf,
-        trigger: CaptureTrigger,
+        trigger: CaptureTrigger<'_>,
         expected: Option<SpeechSessionStamp>,
         hold: Option<uuid::Uuid>,
         stop: CancellationToken,
@@ -104,7 +109,16 @@ impl SharedSpeechCapture {
             .settings
             .snapshot_all()
             .map_err(|error| error.to_string())?;
-        let preferences = &settings.values.speech.asr;
+        let input = match trigger {
+            CaptureTrigger::GameHold(input) | CaptureTrigger::GameVoiceActivity(input) => {
+                if !input.matches(&settings) {
+                    return Err("ASR selection changed before capture".into());
+                }
+                input.clone()
+            }
+            _ => CaptureInput::new(&settings.values.speech),
+        };
+        let preferences = &input.preferences;
         if !preferences.enabled {
             return Err("Включите распознавание речи в настройках".into());
         }
@@ -143,16 +157,17 @@ impl SharedSpeechCapture {
             ffmpeg,
             ffplay,
         )
+        .and_then(|config| config.bind_input(input))
         .map_err(|error| error.to_string())?;
         use crate::audio::controller::CaptureMode;
         let config = match trigger {
-            CaptureTrigger::GameHold => {
+            CaptureTrigger::GameHold(_) => {
                 if !matches!(config.mode(), CaptureMode::Radio | CaptureMode::PushToTalk) {
                     return Err("manual game capture requires push-to-talk or radio mode".into());
                 }
                 config.with_one_shot_hold()
             }
-            CaptureTrigger::GameVoiceActivity => {
+            CaptureTrigger::GameVoiceActivity(_) => {
                 if config.mode() != CaptureMode::Continuous {
                     return Err("continuous game capture requires VAD mode".into());
                 }

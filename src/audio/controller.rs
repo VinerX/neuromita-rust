@@ -10,7 +10,13 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::settings::AsrPreferences;
+use crate::{
+    ai_runtime::{
+        AiService,
+        runtime_status::{RuntimePhase, RuntimeSnapshot},
+    },
+    settings::{AsrPreferences, SettingsSnapshot, SpeechModelReference, SpeechSettings},
+};
 
 use super::{
     device::{CaptureBackend, FfmpegCapture, FfplayOutput},
@@ -126,8 +132,68 @@ pub enum SpeechCaptureError {
     Task(String),
 }
 
+#[derive(Clone, PartialEq)]
+pub(crate) struct CaptureInput {
+    pub(crate) preferences: AsrPreferences,
+    model: Option<SpeechModelReference>,
+    options: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+impl CaptureInput {
+    pub(crate) fn new(speech: &SpeechSettings) -> Self {
+        Self {
+            preferences: speech.asr.clone(),
+            model: speech.asr_model.clone(),
+            options: speech.asr_model_options.clone(),
+        }
+    }
+
+    pub(crate) fn matches(&self, snapshot: &SettingsSnapshot) -> bool {
+        self.model == snapshot.values.speech.asr_model && self.same_input(snapshot)
+    }
+
+    fn same_input(&self, snapshot: &SettingsSnapshot) -> bool {
+        let speech = &snapshot.values.speech;
+        !snapshot.closed
+            && speech.asr.enabled
+            && self.options == speech.asr_model_options
+            && self.preferences.same_capture_input(&speech.asr)
+    }
+}
+
+struct CaptureGate {
+    settings: watch::Receiver<Arc<SettingsSnapshot>>,
+    runtime: watch::Receiver<RuntimeSnapshot>,
+    ready: Option<CaptureInput>,
+}
+
+impl CaptureGate {
+    fn accepts(&self, input: &CaptureInput, resuming: bool) -> bool {
+        let settings = self.settings.borrow();
+        let Some(ready) = &self.ready else {
+            return false;
+        };
+        let Some(model) = &ready.model else {
+            return false;
+        };
+        let Some(revision) = model.source_key() else {
+            return false;
+        };
+        let status = self.runtime.borrow().service(AiService::Asr);
+        ready.matches(&settings)
+            && input.same_input(&settings)
+            && (resuming || input.model == ready.model)
+            && status.phase == RuntimePhase::ModelReady
+            && status.active_model.is_some_and(|active| {
+                active.plugin_id == model.model_id
+                    && active.asset_revision.as_deref() == Some(revision)
+            })
+    }
+}
+
 #[derive(Clone)]
 pub struct SpeechCaptureConfig {
+    input: Option<Arc<CaptureInput>>,
     pub native_host: Option<String>,
     pub ffmpeg: PathBuf,
     pub ffplay: PathBuf,
@@ -171,6 +237,21 @@ impl CaptureMode {
 }
 
 impl SpeechCaptureConfig {
+    pub(crate) fn bind_input(mut self, input: CaptureInput) -> Result<Self, SpeechCaptureError> {
+        let preferences = &input.preferences;
+        if self.device != preferences.device_id
+            || CaptureBackend::from_name(&preferences.audio_backend).ok() != Some(self.backend)
+            || self
+                .native_host
+                .as_ref()
+                .is_some_and(|host| host != &preferences.audio_backend)
+        {
+            return Err(SpeechCaptureError::StaleSession);
+        }
+        self.input = Some(Arc::new(input));
+        Ok(self)
+    }
+
     pub fn mode(&self) -> CaptureMode {
         self.segment.mode
     }
@@ -251,6 +332,7 @@ impl SpeechCaptureConfig {
             ));
         }
         Ok(Self {
+            input: None,
             native_host: (backend == CaptureBackend::Native)
                 .then(|| preferences.audio_backend.clone()),
             ffmpeg,
@@ -297,7 +379,31 @@ pub struct SuspendedCapture {
     hold: Arc<HoldOwner>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum CapturePause {
+    MicrophoneTest,
+    Reconfiguration,
+}
+
+#[derive(Default)]
+struct CapturePauses {
+    testing: bool,
+    reconfiguring: bool,
+    pending: Option<SuspendedCapture>,
+}
+
+impl CapturePauses {
+    fn flag(&mut self, reason: CapturePause) -> &mut bool {
+        match reason {
+            CapturePause::MicrophoneTest => &mut self.testing,
+            CapturePause::Reconfiguration => &mut self.reconfiguring,
+        }
+    }
+}
+
 pub struct SpeechSessionController {
+    gate: Option<CaptureGate>,
+    pauses: CapturePauses,
     epoch: uuid::Uuid,
     sender: watch::Sender<SpeechSessionObservation>,
     active: Option<ActiveSession>,
@@ -306,16 +412,24 @@ pub struct SpeechSessionController {
 
 impl Default for SpeechSessionController {
     fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+impl SpeechSessionController {
+    fn new(gate: Option<CaptureGate>) -> Self {
         let epoch = uuid::Uuid::new_v4();
         let (sender, _) = watch::channel(SpeechSessionObservation {
             generation: epoch,
             ..Default::default()
         });
         Self {
+            gate,
             epoch,
             sender,
             active: None,
             suspended_hold: Default::default(),
+            pauses: CapturePauses::default(),
         }
     }
 }
@@ -355,6 +469,60 @@ fn report_capture_health(
 }
 
 impl SpeechSessionController {
+    pub(crate) fn with_sources(
+        settings: watch::Receiver<Arc<SettingsSnapshot>>,
+        runtime: watch::Receiver<RuntimeSnapshot>,
+    ) -> Self {
+        Self::new(Some(CaptureGate {
+            settings,
+            runtime,
+            ready: None,
+        }))
+    }
+
+    pub(crate) fn reconciled_input(&mut self, speech: &SpeechSettings) {
+        if let Some(gate) = &mut self.gate {
+            gate.ready = Some(CaptureInput::new(speech));
+        }
+    }
+
+    fn validate_start(
+        &self,
+        config: &SpeechCaptureConfig,
+        resuming: bool,
+    ) -> Result<(), SpeechCaptureError> {
+        if self.pauses.testing {
+            return Err(SpeechCaptureError::AlreadyRunning);
+        }
+        self.validate_input(config, resuming)
+    }
+
+    pub(crate) fn validate_request(
+        &self,
+        config: &SpeechCaptureConfig,
+    ) -> Result<(), SpeechCaptureError> {
+        self.validate_input(config, false)
+    }
+
+    fn validate_input(
+        &self,
+        config: &SpeechCaptureConfig,
+        resuming: bool,
+    ) -> Result<(), SpeechCaptureError> {
+        if self.pauses.reconfiguring {
+            return Err(SpeechCaptureError::AlreadyRunning);
+        }
+        if let Some(gate) = &self.gate
+            && !config
+                .input
+                .as_ref()
+                .is_some_and(|input| gate.accepts(input, resuming))
+        {
+            return Err(SpeechCaptureError::StaleSession);
+        }
+        Ok(())
+    }
+
     pub fn observe(&self) -> watch::Receiver<SpeechSessionObservation> {
         self.sender.subscribe()
     }
@@ -446,6 +614,7 @@ impl SpeechSessionController {
                 open: Arc::new(setup_capture),
             },
             initial_hold,
+            false,
         )
     }
 
@@ -453,7 +622,9 @@ impl SpeechSessionController {
         &mut self,
         restart: CaptureRequest,
         initial_hold: HoldOwner,
+        resuming: bool,
     ) -> Result<(), SpeechCaptureError> {
+        self.validate_start(&restart.config, resuming)?;
         if restart.stop.is_cancelled() {
             return Err(SpeechCaptureError::Invalid(
                 "application is shutting down".into(),
@@ -461,6 +632,7 @@ impl SpeechSessionController {
         }
         let config = &restart.config;
         let mode = config.mode();
+        self.pauses.pending = None;
         self.suspended_hold = Default::default();
         self.epoch = uuid::Uuid::new_v4();
         self.publish(SpeechSessionSnapshot {
@@ -489,6 +661,10 @@ impl SpeechSessionController {
             }
         };
         let (control, receive) = mpsc::channel(8);
+        if let Err(error) = self.validate_start(config, resuming) {
+            self.publish(SpeechSessionSnapshot::default());
+            return Err(error);
+        }
         if initial_hold != HoldOwner::Released {
             control
                 .try_send(SpeechControl::PushToTalk(true))
@@ -637,6 +813,68 @@ impl SpeechSessionController {
         Ok(())
     }
 
+    pub(crate) fn testing_microphone(&self) -> bool {
+        self.pauses.testing
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending_capture(&self) -> bool {
+        self.pauses.pending.is_some()
+    }
+
+    pub(crate) async fn pause_capture(&mut self, reason: CapturePause) {
+        if self.pauses.pending.is_none() {
+            let pending = self.suspend().await;
+            if pending.is_none() && matches!(reason, CapturePause::Reconfiguration) {
+                self.stop().await;
+            }
+            self.pauses.pending = pending;
+        }
+        *self.pauses.flag(reason) = true;
+    }
+
+    pub(crate) async fn finish_pause(
+        &mut self,
+        reason: CapturePause,
+        restore: bool,
+    ) -> Result<(), SpeechCaptureError> {
+        if !std::mem::take(self.pauses.flag(reason)) {
+            return Ok(());
+        }
+        if !restore {
+            self.pauses.pending = None;
+        }
+        if self.pauses.testing || self.pauses.reconfiguring {
+            return Ok(());
+        }
+        if let Some(gate) = &self.gate
+            && let Some(session) = &self.pauses.pending
+        {
+            let current = gate.settings.borrow();
+            if !session
+                .request
+                .config
+                .input
+                .as_ref()
+                .is_some_and(|input| input.same_input(&current))
+            {
+                self.pauses.pending = None;
+            } else if !gate
+                .ready
+                .as_ref()
+                .is_some_and(|ready| ready.matches(&current))
+            {
+                // A model change was published before its watcher acquired the controller.
+                self.pauses.reconfiguring = true;
+                return Ok(());
+            }
+        }
+        if let Some(session) = self.pauses.pending.take() {
+            self.resume(session).await?;
+        }
+        Ok(())
+    }
+
     pub async fn suspend(&mut self) -> Option<SuspendedCapture> {
         self.reap().await;
         let active = self.active.as_ref()?;
@@ -662,7 +900,7 @@ impl SpeechSessionController {
         if suspended.epoch != self.epoch {
             return Err(SpeechCaptureError::StaleSuspension);
         }
-        self.start_session(suspended.request, *suspended.hold)
+        self.start_session(suspended.request, *suspended.hold, true)
     }
 
     pub(crate) async fn stop_if_active(&mut self) {
@@ -679,6 +917,7 @@ impl SpeechSessionController {
     }
 
     pub async fn stop(&mut self) {
+        self.pauses.pending = None;
         self.suspended_hold = Default::default();
         self.epoch = uuid::Uuid::new_v4();
         if let Some(active) = self.active.take() {
@@ -735,7 +974,7 @@ pub fn playback(config: &SpeechCaptureConfig) -> Arc<dyn super::device::AudioPla
 }
 
 #[cfg(test)]
-pub(crate) use tests::{fixture_config_with_mode, start_fixture_with_config};
+pub(crate) use tests::{fixture_config_with_mode, fixture_settings, start_fixture_with_config};
 
 #[cfg(test)]
 mod tests {
@@ -847,6 +1086,198 @@ mod tests {
         assert_eq!(config.mode(), CaptureMode::Continuous);
         assert!(config.mode().initial_hold(None).is_ok());
         assert!(!config.mode().game_owned());
+    }
+
+    pub(crate) fn fixture_settings() -> Arc<SettingsSnapshot> {
+        use crate::settings::{AppSettings, PersistenceState};
+        let mut values = AppSettings::initial_profile();
+        values.speech.asr.enabled = true;
+        values.speech.asr.audio_backend = "pulse".into();
+        values.speech.asr.device_id = "fixture".into();
+        values.speech.asr.input_mode = "continuous".into();
+        values.speech.asr_model = Some(SpeechModelReference::rust("first", "a".repeat(64)));
+        Arc::new(SettingsSnapshot {
+            values,
+            closed: false,
+            revision: 1,
+            persisted_revision: None,
+            persistence: PersistenceState::Pending,
+        })
+    }
+
+    fn ready_runtime(model: &str, revision: char) -> RuntimeSnapshot {
+        use crate::ai_runtime::runtime_status::{LoadedModel, ServiceRuntimeStatus};
+        let mut runtime = RuntimeSnapshot::default();
+        runtime.services.insert(
+            AiService::Asr,
+            ServiceRuntimeStatus {
+                phase: RuntimePhase::ModelReady,
+                active_model: Some(LoadedModel {
+                    plugin_id: model.into(),
+                    asset_revision: Some(revision.to_string().repeat(64)),
+                }),
+                ..Default::default()
+            },
+        );
+        runtime
+    }
+
+    fn bound_config(settings: &SettingsSnapshot) -> SpeechCaptureConfig {
+        fixture_config_with_mode("continuous")
+            .bind_input(CaptureInput::new(&settings.values.speech))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn capture_admission_monitor_release_before_input_reconciliation_discards_restart() {
+        let changes: [fn(&mut SettingsSnapshot); 5] = [
+            |s| s.values.speech.asr.device_id = "other".into(),
+            |s| s.values.speech.asr.audio_backend = "alsa".into(),
+            |s| s.values.speech.asr.enabled = false,
+            |s| {
+                s.values
+                    .speech
+                    .asr_model_options
+                    .insert("changed".into(), true.into());
+            },
+            |s| s.closed = true,
+        ];
+        for change in changes {
+            let initial = fixture_settings();
+            let (settings, updates) = watch::channel(initial.clone());
+            let (_runtime, status) = watch::channel(ready_runtime("first", 'a'));
+            let mut owner = SpeechSessionController::with_sources(updates, status);
+            owner.reconciled_input(&initial.values.speech);
+            let _send = start_fixture_with_config(&mut owner, None, bound_config(&initial)).await;
+            owner.pause_capture(CapturePause::MicrophoneTest).await;
+            let paused = owner.observation();
+            settings.send_modify(|current| change(Arc::make_mut(current)));
+            owner
+                .finish_pause(CapturePause::MicrophoneTest, true)
+                .await
+                .unwrap();
+            assert_eq!(owner.observation(), paused);
+            assert!(!owner.has_pending_capture());
+        }
+    }
+
+    #[tokio::test]
+    async fn capture_admission_monitor_release_waits_for_selected_model() {
+        let initial = fixture_settings();
+        let (settings, updates) = watch::channel(initial.clone());
+        let (runtime, status) = watch::channel(ready_runtime("first", 'a'));
+        let mut owner = SpeechSessionController::with_sources(updates, status);
+        owner.reconciled_input(&initial.values.speech);
+        let _send = start_fixture_with_config(&mut owner, None, bound_config(&initial)).await;
+        owner.pause_capture(CapturePause::MicrophoneTest).await;
+        settings.send_modify(|current| {
+            Arc::make_mut(current).values.speech.asr_model =
+                Some(SpeechModelReference::rust("second", "b".repeat(64)));
+        });
+        owner
+            .finish_pause(CapturePause::MicrophoneTest, true)
+            .await
+            .unwrap();
+        assert_eq!(owner.snapshot().phase, SpeechSessionPhase::Stopped);
+        assert!(owner.has_pending_capture());
+        owner.pause_capture(CapturePause::Reconfiguration).await;
+        runtime.send_replace(ready_runtime("second", 'b'));
+        owner.reconciled_input(&settings.borrow().values.speech);
+        owner
+            .finish_pause(CapturePause::Reconfiguration, true)
+            .await
+            .unwrap();
+        assert_eq!(owner.snapshot().phase, SpeechSessionPhase::Listening);
+        owner.stop().await;
+    }
+
+    #[tokio::test]
+    async fn capture_admission_rejects_stale_requests_before_open() {
+        let initial = fixture_settings();
+        let (settings, updates) = watch::channel(initial.clone());
+        let (runtime, status) = watch::channel(ready_runtime("first", 'a'));
+        let mut owner = SpeechSessionController::with_sources(updates, status);
+        owner.reconciled_input(&initial.values.speech);
+        let original = bound_config(&initial);
+        async fn assert_rejected(
+            owner: &mut SpeechSessionController,
+            config: &SpeechCaptureConfig,
+        ) {
+            let before = owner.observation();
+            let result = owner
+                .start_with(
+                    fixture_handler(),
+                    CancellationToken::new(),
+                    config.clone(),
+                    None,
+                    |_| panic!("stale request opened microphone"),
+                )
+                .await;
+            assert!(matches!(
+                result,
+                Err(SpeechCaptureError::StaleSession | SpeechCaptureError::AlreadyRunning)
+            ));
+            assert_eq!(owner.observation(), before);
+        }
+
+        settings.send_modify(|s| Arc::make_mut(s).values.speech.asr.device_id = "other".into());
+        assert_rejected(&mut owner, &original).await;
+        settings.send_replace(initial.clone());
+        runtime.send_replace(ready_runtime("other", 'a'));
+        assert_rejected(&mut owner, &original).await;
+        runtime.send_replace(ready_runtime("first", 'b'));
+        assert_rejected(&mut owner, &original).await;
+        runtime.send_replace(ready_runtime("first", 'a'));
+        owner.pause_capture(CapturePause::Reconfiguration).await;
+        assert_rejected(&mut owner, &original).await;
+        owner
+            .finish_pause(CapturePause::Reconfiguration, false)
+            .await
+            .unwrap();
+
+        settings.send_modify(|s| {
+            Arc::make_mut(s).values.speech.asr_model =
+                Some(SpeechModelReference::rust("second", "b".repeat(64)))
+        });
+        runtime.send_replace(ready_runtime("second", 'b'));
+        let next = bound_config(&settings.borrow());
+        assert_rejected(&mut owner, &next).await;
+        owner.reconciled_input(&settings.borrow().values.speech);
+        assert_rejected(&mut owner, &original).await;
+        settings.send_modify(|s| {
+            let asr = &mut Arc::make_mut(s).values.speech.asr;
+            asr.instant_send = !asr.instant_send;
+        });
+        let _send = start_fixture_with_config(&mut owner, None, next).await;
+        owner.stop().await;
+    }
+
+    #[tokio::test]
+    async fn capture_admission_rechecks_selection_during_device_open() {
+        let initial = fixture_settings();
+        let (settings, updates) = watch::channel(initial.clone());
+        let (_runtime, status) = watch::channel(ready_runtime("first", 'a'));
+        let mut owner = SpeechSessionController::with_sources(updates, status);
+        owner.reconciled_input(&initial.values.speech);
+        let result = owner
+            .start_with(
+                fixture_handler(),
+                CancellationToken::new(),
+                bound_config(&initial),
+                None,
+                move |_| {
+                    settings.send_modify(|s| {
+                        Arc::make_mut(s).values.speech.asr.device_id = "other".into()
+                    });
+                    Ok(Box::new(FixtureCapture(Arc::new(tokio::sync::Mutex::new(
+                        mpsc::channel(1).1,
+                    )))))
+                },
+            )
+            .await;
+        assert!(matches!(result, Err(SpeechCaptureError::StaleSession)));
+        assert_eq!(owner.snapshot().phase, SpeechSessionPhase::Stopped);
+        assert!(owner.active.is_none());
     }
 
     fn fixture_config() -> SpeechCaptureConfig {
