@@ -70,6 +70,7 @@ pub(super) struct Mechanic<'a> {
     pub name: &'a str,
     pub skill: &'a str,
     pub state: Availability,
+    pub preload: bool,
 }
 
 impl<'a> Mechanic<'a> {
@@ -96,7 +97,13 @@ impl<'a> Mechanic<'a> {
                 _ => Availability::Unavailable,
             },
         };
-        Some(Self { name, skill, state })
+        let preload = entry.get("preload").and_then(|v| v.as_bool()) == Some(true);
+        Some(Self {
+            name,
+            skill,
+            state,
+            preload,
+        })
     }
 }
 
@@ -186,14 +193,40 @@ impl SceneSkills<'_> {
         text
     }
 
+    fn priority_skills(&self) -> BTreeSet<&str> {
+        self.mechanics
+            .iter()
+            .filter(|entry| entry.preload && entry.state == Availability::Available)
+            .map(|entry| entry.skill)
+            .filter(|id| self.entries.contains_key(id))
+            .collect()
+    }
+
+    pub(crate) fn preloaded(&self) -> Option<String> {
+        let priority = self.priority_skills();
+        (!priority.is_empty())
+            .then(|| Self::render_loaded(priority.iter().map(|id| self.entries[id])))
+    }
+
     pub(crate) fn eager(&self) -> String {
+        let priority = self.priority_skills();
+        let first = priority.iter().map(|id| self.entries[id]);
+        let rest = self
+            .entries
+            .values()
+            .copied()
+            .filter(|skill| !priority.contains(skill.id.as_str()));
+        Self::render_loaded(first.chain(rest))
+    }
+
+    fn render_loaded<'a>(skills: impl Iterator<Item = &'a Skill>) -> String {
         let mut text = String::from(concat!(
             "[LOADED SKILLS]\n",
             "These instructions describe the current scene. Follow current observations and character rules.\n",
         ));
         let closing = "[/LOADED SKILLS]";
         let mut remaining = MAX_EAGER_CHARS - text.chars().count() - closing.len();
-        for skill in self.entries.values() {
+        for skill in skills {
             let header = format!("## {} ({})\n", skill.title, skill.id);
             let overhead = header.chars().count() + 1;
             let body_budget = remaining.saturating_sub(overhead);

@@ -1641,6 +1641,49 @@ async fn hardcore_rejects_unscoped_service_turns_before_generation() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hardcore_player_arrival_can_be_the_first_turn_for_crazy() {
+    let _lock = TEST_LOCK.lock().await;
+    let db = Database::new();
+    let mut game = db.start_with_catalog(true).await;
+    let sandbox = game.ready().await;
+    let run = game
+        .transition(json!({
+            "operation_id":uid(), "expected_branch_id":sandbox["active_branch_id"],
+            "expected_source_session_id":sandbox["active_session_id"],
+            "source_kind":"unopened_sandbox", "kind":"hardcore_new",
+            "snapshot":snapshot("SceneMenu","a"), "initial_world":snapshot("CrazyHouse","b")
+        }))
+        .await;
+    let mut actor = binding(&run, "crazy-1");
+    actor["template_id"] = json!("Crazy");
+    game.ok("hardcore_actor_bind", actor.clone()).await;
+    let mut frame = turn(&actor, 0);
+    frame["type"] = json!("react");
+    let reason = "You noticed the player in this house. Address them briefly in character.";
+    frame["data"] = json!({
+        "message":"player_react", "react_level":"Answer", "reason_type":"RoomEnter",
+        "reason_content":reason, "reason":reason, "duration":8.0, "scene":"CrazyHouse",
+        "observers":["Crazy"], "event_source":"world.player.entered_house"
+    });
+    let (id, call) = game.begin(&frame).await;
+    let payload = super::local_gemini_payload(call.context).await;
+    let contents = payload["contents"].to_string();
+    assert_eq!(contents.matches(reason).count(), 1);
+    assert!(!contents.contains("player_react"));
+    call.reply
+        .send(std::sync::Arc::from("synthetic response"))
+        .unwrap();
+    let reply = receive_unity(&mut game.read, "task_update", true).await;
+    assert_eq!(reply["uid"], id);
+    assert_eq!(reply["status"], "SUCCESS", "{reply}");
+    assert_eq!(
+        reply["body"]["data"]["hardcore_actor_memory"],
+        frame["context"]["hardcore_actor_memory"]
+    );
+    game.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bundled_hardcore_dialogue_for_crazy() {
     let _lock = TEST_LOCK.lock().await;
     let db = Database::new();

@@ -365,7 +365,7 @@ impl MessageHandler {
                         let tail = history_policy.query_tail.unwrap_or(crate::settings::HistoryQueryTail {
                             messages: 0, ..Default::default()
                         });
-                        let query = LlmConversation::history_query(&context, &window, focus, tail, question);
+                        let (query, _) = LlmConversation::history_query(&context, &window, focus, Some(tail), question);
                         record.history_route(HistoryRoute::Private);
                         let mut trace = HistorySelection::new(history_policy, window.archived_count());
                         let mut total_us = None;
@@ -430,13 +430,9 @@ impl MessageHandler {
                     }
                     let question = topic.as_ref().and_then(|topic| topic.previous_question());
                     let tail = history_policy.query_tail.or_else(|| question.map(|_| Default::default()));
-                    let query = match history_window.as_ref() {
-                        Some(window) => LlmConversation::history_query(
-                            &context, window, focus,
-                            tail.unwrap_or(crate::settings::HistoryQueryTail { messages: 0, ..Default::default() }),
-                            question,
-                        ),
-                        None => LlmConversation::memory_query(&context),
+                    let (query, compact_history) = match history_window.as_ref() {
+                        Some(window) => LlmConversation::history_query(&context, window, focus, tail, question),
+                        None => (LlmConversation::memory_query(&context), None),
                     };
                     let searchable = if history_policy.mode == HistoryGenerationMode::Off || history_policy.search_memory {
                         context.memories.as_slice()
@@ -454,12 +450,8 @@ impl MessageHandler {
                         facts.text
                     };
                     if let Some(window) = history_window.as_ref() {
-                        let history_query = if tail.is_some() {
-                            query.clone()
-                        } else {
-                            query.chars().take(512).collect()
-                        };
-                        let retrieval = GenerationRetrieval::new(&context, window, &history_query, history_policy);
+                        let history_query = compact_history.as_ref().unwrap_or(&query);
+                        let retrieval = GenerationRetrieval::new(&context, window, history_query, history_policy);
                         let bounds = retrieval.bounds;
                         let joint_search = joint_semantic || joint_lexical;
                         record.history_route(if joint_search { HistoryRoute::Joint } else { HistoryRoute::Separate });
@@ -486,15 +478,15 @@ impl MessageHandler {
                             let history_result = match history_policy.mode {
                                 HistoryGenerationMode::Off => unreachable!(),
                                 HistoryGenerationMode::Keyword | HistoryGenerationMode::KeywordFts => {
-                                    search_archived_history(context.character_id, &context.view, window, &history_query, config)
+                                    search_archived_history(context.character_id, &context.view, window, history_query, config)
                                 }
                                 HistoryGenerationMode::Fts => {
-                                    search_archived_history_fts(context.character_id, &context.view, window, &history_query, config)
+                                    search_archived_history_fts(context.character_id, &context.view, window, history_query, config)
                                 }
                                 HistoryGenerationMode::VectorFts | HistoryGenerationMode::VectorKeywordFts => return Err(GenerationError::Retrieval("Combined vector search requires an embedding model".into())),
                                 HistoryGenerationMode::Vector | HistoryGenerationMode::Fusion => {
                                     knowledge.search_archived_history_semantic_at(
-                                        context.character_id, &context.view, window, &history_query,
+                                        context.character_id, &context.view, window, history_query,
                                         SemanticHistorySearchConfig {
                                             bounds: config,
                                             mode: if history_policy.mode == HistoryGenerationMode::Vector {

@@ -101,6 +101,7 @@ impl<'a> ToolAvailability<'a> {
             sections.push(scene.eager());
         } else if on_demand {
             sections.push(scene.catalog());
+            sections.extend(scene.preloaded());
         }
         if let Some(mechanics) =
             crate::game_context::unity_prompt::scene_mechanics(&scene, on_demand, eager)
@@ -535,6 +536,9 @@ impl Arithmetic<'_> {
         Ok(lhs)
     }
 }
+
+#[cfg(test)]
+mod piano_tests;
 
 #[cfg(test)]
 mod tests {

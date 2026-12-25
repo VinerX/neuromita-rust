@@ -1,3 +1,5 @@
+mod history_query;
+
 use std::{
     collections::{BTreeMap, HashMap},
     fmt::Write,
@@ -11,7 +13,6 @@ use crate::{
     identity::{CharacterId, EventId, RequestId},
     interaction::TurnIntent,
     knowledge::history_window::HistoryWindow,
-    settings::{HistoryQueryRole, HistoryQueryTail},
     timeline::{
         ContextAnchor,
         domain::MessageRole,
@@ -468,67 +469,6 @@ impl LlmConversation {
             query.push_str(&context.description);
         }
         query
-    }
-
-    pub(crate) fn history_query(
-        context: &CharacterContext,
-        window: &HistoryWindow,
-        focus: Option<EventId>,
-        tail: HistoryQueryTail,
-        question: Option<EventId>,
-    ) -> String {
-        let mut query = Self::memory_query_base(context);
-        const QUERY_LIMIT: usize = 2048;
-        let mut messages = context.view.messages();
-        messages.reverse();
-        if let Some(origin) = question
-            && tail.messages > 0
-            && tail.role != HistoryQueryRole::Assistant
-            && let Some(index) = messages
-                .iter()
-                .position(|m| m.event_id == origin && window.is_active(origin))
-        {
-            // The question consumes one configured slot and never appears twice.
-            messages[..=index].rotate_right(1);
-            let reserve = messages[0]
-                .content
-                .trim()
-                .chars()
-                .take(usize::from(tail.max_chars_per_message))
-                .count()
-                .min(QUERY_LIMIT / 2);
-            query = query.chars().take(QUERY_LIMIT - reserve - 1).collect();
-        }
-        let recent = messages.into_iter().filter_map(|message| {
-            let role_matches = match (tail.role, message.role) {
-                (HistoryQueryRole::Conversation, MessageRole::User | MessageRole::Assistant)
-                | (HistoryQueryRole::Player, MessageRole::User)
-                | (HistoryQueryRole::Assistant, MessageRole::Assistant) => true,
-                _ => false,
-            };
-            let text = message.content.trim();
-            if !role_matches
-                || Some(message.event_id) == focus
-                || !window.is_active(message.event_id)
-                || message.speaker.as_deref() == Some("World")
-                || text.is_empty()
-            {
-                return None;
-            }
-            Some(
-                text.chars()
-                    .take(usize::from(tail.max_chars_per_message))
-                    .collect::<String>(),
-            )
-        });
-        for text in recent.take(usize::from(tail.messages)) {
-            query.push('\n');
-            query.push_str(&text);
-        }
-        if query.trim().is_empty() {
-            query.push_str(&context.description);
-        }
-        query.chars().take(QUERY_LIMIT).collect()
     }
 
     fn memory_query_base(context: &CharacterContext) -> String {
