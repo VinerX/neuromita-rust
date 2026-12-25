@@ -17,6 +17,10 @@ use super::{
     cloud_tasks::{CloudTasks, TelegramTasks},
     game_tasks::GameTasks,
 };
+use super::{
+    command_bus::{DesktopCommands, Inboxes, serve_models},
+    native_control::NativeControl,
+};
 use super::{conversation_tasks::ConversationTasks, media_tasks::MediaTasks};
 use super::{inventory_jobs::InventoryJobs, memory_jobs::MemoryJobs, preset_jobs::PresetJobs};
 use neuromita::{
@@ -78,7 +82,7 @@ fn transition_launch_requires_a_bound_private_endpoint() {
 
 pub struct DesktopRuntime {
     pub(crate) game_link_address: std::sync::Arc<std::sync::OnceLock<std::net::SocketAddr>>,
-    pub commands: mpsc::Sender<Command>,
+    pub commands: DesktopCommands,
     stop: CancellationToken,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -86,7 +90,7 @@ pub struct DesktopRuntime {
 impl DesktopRuntime {
     #[cfg(test)]
     pub(crate) fn test_channel() -> (Self, mpsc::Receiver<Command>) {
-        let (commands, receive) = mpsc::channel(32);
+        let (commands, receive) = DesktopCommands::capture();
         (
             Self {
                 commands,
@@ -129,7 +133,7 @@ impl DesktopRuntime {
         + 'static,
         publish: impl Fn(Update) + Send + Sync + 'static,
     ) -> std::io::Result<Self> {
-        let (commands, receive) = mpsc::channel(32);
+        let (commands, receive) = DesktopCommands::split();
         let stop = CancellationToken::new();
         let stopped = stop.clone();
         let game_link_address = std::sync::Arc::new(std::sync::OnceLock::new());
@@ -214,7 +218,7 @@ async fn run(
     directory: PathBuf,
     initial_model: Option<String>,
     capture: Option<neuromita::video_capture::VideoCapture>,
-    mut receive: mpsc::Receiver<Command>,
+    mut receive: Inboxes,
     stop: CancellationToken,
     publish: impl Fn(Update) + Send + Sync,
     thread_started: std::time::Instant,
@@ -257,7 +261,8 @@ async fn run(
         Err(error) => {
             publish(Update::Error(error));
             publish(Update::Stopped);
-            serve_offline_guide(&directory, &mut receive, &stop, &publish).await;
+            receive.models.close();
+            serve_offline_guide(&directory, &mut receive.input, &stop, &publish).await;
             return;
         }
     };
@@ -425,13 +430,46 @@ impl StartupTimings {
     }
 }
 
+const LIVENESS_INTERVAL: Duration = Duration::from_secs(5);
+
 async fn observe(
+    app: &ApplicationLifecycle,
+    directory: &std::path::Path,
+    inboxes: &mut Inboxes,
+    stop: &CancellationToken,
+    publish: &impl Fn(Update),
+    startup: StartupTimings,
+) -> Result<(), String> {
+    let administration = app.presenter();
+    let native_owner = administration
+        .native_hub
+        .as_ref()
+        .ok_or("desktop has no NativeHub Presenter")?;
+    let control = NativeControl {
+        owner: native_owner.clone(),
+        settings: administration.settings.clone(),
+    };
+    // Only the input loop owns shutdown of updates, indexing and dataset jobs.
+    // Closing both senders must not race that cleanup.
+    tokio::select! {
+        result = observe_input(app,directory,&mut inboxes.input,stop,publish,startup,native_owner) => result,
+        Err(error) = serve_models(
+            &mut inboxes.models,
+            async |cmd| control.execute(cmd,publish).await,
+            async || control.reconcile_worker(publish).await,
+            LIVENESS_INTERVAL,
+        ) => Err(error),
+    }
+}
+
+async fn observe_input(
     app: &ApplicationLifecycle,
     directory: &std::path::Path,
     receive: &mut mpsc::Receiver<Command>,
     stop: &CancellationToken,
     publish: &impl Fn(Update),
     startup: StartupTimings,
+    native_owner: &neuromita::presentation::NativeHubApi,
 ) -> Result<(), String> {
     let administration = app.presenter();
     let mut cloud = CloudTasks::new(administration, publish)?;
@@ -499,16 +537,12 @@ async fn observe(
     publish(Update::SpeechDraft(
         draft_updates.borrow_and_update().clone(),
     ));
-    let mut liveness = tokio::time::interval(Duration::from_secs(5));
+    let mut liveness = tokio::time::interval(LIVENESS_INTERVAL);
     let mut inventory = InventoryJobs::new(administration.audio_input.clone());
     let mut mcp_status = app.mcp_status();
     let mut mcp_watch_closed = false;
     publish(Update::Mcp(mcp_status.borrow_and_update().clone()));
     liveness.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let native_owner = administration
-        .native_hub
-        .as_ref()
-        .ok_or("desktop has no NativeHub Presenter")?;
     let mut native_jobs = NativeJobs::new(
         native_owner.clone(),
         administration.settings.clone(),
@@ -663,6 +697,7 @@ async fn observe(
             }
             command = receive.recv() => {
                 match command {
+                Some(Command::Native(_)) => return Err("Model operation on desktop input queue".into()),
                 Some(Command::GlobalMaintenance(ticket, intent)) => {
                     let owner = presenter.clone();
                     let root = directory.to_owned();
@@ -796,15 +831,6 @@ async fn observe(
                     if let Some((ticket, selector, result)) = speech_model_tasks.start(uuid::Uuid::new_v4(), SpeechSelector::Model(service, model), administration.settings.clone(), native_owner.clone()) { publish_speech_selection(ticket, selector, result); }
                 },
                 #[cfg(not(feature = "rune-ui"))]
-                Some(Command::SelectRvcModel(model)) => {
-                    match native_jobs.select_rvc_model(model).await { Ok(()) => publish(Update::AdminSaved), Err(error) => publish(Update::AdminError(error)) }
-                },
-                #[cfg(feature = "rune-ui")]
-                Some(Command::SelectRvcModelAt(ticket, model)) => {
-                    let result = native_jobs.select_rvc_model(model).await;
-                    publish(Update::RvcSelected(ticket, result));
-                },
-                #[cfg(not(feature = "rune-ui"))]
                 Some(Command::SelectVoiceSet(selection)) => {
                     if let Some((ticket, selector, result)) = speech_model_tasks.start(uuid::Uuid::new_v4(), SpeechSelector::VoiceSet(selection), administration.settings.clone(), native_owner.clone()) { publish_speech_selection(ticket, selector, result); }
                 },
@@ -823,10 +849,6 @@ async fn observe(
                         _ => unreachable!(),
                     };
                     if let Some(update) = native_jobs.start_voice(uuid::Uuid::new_v4(), action) { publish(update); }
-                },
-                #[cfg(not(feature = "rune-ui"))]
-                Some(Command::SetVoiceConversion(model, enabled)) => {
-                    native_jobs.set_voice_conversion(model, enabled, publish).await;
                 },
                 #[cfg(not(feature = "rune-ui"))]
                 Some(Command::SelectKnowledgeModel(service, model)) => {
@@ -887,20 +909,7 @@ async fn observe(
                 Some(Command::BrowseWorkers(action)) => {
                     if let Some(update) = native_jobs.start_worker(uuid::Uuid::new_v4(), HubWorkerAction::Browse(action)) { publish(update); }
                 },
-                #[cfg(not(feature = "rune-ui"))]
-                Some(Command::CleanupNativeRuntime) => native_jobs.cleanup_runtime(publish).await,
-                #[cfg(feature = "rune-ui")]
-                Some(Command::CleanupNativeRuntime(ticket)) => native_jobs.cleanup_runtime(ticket, publish).await,
-                Some(Command::SelectNativeRevision { model_id, manifest_sha256, backend }) => native_jobs.select_revision(model_id, manifest_sha256, backend, publish).await,
-                Some(Command::ActivateNativeModel { model_id, service, revision }) => native_jobs.activate_model(model_id, service, revision, publish).await,
-                Some(Command::StopNativeModel { service, model_id, revision }) => native_jobs.stop_model(service, model_id, revision, publish).await,
-                Some(Command::InstallNativePackage { model_id, manifest_sha256, backend }) => native_jobs.install_package(model_id, manifest_sha256, backend, publish).await,
-                Some(Command::PreviewNativePackage { model_id, manifest_sha256, backend }) => native_jobs.preview_package(model_id, manifest_sha256, backend, publish).await,
                 Some(Command::CancelWorkerRecipe(ticket)) => native_jobs.cancel_recipe(ticket),
-                #[cfg(not(feature = "rune-ui"))]
-                Some(Command::CancelNativePackageInstall) => native_jobs.cancel_package(publish).await,
-                #[cfg(feature = "rune-ui")]
-                Some(Command::CancelNativePackageInstall(operation)) => native_jobs.cancel_package(operation, publish).await,
                 Some(Command::RefreshPromptCatalog) => {
                     demand.prompts = true;
                     demand.administration = true;
@@ -1072,7 +1081,6 @@ async fn observe(
                 demand.prompts = true;
                 inventory.scan_devices();
                 direct_views.reconcile_runtime(publish).await;
-                native_jobs.reconcile_worker(publish).await;
             },
         }
     } }.await;

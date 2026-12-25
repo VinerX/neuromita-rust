@@ -1,6 +1,6 @@
 //! AI Engine observes the existing desktop owners; only UI request state lives here.
 use super::state::{Connection, State};
-use crate::desktop_common::contracts::Command;
+use crate::desktop_common::contracts::{Command, NativeCommand};
 use neuromita::{
     ai_runtime::{
         AiService,
@@ -197,7 +197,9 @@ impl State {
                             && self.engine_ui.cleanup.can_submit(binding.generation) =>
                     {
                         let ticket = uuid::Uuid::new_v4();
-                        let result = if self.dispatch(Command::CleanupNativeRuntime(ticket)) {
+                        let result = if self
+                            .dispatch(Command::Native(NativeCommand::CleanupNativeRuntime(ticket)))
+                        {
                             Ok(())
                         } else {
                             Err(self.error.take().unwrap_or_default())

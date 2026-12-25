@@ -4,6 +4,7 @@ pub mod capture;
 #[cfg(any(test, not(feature = "rune-ui")))]
 pub mod chat_fence;
 pub(crate) mod cloud_tasks;
+mod command_bus;
 pub mod contracts;
 mod conversation_tasks;
 pub mod dataset;
@@ -14,6 +15,7 @@ mod inventory_jobs;
 pub mod launcher_config;
 mod media_tasks;
 mod memory_jobs;
+mod native_control;
 mod native_jobs;
 mod observations;
 #[cfg(feature = "rune-ui")]

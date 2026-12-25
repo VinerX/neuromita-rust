@@ -71,7 +71,7 @@ impl State {
             binding.epoch,
             source,
             binding.session,
-            &runtime.commands,
+            runtime.commands.speech_input(),
             press,
             release,
         ) {

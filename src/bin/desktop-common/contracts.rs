@@ -308,7 +308,50 @@ impl DiagnosticReply {
     }
 }
 
+pub enum NativeCommand {
+    #[cfg(not(feature = "rune-ui"))]
+    SelectRvcModel(neuromita::settings::InstalledWorkerReference),
+    #[cfg(feature = "rune-ui")]
+    SelectRvcModelAt(uuid::Uuid, neuromita::settings::InstalledWorkerReference),
+    #[cfg(not(feature = "rune-ui"))]
+    SetVoiceConversion(neuromita::settings::SpeechModelReference, bool),
+    #[cfg(not(feature = "rune-ui"))]
+    CleanupNativeRuntime,
+    #[cfg(feature = "rune-ui")]
+    CleanupNativeRuntime(uuid::Uuid),
+    SelectNativeRevision {
+        model_id: String,
+        manifest_sha256: String,
+        backend: String,
+    },
+    ActivateNativeModel {
+        model_id: String,
+        service: String,
+        revision: String,
+    },
+    StopNativeModel {
+        service: String,
+        model_id: String,
+        revision: String,
+    },
+    InstallNativePackage {
+        model_id: String,
+        manifest_sha256: String,
+        backend: String,
+    },
+    PreviewNativePackage {
+        model_id: String,
+        manifest_sha256: String,
+        backend: String,
+    },
+    #[cfg(not(feature = "rune-ui"))]
+    CancelNativePackageInstall,
+    #[cfg(feature = "rune-ui")]
+    CancelNativePackageInstall(uuid::Uuid),
+}
+
 pub enum Command {
+    Native(NativeCommand),
     #[cfg(feature = "rune-ui")]
     Personal(PersonalTicket, PersonalAction),
     GlobalMaintenance(uuid::Uuid, GlobalIntent),
@@ -350,13 +393,7 @@ pub enum Command {
         neuromita::settings::SpeechModelReference,
     ),
     #[cfg(not(feature = "rune-ui"))]
-    SelectRvcModel(neuromita::settings::InstalledWorkerReference),
-    #[cfg(feature = "rune-ui")]
-    SelectRvcModelAt(uuid::Uuid, neuromita::settings::InstalledWorkerReference),
-    #[cfg(not(feature = "rune-ui"))]
     SelectVoiceSet(neuromita::ai_runtime::voice_set::VoiceSetReference),
-    #[cfg(not(feature = "rune-ui"))]
-    SetVoiceConversion(neuromita::settings::SpeechModelReference, bool),
     #[cfg(not(feature = "rune-ui"))]
     RefreshVoiceSets,
     #[cfg(not(feature = "rune-ui"))]
@@ -481,39 +518,6 @@ pub enum Command {
     CheckWorkerUpdates(Option<uuid::Uuid>),
     #[cfg(not(feature = "rune-ui"))]
     BrowseWorkers(WorkerBrowserCommand),
-    #[cfg(not(feature = "rune-ui"))]
-    CleanupNativeRuntime,
-    #[cfg(feature = "rune-ui")]
-    CleanupNativeRuntime(uuid::Uuid),
-    SelectNativeRevision {
-        model_id: String,
-        manifest_sha256: String,
-        backend: String,
-    },
-    ActivateNativeModel {
-        model_id: String,
-        service: String,
-        revision: String,
-    },
-    StopNativeModel {
-        service: String,
-        model_id: String,
-        revision: String,
-    },
-    InstallNativePackage {
-        model_id: String,
-        manifest_sha256: String,
-        backend: String,
-    },
-    PreviewNativePackage {
-        model_id: String,
-        manifest_sha256: String,
-        backend: String,
-    },
-    #[cfg(not(feature = "rune-ui"))]
-    CancelNativePackageInstall,
-    #[cfg(feature = "rune-ui")]
-    CancelNativePackageInstall(uuid::Uuid),
     CancelWorkerRecipe(uuid::Uuid),
     RefreshHardware,
     SectionVisibility(neuromita::settings::SettingsArea, bool),

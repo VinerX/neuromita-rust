@@ -10,7 +10,7 @@ use super::{
     strings,
 };
 use crate::desktop_common::contracts::{
-    Command, HubWorkerAction, SpeechSelector, VoiceSetAction, WorkerBrowserCommand,
+    Command, HubWorkerAction, NativeCommand, SpeechSelector, VoiceSetAction, WorkerBrowserCommand,
     WorkerBrowserUpdate,
 };
 pub(super) use download::{DownloadChange, DownloadUi};
@@ -669,7 +669,9 @@ impl State {
         {
             return;
         }
-        self.dispatch(Command::CancelNativePackageInstall(operation));
+        self.dispatch(Command::Native(NativeCommand::CancelNativePackageInstall(
+            operation,
+        )));
     }
 
     pub(super) fn hub_review_binding(&self) -> HubReviewBinding {
@@ -1570,7 +1572,7 @@ impl State {
                 self.hub_submit(
                     Pending::RvcSelection,
                     ticket,
-                    Command::SelectRvcModelAt(ticket, r),
+                    Command::Native(NativeCommand::SelectRvcModelAt(ticket, r)),
                 );
             }
             _ => {}
@@ -1626,7 +1628,7 @@ mod tests {
         assert!(commands.try_recv().is_err());
         state.hub_cancel_download_at(epoch, second);
         assert!(
-            matches!(commands.try_recv(), Ok(Command::CancelNativePackageInstall(id)) if id == second)
+            matches!(commands.try_recv(), Ok(Command::Native(NativeCommand::CancelNativePackageInstall(id))) if id == second)
         );
         assert_eq!(
             state.hub.download.observe(sample(), None),

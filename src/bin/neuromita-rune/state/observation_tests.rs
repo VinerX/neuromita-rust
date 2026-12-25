@@ -6,7 +6,8 @@ use super::*;
 use crate::desktop_common::{
     contracts::capture::View,
     contracts::{
-        HubWorkerAction, SpeechSelector, VoiceSetAction, VoiceSetUpdate, WorkerBrowserUpdate,
+        HubWorkerAction, NativeCommand, SpeechSelector, VoiceSetAction, VoiceSetUpdate,
+        WorkerBrowserUpdate,
     },
 };
 use neuromita::{
@@ -2456,7 +2457,9 @@ fn rune_reactivity_rvc_receipt_is_not_an_administration_ack() {
         rvc_enabled: true,
     };
     state.hub_select(receipt.clone());
-    let Command::SelectRvcModelAt(first, selected) = commands.try_recv().unwrap() else {
+    let Command::Native(NativeCommand::SelectRvcModelAt(first, selected)) =
+        commands.try_recv().unwrap()
+    else {
         panic!("expected RVC command")
     };
     assert_eq!(selected, reference);
@@ -2472,7 +2475,8 @@ fn rune_reactivity_rvc_receipt_is_not_an_administration_ack() {
     assert!(state.apply(Update::RvcSelected(first, Ok(()))));
     assert!(state.hub.pending_kind().is_none());
     state.hub_select(receipt);
-    let Command::SelectRvcModelAt(second, _) = commands.try_recv().unwrap() else {
+    let Command::Native(NativeCommand::SelectRvcModelAt(second, _)) = commands.try_recv().unwrap()
+    else {
         panic!("expected second RVC command")
     };
     assert_ne!(first, second);
@@ -4933,7 +4937,7 @@ fn rune_reactivity_runtime_cleanup_receipt_is_local_and_single_use() {
     settle(&mut rt);
     let first = std::iter::from_fn(|| rx.try_recv().ok())
         .find_map(|c| match c {
-            Command::CleanupNativeRuntime(ticket) => Some(ticket),
+            Command::Native(NativeCommand::CleanupNativeRuntime(ticket)) => Some(ticket),
             _ => None,
         })
         .unwrap();
@@ -4966,7 +4970,7 @@ fn rune_reactivity_runtime_cleanup_receipt_is_local_and_single_use() {
     settle(&mut rt);
     let second = std::iter::from_fn(|| rx.try_recv().ok())
         .find_map(|c| match c {
-            Command::CleanupNativeRuntime(ticket) => Some(ticket),
+            Command::Native(NativeCommand::CleanupNativeRuntime(ticket)) => Some(ticket),
             _ => None,
         })
         .unwrap();
