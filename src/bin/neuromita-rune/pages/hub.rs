@@ -811,6 +811,26 @@ fn recipe_check(checked: bool) -> El {
         .border(1.0, c(if checked { ACCENT_HOVER } else { MUTED }))
         .children(checked.then(|| super::super::settings_kit::glyph('\u{f00c}', 10.0, TEXT)))
 }
+
+fn recipe_conversion_title(s: &State, offer: RvcOffer) -> String {
+    let action = s.t(tr::hub_rvc_repair());
+    match offer {
+        RvcOffer::Recommended => format!("{action} · {}", s.t(tr::hub_recipe_recommended())),
+        RvcOffer::Optional => action,
+    }
+}
+
+#[test]
+fn hub_conversion_offer_uses_generic_action_until_package_resolution() {
+    let s = State::fixture();
+    let action = s.t(tr::hub_rvc_repair());
+    assert_eq!(recipe_conversion_title(&s, RvcOffer::Optional), action);
+    assert_eq!(
+        recipe_conversion_title(&s, RvcOffer::Recommended),
+        format!("{action} · {}", s.t(tr::hub_recipe_recommended()))
+    );
+}
+
 fn recipe_review(s: &State, recipe: &RecipeSession, layer: &mut Vec<El>) -> El {
     let Some(selection) = &recipe.selection else {
         return body(s.t(tr::hub_issue()));
@@ -977,11 +997,6 @@ fn recipe_review(s: &State, recipe: &RecipeSession, layer: &mut Vec<El>) -> El {
     if updating {
         result = result.child(body(s.t(tr::hub_update_stops_worker())).wrap());
     } else if let Some(offer) = selection.rvc_offer() {
-        let title = s.t(if offer == RvcOffer::Recommended {
-            tr::hub_recipe_rvc()
-        } else {
-            tr::hub_recipe_rvc_optional()
-        });
         result = if package.rvc_available {
             let installed_title = catalog
                 .installed_voice_conversion_title()
@@ -997,6 +1012,7 @@ fn recipe_review(s: &State, recipe: &RecipeSession, layer: &mut Vec<El>) -> El {
                     .child(label(s.t(tr::hub_installed()), 11.0, 500.0, SUCCESS)),
             )
         } else {
+            let title = recipe_conversion_title(s, offer);
             result.child(
                 rune_kit::headless::Checkbox::new(
                     selection.include_rvc,

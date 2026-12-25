@@ -182,6 +182,15 @@ impl Hub {
     pub fn voice_conversion_enabled(&self, receipt: &Receipt) -> bool {
         self.browser.voice_conversion_enabled(receipt)
     }
+    pub fn pitch_conversion_enabled(&self) -> bool {
+        self.model().is_some_and(|model| {
+            model.receipts.iter().any(|r| {
+                r.service == AiService::Tts
+                    && r.rvc_available
+                    && (r.rvc_required || self.voice_conversion_enabled(r))
+            })
+        })
+    }
     pub fn toggle_voice_conversion(&mut self, revision: &str) {
         let locked = self.locked();
         self.browser
@@ -1926,6 +1935,51 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn hub_imported_default_speaker_allows_conversion_only_save() {
+        let mut hub = open("silero-tts");
+        let character = hub.browser.voice_character();
+        let model = hub.model().unwrap();
+        let id = model.id.clone();
+        let revision = model.receipts[0].reference.package_id.clone();
+        let voices = std::collections::BTreeMap::from([(
+            character,
+            serde_json::json!({"speaker": "", "pitch": 3}),
+        )]);
+        let package = hub.package().unwrap().key.clone();
+        let model = hub
+            .catalog
+            .fixture_packages_mut()
+            .iter_mut()
+            .find(|p| p.key == package)
+            .unwrap()
+            .models
+            .iter_mut()
+            .find(|m| m.id == id)
+            .unwrap();
+        model.inference = serde_json::from_value(serde_json::json!({"voices": voices})).unwrap();
+        hub.reset_draft(Some(id));
+        assert_eq!(hub.browser.voice_speaker(), Some(""));
+        assert_eq!(hub.browser.voice_pitch().text, "3");
+        assert!(!hub.pitch_conversion_enabled());
+        hub.toggle_voice_conversion(&revision);
+        assert!(hub.pitch_conversion_enabled());
+        assert!(hub.can_save());
+        assert!(hub.inference_edits().unwrap().is_empty());
+        assert_eq!(hub.conversion_edits().unwrap().len(), 1);
+        hub.toggle_voice_conversion(&revision);
+        assert!(!hub.pitch_conversion_enabled());
+        assert!(!hub.can_save());
+
+        let scope = hub.detail_scope();
+        hub.pitch_edit(&scope).unwrap().replace_text("4");
+        assert!(hub.inference_edits().is_err());
+        assert!(!hub.can_save());
+        hub.choose_speaker("xenia");
+        assert_eq!(hub.inference_edits().unwrap().len(), 1);
+        assert!(hub.can_save());
     }
 
     #[test]

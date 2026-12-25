@@ -386,11 +386,11 @@ impl HubBrowser {
         if let Some(controls) = m.voice_controls(p) {
             let speaker = self.voice_speaker.as_deref().ok_or(())?;
             let pitch = self.voice_pitch.text.parse::<i32>().map_err(|_| ())?;
-            let edit = controls
-                .edit(self.voice_character, speaker, pitch)
-                .ok_or(())?;
             let current = m.inference.voice(&m.id, self.voice_character);
             if current.speaker != speaker || current.pitch != pitch {
+                let edit = controls
+                    .edit(self.voice_character, speaker, pitch)
+                    .ok_or(())?;
                 edits.push(edit);
             }
         }

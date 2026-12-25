@@ -409,11 +409,15 @@ fn receipt(s: &State, r: &Receipt) -> El {
     if r.rvc_required {
         result = result.child(
             label(
-                s.t(if r.rvc_available {
-                    tr::hub_rvc_required()
+                if r.rvc_available {
+                    s.t(tr::hub_rvc_required())
                 } else {
-                    tr::hub_rvc_missing()
-                }),
+                    format!(
+                        "{} {}",
+                        s.t(tr::hub_rvc_required()),
+                        s.t(tr::hub_not_installed())
+                    )
+                },
                 12.0,
                 500.0,
                 if r.rvc_available { MUTED } else { DANGER },
@@ -654,6 +658,16 @@ fn inference(s: &State, p: &Package, m: &Model, layer: &mut Vec<El>) -> Option<E
             |s, id| s.hub.choose_speaker(id),
         );
         let pitch_range = controls.pitch_range();
+        let range = format!("{} – {}", pitch_range.start(), pitch_range.end());
+        let pitch_hint = if s.hub.pitch_conversion_enabled() {
+            range
+        } else {
+            format!(
+                "{range} · {} ({})",
+                s.t(tr::hub_rvc_conversion()),
+                s.t(tr::hub_rvc_off())
+            )
+        };
         let pitch_scope = s.hub.detail_scope();
         let pitch_epoch = s.navigation_epoch();
         result = result
@@ -661,7 +675,7 @@ fn inference(s: &State, p: &Package, m: &Model, layer: &mut Vec<El>) -> Option<E
             .child(line(s.t(tr::hub_speaker()), None, speaker))
             .child(line(
                 s.t(tr::hub_pitch()),
-                Some(format!("{} – {}", pitch_range.start(), pitch_range.end())),
+                Some(pitch_hint),
                 field(s.hub.browser().voice_pitch(), "0".into())
                     .key("hub-pitch")
                     .h(34.0)
@@ -968,7 +982,7 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>) -> El {
                     content = content
                         .child(line(
                             s.t(tr::hub_rvc_conversion()),
-                            Some(s.t(tr::hub_rvc_missing())),
+                            Some(s.t(tr::hub_recipe_recommended())),
                             button("hub-repair-rvc", s.t(tr::hub_rvc_repair()), |visual| {
                                 visual.h(34.0)
                             })
