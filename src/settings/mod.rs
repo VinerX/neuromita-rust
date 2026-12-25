@@ -119,6 +119,44 @@ struct State {
     save_generation: u64,
     asr_policy_epoch: u64,
 }
+enum RevisionScope {
+    All,
+    Section(std::any::TypeId),
+    MemoryProfile,
+    WorkerConfiguration { conversion: bool },
+    WorkerRecipe,
+}
+
+impl State {
+    fn section_revision<T: SettingsSection>(&self) -> u64 {
+        self.sections
+            .last(std::any::TypeId::of::<T>(), self.initial_revision)
+    }
+    fn last_change(&self, scope: RevisionScope) -> u64 {
+        match scope {
+            RevisionScope::All => self.snapshot.revision,
+            RevisionScope::Section(key) => self.sections.last(key, self.initial_revision),
+            RevisionScope::MemoryProfile => self
+                .section_revision::<MemorySettings>()
+                .max(self.section_revision::<HistoryGenerationSettings>()),
+            RevisionScope::WorkerConfiguration { conversion } => {
+                let revision = self
+                    .section_revision::<NativeWorkerSettings>()
+                    .max(self.section_revision::<WorkerInferenceSettings>())
+                    .max(self.section_revision::<TensorRtSettings>());
+                if conversion {
+                    revision.max(self.section_revision::<SpeechSettings>())
+                } else {
+                    revision
+                }
+            }
+            RevisionScope::WorkerRecipe => self
+                .last_change(RevisionScope::WorkerConfiguration { conversion: true })
+                .max(self.section_revision::<NativeKnowledgeSettings>()),
+        }
+    }
+}
+
 pub(crate) struct SettingsOwner {
     state: Mutex<State>,
     updates: watch::Sender<Arc<SettingsSnapshot>>,
@@ -184,7 +222,7 @@ impl SettingsOwner {
     ) -> Result<SectionSnapshot<T>, SettingsError> {
         let snapshot = self.try_change_owned(
             Some(expected_revision),
-            Some(std::any::TypeId::of::<T>()),
+            RevisionScope::Section(std::any::TypeId::of::<T>()),
             false,
             move |settings| {
                 value.replace(settings);
@@ -211,19 +249,30 @@ impl SettingsOwner {
             value: T::read(&snapshot.values),
         })
     }
-    pub(crate) fn edit_at_revision<T: SettingsSection>(
+
+    pub(crate) fn worker_recipe_snapshot(
+        &self,
+    ) -> Result<(u64, Arc<SettingsSnapshot>), SettingsError> {
+        let state = self.state.lock().expect("settings mutex poisoned");
+        if state.closed {
+            return Err(SettingsError::Stopped);
+        }
+        Ok((
+            state.last_change(RevisionScope::WorkerRecipe),
+            state.snapshot.clone(),
+        ))
+    }
+    pub(crate) fn commit_worker_installation(
         &self,
         expected: u64,
-        edit: impl FnOnce(&mut T),
+        edit: impl FnOnce(&mut NativeWorkerSettings),
     ) -> Result<(), SettingsError> {
         self.try_change_owned(
             Some(expected),
-            Some(std::any::TypeId::of::<T>()),
+            RevisionScope::WorkerRecipe,
             false,
-            move |settings| {
-                let mut value = T::read(settings);
-                edit(&mut value);
-                value.replace(settings);
+            |values| {
+                edit(&mut values.native_workers);
                 Ok(())
             },
         )?;
@@ -295,7 +344,15 @@ impl SettingsOwner {
         revision: u64,
         profile: MemoryProfile,
     ) -> Result<(), SettingsError> {
-        self.change(Some(revision), |values| profile.apply(values))?;
+        self.try_change_owned(
+            Some(revision),
+            RevisionScope::MemoryProfile,
+            false,
+            |values| {
+                profile.apply(values);
+                Ok(())
+            },
+        )?;
         Ok(())
     }
 
@@ -314,13 +371,13 @@ impl SettingsOwner {
         expected: Option<u64>,
         change: impl FnOnce(&mut AppSettings) -> Result<(), SettingsError>,
     ) -> Result<Arc<SettingsSnapshot>, SettingsError> {
-        self.try_change_owned(expected, None, false, change)
+        self.try_change_owned(expected, RevisionScope::All, false, change)
     }
 
     fn try_change_owned(
         &self,
         expected: Option<u64>,
-        scope: Option<std::any::TypeId>,
+        scope: RevisionScope,
         knowledge_owner: bool,
         change: impl FnOnce(&mut AppSettings) -> Result<(), SettingsError>,
     ) -> Result<Arc<SettingsSnapshot>, SettingsError> {
@@ -328,10 +385,7 @@ impl SettingsOwner {
         if state.closed {
             return Err(SettingsError::Stopped);
         }
-        let last_change = match scope {
-            None => state.snapshot.revision,
-            Some(key) => state.sections.last(key, state.initial_revision),
-        };
+        let last_change = state.last_change(scope);
         if let Some(expected) = expected
             && (expected > state.snapshot.revision || expected < last_change)
         {
@@ -476,6 +530,60 @@ mod tests {
     use super::*;
     use std::sync::Barrier;
     use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn grouped_revisions_preserve_unrelated_edits_and_reject_stale_plans() {
+        let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
+            source: SettingsSource::initial(AppSettings::initial_profile()),
+            repository: Arc::new(MemorySettingsRepository::new()),
+        })
+        .await
+        .unwrap();
+        let owner = lifecycle.owner();
+        let (recipe, original) = owner.worker_recipe_snapshot().unwrap();
+        owner
+            .edit::<VoiceSettings>(|voice| voice.volume = Volume::new(31).unwrap())
+            .unwrap();
+        owner
+            .apply_memory_profile(original.revision, MemoryProfile::Large)
+            .unwrap();
+        let large = owner.snapshot_all().unwrap();
+        owner
+            .apply_memory_profile(large.revision, MemoryProfile::Optimized)
+            .unwrap();
+        owner
+            .apply_memory_profile(owner.snapshot_all().unwrap().revision, MemoryProfile::Large)
+            .unwrap();
+        assert!(matches!(
+            owner.apply_memory_profile(large.revision, MemoryProfile::Balanced),
+            Err(SettingsError::Conflict { .. })
+        ));
+        assert_eq!(owner.worker_recipe_snapshot().unwrap().0, recipe);
+        owner.commit_worker_installation(recipe, |_| {}).unwrap();
+        owner
+            .edit::<SpeechSettings>(|speech| {
+                speech.asr.pause_while_speaking = !speech.asr.pause_while_speaking
+            })
+            .unwrap();
+        assert!(matches!(
+            owner.commit_worker_installation(recipe, |_| panic!("stale installation")),
+            Err(SettingsError::Conflict { .. })
+        ));
+        owner
+            .commit_worker_configuration(
+                original.revision,
+                "f5-tts",
+                "f5_tts_ru",
+                None,
+                vec![],
+                WorkerConversionCommit::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            owner.snapshot::<VoiceSettings>().unwrap().value.volume,
+            Volume::new(31).unwrap()
+        );
+    }
 
     #[tokio::test]
     async fn section_conflicts_reject_aba_but_allow_unrelated_changes() {

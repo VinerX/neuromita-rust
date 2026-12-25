@@ -10,7 +10,10 @@ impl SettingsOwner {
         edits: Vec<WorkerInferenceEdit>,
         conversion: WorkerConversionCommit,
     ) -> Result<(), SettingsError> {
-        self.try_change(Some(expected), |values| {
+        let scope = RevisionScope::WorkerConfiguration {
+            conversion: !conversion.edits.is_empty() || conversion.rvc_selection.is_some(),
+        };
+        self.try_change_owned(Some(expected), scope, false, |values| {
             for edit in edits {
                 values
                     .worker_inference
@@ -122,7 +125,7 @@ impl SettingsOwner {
         expected: Option<NativeKnowledgeSelection>,
         next: Option<NativeKnowledgeSelection>,
     ) -> Result<(), SettingsError> {
-        self.try_change_owned(None, None, true, |values| {
+        self.try_change_owned(None, RevisionScope::All, true, |values| {
             if values.native_knowledge.0 != expected {
                 return Err(SettingsError::Validation(
                     "Knowledge selection changed; refresh and retry".into(),

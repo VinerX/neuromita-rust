@@ -1543,10 +1543,10 @@ impl AiHubNativeService {
             .await
     }
 
-    fn settings_revision(&self) -> Result<Option<u64>, String> {
+    fn worker_recipe_revision(&self) -> Result<Option<u64>, String> {
         self.settings
             .as_ref()
-            .map(|owner| owner.snapshot_all().map(|snapshot| snapshot.revision))
+            .map(|owner| owner.worker_recipe_snapshot().map(|(revision, _)| revision))
             .transpose()
             .map_err(|error| error.to_string())
     }
@@ -1564,7 +1564,7 @@ impl AiHubNativeService {
         &self,
         selection: WorkerRecipeSelection,
     ) -> Result<(WorkerRecipePlan, BTreeMap<String, WorkerModelRequest>), String> {
-        let settings_revision = self.settings_revision()?;
+        let settings_revision = self.worker_recipe_revision()?;
         let inventory_revision = *self.observe_inventory().borrow();
         let observed = self.observe_catalog().await?;
         if selection.include_rvc
@@ -1722,7 +1722,7 @@ impl AiHubNativeService {
                 pending_rvc = Some(package);
             }
         }
-        if self.settings_revision()? != settings_revision
+        if self.worker_recipe_revision()? != settings_revision
             || *self.observe_inventory().borrow() != inventory_revision
         {
             return Err("Settings changed during installation review; refresh the plan".into());
@@ -2076,7 +2076,7 @@ impl AiHubNativeService {
                     .settings_revision
                     .ok_or("Profile changed during installation")?;
                 settings
-                    .edit_at_revision::<NativeWorkerSettings>(expected, |settings| {
+                    .commit_worker_installation(expected, |settings| {
                         for entry in &plan.entries {
                             for model in &entry.models {
                                 if settings
@@ -2125,7 +2125,7 @@ impl AiHubNativeService {
                 "The new worker does not provide every installed resource and service".into(),
             );
         }
-        if self.settings_revision()? != plan.settings_revision {
+        if self.worker_recipe_revision()? != plan.settings_revision {
             return Err("Settings changed during update; review the update again".into());
         }
         let observed = self.observe_catalog().await?;
@@ -2207,7 +2207,7 @@ impl AiHubNativeService {
         };
         // Waiting for inference/knowledge leases may outlast the review or its
         // cancellation. Do not disturb live consumers until this final check.
-        if self.settings_revision()? != reviewed_revision {
+        if self.worker_recipe_revision()? != reviewed_revision {
             return Err("Settings changed during update; review the update again".into());
         }
         Self::check_recipe_cancel(cancel)?;
@@ -2250,7 +2250,7 @@ impl AiHubNativeService {
                     self.stop_matching_worker(service, &reference, None).await?;
                 }
             }
-            if self.settings_revision()? != reviewed_revision {
+            if self.worker_recipe_revision()? != reviewed_revision {
                 return Err("Settings changed during update; review the update again".into());
             }
             Self::check_recipe_cancel(cancel)?;
@@ -2328,8 +2328,10 @@ impl AiHubNativeService {
         let Some(settings) = &self.settings else {
             return Ok(true);
         };
-        let snapshot = settings.snapshot_all().map_err(|e| e.to_string())?;
-        if Some(snapshot.revision) == reviewed_revision {
+        let (revision, snapshot) = settings
+            .worker_recipe_snapshot()
+            .map_err(|e| e.to_string())?;
+        if Some(revision) == reviewed_revision {
             return Ok(true);
         }
         let speech = &snapshot.values.speech;
