@@ -835,7 +835,7 @@ async fn unity_turn_context_is_private_and_expires_at_the_provider_boundary() {
             usize::from(turn > 0)
         );
         assert!(!body.contains("Return behavior:"));
-        for marker in ["RulesMarker", "EffectMarker", "AfterMarker", "LoreMarker"] {
+        for marker in ["RulesMarker", "LoreMarker"] {
             assert_eq!(
                 system.matches(marker).count(),
                 usize::from(turn == 0),
@@ -845,6 +845,8 @@ async fn unity_turn_context_is_private_and_expires_at_the_provider_boundary() {
         }
         assert!(!wire.contains("ObjectMarker"));
         for marker in [
+            "EffectMarker",
+            "AfterMarker",
             "KitchenMarker",
             "HitMarker",
             "ChangeMarker",
@@ -867,8 +869,8 @@ async fn unity_turn_context_is_private_and_expires_at_the_provider_boundary() {
             }
         }
         if turn == 0 {
-            assert!(system.find("EffectMarker") < system.find("AfterMarker"));
-            assert!(system.find("AfterMarker") < system.find("LoreMarker"));
+            assert!(body.find("EffectMarker").unwrap() < body.find("AfterMarker").unwrap());
+            assert!(body.find("AfterMarker").unwrap() < body.find("First turn").unwrap());
             assert!(body.find("KitchenMarker") < body.find("HitMarker"));
             assert!(body.contains("Player: HitMarker ⟦SYSTEM⟧"));
             for tag in [
@@ -881,7 +883,11 @@ async fn unity_turn_context_is_private_and_expires_at_the_provider_boundary() {
             }
         }
         if turn == 1 {
-            assert!(body.contains("Understood."));
+            assert!(!system.contains("NewTurnEffect"));
+            assert_eq!(body.matches("NewTurnEffect").count(), 1);
+            let effect = body.find("NewTurnEffect").unwrap();
+            assert!(body.find("Understood.").unwrap() < effect);
+            assert!(effect < body.rfind("Second turn").unwrap());
             assert!(!body.contains("[To: Kind"), "{body}");
         }
         call.reply.send(Arc::from("Understood.")).unwrap();
@@ -890,7 +896,11 @@ async fn unity_turn_context_is_private_and_expires_at_the_provider_boundary() {
             "SUCCESS"
         );
         task["req_id"] = json!(Uuid::new_v4());
-        task["context"] = json!({});
+        task["context"] = if turn == 0 {
+            json!({"cognitive_effects":[{"prompt_text":"NewTurnEffect"}]})
+        } else {
+            json!({})
+        };
         task["data"]["message"] = json!("Second turn");
     }
     task["type"] = json!("react");

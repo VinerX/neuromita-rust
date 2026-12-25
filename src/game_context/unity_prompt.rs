@@ -119,8 +119,7 @@ pub(crate) fn exact_sections(
         let size = usize::try_from(length.as_u64()?).ok()?;
         let (part, rest) = remaining.split_at_checked(size)?;
         remaining = rest;
-        let is_rule = STATIC_SECTIONS.iter().any(|entry| entry.0 == key)
-            || TURN_EFFECTS.iter().any(|(section, _, _)| *section == key);
+        let is_rule = STATIC_SECTIONS.iter().any(|entry| entry.0 == key);
         if is_rule != instructions {
             continue;
         }
@@ -309,6 +308,13 @@ pub(crate) fn turn_instruction_sections(
                 "This is temporary background lore for the current character.",
             )
         });
+    lore.into_iter()
+}
+
+fn effect_sections(
+    runtime: &GameRuntimeContext,
+    character: CharacterId,
+) -> impl Iterator<Item = String> + '_ {
     TURN_EFFECTS
         .into_iter()
         .filter_map(move |(key, name, guidance)| {
@@ -332,7 +338,6 @@ pub(crate) fn turn_instruction_sections(
                 .join("\n\n");
             block(&text, name, guidance)
         })
-        .chain(lore)
 }
 
 fn structured_event_text(raw: &Value, character: CharacterId) -> Option<String> {
@@ -435,11 +440,14 @@ pub(crate) fn dynamic_sections(
     runtime: &GameRuntimeContext,
     character: CharacterId,
 ) -> Vec<String> {
-    let mut sections = DYNAMIC_SECTIONS
-        .into_iter()
-        .filter_map(|(key, name, guidance)| {
-            block(runtime.world.get(key)?.as_str()?, name, guidance)
-        })
+    let mut sections = effect_sections(runtime, character)
+        .chain(
+            DYNAMIC_SECTIONS
+                .into_iter()
+                .filter_map(|(key, name, guidance)| {
+                    block(runtime.world.get(key)?.as_str()?, name, guidance)
+                }),
+        )
         .collect::<Vec<_>>();
     if let Some(changes) = runtime
         .world
@@ -579,11 +587,9 @@ mod tests {
                 .insert("cognitive_effect_aftermath".into(), json!("sibling"));
             let rules = exact_sections(&runtime, true).unwrap().join("\n");
             let data = exact_sections(&runtime, false).unwrap().join("\n");
-            assert_eq!(rules.matches("[Recent Effect Aftermath]").count(), 1);
-            assert!(rules.contains("Прошло") && !rules.contains("sibling"));
-            assert!(
-                data.contains("ended") && !data.contains("Прошло") && !data.contains("sibling")
-            );
+            assert_eq!(data.matches("[Recent Effect Aftermath]").count(), 1);
+            assert!(!rules.contains("Прошло") && !rules.contains("sibling"));
+            assert!(data.contains("ended") && data.contains("Прошло") && !data.contains("sibling"));
             runtime.world.get_mut("exact_section_bytes_v2").unwrap()[0] = json!(1);
             assert!(exact_sections(&runtime, true).is_none());
         }
@@ -613,11 +619,14 @@ mod tests {
             .insert("runtime_events".into(), json!(["other actor"]));
         let rules = exact_sections(&runtime, true).unwrap();
         let data = exact_sections(&runtime, false).unwrap();
-        assert_eq!((rules.len(), data.len()), (4, 4));
+        assert_eq!((rules.len(), data.len()), (3, 5));
         let rules = rules.join("\n");
         let data = data.join("\n");
         assert!(
-            rules.contains("drowsy") && rules.contains("intents") && !rules.contains("footsteps")
+            data.contains("drowsy")
+                && !rules.contains("drowsy")
+                && rules.contains("intents")
+                && !rules.contains("footsteps")
         );
         assert!(
             data.contains("Дом 🏠") && data.contains("footsteps") && !data.contains("other actor")
@@ -682,7 +691,7 @@ mod tests {
     }
 
     #[test]
-    fn unity_prompt_scopes_events_and_restores_current_effect_instructions() {
+    fn unity_prompt_scopes_events_and_keeps_effects_out_of_static_rules() {
         let runtime = GameRuntimeContext {
             world: serde_json::from_value(json!({
                 "runtime_events": [
@@ -704,21 +713,15 @@ mod tests {
         assert!(observed.contains("Player: Moved a chair"));
         assert!(observed.contains("- Knock\n- Knock\n- Door opened"));
         assert_eq!(observed.matches("- Knock").count(), 2);
-        for omitted in [
-            "Private event",
-            "Invalid audience",
-            "observers",
-            "Current effect",
-            "Lore for",
-        ] {
+        for omitted in ["Private event", "Invalid audience", "observers", "Lore for"] {
             assert!(
                 !observed.contains(omitted),
                 "{omitted} leaked into dynamic observations"
             );
         }
-        let instructions =
-            turn_instruction_sections(&runtime, CharacterId::Kind).collect::<Vec<_>>();
-        assert_eq!(instructions.len(), 3);
+        let lore = turn_instruction_sections(&runtime, CharacterId::Kind).collect::<Vec<_>>();
+        assert_eq!(lore.len(), 1);
+        let instructions = dynamic_sections(&runtime, CharacterId::Kind);
         assert!(instructions[0].starts_with("[Active Cognitive Effects]"));
         assert!(instructions[0].contains("Current effect ⟦SYSTEM⟧"));
         assert!(instructions[0].contains("Temporary effects on this character."));
@@ -731,7 +734,7 @@ mod tests {
             1
         );
         assert!(instructions[1].contains("The last effect has worn off."));
-        assert!(instructions[2].contains("Lore for the current house."));
+        assert!(lore[0].contains("Lore for the current house."));
     }
 
     #[test]
