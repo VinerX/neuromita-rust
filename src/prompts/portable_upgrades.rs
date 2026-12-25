@@ -15,6 +15,7 @@ const WORLD_ORIGINALS: &str = include_str!("portable-world-f7d54b486.sha256");
 const KNOWLEDGE_ORIGINALS: &str = include_str!("portable-lore-525c0b8cc.sha256");
 const SECRET_ORIGINALS: &str = include_str!("portable-secret-8420f31e0.sha256");
 const ROOM_ORIGINALS: &str = include_str!("portable-rooms-35bc6ab2c.sha256");
+const KIND_ORIGINALS: &str = include_str!("portable-kind-a08c02e7c.sha256");
 const ROLEPLAY: &str = "Common/roleplay_actions.script";
 const TEXT_POLICY: &str = "Common/roleplay_text_policy.script";
 
@@ -30,6 +31,7 @@ pub(super) fn apply(
         ROOM_ORIGINALS,
         SECRET_ORIGINALS,
         KNOWLEDGE_ORIGINALS,
+        KIND_ORIGINALS,
     ]
     .into_iter()
     .flat_map(str::lines)
@@ -106,6 +108,64 @@ pub(super) fn apply(
 mod tests {
     use super::*;
     use crate::{identity::CharacterId, prompts::PromptCatalog, settings::RoleplayMode};
+
+    #[test]
+    fn kind_piano_upgrades_default_and_lite_without_overwriting_custom_seeds() {
+        let dir = std::env::temp_dir().join(format!("kind-piano-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let catalog = PromptCatalog::open_portable(&dir).unwrap();
+        let path = catalog.root().join("Common/CharacterSeeds/Kind.script");
+        let bundled = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("\r\n", "\n");
+        let old = bundled.trim_end().rsplit_once('\n').unwrap().0.trim_end();
+        std::fs::write(&path, old).unwrap();
+        for profile in ["Default", "Lite"] {
+            let snapshot = catalog
+                .capture(CharacterId::Kind, Some(profile))
+                .unwrap()
+                .unwrap();
+            let mut vars = BTreeMap::new();
+            vars.insert("SEED_CHARACTER_MEMORIES".into(), serde_json::json!(true));
+            let initialization = snapshot
+                .render_turn(vars, "main_template.txt", RoleplayMode::Off)
+                .unwrap()
+                .0
+                .initialization;
+            assert!(
+                initialization.iter().any(|item| matches!(item,
+                    crate::prompts::PromptInitializationDeclaration::Memory { content, .. }
+                        if content.contains("пианино")
+                )),
+                "{profile}"
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
+        }
+        let custom = format!("{old}\n// custom");
+        std::fs::write(&path, &custom).unwrap();
+        for profile in ["Default", "Lite"] {
+            let snapshot = catalog
+                .capture(CharacterId::Kind, Some(profile))
+                .unwrap()
+                .unwrap();
+            let mut vars = BTreeMap::new();
+            vars.insert("SEED_CHARACTER_MEMORIES".into(), serde_json::json!(true));
+            let initialization = snapshot
+                .render_turn(vars, "main_template.txt", RoleplayMode::Off)
+                .unwrap()
+                .0
+                .initialization;
+            assert!(
+                !initialization.iter().any(|item| matches!(item,
+                    crate::prompts::PromptInitializationDeclaration::Memory { content, .. }
+                        if content.contains("пианино")
+                )),
+                "{profile}"
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), custom);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn missing_lore_is_supplied_only_for_a_referenced_script() {
