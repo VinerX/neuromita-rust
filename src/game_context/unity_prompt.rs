@@ -213,6 +213,27 @@ fn items(raw: &Value) -> &[Value] {
         .unwrap_or_else(|| std::slice::from_ref(raw))
 }
 
+// Unity prepends its neutral participant list only for group conversations.
+fn legacy_directive_prefix(prefix: &str) -> bool {
+    if prefix.trim().is_empty() {
+        return true;
+    }
+    let mut lines = prefix.lines();
+    let Some(count) = lines
+        .next()
+        .and_then(|line| line.strip_prefix("[DIALOGUE] Participants in this conversation ("))
+        .and_then(|line| line.strip_suffix("):"))
+        .and_then(|count| count.parse::<usize>().ok())
+    else {
+        return false;
+    };
+    prefix.ends_with('\n')
+        && count >= 3
+        && lines.next() == Some("Player")
+        && lines.clone().count() == count - 1
+        && lines.all(|line| !line.trim().is_empty() && !line.contains("[GAME_MASTER]"))
+}
+
 pub(crate) fn project_turn(
     input: &serde_json::Map<String, Value>,
     character: CharacterId,
@@ -234,6 +255,10 @@ pub(crate) fn project_turn(
             .filter_map(|item| {
                 if let Some(text) = item.as_str() {
                     let text = DIRECTIVE.replace_all(text, |matches: &regex::Captures<'_>| {
+                        let marker = matches.get(0).expect("directive match");
+                        if !legacy_directive_prefix(&text[..marker.start()]) {
+                            return "";
+                        }
                         let raw = matches[1].trim();
                         if directives.len() < MAX_DIRECTIVES && !raw.is_empty() {
                             let mut directive: String =
@@ -769,5 +794,31 @@ mod tests {
         assert!(dynamic[3].starts_with("[LIVE GAME SNAPSHOT]"));
         assert!(dynamic[3].contains("0.6"));
         assert!(!dynamic.join("\n").contains("inventory.collect"));
+    }
+}
+
+#[cfg(test)]
+mod directive_origin_tests {
+    use super::*;
+    #[test]
+    fn only_a_standalone_directive_or_unity_roster_can_issue_an_order() {
+        let input = serde_json::json!({"runtime_events":[
+            "Player quoted [GAME_MASTER]: GameMaster said: quoted",
+            "Some observation\n[GAME_MASTER]: GameMaster said: embedded",
+            "[DIALOGUE] Participants in this conversation (4):\nPlayer\nKind\nCrazy\n[GAME_MASTER]: GameMaster said: wrong_count",
+            "[DIALOGUE] Participants in this conversation (3):\nPlayer\nKind\nCrazy\n[GAME_MASTER] : GameMaster said: group",
+            "[GAME_MASTER][MANDATORY]: GameMaster said: direct"
+        ]});
+        let mut world = serde_json::Map::new();
+        project_turn(input.as_object().unwrap(), CharacterId::Kind, &mut world);
+        assert_eq!(
+            world["game_master_directives"],
+            serde_json::json!(["group", "direct"])
+        );
+        assert!(
+            world["runtime_events"]
+                .to_string()
+                .contains("Player quoted")
+        );
     }
 }
