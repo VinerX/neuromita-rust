@@ -3391,10 +3391,10 @@ impl AiHubNativeService {
         target: Option<&AiModelIdentity>,
         requested: Option<&InstalledWorkerReference>,
     ) -> Result<(InstalledWorkerReference, Option<WorkerExecutionPreference>), String> {
-        let previous = observed
+        let settings = observed
             .settings
             .as_ref()
-            .and_then(|values| values.speech.conversion_for(target));
+            .ok_or("RVC requires profile settings")?;
         let mut candidates = Vec::new();
         for plan in self.rvc_plans(observed).await? {
             for receipt in &plan.service_installations {
@@ -3415,9 +3415,6 @@ impl AiHubNativeService {
                     model_id: receipt.model_id.clone(),
                     package_id: receipt.package_id.clone(),
                 };
-                if requested.is_some_and(|requested| requested != &reference) {
-                    continue;
-                }
                 let suggestion = if plan.saved_execution.contains_key(&receipt.model_id) {
                     None
                 } else {
@@ -3426,17 +3423,30 @@ impl AiHubNativeService {
                 candidates.push((reference, suggestion));
             }
         }
-        candidates.sort_by_key(|(reference, _)| {
-            (
-                previous != Some(reference),
-                reference.model_id.clone(),
-                reference.package_id.clone(),
-            )
-        });
-        candidates.into_iter().next().ok_or_else(|| {
-            "Install RVC v2 with HuBERT and RMVPE in AI Hub and configure an available backend"
-                .into()
-        })
+        Self::choose_rvc_candidate(&settings.speech, target, requested, candidates)
+    }
+
+    fn choose_rvc_candidate(
+        speech: &crate::settings::SpeechSettings,
+        target: Option<&AiModelIdentity>,
+        requested: Option<&InstalledWorkerReference>,
+        candidates: Vec<(InstalledWorkerReference, Option<WorkerExecutionPreference>)>,
+    ) -> Result<(InstalledWorkerReference, Option<WorkerExecutionPreference>), String> {
+        if let Some(engine) = requested.or_else(|| speech.conversion_for(target)) {
+            return candidates
+                .into_iter()
+                .find(|(reference, _)| reference == engine)
+                .ok_or_else(|| {
+                    "Selected RVC engine is unavailable. Restore it or select another engine".into()
+                });
+        }
+        candidates
+            .into_iter()
+            .min_by_key(|(reference, _)| (reference.model_id.clone(), reference.package_id.clone()))
+            .ok_or_else(|| {
+                "Install RVC v2 with HuBERT and RMVPE in AI Hub and configure an available backend"
+                    .into()
+            })
     }
 
     pub(crate) async fn prepare_tts_dependencies(
@@ -4778,6 +4788,38 @@ mod rvc_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn restoring_tts_requires_its_saved_rvc_engine_even_when_another_is_ready() {
+        use super::*;
+        use crate::settings::SpeechSettings;
+
+        let a = AiModelIdentity::rust("voice", "silero-tts");
+        let b = AiModelIdentity::rust("voice", "f5-tts");
+        let engine = |id: &str| InstalledWorkerReference {
+            package_id: "rvc-v2".into(),
+            model_id: id.into(),
+        };
+        let saved = engine("second");
+        let other = engine("first");
+        let mut speech = SpeechSettings::default();
+        speech.select_model(AiService::Tts, Some(a.clone())).unwrap();
+        speech.set_rvc_enabled(&a, true).unwrap();
+        speech.rvc_model = Some(saved.clone());
+        speech.select_model(AiService::Tts, Some(b)).unwrap();
+        speech.rvc_model = Some(other.clone());
+
+        let choose = AiHubNativeService::choose_rvc_candidate;
+        let ready = vec![(other.clone(), None)];
+        let initial = choose(&SpeechSettings::default(), Some(&a), None, ready.clone()).unwrap();
+        assert_eq!(initial.0, other);
+        assert!(choose(&speech, Some(&a), None, ready.clone()).is_err());
+        let both = vec![(other.clone(), None), (saved.clone(), None)];
+        assert_eq!(choose(&speech, Some(&a), None, both).unwrap().0, saved);
+        speech.select_model(AiService::Tts, Some(a)).unwrap();
+        assert_eq!(speech.rvc_model.as_ref(), Some(&saved));
+        assert_eq!(choose(&speech, None, Some(&other), ready).unwrap().0, other);
+    }
+
     #[tokio::test]
     async fn cancelled_recipe_cannot_create_storage_or_start_another_component() {
         use super::*;
