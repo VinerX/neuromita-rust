@@ -221,7 +221,6 @@ impl State {
                 .selected()
                 .or_else(|| self.selection.map(|s| ChatRoster::single(s.character)));
             let Some(roster) = roster else { return };
-            self.sandbox_ui.dismiss_menus();
             self.sandbox_ui.messages.clear_dialogs();
             if live {
                 self.personal.sandbox_roster = Some(roster);
@@ -230,6 +229,9 @@ impl State {
             }
             self.personal.threads_mut().entry(roster).or_default();
         }
+        self.sandbox_ui.dismiss_menus();
+        self.sandbox_ui
+            .set_inspector_tab(crate::desktop::sandbox_state::InspectorTab::Session);
         self.navigation_changed();
         self.personal.active = personal;
         if personal {

@@ -3,7 +3,7 @@ use neuromita::presentation::ChatRoster;
 use std::sync::Arc;
 
 pub(super) fn switcher(s: &State) -> El {
-    let epoch = s.navigation_epoch();
+    let binding = s.inspector_binding();
     let hardcore = s.personal.viewing_hardcore();
     let choice = |key: &str, title: String, target: bool| {
         let enabled =
@@ -11,7 +11,12 @@ pub(super) fn switcher(s: &State) -> El {
         sk::button_enabled(key, title, None, hardcore == target, enabled, |el| {
             el.h(32.0).checked(hardcore == target)
         })
-        .on_press(move |s: &mut State| s.choose_history(epoch, target))
+        .on_press(move |s: &mut State| {
+            s.inspector_intent(
+                binding,
+                crate::desktop::sandbox_state::InspectorIntent::HistoryMode(target),
+            )
+        })
         .build()
     };
     row()
@@ -138,7 +143,10 @@ pub(super) fn page(s: &State, layer: &mut Vec<El>) -> El {
         s,
         "personal-header",
         if hardcore {
-            "Hardcore".to_owned()
+            format!(
+                "Hardcore · {}",
+                s.t(i18n("rune.conversation.view-as", "Просмотр"))
+            )
         } else {
             s.t(strings::nav_sandbox())
         },
@@ -155,7 +163,7 @@ pub(super) fn page(s: &State, layer: &mut Vec<El>) -> El {
                         "Просмотр контекста запроса и ответа",
                     )),
                     '\u{f121}',
-                    32.0,
+                    36.0,
                     s.personal_connected()
                         && s.origin().is_some()
                         && s.personal_diagnostic_request().is_some(),
@@ -164,36 +172,7 @@ pub(super) fn page(s: &State, layer: &mut Vec<El>) -> El {
                 .on_press(move |s: &mut State| s.personal_diagnostics(epoch))
                 .build(),
             )
-            .child(
-                icon_button(
-                    "personal-model-settings",
-                    s.t(strings::settings_tab_models()),
-                    '\u{f013}',
-                    32.0,
-                    s.settings.is_some(),
-                    false,
-                )
-                .on_press(move |s: &mut State| {
-                    if s.personal_current(epoch) {
-                        s.navigate_settings(crate::desktop::settings_state::Tab::Section(
-                            neuromita::settings::SettingsArea::Models,
-                        ));
-                    }
-                })
-                .build(),
-            )
-            .child(
-                icon_button(
-                    "personal-refresh",
-                    s.t(strings::refresh()),
-                    '\u{f021}',
-                    32.0,
-                    s.personal_connected() && !thread.busy(),
-                    false,
-                )
-                .on_press(move |s: &mut State| s.personal_reload(epoch))
-                .build(),
-            ),
+            .child(inspector::trigger(s)),
     );
     col()
         .key("personal-chat")

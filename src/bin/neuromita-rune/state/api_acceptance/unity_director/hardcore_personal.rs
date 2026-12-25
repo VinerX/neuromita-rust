@@ -67,6 +67,8 @@ fn run(responder: neuromita::character::CharacterId) {
         let (socket, prompt) = receive(&listener, until);
         if prompt.contains("PersonalOnlyMarker") {
             assert!(!prompt.contains("UnityFirstMarker") && !prompt.contains("UnityFirstReply"));
+            assert!(rt.find("history-hardcore").is_none());
+            tap(&mut rt, "sandbox-inspector-toggle");
             tap(&mut rt, "history-hardcore");
             assert!(rt.state.game_history_read_only() && !rt.state.personal.active);
             respond(socket, "PersonalOnlyReply");
@@ -138,6 +140,8 @@ fn run(responder: neuromita::character::CharacterId) {
             .any(|m| m.content.contains("PersonalOnlyReply"))
     );
     screenshots.capture(&mut rt, "personal-after-hardcore");
+    assert!(rt.find("history-hardcore").is_none());
+    tap(&mut rt, "sandbox-inspector-toggle");
     tap(&mut rt, "history-hardcore");
     assert!(rt.state.game_history_read_only());
     assert_eq!(

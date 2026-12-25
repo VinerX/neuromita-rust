@@ -67,6 +67,8 @@ fn personal_runtime_reply_while_viewing_unity_and_restart() {
     rt.frame(0.016);
     tap(&mut rt, "personal-send");
     assert!(rt.state.personal.current().unwrap().1.sending());
+    assert!(rt.find("history-hardcore").is_none());
+    tap(&mut rt, "sandbox-inspector-toggle");
     tap(&mut rt, "history-hardcore");
     assert!(!rt.state.personal.active);
     let deadline = Instant::now() + Duration::from_secs(15);

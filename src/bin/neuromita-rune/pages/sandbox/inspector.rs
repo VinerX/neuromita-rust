@@ -515,18 +515,15 @@ pub(super) fn character_choice(s: &State, layer: &mut Vec<El>) -> El {
 }
 
 fn prompt_name(s: &State) -> String {
-    s.selection
-        .and_then(|selection| {
-            s.api_ui.catalog.as_ref().and_then(|catalog| {
-                catalog
-                    .assignments
-                    .prompt_sets
-                    .get(&selection.character)
-                    .cloned()
-            })
+    s.inspector_character()
+        .and_then(|character| {
+            s.api_ui
+                .catalog
+                .as_ref()
+                .and_then(|catalog| catalog.assignments.prompt_sets.get(&character).cloned())
         })
         .unwrap_or_else(|| {
-            if s.selection.is_some() && s.settings.is_some() {
+            if s.inspector_character().is_some() && s.settings.is_some() {
                 local(s, "По умолчанию", "Default selection")
             } else {
                 "—".into()
@@ -535,7 +532,7 @@ fn prompt_name(s: &State) -> String {
 }
 
 pub(super) fn model_name(s: &State) -> String {
-    snapshot_model_name(s, s.chat().conversation().snapshot())
+    snapshot_model_name(s, s.inspector_snapshot())
 }
 
 pub(super) fn snapshot_model_name(
@@ -923,7 +920,7 @@ fn status(s: &State) -> El {
 }
 
 fn session(s: &State, _layer: &mut Vec<El>) -> El {
-    let has_selection = s.selection.is_some();
+    let has_selection = s.inspector_character().is_some();
     let gear = icon_button(
         "sandbox-open-character-settings",
         local(s, "Настройки персонажа", "Character settings"),
@@ -938,11 +935,9 @@ fn session(s: &State, _layer: &mut Vec<El>) -> El {
             s.inspector_intent(binding, InspectorIntent::CharacterSettings)
         })
         .build();
-    let model_tone = if s.group_mode()
-        || s.chat()
-            .conversation()
-            .snapshot()
-            .is_some_and(|snapshot| snapshot.model.is_ok())
+    let model_tone = if s
+        .inspector_snapshot()
+        .is_some_and(|snapshot| snapshot.group.is_some() || snapshot.model.is_ok())
     {
         Tone::Ready
     } else {
@@ -1000,6 +995,14 @@ fn action_group(key: &str, actions: Vec<El>) -> Option<El> {
     })
 }
 
+fn diagnostics_available(s: &State) -> bool {
+    if s.personal.active {
+        s.personal_connected() && s.origin().is_some() && s.personal_diagnostic_request().is_some()
+    } else {
+        s.sandbox_connected()
+    }
+}
+
 fn actions(s: &State) -> El {
     let live = s.sandbox_live();
     let can_change = live
@@ -1007,23 +1010,31 @@ fn actions(s: &State) -> El {
         && s.chat().conversation().snapshot().is_some()
         && s.media_idle()
         && s.staged_file().is_none();
-    col()
-        .w_full()
-        .gap(6.0)
-        .child(action(
+    let mut actions = col().w_full().gap(6.0);
+    if !s.personal.active {
+        actions = actions.child(action(
             s,
             "sandbox-history",
             s.t(i18n("rune.inspector.history", "История диалога")),
             Some('\u{f1c0}'),
             s.sandbox_connected() && !s.group_mode(),
             InspectorIntent::History,
-        ))
+        ));
+    }
+    let actions = actions
         .child(action(
             s,
             "sandbox-refresh",
             s.t(i18n("rune.inspector.refresh", "Обновить диалог")),
             Some('\u{f021}'),
-            s.sandbox_connected(),
+            if s.personal.active {
+                s.personal_connected()
+                    && s.personal
+                        .current()
+                        .is_some_and(|(_, thread)| !thread.busy())
+            } else {
+                s.sandbox_connected()
+            },
             InspectorIntent::Refresh,
         ))
         .child(action(
@@ -1031,9 +1042,13 @@ fn actions(s: &State) -> El {
             "sandbox-last-request",
             s.t(i18n("rune.inspector.last-request", "Последний запрос")),
             Some('\u{f188}'),
-            s.sandbox_connected(),
+            diagnostics_available(s),
             InspectorIntent::Diagnostics,
-        ))
+        ));
+    if s.personal.active {
+        return actions;
+    }
+    actions
         .child(action(
             s,
             "sandbox-header-guide",
@@ -1069,7 +1084,7 @@ fn actions(s: &State) -> El {
 
 fn character_state(s: &State) -> El {
     let mut state = col().w_full().gap(9.0);
-    if let Some(snapshot) = s.chat().conversation().snapshot() {
+    if let Some(snapshot) = s.inspector_snapshot() {
         for (ru, en, value) in [
             ("Отношение", "Attitude", snapshot.state.attitude),
             ("Скука", "Boredom", snapshot.state.boredom),
@@ -1103,15 +1118,11 @@ fn character_state(s: &State) -> El {
         state = state.child(sk::hint(s.t(super::super::super::strings::chat_wait())));
     }
     let messages = s
-        .chat()
-        .conversation()
-        .snapshot()
+        .inspector_snapshot()
         .map(|v| v.messages.len().to_string())
         .unwrap_or_else(|| "—".into());
     let last = s
-        .chat()
-        .conversation()
-        .snapshot()
+        .inspector_snapshot()
         .and_then(|v| v.messages.last())
         .map(|m| m.sequence.to_string())
         .unwrap_or_else(|| "—".into());
@@ -1149,17 +1160,16 @@ fn character_state(s: &State) -> El {
 
 fn debug(s: &State) -> El {
     let character = s
-        .selection
-        .map(|v| s.t(character_definition(v.character).name))
+        .inspector_character()
+        .map(|id| s.t(character_definition(id).name))
         .unwrap_or_else(|| "—".into());
     let selection = s
         .selection
+        .filter(|_| !s.personal.active)
         .map(|v| v.revision.to_string())
         .unwrap_or_else(|| "—".into());
     let anchor = s
-        .chat()
-        .conversation()
-        .snapshot()
+        .inspector_snapshot()
         .map(|v| v.at.through.to_string())
         .unwrap_or_else(|| "—".into());
     let revision = s
@@ -1167,14 +1177,14 @@ fn debug(s: &State) -> El {
         .as_ref()
         .map(|v| v.revision.to_string())
         .unwrap_or_else(|| "—".into());
-    let snapshot = s.chat().conversation().snapshot();
+    let snapshot = s.inspector_snapshot();
     let access = match snapshot {
         None => "—".into(),
         Some(v) if v.read_only => s.t(i18n(
             "rune.inspector.game-readonly",
             "Игровая история · только чтение",
         )),
-        Some(_) if s.all_mitas_history() => s.t(i18n(
+        Some(_) if !s.personal.active && s.all_mitas_history() => s.t(i18n(
             "rune.inspector.all-readonly",
             "Все Миты · только просмотр",
         )),
@@ -1186,7 +1196,7 @@ fn debug(s: &State) -> El {
             "sandbox-debug-request",
             local(s, "Посмотреть последний запрос", "View last request"),
             Some(''),
-            s.sandbox_connected(),
+            diagnostics_available(s),
             InspectorIntent::Diagnostics,
         ),
         action(

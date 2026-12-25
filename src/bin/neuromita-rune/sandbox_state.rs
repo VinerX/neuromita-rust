@@ -600,7 +600,7 @@ impl State {
     }
 
     pub fn sandbox_open_character_settings(&mut self, history: bool) {
-        let Some(selection) = self.selection else {
+        let Some(character) = self.inspector_character() else {
             return;
         };
         if !self.navigate_settings(super::settings_state::Tab::Section(
@@ -608,8 +608,8 @@ impl State {
         )) {
             return;
         }
-        self.character_select(selection.character);
-        if history && self.characters_ui.profile().selected() == selection.character {
+        self.character_select(character);
+        if history && self.characters_ui.profile().selected() == character {
             self.character_history(0, true);
         }
     }

@@ -293,7 +293,36 @@ fn personal_native_toggle_in_hardcore_has_no_game_actions() {
         ChatRoster::single(CharacterId::Kind)
     );
     assert_eq!(rt.state.selection.unwrap().character, CharacterId::Crazy);
+    assert!(rt.find("history-hardcore").is_none());
+    click(&mut rt, "sandbox-inspector-toggle");
+    assert_eq!(rt.state.inspector_character(), Some(CharacterId::Kind));
+    assert!(std::ptr::eq(
+        rt.state.inspector_snapshot().unwrap(),
+        rt.state
+            .personal
+            .current()
+            .unwrap()
+            .1
+            .history
+            .as_deref()
+            .unwrap()
+    ));
+    assert!(rt.find("sandbox-session-model").is_some());
+    let old = rt.state.inspector_binding();
+    click(&mut rt, "sandbox-inspector-actions");
+    assert!(rt.find("sandbox-reset-character").is_none());
+    assert!(rt.find("sandbox-refresh").is_some());
+    rt.update(|s, _| {
+        s.inspector_intent(
+            old,
+            crate::desktop::sandbox_state::InspectorIntent::HistoryMode(true),
+        )
+    });
+    assert!(rt.state.personal.active);
+    click(&mut rt, "sandbox-inspector-session");
     click(&mut rt, "history-hardcore");
+    assert!(!rt.state.personal.active);
+    assert!(rt.find("history-hardcore").is_none());
     assert!(rt.state.game_history_read_only());
     assert!(rt.find("chat-input").is_none());
     assert!(rx.try_recv().is_err());

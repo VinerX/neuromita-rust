@@ -482,9 +482,8 @@ pub fn view(s: &State) -> El {
         .gap(6.0)
         .items_center();
     if s.personal.active {
-        let page = page
-            .child(personal::switcher(s))
-            .child(personal::page(s, &mut layer));
+        let page = page.child(personal::page(s, &mut layer));
+        inspector::overlay(s, &mut layer);
         super::super::sandbox_diagnostics::overlay(s, &mut layer);
         return rune_kit::root(super::super::shell(s, page), layer);
     }

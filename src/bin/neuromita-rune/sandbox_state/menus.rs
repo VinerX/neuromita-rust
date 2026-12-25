@@ -31,8 +31,13 @@ pub(in crate::desktop) struct SessionRead<'a> {
 
 #[derive(Clone, Copy)]
 pub(in crate::desktop) struct InspectorBinding {
-    surface: ChatSurfaceStamp,
+    surface: InspectorSurface,
     publication: Publication<InspectorView>,
+}
+#[derive(Clone, Copy)]
+enum InspectorSurface {
+    Live(ChatSurfaceStamp),
+    History(u64),
 }
 #[derive(Clone, Copy)]
 pub(in crate::desktop) struct AttachmentBinding {
@@ -50,6 +55,7 @@ pub(in crate::desktop) enum InspectorIntent {
     Toggle,
     Close,
     Select(InspectorTab),
+    HistoryMode(bool),
     CharacterSettings,
     History,
     Refresh,
@@ -147,18 +153,41 @@ impl State {
     pub(in crate::desktop) fn sandbox_composer_accent(&self) -> bool {
         self.speech.microphone_active() || self.speech.review().is_some()
     }
+    pub(in crate::desktop) fn inspector_snapshot(
+        &self,
+    ) -> Option<&neuromita::presentation::ConversationSnapshot> {
+        if self.personal.active {
+            self.personal.current()?.1.history.as_deref()
+        } else {
+            self.chat().conversation().snapshot()
+        }
+    }
+    pub(in crate::desktop) fn inspector_character(&self) -> Option<CharacterId> {
+        if self.personal.active {
+            self.personal.current()?.0.members().next()
+        } else {
+            self.selection.map(|s| s.character)
+        }
+    }
     pub(in crate::desktop) fn inspector_read(&self) -> InspectorView {
         self.sandbox_ui.inspector.view()
     }
     pub(in crate::desktop) fn inspector_binding(&self) -> InspectorBinding {
         InspectorBinding {
-            surface: self.chat_surface_stamp(),
+            surface: if self.personal.active {
+                InspectorSurface::History(self.navigation_epoch())
+            } else {
+                InspectorSurface::Live(self.chat_surface_stamp())
+            },
             publication: self.sandbox_ui.inspector.publication(),
         }
     }
     fn inspector_binding_current(&self, binding: InspectorBinding) -> bool {
-        self.chat_surface_current(binding.surface)
-            && self.sandbox_ui.inspector.admits(binding.publication)
+        self.sandbox_ui.inspector.admits(binding.publication)
+            && match binding.surface {
+                InspectorSurface::Live(stamp) => self.chat_surface_current(stamp),
+                InspectorSurface::History(epoch) => self.personal_current(epoch),
+            }
     }
     pub(in crate::desktop) fn inspector_current(
         &self,
@@ -179,17 +208,47 @@ impl State {
         let view = binding.publication.value();
         match intent {
             InspectorIntent::Toggle => {
+                self.personal.roster_menu.dismiss();
+                self.personal.picker = false;
                 self.sandbox_ui.close_roster();
                 self.sandbox_ui.set_attach_menu_open(false);
                 self.sandbox_ui.set_inspector_open(!view.open);
             }
             InspectorIntent::Close if view.open => self.sandbox_ui.set_inspector_open(false),
             InspectorIntent::Select(tab) if view.open => self.sandbox_ui.set_inspector_tab(tab),
+            InspectorIntent::HistoryMode(hardcore)
+                if view.open && view.tab == InspectorTab::Session =>
+            {
+                self.choose_history(self.navigation_epoch(), hardcore);
+            }
             InspectorIntent::CharacterSettings
-                if view.open && view.tab == InspectorTab::Session && self.selection.is_some() =>
+                if view.open
+                    && view.tab == InspectorTab::Session
+                    && self.inspector_character().is_some() =>
             {
                 self.sandbox_open_character_settings(false)
             }
+            InspectorIntent::Refresh
+                if self.personal.active && view.open && view.tab == InspectorTab::Actions =>
+            {
+                self.sandbox_ui.set_inspector_open(false);
+                self.personal_reload(self.navigation_epoch());
+            }
+            InspectorIntent::Diagnostics
+                if self.personal.active
+                    && view.open
+                    && matches!(view.tab, InspectorTab::Actions | InspectorTab::Debug) =>
+            {
+                self.sandbox_ui.set_inspector_open(false);
+                self.personal_diagnostics(self.navigation_epoch());
+            }
+            InspectorIntent::OpenMemory if view.open && view.tab == InspectorTab::State => {
+                self.navigate_settings(Tab::Section(SettingsArea::Models));
+            }
+            InspectorIntent::OpenApi if view.open && view.tab == InspectorTab::Debug => {
+                self.navigate_settings(Tab::Section(SettingsArea::Api));
+            }
+            _ if self.personal.active => {}
             InspectorIntent::History
                 if view.open
                     && view.tab == InspectorTab::Actions
@@ -232,12 +291,6 @@ impl State {
                     && matches!(kind, ChangeKind::Reset) =>
             {
                 self.sandbox_change(kind)
-            }
-            InspectorIntent::OpenMemory if view.open && view.tab == InspectorTab::State => {
-                self.navigate_settings(Tab::Section(SettingsArea::Models));
-            }
-            InspectorIntent::OpenApi if view.open && view.tab == InspectorTab::Debug => {
-                self.navigate_settings(Tab::Section(SettingsArea::Api));
             }
             _ => {}
         }
