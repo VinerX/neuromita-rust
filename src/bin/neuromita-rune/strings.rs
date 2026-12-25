@@ -1196,6 +1196,18 @@ pub fn ref_settings_general_panel_controls_pending() -> LocalizedText {
 pub fn ref_settings_general_privacy() -> LocalizedText {
     i18n("settings.general.privacy", "Приватность")
 }
+pub fn request_archive_title() -> LocalizedText {
+    i18n(
+        "settings.general.request-archive-title",
+        "Сохранять подробные запросы на диске",
+    )
+}
+pub fn request_archive_note() -> LocalizedText {
+    i18n(
+        "settings.general.request-archive-note",
+        "В RequestContexts сохраняются промпт, история и ответ модели, до 512 МиБ. Без этой опции последние запросы доступны в памяти. Отключение не удаляет файлы.",
+    )
+}
 pub fn ref_settings_general_hide_private() -> LocalizedText {
     i18n("settings.general.hide-private", "Скрывать приватные данные")
 }

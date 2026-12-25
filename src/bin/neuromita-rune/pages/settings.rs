@@ -407,18 +407,32 @@ fn general(s: &State, v: &AppSettings) -> El {
             None,
             '\u{f505}',
             false,
-            super::standard::control_toggle(
-                s,
-                "settings-hide-private",
-                s.t(tr::ref_settings_general_hide_private()),
-                Some(s.t(tr::ref_settings_general_hide_private_note())),
-                v.interface.hide_private,
-                true,
-                StandardSurface::Privacy,
-                ControlEdit::HidePrivate {
-                    observed: v.interface.hide_private,
-                },
-            ),
+            col()
+                .gap(12.0)
+                .child(super::standard::control_toggle(
+                    s,
+                    "settings-hide-private",
+                    s.t(tr::ref_settings_general_hide_private()),
+                    Some(s.t(tr::ref_settings_general_hide_private_note())),
+                    v.interface.hide_private,
+                    true,
+                    StandardSurface::Privacy,
+                    ControlEdit::HidePrivate {
+                        observed: v.interface.hide_private,
+                    },
+                ))
+                .child(super::standard::control_toggle(
+                    s,
+                    "settings-request-archive",
+                    s.t(tr::request_archive_title()),
+                    Some(s.t(tr::request_archive_note())),
+                    v.request_archive.enabled,
+                    true,
+                    StandardSurface::Privacy,
+                    ControlEdit::RequestArchive {
+                        observed: v.request_archive.enabled,
+                    },
+                )),
         ))
         .child(super::super::state::profile::panel(s))
         .child(sk::collapsible(

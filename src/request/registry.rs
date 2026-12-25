@@ -194,7 +194,9 @@ impl RegistryInner {
     }
 
     pub(crate) fn archives_diagnostics(&self) -> bool {
-        self.diagnostic_archive.is_some()
+        self.diagnostic_archive
+            .as_ref()
+            .is_some_and(|archive| archive.enabled())
     }
 
     pub(crate) fn diagnostics_limits(&self) -> DiagnosticsLimits {
@@ -703,7 +705,7 @@ mod tests {
         let registry = RequestRegistry::with_archive(
             4,
             DiagnosticsLimits::default(),
-            Some(RequestArchive::open(root.clone()).unwrap()),
+            Some(RequestArchive::open(root.clone(), || true).unwrap()),
         );
         let request = RequestId::new();
         let branch = crate::timeline::domain::BranchId::new();
@@ -861,7 +863,7 @@ mod tests {
         let reopened = RequestRegistry::with_archive(
             4,
             DiagnosticsLimits::default(),
-            Some(RequestArchive::open(root.clone()).unwrap()),
+            Some(RequestArchive::open(root.clone(), || true).unwrap()),
         );
         assert!(reopened.answer(request, CharacterId::Crazy).is_none());
         let archived = reopened.diagnostic_view(request).unwrap();

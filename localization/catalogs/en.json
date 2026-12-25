@@ -914,6 +914,14 @@
     "source": "Приватность",
     "translation": "Privacy"
   },
+  "settings.general.request-archive-title": {
+    "source": "Сохранять подробные запросы на диске",
+    "translation": "Save detailed requests to disk"
+  },
+  "settings.general.request-archive-note": {
+    "source": "В RequestContexts сохраняются промпт, история и ответ модели, до 512 МиБ. Без этой опции последние запросы доступны в памяти. Отключение не удаляет файлы.",
+    "translation": "RequestContexts stores prompts, chat history and model replies up to 512 MiB. Recent requests remain available in memory when disabled. Turning this off keeps existing files."
+  },
   "settings.general.hide-private": {
     "source": "Скрывать приватные данные",
     "translation": "Hide private data"

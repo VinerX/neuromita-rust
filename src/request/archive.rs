@@ -21,15 +21,21 @@ type Pending = Arc<Mutex<HashMap<RequestId, Arc<DiagnosticView>>>>;
 
 pub(crate) struct RequestArchive {
     root: PathBuf,
+    enabled: Arc<dyn Fn() -> bool + Send + Sync>,
     pending: Pending,
     sender: Option<mpsc::SyncSender<RequestId>>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
 impl RequestArchive {
-    pub(crate) fn open(root: PathBuf) -> Option<Arc<Self>> {
+    pub(crate) fn open(
+        root: PathBuf,
+        enabled: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Option<Arc<Self>> {
         let mut storage = Storage::default();
-        match Self::start(root, move |root, view| storage.persist(root, view)) {
+        match Self::start(root, Arc::new(enabled), move |root, view| {
+            storage.persist(root, view)
+        }) {
             Ok(archive) => Some(Arc::new(archive)),
             Err(error) => {
                 tracing::warn!(%error, "request archive unavailable");
@@ -38,19 +44,25 @@ impl RequestArchive {
         }
     }
 
+    pub(super) fn enabled(&self) -> bool {
+        (self.enabled)()
+    }
+
     fn start(
         root: PathBuf,
+        enabled: Arc<dyn Fn() -> bool + Send + Sync>,
         mut write: impl FnMut(&Path, &DiagnosticView) -> io::Result<()> + Send + 'static,
     ) -> io::Result<Self> {
         let pending: Pending = Arc::default();
         let (sender, receiver) = mpsc::sync_channel::<RequestId>(PENDING);
         let work = pending.clone();
         let directory = root.clone();
+        let allowed = enabled.clone();
         let worker = thread::Builder::new().name("request-archive".into()).spawn(move || {
             while let Ok(id) = receiver.recv() {
                 let view = work.lock().expect("pending archive").get(&id).cloned();
                 if let Some(view) = view {
-                    if let Err(error) = write(&directory, &view) {
+                    if allowed() && let Err(error) = write(&directory, &view) {
                         tracing::warn!(request_id = %id, %error, "request context archive failed");
                     }
                     work.lock().expect("pending archive").remove(&id);
@@ -59,6 +71,7 @@ impl RequestArchive {
         })?;
         Ok(Self {
             root,
+            enabled,
             pending,
             sender: Some(sender),
             worker: Some(worker),
@@ -66,6 +79,9 @@ impl RequestArchive {
     }
 
     pub(super) fn enqueue(&self, view: DiagnosticView) {
+        if !self.enabled() {
+            return;
+        }
         let id = RequestId(view.request.id);
         let mut pending = self.pending.lock().expect("pending archive");
         if pending.contains_key(&id) {
@@ -249,12 +265,50 @@ mod tests {
     }
 
     #[test]
+    fn disabled_archive_skips_new_copies_and_rechecks_queued_work() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let allowed = Arc::new(AtomicBool::new(false));
+        let flag = allowed.clone();
+        let (ready, rx) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        let first = RequestId::new();
+        let archive = RequestArchive::start(
+            PathBuf::new(),
+            Arc::new(move || flag.load(Ordering::Acquire)),
+            move |_, v| {
+                ready.send(RequestId(v.request.id)).unwrap();
+                if v.request.id == first.0 {
+                    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        let disabled = RequestId::new();
+        archive.enqueue(view(disabled));
+        assert!(archive.pending(disabled).is_none());
+        allowed.store(true, Ordering::Release);
+        archive.enqueue(view(first));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), first);
+        let queued = RequestId::new();
+        archive.enqueue(view(queued));
+        assert!(archive.pending(queued).is_some());
+        allowed.store(false, Ordering::Release);
+        resume.send(()).unwrap();
+        drop(archive);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
     fn stalled_writer_preserves_pending_order_and_drops_only_overflow() {
         let (ready, rx) = mpsc::channel();
         let (resume, wait) = mpsc::channel();
         let ids: Vec<_> = (0..=PENDING).map(|_| RequestId::new()).collect();
         let first = ids[0];
-        let archive = RequestArchive::start(PathBuf::new(), move |_, v| {
+        let archive = RequestArchive::start(PathBuf::new(), Arc::new(|| true), move |_, v| {
             ready.send(RequestId(v.request.id)).unwrap();
             if v.request.id == first.0 {
                 wait.recv_timeout(Duration::from_secs(5)).unwrap();

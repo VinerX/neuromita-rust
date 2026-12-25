@@ -442,6 +442,7 @@ impl InterfaceSettingsPresenter {
 /// Revision-checked edits of the native settings sections exposed by desktop forms.
 #[derive(Debug, Clone)]
 pub enum StandardSettingsEdit {
+    RequestArchive(crate::settings::RequestArchiveSettings),
     InterfaceFontSize(u16),
     ChatPresentation(crate::settings::ChatPresentationSettings),
     Capture(crate::settings::CaptureSettings),
@@ -462,6 +463,7 @@ impl StandardSettingsEdit {
         match self {
             Self::InterfaceFontSize(v) => values.interface.font_size = *v,
             Self::ChatPresentation(v) => values.interface.chat_presentation = *v,
+            Self::RequestArchive(v) => values.request_archive = *v,
             Self::Capture(v) => values.capture = v.clone(),
             Self::History(v) => values.history_generation = *v,
             Self::RetrievalProfiles(v) => values.retrieval_profiles = v.clone(),
@@ -769,6 +771,9 @@ impl SettingsPresenter {
                 let mut interface = self.snapshot()?.values.interface.clone();
                 interface.chat_presentation = v;
                 self.owner.replace(revision, interface)?;
+            }
+            StandardSettingsEdit::RequestArchive(v) => {
+                self.owner.replace(revision, v)?;
             }
             StandardSettingsEdit::Capture(v) => {
                 self.owner.replace(revision, v)?;

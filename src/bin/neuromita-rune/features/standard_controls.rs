@@ -107,6 +107,9 @@ pub enum ControlEdit {
         area: SettingsArea,
         observed: bool,
     },
+    RequestArchive {
+        observed: bool,
+    },
     HidePrivate {
         observed: bool,
     },
@@ -281,6 +284,14 @@ impl ControlEdit {
             Self::Visibility { area, observed } => {
                 return (current.interface.visibility.is_visible(area) == observed)
                     .then_some(Candidate::Visibility(area, !observed));
+            }
+            Self::RequestArchive { observed } => {
+                let mut next = current.request_archive;
+                if next.enabled != observed {
+                    return None;
+                }
+                next.enabled = !observed;
+                StandardSettingsEdit::RequestArchive(next)
             }
             Self::HidePrivate { observed } => {
                 return (current.interface.hide_private == observed)

@@ -1135,8 +1135,12 @@ impl ApplicationLifecycle {
         } else {
             voice
         };
-        let request_archive =
-            request_diagnostics_root.and_then(crate::request::RequestArchive::open);
+        let archive_settings = settings_owner.observe()?;
+        let request_archive = request_diagnostics_root.and_then(|root| {
+            crate::request::RequestArchive::open(root, move || {
+                archive_settings.borrow().values.request_archive.enabled
+            })
+        });
         let registry = Arc::new(RequestRegistry::with_archive(
             limits.discovery_buffer.get(),
             crate::request::DiagnosticsLimits::default(),

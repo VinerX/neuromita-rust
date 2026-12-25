@@ -1126,9 +1126,17 @@ impl Default for LocalControlSettings {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequestArchiveSettings {
+    pub enabled: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppSettings {
+    #[serde(default)]
+    pub request_archive: RequestArchiveSettings,
     #[serde(default)]
     pub local_control: LocalControlSettings,
     #[serde(default)]
@@ -1175,6 +1183,7 @@ impl AppSettings {
             minigames: MinigameSettings::default(),
             dialogue: DialogueSettings::default(),
             mcp: super::McpSettings::default(),
+            request_archive: RequestArchiveSettings::default(),
             local_control: LocalControlSettings::default(),
             onboarding: OnboardingSettings::default(),
             voice: VoiceSettings {
@@ -1319,6 +1328,7 @@ sections! {
     RemindersSettings => reminders,
     ToolSettings => tools,
     super::McpSettings => mcp,
+    RequestArchiveSettings => request_archive,
     LocalControlSettings => local_control,
     GameLinkSettings => game_link,
     MinigameSettings => minigames,
