@@ -63,9 +63,7 @@ impl MessageScope {
 
     pub fn message(self, s: &super::state::State, id: EventId) -> Option<&ProjectedMessage> {
         let message = self.canonical_message(s, id)?;
-        if s.hidden_chat_through()
-            .is_some_and(|through| message.sequence <= through)
-        {
+        if !s.chat_message_visible(s.chat().conversation().snapshot()?, message) {
             return None;
         }
         (message.role != MessageRole::System

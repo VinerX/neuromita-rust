@@ -72,7 +72,8 @@ fn history(
 ) -> El {
     let show = show_system(s);
     use crate::desktop::features::chat::HistoryRowKind;
-    let count = rows.len(show);
+    let selected = snapshot.hardcore;
+    let count = rows.visible_len(show, selected);
     if count == 0 {
         return col().w_full().grow(1.0).center().child(sk::hint(
             s.t(i18n("rune.personal.empty", "Здесь пока нет сообщений.")),
@@ -98,9 +99,9 @@ fn history(
                 .virtual_rows(
                     count,
                     72.0,
-                    move |_: &State, i| keys.row(show, i).key.to_owned().into(),
+                    move |_: &State, i| keys.visible_row(show, selected, i).key.to_owned().into(),
                     move |s: &State, i| {
-                        let row = rows.row(show, i);
+                        let row = rows.visible_row(show, selected, i);
                         match row.kind {
                             HistoryRowKind::Message => messages::personal(s, &snapshot, &snapshot.messages[row.message]),
                             HistoryRowKind::Participants => {

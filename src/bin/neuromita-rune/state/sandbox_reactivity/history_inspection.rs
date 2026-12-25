@@ -342,23 +342,61 @@ fn archived_reply_is_delivered_only_to_the_same_open_message_and_history() {
 }
 
 #[test]
+fn filtered_request_never_falls_back_to_another_actor() {
+    let (mut s, mut commands) = State::fixture_with_command_channel();
+    s.connection = Connection::Connected("fixture".into());
+    s.selection = Some(ChatSelection {
+        character: CharacterId::Crazy,
+        revision: 1,
+    });
+    s.navigate(Page::Sandbox);
+    let origin = s.origin().unwrap();
+    let mut reply = message(7, MessageRole::Assistant);
+    reply.speaker = Some(CharacterId::Kind.to_string());
+    let id = RequestId(uuid::Uuid::new_v4());
+    reply.request_id = Some(id);
+    let mut next = snapshot(1, 7, vec![], vec![reply]);
+    next.read_only = true;
+    next.hardcore = true;
+    s.observe_conversation(origin, next).unwrap();
+    s.sandbox_ui.set_all_mitas_history(false);
+    while commands.try_recv().is_ok() {}
+    s.sandbox_diagnostics();
+    assert!(s.sandbox_ui.diagnostics.ready());
+    assert!(s.sandbox_ui.diagnostics.view().is_none());
+    assert!(commands.try_recv().is_err());
+    s.sandbox_ui.set_all_mitas_history(true);
+    assert!(!s.sandbox_ui.diagnostics.open);
+    s.sandbox_diagnostics();
+    let Command::DiagnosticView(_, ticket, Some(target)) = commands.try_recv().unwrap() else {
+        panic!("missing visible request")
+    };
+    assert_eq!(target.request, id);
+    s.sandbox_ui.set_all_mitas_history(false);
+    assert!(!s.apply(Update::DiagnosticView(origin, ticket, None)));
+}
+
+#[test]
 fn diagnostic_target_requires_the_displayed_assistant_and_exact_request() {
     use crate::desktop_common::contracts::DiagnosticReply;
     let id = RequestId(uuid::Uuid::from_u128(42));
     let mut reply = message(7, MessageRole::Assistant);
     reply.request_id = Some(id);
     let unknown = snapshot(1, 7, vec![], vec![reply.clone()]);
-    assert!(DiagnosticReply::from_history(&unknown, id, true).is_none());
+    assert!(DiagnosticReply::from_history(&unknown, id, true, |_| true).is_none());
     reply.speaker = Some(CharacterId::Kind.to_string());
     let visible = snapshot(2, 7, vec![], vec![reply.clone()]);
-    let target = DiagnosticReply::from_history(&visible, id, true).unwrap();
+    assert!(DiagnosticReply::from_history(&visible, id, true, |_| false).is_none());
+    let target = DiagnosticReply::from_history(&visible, id, true, |_| true).unwrap();
     assert_eq!(target.author, CharacterId::Kind);
     assert_eq!(target.live_selection, Some(visible.selection));
     assert!(
-        DiagnosticReply::from_history(&visible, RequestId(uuid::Uuid::from_u128(43)), true)
-            .is_none()
+        DiagnosticReply::from_history(&visible, RequestId(uuid::Uuid::from_u128(43)), true, |_| {
+            true
+        })
+        .is_none()
     );
     reply.role = MessageRole::User;
     let replaced = snapshot(3, 7, vec![], vec![reply]);
-    assert!(DiagnosticReply::from_history(&replaced, id, true).is_none());
+    assert!(DiagnosticReply::from_history(&replaced, id, true, |_| true).is_none());
 }

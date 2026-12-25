@@ -312,13 +312,13 @@ impl State {
         &self,
     ) -> Option<neuromita::request::RequestId> {
         let (_, thread) = self.personal.current()?;
-        thread
-            .history
-            .as_ref()?
+        let snapshot = thread.history.as_ref()?;
+        snapshot
             .messages
             .iter()
             .rev()
             .filter(|message| message.role == neuromita::timeline::domain::MessageRole::Assistant)
+            .filter(|message| thread.rows.includes(message, &snapshot.participants))
             .find_map(|message| message.diagnostic_request())
     }
 
@@ -331,10 +331,12 @@ impl State {
             return;
         };
         let Some(request) = self.personal.current().and_then(|(_, thread)| {
+            let snapshot = thread.history.as_deref()?;
             crate::desktop_common::contracts::DiagnosticReply::from_history(
-                thread.history.as_deref()?,
+                snapshot,
                 request,
                 false,
+                |message| thread.rows.includes(message, &snapshot.participants),
             )
         }) else {
             return;

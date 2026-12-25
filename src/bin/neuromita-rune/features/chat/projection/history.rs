@@ -125,7 +125,11 @@ pub(in crate::desktop) struct HistoryRows {
 }
 impl HistoryRows {
     // A group conversation belongs to each participant. Legacy replies may only carry a speaker.
-    fn includes(&self, message: &ProjectedMessage, participants: &ParticipantHistory) -> bool {
+    pub(in crate::desktop) fn includes(
+        &self,
+        message: &ProjectedMessage,
+        participants: &ParticipantHistory,
+    ) -> bool {
         let Some(id) = self.character else {
             return true;
         };

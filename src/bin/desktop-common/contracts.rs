@@ -293,10 +293,12 @@ impl DiagnosticReply {
         snapshot: &ConversationSnapshot,
         request: RequestId,
         live: bool,
+        visible: impl Fn(&neuromita::timeline::domain::ProjectedMessage) -> bool,
     ) -> Option<Self> {
         let reply = snapshot.messages.iter().rev().find(|m| {
             m.role == neuromita::timeline::domain::MessageRole::Assistant
                 && m.diagnostic_request() == Some(request)
+                && visible(m)
         })?;
         Some(Self {
             request,

@@ -248,6 +248,7 @@ impl SandboxUi {
 
     pub(in crate::desktop) fn set_all_mitas_history(&mut self, enabled: bool) {
         if self.all_mitas_history.set(enabled) {
+            self.diagnostics = Default::default();
             self.messages.selection_changed();
             self.chat_at_bottom = true;
         }
@@ -535,20 +536,30 @@ impl State {
         }
     }
 
+    pub(in crate::desktop) fn chat_message_visible(
+        &self,
+        snapshot: &neuromita::presentation::ConversationSnapshot,
+        message: &neuromita::timeline::domain::ProjectedMessage,
+    ) -> bool {
+        self.hidden_chat_through()
+            .is_none_or(|through| message.sequence > through)
+            && (!snapshot.hardcore
+                || self.all_mitas_history()
+                || self
+                    .chat()
+                    .conversation()
+                    .history()
+                    .includes(message, &snapshot.participants))
+    }
+
     pub fn sandbox_diagnostics(&mut self) {
-        let browsing = self.game_history_read_only() || self.all_mitas_history();
         let request = self.chat().conversation().snapshot().and_then(|snapshot| {
             snapshot
                 .messages
                 .iter()
                 .rev()
                 .filter(|message| message.role == MessageRole::Assistant)
-                .filter(|message| {
-                    !browsing
-                        || self
-                            .hidden_chat_through()
-                            .is_none_or(|through| message.sequence > through)
-                })
+                .filter(|message| self.chat_message_visible(snapshot, message))
                 .find_map(|message| message.diagnostic_request())
         });
         self.open_request_diagnostics(request, super::sandbox_diagnostics::Section::Prompt);
@@ -566,10 +577,18 @@ impl State {
         let ticket = Uuid::new_v4();
         let target = request.and_then(|id| {
             let snapshot = self.chat().conversation().snapshot()?;
-            crate::desktop_common::contracts::DiagnosticReply::from_history(snapshot, id, true)
+            crate::desktop_common::contracts::DiagnosticReply::from_history(
+                snapshot,
+                id,
+                true,
+                |message| self.chat_message_visible(snapshot, message),
+            )
         });
         let missing = target.is_none()
-            && (request.is_some() || self.game_history_read_only() || self.all_mitas_history());
+            && (request.is_some()
+                || self.game_history_read_only()
+                || self.all_mitas_history()
+                || self.hidden_chat_through().is_some());
         if missing || self.dispatch(Command::DiagnosticView(origin, ticket, target)) {
             self.sandbox_ui.set_inspector_tab(InspectorTab::Debug);
             self.sandbox_ui.set_inspector_open(false);

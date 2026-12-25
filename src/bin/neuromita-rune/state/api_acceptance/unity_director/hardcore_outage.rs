@@ -328,6 +328,38 @@ fn hardcore_history_follows_both_actors_without_redirecting_game_turns() {
             .any(|e| !e.exiting && e.text.as_deref().is_some_and(|t| t.contains(text)))
     };
     assert!(visible(&rt, "KindAnswer") && visible(&rt, "CrazyAnswer"));
+    let check_context = |rt: &mut Runtime<State>, expected: CharacterId, text: &str| {
+        let id = rt
+            .state
+            .chat
+            .conversation()
+            .snapshot()
+            .unwrap()
+            .messages
+            .iter()
+            .find(|m| m.content.as_str() == text)
+            .unwrap()
+            .diagnostic_request()
+            .unwrap();
+        rt.update(|s, _| s.sandbox_diagnostics());
+        wait_for(rt, &rx, |s| s.sandbox_ui.diagnostics.ready());
+        let view = rt
+            .state
+            .sandbox_ui
+            .diagnostics
+            .view()
+            .expect("visible reply context");
+        assert_eq!((view.request.character, view.request.id), (expected, id.0));
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: Default::default(),
+        });
+        rt.frame(0.016);
+        rt.settle_all();
+        rt.frame(0.016);
+        assert!(!rt.state.sandbox_ui.diagnostics.open);
+    };
+    check_context(&mut rt, CharacterId::Crazy, "CrazyAnswer");
     shots.capture(&mut rt, "hardcore-both-actors");
     tap(&mut rt, "sandbox-character-trigger");
     tap(&mut rt, "sandbox-character-choice-item-Kind");
@@ -342,6 +374,7 @@ fn hardcore_history_follows_both_actors_without_redirecting_game_turns() {
     assert!(!visible(&rt, "AnotherAnswer") && !visible(&rt, "CrazyAnswer"));
     assert!(rt.find("chat-input").is_none());
     assert!(!visible(&rt, "CrazyQuestion") && !visible(&rt, "AnotherQuestion"));
+    check_context(&mut rt, CharacterId::Kind, "KindAnswer");
     shots.capture(&mut rt, "hardcore-kind-only");
     wait_for(&mut rt, &rx, |s| {
         s.settings
